@@ -291,8 +291,35 @@ pub enum RequestOutcome {
     Dropped,
 }
 
+/// Zero-allocation-when-unused per-request slot allowing [`ObservationHook::on_response`] to
+/// attach typed response metadata forwarded to [`ObservationHook::on_finish`] via
+/// [`RequestCompletion::response_meta`].
+#[derive(Default)]
+pub struct ResponseMetaSlot(Option<Box<dyn Any + Send + Sync>>);
+
+impl fmt::Debug for ResponseMetaSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponseMetaSlot")
+            .field("has_meta", &self.0.is_some())
+            .finish()
+    }
+}
+
+impl ResponseMetaSlot {
+    /// Stores typed response metadata for retrieval in [`ObservationHook::on_finish`].
+    pub fn set<T: Send + Sync + 'static>(&mut self, val: T) {
+        self.0 = Some(Box::new(val));
+    }
+
+    /// Retrieves a reference to the stored typed metadata if present and matching `T`.
+    #[must_use]
+    pub fn get<T: 'static>(&self) -> Option<&T> {
+        self.0.as_deref().and_then(|val| val.downcast_ref::<T>())
+    }
+}
+
 /// Telemetry summary passed to [`ObservationHook::on_finish`] when a request completes or drops.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct RequestCompletion<'a> {
     pub route: &'a str,
     pub method: &'static str,
@@ -301,13 +328,44 @@ pub struct RequestCompletion<'a> {
     pub duration_ms: u64,
     pub correlation_id: &'a str,
     pub request_id: &'a str,
+    pub response_meta: Option<&'a (dyn Any + Send + Sync)>,
+}
+
+impl fmt::Debug for RequestCompletion<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestCompletion")
+            .field("route", &self.route)
+            .field("method", &self.method)
+            .field("status", &self.status)
+            .field("outcome", &self.outcome)
+            .field("duration_ms", &self.duration_ms)
+            .field("correlation_id", &self.correlation_id)
+            .field("request_id", &self.request_id)
+            .field("has_response_meta", &self.response_meta.is_some())
+            .finish()
+    }
+}
+
+impl RequestCompletion<'_> {
+    /// Retrieves typed response metadata attached via [`ResponseMetaSlot::set`] during
+    /// [`ObservationHook::on_response`], if present and matching `T`.
+    #[must_use]
+    pub fn response_meta<T: 'static>(&self) -> Option<&T> {
+        self.response_meta.and_then(|val| val.downcast_ref::<T>())
+    }
 }
 
 /// Pluggable lifecycle hook for response inspection and drop-safe request completion telemetry.
 pub trait ObservationHook: Send + Sync + 'static {
     /// Invoked immediately after the inner service produces `response`, before correlation headers
-    /// are echoed.
-    fn on_response(&self, _ctx: &ObservedContext, _response: &mut Response) {}
+    /// are echoed. Consumers may attach typed metadata via `meta.set(...)` for [`Self::on_finish`].
+    fn on_response(
+        &self,
+        _ctx: &ObservedContext,
+        _response: &mut Response,
+        _meta: &mut ResponseMetaSlot,
+    ) {
+    }
 
     /// Invoked from a `Drop` guard when the request completes normally or is cancelled/dropped.
     fn on_finish(&self, _completion: &RequestCompletion<'_>) {}
@@ -411,6 +469,7 @@ struct CompletionGuard {
     request_id: String,
     status: Option<u16>,
     outcome: RequestOutcome,
+    response_meta: Option<Box<dyn Any + Send + Sync>>,
     hook: Option<Arc<dyn ObservationHook>>,
 }
 
@@ -426,6 +485,7 @@ impl Drop for CompletionGuard {
                 duration_ms,
                 correlation_id: &self.correlation_id,
                 request_id: &self.request_id,
+                response_meta: self.response_meta.as_deref(),
             });
         }
     }
@@ -469,6 +529,7 @@ async fn observe_request(config: ObservationConfig, req: Request, next: Next) ->
         request_id: ctx.request_id.clone(),
         status: None,
         outcome: RequestOutcome::Dropped,
+        response_meta: None,
         hook: config.hook.clone(),
     };
 
@@ -477,7 +538,9 @@ async fn observe_request(config: ObservationConfig, req: Request, next: Next) ->
         .await;
 
     if let Some(hook) = &config.hook {
-        hook.on_response(&ctx, &mut response);
+        let mut meta = ResponseMetaSlot::default();
+        hook.on_response(&ctx, &mut response, &mut meta);
+        guard.response_meta = meta.0;
     }
 
     if let Ok(val) = HeaderValue::from_str(&ctx.correlation_id) {
@@ -618,6 +681,11 @@ mod tests {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ResponseTag {
+        status_class: &'static str,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
     struct RecordedCompletion {
         route: String,
         method: &'static str,
@@ -625,6 +693,7 @@ mod tests {
         outcome: RequestOutcome,
         correlation_id: String,
         request_id: String,
+        response_tag: Option<ResponseTag>,
     }
 
     #[derive(Default)]
@@ -634,10 +703,19 @@ mod tests {
     }
 
     impl ObservationHook for TestHook {
-        fn on_response(&self, _ctx: &ObservedContext, response: &mut Response) {
+        fn on_response(
+            &self,
+            _ctx: &ObservedContext,
+            response: &mut Response,
+            meta: &mut ResponseMetaSlot,
+        ) {
+            let status = response.status().as_u16();
             if let Ok(mut guard) = self.responses.lock() {
-                guard.push(response.status().as_u16());
+                guard.push(status);
             }
+            meta.set(ResponseTag {
+                status_class: if status < 400 { "ok" } else { "err" },
+            });
             response.headers_mut().insert(
                 HeaderName::from_static("x-hook-seen"),
                 HeaderValue::from_static("1"),
@@ -653,6 +731,7 @@ mod tests {
                     outcome: completion.outcome,
                     correlation_id: completion.correlation_id.to_owned(),
                     request_id: completion.request_id.to_owned(),
+                    response_tag: completion.response_meta::<ResponseTag>().cloned(),
                 });
             }
         }
@@ -748,6 +827,10 @@ mod tests {
         assert_eq!(completions[0].outcome, RequestOutcome::Headers);
         assert_eq!(completions[0].correlation_id, "corr-abc");
         assert_eq!(completions[0].request_id, "req-xyz");
+        assert_eq!(
+            completions[0].response_tag,
+            Some(ResponseTag { status_class: "ok" })
+        );
     }
 
     #[tokio::test]

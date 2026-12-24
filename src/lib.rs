@@ -51,7 +51,7 @@ pub use http::module::{AppBuilder, ServerModule, validate_openapi_31_document};
 #[cfg(feature = "http")]
 pub use http::observation::{
     CURRENT_OBSERVED_CONTEXT, CorrelationIdStrategy, ObservationConfig, ObservationHook,
-    ObservedContext, RequestCompletion, RequestOutcome, current_correlation_id,
+    ObservedContext, RequestCompletion, RequestOutcome, ResponseMetaSlot, current_correlation_id,
     current_observed_context, current_request_id, scope_observed_context,
     spawn_with_observed_context, with_observation,
 };
