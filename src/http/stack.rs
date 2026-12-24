@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -76,13 +77,20 @@ impl HttpStack {
     }
 
     /// Applies the configured middleware layers to `router` from innermost to outermost:
-    /// `RequestBodyLimitLayer` -> `TimeoutLayer` -> `CorsLayer` -> `TraceLayer`.
+    /// `DefaultBodyLimit` -> `RequestBodyLimitLayer` -> `TimeoutLayer` -> `CorsLayer` -> `TraceLayer`.
     pub fn apply<S>(self, mut router: Router<S>) -> Router<S>
     where
         S: Clone + Send + Sync + 'static,
     {
-        if let Some(limit) = self.max_body_bytes {
-            router = router.layer(RequestBodyLimitLayer::new(limit));
+        match self.max_body_bytes {
+            Some(limit) => {
+                router = router
+                    .layer(DefaultBodyLimit::max(limit))
+                    .layer(RequestBodyLimitLayer::new(limit));
+            }
+            None => {
+                router = router.layer(DefaultBodyLimit::disable());
+            }
         }
         if let Some((status, duration)) = self.request_timeout {
             router = router.layer(TimeoutLayer::with_status_code(status, duration));
@@ -182,6 +190,64 @@ mod tests {
             timed_out
                 .headers()
                 .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+    }
+
+    #[tokio::test]
+    async fn http_stack_overrides_axum_default_2mib_body_limit() {
+        const TWO_AND_A_HALF_MIB: usize = (2 * 1024 * 1024) + (512 * 1024);
+        const THREE_MIB: usize = 3 * 1024 * 1024;
+
+        let payload = vec![b'x'; TWO_AND_A_HALF_MIB];
+
+        let raised =
+            HttpStack::new()
+                .with_max_body_bytes(Some(THREE_MIB))
+                .apply(Router::new().route(
+                    "/upload",
+                    post(|body: bytes::Bytes| async move { body.len().to_string() }),
+                ));
+
+        let resp_raised = raised
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/upload")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_raised.status(), StatusCode::OK);
+        let len_raised = axum::body::to_bytes(resp_raised.into_body(), 64)
+            .await
+            .unwrap();
+        assert_eq!(&len_raised[..], TWO_AND_A_HALF_MIB.to_string().as_bytes());
+
+        let unlimited = HttpStack::new()
+            .with_max_body_bytes(None)
+            .apply(Router::new().route(
+                "/upload",
+                post(|body: bytes::Bytes| async move { body.len().to_string() }),
+            ));
+
+        let resp_unlimited = unlimited
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/upload")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_unlimited.status(), StatusCode::OK);
+        let len_unlimited = axum::body::to_bytes(resp_unlimited.into_body(), 64)
+            .await
+            .unwrap();
+        assert_eq!(
+            &len_unlimited[..],
+            TWO_AND_A_HALF_MIB.to_string().as_bytes()
         );
     }
 }
