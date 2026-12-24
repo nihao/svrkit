@@ -1,0 +1,340 @@
+#![forbid(unsafe_code)]
+//! Workspace verification runner (`cargo run -p xtask -- verify`) enforcing `SK-AR-01`,
+//! `SK-AR-02`, `SK-AR-07`, `SK-AR-08`, dependency isolation, full WP-7 §7 feature/contract/example
+//! verification, and explicit `SVRKIT_TEST_PG_URL` PostgreSQL integration status reporting.
+
+mod audit;
+mod dag;
+mod matrix;
+
+use std::env;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use crate::dag::{CargoMetadata, REQUIRED_EXAMPLES};
+use crate::matrix::{FeatureRun, MIN_DOCTEST_COUNT, MIN_PG_IGNORED_TESTS};
+
+const PG_URL_ENV: &str = "SVRKIT_TEST_PG_URL";
+
+fn main() -> ExitCode {
+    let mut args = env::args().skip(1);
+    match args.next().as_deref() {
+        Some("verify") => match run_verify() {
+            Ok(()) => {
+                log_stdout("xtask verify: ALL CHECKS PASSED");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                log_stderr(&format!("xtask verify FAILED: {err}"));
+                ExitCode::FAILURE
+            }
+        },
+        other => {
+            log_stderr(&format!(
+                "usage: cargo run -p xtask -- verify (got {other:?})"
+            ));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn log_stdout(msg: &str) {
+    let _ = writeln!(io::stdout(), "{msg}");
+}
+
+fn log_stderr(msg: &str) {
+    let _ = writeln!(io::stderr(), "{msg}");
+}
+
+fn workspace_root() -> Result<PathBuf, String> {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "unable to locate workspace root from CARGO_MANIFEST_DIR".to_owned())
+}
+
+fn cargo_bin() -> String {
+    env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned())
+}
+
+fn owned_args(args: &[&str]) -> Vec<String> {
+    args.iter().map(|&s| s.to_owned()).collect()
+}
+
+fn redact_secret(text: &str, secret: Option<&str>) -> String {
+    match secret.filter(|s| !s.is_empty()) {
+        Some(val) => text.replace(val, "[REDACTED_SVRKIT_TEST_PG_URL]"),
+        None => text.to_owned(),
+    }
+}
+
+fn run_cargo_output(root: &Path, args: &[String]) -> Result<String, String> {
+    run_cargo_output_redacted(root, args, None)
+}
+
+fn run_cargo_output_redacted(
+    root: &Path,
+    args: &[String],
+    secret: Option<&str>,
+) -> Result<String, String> {
+    let output = Command::new(cargo_bin())
+        .current_dir(root)
+        .args(args)
+        .output()
+        .map_err(|err| format!("failed to spawn `cargo {}`: {err}", args.join(" ")))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let diag_out = redact_secret(stdout.trim(), secret);
+        let diag_err = redact_secret(stderr.trim(), secret);
+        let mut msg = format!(
+            "`cargo {}` failed with status {}",
+            args.join(" "),
+            output.status
+        );
+        if !diag_out.is_empty() {
+            msg.push_str("\n--- stdout ---\n");
+            msg.push_str(&diag_out);
+        }
+        if !diag_err.is_empty() {
+            msg.push_str("\n--- stderr ---\n");
+            msg.push_str(&diag_err);
+        }
+        return Err(msg);
+    }
+
+    String::from_utf8(output.stdout)
+        .map_err(|err| format!("`cargo {}` produced non-UTF8 stdout: {err}", args.join(" ")))
+}
+
+fn run_feature_run(root: &Path, run: &FeatureRun) -> Result<(), String> {
+    // 1. Check library target alone first so `[dev-dependencies]` cannot mask missing normal deps.
+    let check_args = run.cargo_args("check", &["--lib"]);
+    run_cargo_output(root, &check_args)?;
+
+    // 2. Run independent test suite for this feature combination.
+    let test_args = run.cargo_args("test", &[]);
+    let stdout = run_cargo_output(root, &test_args)?;
+    let summary = matrix::parse_test_summary(&stdout)?;
+    if summary.failed > 0 {
+        return Err(format!(
+            "`{}` reported {} failing test(s)",
+            run.label(),
+            summary.failed
+        ));
+    }
+    log_stdout(&format!(
+        "  ok: {} ({} passed, {} ignored)",
+        run.label(),
+        summary.passed,
+        summary.ignored
+    ));
+    Ok(())
+}
+
+fn run_postgres_gate(root: &Path) -> Result<(), String> {
+    let pg_url = env::var(PG_URL_ENV)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+
+    let Some(secret_url) = pg_url else {
+        log_stdout("SVRKIT_TEST_PG_URL integration test: skipped (SVRKIT_TEST_PG_URL unset)");
+        return Ok(());
+    };
+
+    log_stdout("==> [PostgreSQL] Running ignored integration tests (`SVRKIT_TEST_PG_URL` set)");
+    let args = owned_args(&[
+        "test",
+        "-p",
+        "svrkit-db-postgres",
+        "--test",
+        "postgres",
+        "--",
+        "--ignored",
+    ]);
+    let stdout = run_cargo_output_redacted(root, &args, Some(&secret_url))?;
+    let summary = matrix::verify_min_passed(
+        "svrkit-db-postgres --test postgres --ignored",
+        &stdout,
+        MIN_PG_IGNORED_TESTS,
+    )?;
+    log_stdout(&format!(
+        "SVRKIT_TEST_PG_URL integration test: ran (passed) ({} passed)",
+        summary.passed
+    ));
+    Ok(())
+}
+
+fn run_verify() -> Result<(), String> {
+    let root = workspace_root()?;
+
+    log_stdout("==> [SK-AR-01] Auditing workspace DAG, feature gating & required targets");
+    let metadata_raw = run_cargo_output(
+        &root,
+        &owned_args(&["metadata", "--no-deps", "--format-version", "1"]),
+    )?;
+    let metadata: CargoMetadata = serde_json::from_str(&metadata_raw)
+        .map_err(|err| format!("failed to parse cargo metadata JSON: {err}"))?;
+    dag::verify_workspace_dag(&metadata)?;
+    dag::verify_required_targets(&metadata)?;
+
+    log_stdout("==> [SK-AR-02] Auditing pure-core dependencies & production AST");
+    dag::verify_pure_core_deps(&metadata)?;
+    audit::verify_pure_core_sources(&root)?;
+
+    log_stdout("==> [SK-AR-07] Auditing library production AST for product-neutrality");
+    audit::verify_product_neutrality(&root)?;
+
+    log_stdout("==> [Isolation] Auditing cargo tree -e normal dependency boundaries");
+    matrix::verify_cargo_tree_isolation(&root, run_cargo_output)?;
+
+    log_stdout("==> [Static] Running cargo fmt, clippy -D warnings & --lib --all-features check");
+    for cmd in [
+        &["fmt", "--all", "--", "--check"][..],
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--all-features",
+            "--",
+            "-D",
+            "warnings",
+        ][..],
+        &[
+            "check",
+            "--workspace",
+            "--exclude",
+            "xtask",
+            "--lib",
+            "--all-features",
+        ][..],
+    ] {
+        run_cargo_output(&root, &owned_args(cmd))?;
+    }
+
+    log_stdout("==> [Workspace] Running shared `cargo test --workspace --all-features`");
+    let ws_out = run_cargo_output(
+        &root,
+        &owned_args(&[
+            "test",
+            "--workspace",
+            "--all-features",
+            "--lib",
+            "--bins",
+            "--tests",
+        ]),
+    )?;
+    let ws_summary = matrix::verify_min_passed("workspace --all-features", &ws_out, 1)?;
+    log_stdout(&format!(
+        "  ok: workspace --all-features ({} passed, {} ignored)",
+        ws_summary.passed, ws_summary.ignored
+    ));
+
+    log_stdout("==> [Doctests] Running `cargo test --workspace --doc --all-features`");
+    let doc_out = run_cargo_output(
+        &root,
+        &owned_args(&["test", "--workspace", "--doc", "--all-features"]),
+    )?;
+    let doc_summary = matrix::verify_min_passed("workspace --doc", &doc_out, MIN_DOCTEST_COUNT)?;
+    log_stdout(&format!(
+        "  ok: workspace --doc ({} passed >= {MIN_DOCTEST_COUNT}, {} ignored)",
+        doc_summary.passed, doc_summary.ignored
+    ));
+
+    log_stdout("==> [Examples] Checking and testing all workspace examples");
+    run_cargo_output(
+        &root,
+        &owned_args(&["check", "--workspace", "--examples", "--all-features"]),
+    )?;
+    for (pkg, example) in metadata.workspace_examples() {
+        let ex_out = run_cargo_output(
+            &root,
+            &owned_args(&["test", "-p", &pkg, "--example", &example, "--all-features"]),
+        )?;
+        let min_tests = usize::from(REQUIRED_EXAMPLES.contains(&example.as_str()));
+        let ex_summary = if min_tests > 0 {
+            matrix::verify_min_passed(&format!("example `{example}`"), &ex_out, min_tests)?
+        } else {
+            matrix::parse_test_summary(&ex_out)?
+        };
+        if ex_summary.failed > 0 {
+            return Err(format!("example `{example}` reported failing tests"));
+        }
+        log_stdout(&format!(
+            "  ok: example `{example}` ({} passed)",
+            ex_summary.passed
+        ));
+    }
+
+    log_stdout("==> [Contracts] Running integration & compatibility test suites");
+    let int_out = run_cargo_output(
+        &root,
+        &owned_args(&[
+            "test",
+            "-p",
+            "svrkit",
+            "--test",
+            "integration",
+            "--all-features",
+        ]),
+    )?;
+    let int_summary = matrix::verify_min_passed("integration", &int_out, 1)?;
+    log_stdout(&format!(
+        "  ok: integration ({} passed)",
+        int_summary.passed
+    ));
+
+    let compat_out = run_cargo_output(
+        &root,
+        &owned_args(&[
+            "test",
+            "-p",
+            "svrkit",
+            "--test",
+            "compatibility",
+            "--all-features",
+        ]),
+    )?;
+    let compat = matrix::verify_compatibility_output(&compat_out)?;
+    let suite_desc: Vec<String> = compat
+        .suite_counts
+        .iter()
+        .map(|(name, count)| format!("{name}={count}"))
+        .collect();
+    log_stdout(&format!(
+        "  ok: compatibility ({} passed: {})",
+        compat.summary.passed,
+        suite_desc.join(", ")
+    ));
+
+    log_stdout("==> [Matrix] Running independent root `svrkit` feature checks & tests");
+    for run in matrix::build_root_feature_matrix(&metadata)? {
+        run_feature_run(&root, &run)?;
+    }
+
+    log_stdout("==> [Sub-crates] Running independent `--no-default-features` checks & tests");
+    for run in matrix::build_subcrate_no_default_matrix() {
+        run_feature_run(&root, &run)?;
+    }
+
+    run_postgres_gate(&root)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_secret_masks_pg_url_in_diagnostics() {
+        let secret = "postgres://user:supersecret@127.0.0.1:5432/db";
+        let raw = format!("connection failed for {secret} (timeout)");
+        let masked = redact_secret(&raw, Some(secret));
+        assert!(!masked.contains("supersecret"));
+        assert!(masked.contains("[REDACTED_SVRKIT_TEST_PG_URL]"));
+        assert_eq!(redact_secret("plain", None), "plain");
+    }
+}
