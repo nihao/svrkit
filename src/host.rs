@@ -4,6 +4,7 @@
 use std::fmt;
 use std::future::{Future, IntoFuture as _};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -68,9 +69,18 @@ impl ShutdownSignal {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct ReadinessSnapshot {
+/// Point-in-time readiness status returned by [`Readiness::snapshot`] and
+/// [`ReadinessMonitor::snapshot`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadinessSnapshot {
+    pub ready: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ReadinessState {
     ready: bool,
+    reason: Option<String>,
     refreshed_at: Option<Instant>,
 }
 
@@ -80,29 +90,60 @@ struct ReadinessSnapshot {
 /// is older than `max_age`.
 #[derive(Clone, Debug)]
 pub struct Readiness {
-    snapshot: Arc<RwLock<ReadinessSnapshot>>,
+    snapshot: Arc<RwLock<ReadinessState>>,
     shutdown: ShutdownSignal,
     max_age: Duration,
 }
 
 impl Readiness {
+    /// Captures the current [`ReadinessSnapshot`], accounting for shutdown and probe staleness.
+    #[must_use]
+    pub fn snapshot(&self) -> ReadinessSnapshot {
+        if self.shutdown.is_shutting_down() {
+            return ReadinessSnapshot {
+                ready: false,
+                reason: Some("shutting down".to_owned()),
+            };
+        }
+        let cur = self
+            .snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if cur.ready {
+            if cur
+                .refreshed_at
+                .is_some_and(|at| at.elapsed() <= self.max_age)
+            {
+                ReadinessSnapshot {
+                    ready: true,
+                    reason: None,
+                }
+            } else {
+                ReadinessSnapshot {
+                    ready: false,
+                    reason: Some("readiness probe stale".to_owned()),
+                }
+            }
+        } else {
+            ReadinessSnapshot {
+                ready: false,
+                reason: cur
+                    .reason
+                    .or_else(|| Some("readiness probe pending".to_owned())),
+            }
+        }
+    }
+
     /// Returns `true` iff the service is not shutting down and has a fresh passing probe.
     #[must_use]
     pub fn is_ready(&self) -> bool {
-        let cur = *self
-            .snapshot
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        !self.shutdown.is_shutting_down()
-            && cur.ready
-            && cur
-                .refreshed_at
-                .is_some_and(|at| at.elapsed() <= self.max_age)
+        self.snapshot().ready
     }
 }
 
 /// Periodic readiness probe runner updating a shared [`Readiness`] snapshot.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ReadinessMonitor {
     readiness: Readiness,
     refresh_interval: Duration,
@@ -128,7 +169,7 @@ impl ReadinessMonitor {
     ) -> Self {
         Self {
             readiness: Readiness {
-                snapshot: Arc::new(RwLock::new(ReadinessSnapshot::default())),
+                snapshot: Arc::new(RwLock::new(ReadinessState::default())),
                 shutdown,
                 max_age,
             },
@@ -142,6 +183,18 @@ impl ReadinessMonitor {
         self.readiness.clone()
     }
 
+    /// Returns the current [`ReadinessSnapshot`].
+    #[must_use]
+    pub fn snapshot(&self) -> ReadinessSnapshot {
+        self.readiness.snapshot()
+    }
+
+    /// Returns `true` iff the service is currently ready.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.readiness.is_ready()
+    }
+
     /// Executes `probe` once and updates the readiness snapshot.
     pub async fn refresh_once<F, Fut, E>(&self, probe: F) -> Result<(), E>
     where
@@ -150,14 +203,23 @@ impl ReadinessMonitor {
         E: fmt::Display,
     {
         let result = probe().await;
+        let next_state = match &result {
+            Ok(()) => ReadinessState {
+                ready: true,
+                reason: None,
+                refreshed_at: Some(Instant::now()),
+            },
+            Err(err) => ReadinessState {
+                ready: false,
+                reason: Some(err.to_string()),
+                refreshed_at: Some(Instant::now()),
+            },
+        };
         *self
             .readiness
             .snapshot
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = ReadinessSnapshot {
-            ready: result.is_ok(),
-            refreshed_at: Some(Instant::now()),
-        };
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next_state;
         match &result {
             Ok(()) => tracing::debug!(
                 event_code = "SERVICE_READINESS_SUCCEEDED",
@@ -172,7 +234,28 @@ impl ReadinessMonitor {
         result
     }
 
-    /// Spawns a background task that refreshes readiness until shutdown is signalled.
+    async fn run_refresh_loop<P, Fut, ErrValue>(&self, probe: &mut P)
+    where
+        P: FnMut() -> Fut,
+        Fut: Future<Output = Result<(), ErrValue>>,
+        ErrValue: fmt::Display,
+    {
+        let mut ticker = interval(self.refresh_interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                () = self.readiness.shutdown.cancelled() => break,
+                _ = ticker.tick() => {
+                    if self.readiness.shutdown.is_shutting_down() {
+                        break;
+                    }
+                    let _ = self.refresh_once(&mut *probe).await;
+                }
+            }
+        }
+    }
+
+    /// Spawns a detached background task that refreshes readiness until shutdown is signalled.
     #[must_use]
     pub fn spawn<F, Fut, E>(self, mut probe: F) -> JoinHandle<()>
     where
@@ -181,20 +264,35 @@ impl ReadinessMonitor {
         E: fmt::Display + Send + 'static,
     {
         tokio::spawn(async move {
-            let mut ticker = interval(self.refresh_interval);
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    () = self.readiness.shutdown.cancelled() => break,
-                    _ = ticker.tick() => {
-                        if self.readiness.shutdown.is_shutting_down() {
-                            break;
-                        }
-                        let _ = self.refresh_once(&mut probe).await;
-                    }
-                }
-            }
+            self.run_refresh_loop(&mut probe).await;
         })
+    }
+
+    /// Spawns the readiness refresh loop onto `supervisor` instead of a detached task.
+    ///
+    /// If the refresh loop terminates unexpectedly while `!shutdown.is_shutting_down()` (or panics),
+    /// returns `Err(on_unexpected_exit())` (or a join error) and immediately triggers
+    /// [`TaskSupervisor::early_exit`].
+    pub fn spawn_supervised<E, P, Fut, ErrValue, F>(
+        &self,
+        supervisor: &mut TaskSupervisor<E>,
+        mut probe: P,
+        on_unexpected_exit: F,
+    ) where
+        E: Send + 'static,
+        P: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), ErrValue>> + Send + 'static,
+        ErrValue: fmt::Display + Send + 'static,
+        F: FnOnce() -> E + Send + 'static,
+    {
+        let monitor = self.clone();
+        supervisor.spawn(async move {
+            monitor.run_refresh_loop(&mut probe).await;
+            if !monitor.readiness.shutdown.is_shutting_down() {
+                return Err(on_unexpected_exit());
+            }
+            Ok(())
+        });
     }
 }
 
@@ -444,7 +542,51 @@ impl HostContext {
     }
 }
 
-/// Errors returned by [`ServerHost::run`].
+type ShutdownHook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+/// Output of an application build callback passed to [`ServerHost::run_build`] and
+/// [`ServerHost::serve_build_with_shutdown`], bundling the router, [`TaskSupervisor`], and an
+/// optional async `on_shutdown` cleanup hook executed before `supervisor.join_all()`.
+pub struct HostBuild<E: 'static = String> {
+    pub router: axum::Router,
+    pub supervisor: TaskSupervisor<E>,
+    on_shutdown: Option<ShutdownHook>,
+}
+
+impl<E: 'static> fmt::Debug for HostBuild<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostBuild")
+            .field("supervisor_len", &self.supervisor.len())
+            .field("has_on_shutdown", &self.on_shutdown.is_some())
+            .finish()
+    }
+}
+
+impl<E: 'static> HostBuild<E> {
+    /// Creates a [`HostBuild`] from an Axum [`axum::Router`] and a [`TaskSupervisor`].
+    #[must_use]
+    pub fn new(router: axum::Router, supervisor: TaskSupervisor<E>) -> Self {
+        Self {
+            router,
+            supervisor,
+            on_shutdown: None,
+        }
+    }
+
+    /// Registers an async shutdown hook executed after `lifecycle.begin_shutdown()` and HTTP
+    /// drain, and BEFORE `supervisor.join_all()`, inside the host cleanup timeout.
+    #[must_use]
+    pub fn with_on_shutdown<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.on_shutdown = Some(Box::new(move || Box::pin(hook())));
+        self
+    }
+}
+
+/// Errors returned by [`ServerHost::run`] and [`ServerHost::run_build`].
 #[derive(Debug, thiserror::Error)]
 pub enum HostError<E = String> {
     #[error("server builder failed: {0}")]
@@ -460,7 +602,7 @@ pub enum HostError<E = String> {
 }
 
 /// High-level HTTP server host orchestrating bootstrap, OS signal handling, graceful drain,
-/// and supervised background task cleanup.
+/// optional async shutdown hooks, and supervised background task cleanup.
 #[derive(Debug, Clone)]
 pub struct ServerHost {
     bind: SocketAddr,
@@ -542,13 +684,71 @@ impl ServerHost {
         S: Future<Output = ()> + Send + 'static,
         E: Send + 'static,
     {
+        self.serve_build_with_shutdown(listener, shutdown_trigger, move |ctx| async move {
+            let (router, supervisor) = build(ctx).await?;
+            Ok(HostBuild::new(router, supervisor))
+        })
+        .await
+    }
+
+    /// Same as [`ServerHost::run`], accepting a [`HostBuild`] with an optional async `on_shutdown`
+    /// hook executed before `supervisor.join_all()`.
+    pub async fn run_build<F, Fut, E>(self, build: F) -> Result<(), HostError<E>>
+    where
+        F: FnOnce(HostContext) -> Fut,
+        Fut: Future<Output = Result<HostBuild<E>, E>>,
+        E: Send + 'static,
+    {
+        let signals = ShutdownListener::install()?;
+        self.run_build_with_shutdown(signals.wait(), build).await
+    }
+
+    /// Same as [`ServerHost::run_build`], using a caller-provided `shutdown_trigger` future.
+    pub async fn run_build_with_shutdown<F, Fut, S, E>(
+        self,
+        shutdown_trigger: S,
+        build: F,
+    ) -> Result<(), HostError<E>>
+    where
+        F: FnOnce(HostContext) -> Fut,
+        Fut: Future<Output = Result<HostBuild<E>, E>>,
+        S: Future<Output = ()> + Send + 'static,
+        E: Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind(self.bind).await?;
+        self.serve_build_with_shutdown(listener, shutdown_trigger, build)
+            .await
+    }
+
+    /// Serves a [`HostBuild`] using an already-bound [`tokio::net::TcpListener`] and custom
+    /// shutdown trigger.
+    ///
+    /// On shutdown (signal or [`TaskSupervisor::early_exit`]), calls `lifecycle.begin_shutdown()`,
+    /// drains in-flight HTTP requests, and then within `drain_timeout` awaits `on_shutdown` FIRST
+    /// and `supervisor.join_all()` SECOND.
+    pub async fn serve_build_with_shutdown<F, Fut, S, E>(
+        self,
+        listener: tokio::net::TcpListener,
+        shutdown_trigger: S,
+        build: F,
+    ) -> Result<(), HostError<E>>
+    where
+        F: FnOnce(HostContext) -> Fut,
+        Fut: Future<Output = Result<HostBuild<E>, E>>,
+        S: Future<Output = ()> + Send + 'static,
+        E: Send + 'static,
+    {
         let ctx = HostContext::with_readiness_intervals(
             self.readiness_refresh_interval,
             self.readiness_max_age,
         );
         let lifecycle = Arc::clone(&ctx.lifecycle);
 
-        let (app, mut supervisor) = build(ctx).await.map_err(HostError::Build)?;
+        let HostBuild {
+            router,
+            mut supervisor,
+            on_shutdown,
+        } = build(ctx).await.map_err(HostError::Build)?;
         let local_addr = listener.local_addr()?;
         tracing::info!(address = %local_addr, "HTTP server listening");
 
@@ -564,7 +764,7 @@ impl ServerHost {
 
         let serve_result = serve_with_graceful_shutdown(
             listener,
-            app,
+            router,
             Arc::clone(&lifecycle),
             trigger,
             self.drain_timeout,
@@ -573,11 +773,16 @@ impl ServerHost {
 
         lifecycle.begin_shutdown();
 
-        let cleanup_result = tokio::time::timeout(self.drain_timeout, supervisor.join_all())
-            .await
-            .map_err(|_| HostError::CleanupTimeout {
-                timeout_secs: self.drain_timeout.as_secs(),
-            })?;
+        let cleanup_result = tokio::time::timeout(self.drain_timeout, async {
+            if let Some(hook) = on_shutdown {
+                hook().await;
+            }
+            supervisor.join_all().await
+        })
+        .await
+        .map_err(|_| HostError::CleanupTimeout {
+            timeout_secs: self.drain_timeout.as_secs(),
+        })?;
 
         serve_result?;
         cleanup_result?;
@@ -756,6 +961,7 @@ fn is_valid_host(host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
     use axum::Router;
@@ -773,31 +979,48 @@ mod tests {
         );
         let handle = monitor.handle();
         assert!(!handle.is_ready());
+        assert_eq!(
+            handle.snapshot().reason.as_deref(),
+            Some("readiness probe pending")
+        );
 
         monitor
             .refresh_once(|| async { Ok::<(), &'static str>(()) })
             .await
-            .unwrap();
+            .expect("probe succeeds");
         assert!(handle.is_ready());
+        assert_eq!(
+            monitor.snapshot(),
+            ReadinessSnapshot {
+                ready: true,
+                reason: None
+            }
+        );
 
         tokio::time::sleep(Duration::from_millis(55)).await;
         assert!(!handle.is_ready());
+        assert_eq!(
+            handle.snapshot().reason.as_deref(),
+            Some("readiness probe stale")
+        );
 
         let err = monitor
             .refresh_once(|| async { Err::<(), &'static str>("DB_DOWN") })
             .await
-            .unwrap_err();
+            .expect_err("probe fails");
         assert_eq!(err, "DB_DOWN");
         assert!(!handle.is_ready());
+        assert_eq!(handle.snapshot().reason.as_deref(), Some("DB_DOWN"));
 
         monitor
             .refresh_once(|| async { Ok::<(), &'static str>(()) })
             .await
-            .unwrap();
+            .expect("probe recovers");
         assert!(handle.is_ready());
 
         lifecycle.begin_shutdown();
         assert!(!handle.is_ready());
+        assert_eq!(handle.snapshot().reason.as_deref(), Some("shutting down"));
     }
 
     #[tokio::test]
@@ -825,7 +1048,7 @@ mod tests {
         assert!(handle.is_ready());
 
         lifecycle.begin_shutdown();
-        task.await.unwrap();
+        task.await.expect("task joins cleanly");
         assert!(!handle.is_ready());
     }
 
@@ -845,14 +1068,16 @@ mod tests {
             .await
             .expect("early exit should fire when task fails");
 
-        let err = supervisor.join_all().await.unwrap_err();
+        let err = supervisor.join_all().await.expect_err("task failed");
         assert!(matches!(err, TaskSupervisionError::Task(ref msg) if msg == "worker crashed"));
     }
 
     #[tokio::test]
     async fn server_host_runs_and_drains_gracefully_with_supervised_tasks() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let worker_exited = Arc::new(AtomicBool::new(false));
         let worker_exited_clone = Arc::clone(&worker_exited);
@@ -868,7 +1093,7 @@ mod tests {
                     ctx.readiness
                         .refresh_once(|| async { Ok::<(), &'static str>(()) })
                         .await
-                        .unwrap();
+                        .expect("refresh");
                     let readiness = ctx.readiness.handle();
                     let shutdown = ctx.shutdown.clone();
                     let mut supervisor = TaskSupervisor::<String>::new();
@@ -892,8 +1117,110 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(30)).await;
         let _ = stop_tx.send(());
-        server_task.await.unwrap().unwrap();
+        server_task.await.expect("join").expect("serve ok");
         assert!(worker_exited.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn host_build_runs_on_shutdown_before_supervisor_join_all() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let hook_done = Arc::new(Notify::new());
+
+        let events_for_build = Arc::clone(&events);
+        let hook_done_for_build = Arc::clone(&hook_done);
+
+        let host = ServerHost::new(addr).with_drain_timeout(Duration::from_secs(2));
+        let server_task = tokio::spawn(async move {
+            host.serve_build_with_shutdown(
+                listener,
+                async move {
+                    let _ = stop_rx.await;
+                },
+                move |ctx| async move {
+                    let shutdown = ctx.shutdown.clone();
+                    let events_worker = Arc::clone(&events_for_build);
+                    let hook_done_worker = Arc::clone(&hook_done_for_build);
+
+                    let mut supervisor = TaskSupervisor::<String>::new();
+                    supervisor.spawn_infallible(async move {
+                        shutdown.cancelled().await;
+                        // Wait until the on_shutdown hook signals it has completed, proving
+                        // on_shutdown runs BEFORE supervisor.join_all() blocks on workers.
+                        hook_done_worker.notified().await;
+                        if let Ok(mut log) = events_worker.lock() {
+                            log.push("worker_joined");
+                        }
+                    });
+
+                    let events_hook = Arc::clone(&events_for_build);
+                    let hook_done_signal = Arc::clone(&hook_done_for_build);
+                    let router = Router::new().route("/ping", get(|| async { "pong" }));
+
+                    Ok(
+                        HostBuild::new(router, supervisor).with_on_shutdown(async move || {
+                            if let Ok(mut log) = events_hook.lock() {
+                                log.push("on_shutdown");
+                            }
+                            hook_done_signal.notify_waiters();
+                        }),
+                    )
+                },
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let _ = stop_tx.send(());
+        server_task.await.expect("join").expect("serve build ok");
+
+        let recorded = events.lock().expect("lock").clone();
+        assert_eq!(recorded, vec!["on_shutdown", "worker_joined"]);
+    }
+
+    #[tokio::test]
+    async fn readiness_spawn_supervised_triggers_early_host_exit_on_premature_termination() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let host = ServerHost::new(addr)
+            .with_drain_timeout(Duration::from_secs(2))
+            .with_readiness_intervals(Duration::from_millis(10), Duration::from_secs(5));
+
+        let err = host
+            .serve_build_with_shutdown(listener, std::future::pending::<()>(), |ctx| async move {
+                let mut supervisor = TaskSupervisor::<String>::new();
+                let crashed = Arc::new(AtomicBool::new(false));
+                ctx.readiness.spawn_supervised(
+                    &mut supervisor,
+                    move || {
+                        let crashed = Arc::clone(&crashed);
+                        async move {
+                            assert!(
+                                crashed.swap(true, Ordering::AcqRel),
+                                "simulated readiness monitor crash"
+                            );
+                            Ok::<(), &'static str>(())
+                        }
+                    },
+                    || "readiness monitor exited early".to_owned(),
+                );
+                let router = Router::new().route("/ping", get(|| async { "pong" }));
+                Ok(HostBuild::new(router, supervisor))
+            })
+            .await
+            .expect_err("premature readiness monitor exit must terminate host");
+
+        assert!(matches!(
+            err,
+            HostError::Task(TaskSupervisionError::Join(_))
+        ));
     }
 
     #[test]

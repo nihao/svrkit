@@ -1,13 +1,35 @@
-//! Correlation ID generation (RFC 9562 UUIDv7, zero external crates) and HTTP route inspection.
+//! Correlation ID generation (RFC 9562 UUIDv7, zero external crates), HTTP route inspection,
+//! `tokio::task_local!` request observation context, and drop-safe completion hooks.
 
+use std::any::Any;
 use std::collections::hash_map::RandomState;
+use std::fmt;
+use std::future::Future;
 use std::hash::{BuildHasher as _, Hasher as _};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
-use axum::extract::MatchedPath;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{MatchedPath, Request};
 use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use tower_http::trace::{DefaultOnRequest, DefaultOnResponse, TraceLayer};
+use tracing::Instrument as _;
 
+use crate::clock::EpochClock;
 use crate::crypto::hex_lower;
+use crate::http::headers::single_header;
+
+/// Standard request identifier HTTP header name (`x-request-id`).
+pub const HEADER_REQUEST_ID: &str = "x-request-id";
+/// Standard correlation identifier HTTP header name (`x-correlation-id`).
+pub const HEADER_CORRELATION_ID: &str = "x-correlation-id";
+/// Maximum accepted byte length for incoming request or correlation IDs.
+pub const MAX_CORRELATION_ID_LEN: usize = 128;
 
 static UUID_V7_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -74,10 +96,456 @@ pub fn target_uri(parts: &Parts) -> &str {
         .map_or(parts.uri.path(), |pq| pq.as_str())
 }
 
+/// Validates and trims an incoming request/correlation identifier.
+///
+/// Accepts non-empty strings up to [`MAX_CORRELATION_ID_LEN`] bytes containing only ASCII
+/// alphanumeric characters or `-`, `_`, `.`, `:`.
+#[must_use]
+pub fn sanitize_request_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CORRELATION_ID_LEN
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Extracts a single header `name` and sanitizes it with [`sanitize_request_id`].
+///
+/// Duplicate, non-UTF8, empty, overlong, or invalid-character headers return `None`.
+#[must_use]
+pub fn extract_sanitized_header(headers: &HeaderMap, name: &HeaderName) -> Option<String> {
+    let raw = single_header(headers, name).ok()??;
+    sanitize_request_id(raw)
+}
+
+/// Returns `true` if `raw` is a canonical 36-character `8-4-4-4-12` ASCII hexadecimal UUID.
+#[must_use]
+pub fn is_canonical_uuid(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        let is_hyphen = matches!(idx, 8 | 13 | 18 | 23);
+        if is_hyphen {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Per-request observation metadata stored in request extensions and [`CURRENT_OBSERVED_CONTEXT`].
+#[derive(Clone)]
+pub struct ObservedContext {
+    pub request_id: String,
+    pub correlation_id: String,
+    pub external_request_id: Option<String>,
+    pub started_at_ms: i64,
+    extra: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl fmt::Debug for ObservedContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObservedContext")
+            .field("request_id", &self.request_id)
+            .field("correlation_id", &self.correlation_id)
+            .field("external_request_id", &self.external_request_id)
+            .field("started_at_ms", &self.started_at_ms)
+            .field("has_extra", &self.extra.is_some())
+            .finish()
+    }
+}
+
+impl ObservedContext {
+    /// Attaches a typed metadata payload to this context, replacing any previous extra value.
+    #[must_use]
+    pub fn with_extra<T: Send + Sync + 'static>(mut self, val: T) -> Self {
+        self.set_extra(val);
+        self
+    }
+
+    /// Sets or replaces the typed metadata payload in place.
+    pub fn set_extra<T: Send + Sync + 'static>(&mut self, val: T) {
+        self.extra = Some(Arc::new(val));
+    }
+
+    /// Retrieves a reference to the typed metadata payload if present and matching `T`.
+    #[must_use]
+    pub fn extra<T: 'static>(&self) -> Option<&T> {
+        self.extra
+            .as_deref()
+            .and_then(|val| val.downcast_ref::<T>())
+    }
+}
+
+tokio::task_local! {
+    /// Task-local active [`ObservedContext`] scoped by [`with_observation`] and
+    /// [`scope_observed_context`].
+    pub static CURRENT_OBSERVED_CONTEXT: ObservedContext;
+}
+
+/// Returns a clone of the active task-local [`ObservedContext`], if inside an observed request.
+#[must_use]
+pub fn current_observed_context() -> Option<ObservedContext> {
+    CURRENT_OBSERVED_CONTEXT.try_with(Clone::clone).ok()
+}
+
+/// Returns the active task-local correlation ID, if inside an observed request.
+#[must_use]
+pub fn current_correlation_id() -> Option<String> {
+    CURRENT_OBSERVED_CONTEXT
+        .try_with(|ctx| ctx.correlation_id.clone())
+        .ok()
+}
+
+/// Returns the active task-local request ID, if inside an observed request.
+#[must_use]
+pub fn current_request_id() -> Option<String> {
+    CURRENT_OBSERVED_CONTEXT
+        .try_with(|ctx| ctx.request_id.clone())
+        .ok()
+}
+
+/// Wraps `fut` so it inherits both the current [`CURRENT_OBSERVED_CONTEXT`] (if active) and the
+/// current [`tracing::Span`].
+pub fn scope_observed_context<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+    let ctx = current_observed_context();
+    let span = tracing::Span::current();
+    async move {
+        match ctx {
+            Some(ctx) => CURRENT_OBSERVED_CONTEXT.scope(ctx, fut).await,
+            None => fut.await,
+        }
+    }
+    .instrument(span)
+}
+
+/// Spawns `fut` onto Tokio while propagating the active [`CURRENT_OBSERVED_CONTEXT`] and
+/// [`tracing::Span`].
+pub fn spawn_with_observed_context<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(scope_observed_context(fut))
+}
+
+/// Strategy for resolving `correlation_id` and `request_id` from incoming request headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CorrelationIdStrategy {
+    /// Prefers valid `x-correlation-id`, falls back to valid `x-request-id`, else generates UUIDv7.
+    /// `request_id` uses valid `x-request-id` if present, else `correlation_id`.
+    #[default]
+    PreferCorrelationThenRequestId,
+    /// Reads valid `x-request-id` as `external_request_id`; uses it lowercased as `correlation_id`
+    /// only when [`is_canonical_uuid`] holds, else generates UUIDv7. `request_id` uses
+    /// `external_request_id` if present, else `correlation_id`.
+    RequestIdUuidOrV7,
+}
+
+impl CorrelationIdStrategy {
+    fn resolve(self, headers: &HeaderMap, started_at_ms: i64) -> ObservedContext {
+        let req_header = HeaderName::from_static(HEADER_REQUEST_ID);
+        let corr_header = HeaderName::from_static(HEADER_CORRELATION_ID);
+        let external_request_id = extract_sanitized_header(headers, &req_header);
+
+        let correlation_id = match self {
+            Self::PreferCorrelationThenRequestId => extract_sanitized_header(headers, &corr_header)
+                .or_else(|| external_request_id.clone())
+                .unwrap_or_else(|| generate_correlation_id(started_at_ms)),
+            Self::RequestIdUuidOrV7 => match external_request_id.as_deref() {
+                Some(id) if is_canonical_uuid(id) => id.to_ascii_lowercase(),
+                _ => generate_correlation_id(started_at_ms),
+            },
+        };
+
+        let request_id = external_request_id
+            .clone()
+            .unwrap_or_else(|| correlation_id.clone());
+
+        ObservedContext {
+            request_id,
+            correlation_id,
+            external_request_id,
+            started_at_ms,
+            extra: None,
+        }
+    }
+}
+
+/// Terminal outcome of an observed HTTP request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestOutcome {
+    /// Response headers were produced normally by the inner service.
+    Headers,
+    /// Request future was cancelled or dropped before a response was produced.
+    Dropped,
+}
+
+/// Telemetry summary passed to [`ObservationHook::on_finish`] when a request completes or drops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestCompletion<'a> {
+    pub route: &'a str,
+    pub method: &'static str,
+    pub status: Option<u16>,
+    pub outcome: RequestOutcome,
+    pub duration_ms: u64,
+    pub correlation_id: &'a str,
+    pub request_id: &'a str,
+}
+
+/// Pluggable lifecycle hook for response inspection and drop-safe request completion telemetry.
+pub trait ObservationHook: Send + Sync + 'static {
+    /// Invoked immediately after the inner service produces `response`, before correlation headers
+    /// are echoed.
+    fn on_response(&self, _ctx: &ObservedContext, _response: &mut Response) {}
+
+    /// Invoked from a `Drop` guard when the request completes normally or is cancelled/dropped.
+    fn on_finish(&self, _completion: &RequestCompletion<'_>) {}
+}
+
+type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
+type ContextEnricher = Arc<dyn Fn(&Parts, &mut ObservedContext) + Send + Sync>;
+
+/// Configuration builder for [`with_observation`].
+#[derive(Clone)]
+pub struct ObservationConfig {
+    clock: ClockFn,
+    strategy: CorrelationIdStrategy,
+    http_trace: bool,
+    hook: Option<Arc<dyn ObservationHook>>,
+    context_enricher: Option<ContextEnricher>,
+}
+
+impl Default for ObservationConfig {
+    fn default() -> Self {
+        let clock = EpochClock::system();
+        Self {
+            clock: Arc::new(move || clock.now_millis()),
+            strategy: CorrelationIdStrategy::default(),
+            http_trace: false,
+            hook: None,
+            context_enricher: None,
+        }
+    }
+}
+
+impl fmt::Debug for ObservationConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObservationConfig")
+            .field("strategy", &self.strategy)
+            .field("http_trace", &self.http_trace)
+            .field("has_hook", &self.hook.is_some())
+            .field("has_context_enricher", &self.context_enricher.is_some())
+            .finish()
+    }
+}
+
+impl ObservationConfig {
+    /// Creates an [`ObservationConfig`] with system clock, default strategy, and no hook.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Overrides the wall-clock source using an [`EpochClock`].
+    #[must_use]
+    pub fn with_clock(self, clock: EpochClock) -> Self {
+        self.with_clock_fn(Arc::new(move || clock.now_millis()))
+    }
+
+    /// Overrides the wall-clock source using a custom millisecond timestamp closure.
+    #[must_use]
+    pub fn with_clock_fn(mut self, clock_fn: ClockFn) -> Self {
+        self.clock = clock_fn;
+        self
+    }
+
+    /// Configures the [`CorrelationIdStrategy`].
+    #[must_use]
+    pub const fn with_strategy(mut self, strategy: CorrelationIdStrategy) -> Self {
+        self.strategy = strategy;
+        self
+    }
+
+    /// Enables or disables installing a structured `http.request` `TraceLayer` (`INFO` level).
+    #[must_use]
+    pub const fn with_http_trace(mut self, enabled: bool) -> Self {
+        self.http_trace = enabled;
+        self
+    }
+
+    /// Installs an [`ObservationHook`] for response inspection and drop-safe completion telemetry.
+    #[must_use]
+    pub fn with_hook(mut self, hook: Arc<dyn ObservationHook>) -> Self {
+        self.hook = Some(hook);
+        self
+    }
+
+    /// Registers a callback invoked on request entry to enrich [`ObservedContext`] (e.g., attaching
+    /// typed `extra` metadata).
+    #[must_use]
+    pub fn with_context_enricher<F>(mut self, enricher: F) -> Self
+    where
+        F: Fn(&Parts, &mut ObservedContext) + Send + Sync + 'static,
+    {
+        self.context_enricher = Some(Arc::new(enricher));
+        self
+    }
+}
+
+struct CompletionGuard {
+    route: String,
+    method: &'static str,
+    started: Instant,
+    correlation_id: String,
+    request_id: String,
+    status: Option<u16>,
+    outcome: RequestOutcome,
+    hook: Option<Arc<dyn ObservationHook>>,
+}
+
+impl Drop for CompletionGuard {
+    fn drop(&mut self) {
+        if let Some(hook) = &self.hook {
+            let duration_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            hook.on_finish(&RequestCompletion {
+                route: &self.route,
+                method: self.method,
+                status: self.status,
+                outcome: self.outcome,
+                duration_ms,
+                correlation_id: &self.correlation_id,
+                request_id: &self.request_id,
+            });
+        }
+    }
+}
+
+fn static_method_str(method: &Method) -> &'static str {
+    match *method {
+        Method::GET => "GET",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::HEAD => "HEAD",
+        Method::OPTIONS => "OPTIONS",
+        Method::CONNECT => "CONNECT",
+        Method::PATCH => "PATCH",
+        Method::TRACE => "TRACE",
+        _ => "OTHER",
+    }
+}
+
+async fn observe_request(config: ObservationConfig, req: Request, next: Next) -> Response {
+    let started = Instant::now();
+    let started_at_ms = (config.clock)();
+
+    let (mut parts, body) = req.into_parts();
+    let mut ctx = config.strategy.resolve(&parts.headers, started_at_ms);
+    if let Some(enricher) = &config.context_enricher {
+        enricher(&parts, &mut ctx);
+    }
+
+    let route = route_template(&parts).to_owned();
+    let method = static_method_str(&parts.method);
+    parts.extensions.insert(ctx.clone());
+    let req = Request::from_parts(parts, body);
+
+    let mut guard = CompletionGuard {
+        route,
+        method,
+        started,
+        correlation_id: ctx.correlation_id.clone(),
+        request_id: ctx.request_id.clone(),
+        status: None,
+        outcome: RequestOutcome::Dropped,
+        hook: config.hook.clone(),
+    };
+
+    let mut response = CURRENT_OBSERVED_CONTEXT
+        .scope(ctx.clone(), async move { next.run(req).await })
+        .await;
+
+    if let Some(hook) = &config.hook {
+        hook.on_response(&ctx, &mut response);
+    }
+
+    if let Ok(val) = HeaderValue::from_str(&ctx.correlation_id) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static(HEADER_CORRELATION_ID), val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&ctx.request_id) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static(HEADER_REQUEST_ID), val);
+    }
+
+    guard.status = Some(response.status().as_u16());
+    guard.outcome = RequestOutcome::Headers;
+
+    response
+}
+
+/// Wraps `router` with request observation middleware: resolves [`ObservedContext`], inserts it
+/// into request extensions, scopes [`CURRENT_OBSERVED_CONTEXT`], optionally installs an `INFO`
+/// `http.request` `TraceLayer`, echoes `x-correlation-id` and `x-request-id` on responses, and
+/// invokes [`ObservationHook`] on response and drop-safe completion.
+pub fn with_observation<S>(mut router: Router<S>, config: ObservationConfig) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    if config.http_trace {
+        let trace_layer = TraceLayer::new_for_http()
+            .make_span_with(|req: &axum::http::Request<Body>| {
+                let route = req
+                    .extensions()
+                    .get::<MatchedPath>()
+                    .map(MatchedPath::as_str)
+                    .unwrap_or_else(|| req.uri().path());
+                let (request_id, correlation_id) = req
+                    .extensions()
+                    .get::<ObservedContext>()
+                    .map_or(("", ""), |ctx| {
+                        (ctx.request_id.as_str(), ctx.correlation_id.as_str())
+                    });
+                tracing::info_span!(
+                    "http.request",
+                    method = %req.method(),
+                    route = %route,
+                    request_id = %request_id,
+                    correlation_id = %correlation_id,
+                )
+            })
+            .on_request(DefaultOnRequest::new().level(tracing::Level::INFO))
+            .on_response(DefaultOnResponse::new().level(tracing::Level::INFO));
+        router = router.layer(trace_layer);
+    }
+
+    router.layer(middleware::from_fn(move |req: Request, next: Next| {
+        let cfg = config.clone();
+        async move { observe_request(cfg, req, next).await }
+    }))
+}
+
 #[cfg(test)]
 mod tests {
-    use axum::body::Body;
-    use axum::http::Request;
+    use std::sync::Mutex;
+
+    use axum::extract::Extension;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use tower::ServiceExt as _;
 
     use super::*;
 
@@ -88,19 +556,17 @@ mod tests {
         let b2 = generate_uuid_v7_bytes(ts_ms);
 
         assert_ne!(b1, b2);
-        // Check 48-bit ms timestamp
         let mut ts_buf = [0_u8; 8];
         ts_buf[2..8].copy_from_slice(&b1[0..6]);
         assert_eq!(u64::from_be_bytes(ts_buf), ts_ms as u64);
-        // Version 7
         assert_eq!(b1[6] >> 4, 0x07);
-        // Variant 10xx
         assert_eq!(b1[8] >> 6, 0b10);
 
         let id = generate_correlation_id(ts_ms);
         assert_eq!(id.len(), 36);
+        assert!(is_canonical_uuid(&id));
         assert_eq!(&id[14..15], "7");
-        let variant_nibble = u8::from_str_radix(&id[19..20], 16).unwrap();
+        let variant_nibble = u8::from_str_radix(&id[19..20], 16).expect("valid hex nibble");
         assert!((0x8..=0xb).contains(&variant_nibble));
     }
 
@@ -109,9 +575,287 @@ mod tests {
         let req = Request::builder()
             .uri("/v1/items/42?expand=true")
             .body(Body::empty())
-            .unwrap();
+            .expect("valid request");
         let (parts, _body) = req.into_parts();
         assert_eq!(route_template(&parts), "/v1/items/42");
         assert_eq!(target_uri(&parts), "/v1/items/42?expand=true");
+    }
+
+    #[test]
+    fn sanitizers_and_uuid_validation_enforce_strict_rules() {
+        assert_eq!(
+            sanitize_request_id("  req-1_a.b:2  "),
+            Some("req-1_a.b:2".to_owned())
+        );
+        assert_eq!(sanitize_request_id(""), None);
+        assert_eq!(sanitize_request_id("   "), None);
+        assert_eq!(sanitize_request_id("has space"), None);
+        assert_eq!(sanitize_request_id("bad/slash"), None);
+        assert_eq!(
+            sanitize_request_id(&"a".repeat(MAX_CORRELATION_ID_LEN)),
+            Some("a".repeat(MAX_CORRELATION_ID_LEN))
+        );
+        assert_eq!(
+            sanitize_request_id(&"a".repeat(MAX_CORRELATION_ID_LEN + 1)),
+            None
+        );
+
+        assert!(is_canonical_uuid("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(is_canonical_uuid("550E8400-E29B-41D4-A716-446655440000"));
+        assert!(!is_canonical_uuid("550e8400-e29b-41d4-a716-44665544000"));
+        assert!(!is_canonical_uuid("550e8400_e29b_41d4_a716_446655440000"));
+        assert!(!is_canonical_uuid("550e8400-e29b-41d4-a716-44665544000g"));
+
+        let mut headers = HeaderMap::new();
+        let name = HeaderName::from_static(HEADER_REQUEST_ID);
+        headers.insert(name.clone(), HeaderValue::from_static("ok-123"));
+        assert_eq!(
+            extract_sanitized_header(&headers, &name),
+            Some("ok-123".to_owned())
+        );
+        headers.append(name.clone(), HeaderValue::from_static("dup-456"));
+        assert_eq!(extract_sanitized_header(&headers, &name), None);
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RecordedCompletion {
+        route: String,
+        method: &'static str,
+        status: Option<u16>,
+        outcome: RequestOutcome,
+        correlation_id: String,
+        request_id: String,
+    }
+
+    #[derive(Default)]
+    struct TestHook {
+        responses: Mutex<Vec<u16>>,
+        completions: Mutex<Vec<RecordedCompletion>>,
+    }
+
+    impl ObservationHook for TestHook {
+        fn on_response(&self, _ctx: &ObservedContext, response: &mut Response) {
+            if let Ok(mut guard) = self.responses.lock() {
+                guard.push(response.status().as_u16());
+            }
+            response.headers_mut().insert(
+                HeaderName::from_static("x-hook-seen"),
+                HeaderValue::from_static("1"),
+            );
+        }
+
+        fn on_finish(&self, completion: &RequestCompletion<'_>) {
+            if let Ok(mut guard) = self.completions.lock() {
+                guard.push(RecordedCompletion {
+                    route: completion.route.to_owned(),
+                    method: completion.method,
+                    status: completion.status,
+                    outcome: completion.outcome,
+                    correlation_id: completion.correlation_id.to_owned(),
+                    request_id: completion.request_id.to_owned(),
+                });
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn observation_middleware_populates_context_task_local_extra_and_hooks() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct TenantTag(String);
+
+        let clock = EpochClock::fixed_millis(1_760_000_000_500);
+        let hook = Arc::new(TestHook::default());
+
+        let router = Router::new().route(
+            "/v1/items/{id}",
+            get(|Extension(ctx): Extension<ObservedContext>| async move {
+                let tl_corr = current_correlation_id().expect("task_local correlation_id");
+                let tl_req = current_request_id().expect("task_local request_id");
+                let tl_ctx = current_observed_context().expect("task_local context");
+                assert_eq!(tl_corr, ctx.correlation_id);
+                assert_eq!(tl_req, ctx.request_id);
+                assert_eq!(tl_ctx.started_at_ms, 1_760_000_000_500);
+
+                let spawned_corr = spawn_with_observed_context(async {
+                    current_correlation_id().expect("propagated correlation_id")
+                })
+                .await
+                .expect("spawned task succeeded");
+                assert_eq!(spawned_corr, ctx.correlation_id);
+
+                let tenant = ctx
+                    .extra::<TenantTag>()
+                    .map(|t| t.0.clone())
+                    .unwrap_or_default();
+                format!("{tenant}|{}", ctx.correlation_id)
+            }),
+        );
+
+        let config = ObservationConfig::new()
+            .with_clock(clock)
+            .with_strategy(CorrelationIdStrategy::PreferCorrelationThenRequestId)
+            .with_http_trace(true)
+            .with_hook(Arc::clone(&hook) as Arc<dyn ObservationHook>)
+            .with_context_enricher(|parts, ctx| {
+                let tenant = parts
+                    .headers
+                    .get("x-tenant")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("default")
+                    .to_owned();
+                ctx.set_extra(TenantTag(tenant));
+            });
+
+        let app = with_observation(router, config);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/items/42")
+                    .header(HEADER_CORRELATION_ID, "corr-abc")
+                    .header(HEADER_REQUEST_ID, "req-xyz")
+                    .header("x-tenant", "acme")
+                    .body(Body::empty())
+                    .expect("valid request"),
+            )
+            .await
+            .expect("oneshot succeeded");
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(HEADER_CORRELATION_ID),
+            Some(&HeaderValue::from_static("corr-abc"))
+        );
+        assert_eq!(
+            resp.headers().get(HEADER_REQUEST_ID),
+            Some(&HeaderValue::from_static("req-xyz"))
+        );
+        assert_eq!(
+            resp.headers().get("x-hook-seen"),
+            Some(&HeaderValue::from_static("1"))
+        );
+
+        let body = axum::body::to_bytes(resp.into_body(), 256)
+            .await
+            .expect("body read");
+        assert_eq!(&body[..], b"acme|corr-abc");
+
+        let completions = hook.completions.lock().expect("lock completions");
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].route, "/v1/items/{id}");
+        assert_eq!(completions[0].method, "GET");
+        assert_eq!(completions[0].status, Some(200));
+        assert_eq!(completions[0].outcome, RequestOutcome::Headers);
+        assert_eq!(completions[0].correlation_id, "corr-abc");
+        assert_eq!(completions[0].request_id, "req-xyz");
+    }
+
+    #[tokio::test]
+    async fn observation_strategy_request_id_uuid_or_v7_behaves_correctly() {
+        let clock = EpochClock::fixed_millis(1_760_000_001_000);
+        let router = Router::new().route("/ping", get(|| async { "pong" }));
+        let app = with_observation(
+            router,
+            ObservationConfig::new()
+                .with_clock(clock)
+                .with_strategy(CorrelationIdStrategy::RequestIdUuidOrV7),
+        );
+
+        // Canonical uppercase UUID -> lowercased correlation_id, preserves external request_id
+        let resp_uuid = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ping")
+                    .header(HEADER_REQUEST_ID, "550E8400-E29B-41D4-A716-446655440000")
+                    .body(Body::empty())
+                    .expect("valid request"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(
+            resp_uuid.headers().get(HEADER_CORRELATION_ID),
+            Some(&HeaderValue::from_static(
+                "550e8400-e29b-41d4-a716-446655440000"
+            ))
+        );
+        assert_eq!(
+            resp_uuid.headers().get(HEADER_REQUEST_ID),
+            Some(&HeaderValue::from_static(
+                "550E8400-E29B-41D4-A716-446655440000"
+            ))
+        );
+
+        // Non-UUID request_id -> generates UUIDv7 for correlation_id, keeps external request_id
+        let resp_non_uuid = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ping")
+                    .header(HEADER_REQUEST_ID, "ext-req-99")
+                    .body(Body::empty())
+                    .expect("valid request"),
+            )
+            .await
+            .expect("oneshot");
+        let corr = resp_non_uuid
+            .headers()
+            .get(HEADER_CORRELATION_ID)
+            .and_then(|v| v.to_str().ok())
+            .expect("correlation header");
+        assert!(is_canonical_uuid(corr));
+        assert_eq!(&corr[14..15], "7");
+        assert_eq!(
+            resp_non_uuid.headers().get(HEADER_REQUEST_ID),
+            Some(&HeaderValue::from_static("ext-req-99"))
+        );
+    }
+
+    #[tokio::test]
+    async fn observation_hook_emits_dropped_outcome_when_request_future_is_cancelled() {
+        let hook = Arc::new(TestHook::default());
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered = Arc::new(tokio::sync::Mutex::new(Some(entered_tx)));
+
+        let router = Router::new().route(
+            "/hang",
+            get(move || {
+                let entered = Arc::clone(&entered);
+                async move {
+                    if let Some(tx) = entered.lock().await.take() {
+                        let _ = tx.send(());
+                    }
+                    std::future::pending::<()>().await;
+                    "never"
+                }
+            }),
+        );
+
+        let app = with_observation(
+            router,
+            ObservationConfig::new().with_hook(Arc::clone(&hook) as Arc<dyn ObservationHook>),
+        );
+
+        let handle = tokio::spawn(async move {
+            let _ = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/hang")
+                        .header(HEADER_CORRELATION_ID, "corr-drop")
+                        .body(Body::empty())
+                        .expect("valid request"),
+                )
+                .await;
+        });
+
+        entered_rx.await.expect("handler entered");
+        handle.abort();
+        let _ = handle.await;
+
+        let completions = hook.completions.lock().expect("lock completions");
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].outcome, RequestOutcome::Dropped);
+        assert_eq!(completions[0].status, None);
+        assert_eq!(completions[0].route, "/hang");
+        assert_eq!(completions[0].correlation_id, "corr-drop");
     }
 }

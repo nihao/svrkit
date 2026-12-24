@@ -3,7 +3,17 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+
 use crate::crypto::{hex_lower, hmac_sha256, sha256_hex};
+
+const AWS_SIGV4_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+const AWS_SIGV4_PATH: &AsciiSet = &AWS_SIGV4_COMPONENT.remove(b'/');
 
 /// Maximum SigV4 query-string presigned URL lifetime (7 days, per AWS S3 specification).
 pub const MAX_PRESIGN_EXPIRES_SECS: u64 = 7 * 24 * 60 * 60;
@@ -227,31 +237,13 @@ fn derive_signing_key(secret_key: &str, date_stamp: &str, region: &str, service:
 /// RFC 3986 percent-encoding for AWS SigV4 query components (encodes `/`).
 #[must_use]
 pub fn uri_encode_component(input: &str) -> String {
-    percent_encode(input, false)
+    utf8_percent_encode(input, AWS_SIGV4_COMPONENT).to_string()
 }
 
 /// RFC 3986 percent-encoding for AWS SigV4 canonical URI paths (preserves `/`).
 #[must_use]
 pub fn uri_encode_path(input: &str) -> String {
-    percent_encode(input, true)
-}
-
-fn percent_encode(input: &str, keep_slash: bool) -> String {
-    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        let is_unreserved = b.is_ascii_alphanumeric()
-            || matches!(b, b'-' | b'_' | b'.' | b'~')
-            || (keep_slash && b == b'/');
-        if is_unreserved {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX_UPPER[(b >> 4) as usize] as char);
-            out.push(HEX_UPPER[(b & 0x0f) as usize] as char);
-        }
-    }
-    out
+    utf8_percent_encode(input, AWS_SIGV4_PATH).to_string()
 }
 
 #[cfg(test)]
