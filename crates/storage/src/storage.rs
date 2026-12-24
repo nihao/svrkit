@@ -1,0 +1,246 @@
+//! Asynchronous [`ObjectStorage`] boundary, shared metadata/error types, content-addressed
+//! SHA-256 helpers, and [`svrkit_runtime::ReadinessRegistry`] probe integration.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use svrkit_runtime::readiness::{ProbeSpec, ReadinessRegistrationError, ReadinessRegistry};
+use tokio::sync::Semaphore;
+
+use crate::pure::{
+    ByteRange, ObjectKey, PresignError, RangeError, Sha256Digest, content_addressed_key_for_digest,
+};
+
+/// Default maximum full-object payload size (`64 MiB`).
+pub const DEFAULT_MAX_OBJECT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default maximum single `get_range` span (`16 MiB`).
+pub const DEFAULT_MAX_RANGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default read/write concurrency limits for storage bulkheads.
+pub const DEFAULT_MAX_CONCURRENT_READS: usize = 32;
+pub const DEFAULT_MAX_CONCURRENT_WRITES: usize = 16;
+
+/// Boxed `Send` future alias keeping [`ObjectStorage`] dyn-compatible (`Arc<dyn ObjectStorage>`).
+pub type BoxStorageFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, StorageError>> + Send + 'a>>;
+
+/// Concurrency bulkhead limits for [`crate::LocalFsStorage`] and [`crate::S3Storage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageConcurrency {
+    /// Maximum concurrent read operations (`get`, `get_range`, `head`).
+    pub max_concurrent_reads: usize,
+    /// Maximum concurrent write operations (`put`, `delete`, temp cleanup).
+    pub max_concurrent_writes: usize,
+}
+
+impl Default for StorageConcurrency {
+    fn default() -> Self {
+        Self {
+            max_concurrent_reads: DEFAULT_MAX_CONCURRENT_READS,
+            max_concurrent_writes: DEFAULT_MAX_CONCURRENT_WRITES,
+        }
+    }
+}
+
+impl StorageConcurrency {
+    /// Creates clamped concurrency limits (`1..=Semaphore::MAX_PERMITS`).
+    #[must_use]
+    pub fn new(max_concurrent_reads: usize, max_concurrent_writes: usize) -> Self {
+        Self {
+            max_concurrent_reads: max_concurrent_reads.clamp(1, Semaphore::MAX_PERMITS),
+            max_concurrent_writes: max_concurrent_writes.clamp(1, Semaphore::MAX_PERMITS),
+        }
+    }
+
+    pub(crate) fn clamped(self) -> Self {
+        Self::new(self.max_concurrent_reads, self.max_concurrent_writes)
+    }
+}
+
+/// Options supplied to [`ObjectStorage::put`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PutOptions {
+    /// Optional MIME `Content-Type` header stored on remote backends.
+    pub content_type: Option<String>,
+    /// Optional expected SHA-256 digest verified before committing the write.
+    pub expected_sha256: Option<Sha256Digest>,
+}
+
+impl PutOptions {
+    /// Creates empty default put options.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the `Content-Type` metadata for the object.
+    #[must_use]
+    pub fn with_content_type(mut self, content_type: impl Into<String>) -> Self {
+        self.content_type = Some(content_type.into());
+        self
+    }
+
+    /// Requires the payload's SHA-256 digest to equal `digest` before committing.
+    #[must_use]
+    pub const fn with_expected_sha256(mut self, digest: Sha256Digest) -> Self {
+        self.expected_sha256 = Some(digest);
+        self
+    }
+}
+
+/// Metadata describing a stored object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectMeta {
+    pub size: u64,
+    pub sha256: Option<Sha256Digest>,
+    pub content_type: Option<String>,
+    pub etag: Option<String>,
+}
+
+/// Full object payload together with its verified metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectData {
+    pub bytes: Bytes,
+    pub meta: ObjectMeta,
+}
+
+/// Result of a bounded, validated [`ObjectStorage::get_range`] read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeRead {
+    pub bytes: Bytes,
+    pub range: ByteRange,
+    pub total_len: u64,
+}
+
+/// Errors returned by [`ObjectStorage`] backends.
+///
+/// Messages are sanitized so secret credentials, session tokens, SigV4 signatures, and sensitive
+/// URLs are never leaked through [`std::fmt::Display`] or [`std::fmt::Debug`].
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    #[error("invalid storage configuration: {0}")]
+    InvalidConfig(String),
+    #[error("invalid object key or signing parameter: {0}")]
+    InvalidInput(#[from] PresignError),
+    #[error("invalid byte range: {0}")]
+    InvalidRange(#[from] RangeError),
+    #[error("object not found")]
+    NotFound,
+    #[error("byte range {start}..={end_inclusive} out of bounds for object length {object_len:?}")]
+    RangeOutOfBounds {
+        start: u64,
+        end_inclusive: u64,
+        object_len: Option<u64>,
+    },
+    #[error("object size exceeds configured limit of {max_bytes} bytes")]
+    ObjectTooLarge { max_bytes: usize },
+    #[error("SHA-256 digest mismatch (expected {expected}, got {actual})")]
+    DigestMismatch {
+        expected: Sha256Digest,
+        actual: Sha256Digest,
+    },
+    #[error("path security violation: {0}")]
+    PathSecurity(&'static str),
+    #[error("operation cancelled")]
+    Cancelled,
+    #[error("storage request timed out after {timeout:?}")]
+    Timeout { timeout: Duration },
+    #[error("storage backend returned forbidden HTTP redirect ({status})")]
+    UnexpectedRedirect { status: u16 },
+    #[error("storage backend returned invalid response: {0}")]
+    InvalidServerResponse(&'static str),
+    #[error("storage backend returned HTTP {status}{}", code.as_deref().map_or_else(String::new, |c| format!(" ({c})")))]
+    HttpStatus { status: u16, code: Option<String> },
+    #[error("storage transport error: {0}")]
+    Transport(String),
+    #[error("storage I/O error: {0}")]
+    Io(String),
+}
+
+/// Async object storage abstraction implemented by [`crate::LocalFsStorage`] and
+/// [`crate::S3Storage`].
+pub trait ObjectStorage: Send + Sync {
+    /// Stores `data` at `key`. If `options.expected_sha256` is set, verifies the digest before
+    /// committing the object.
+    fn put<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        data: Bytes,
+        options: PutOptions,
+    ) -> BoxStorageFuture<'a, ObjectMeta>;
+
+    /// Reads the entire object at `key` up to the backend's configured `max_object_bytes`.
+    /// If `expected_sha256` is set, verifies the read bytes match before returning.
+    fn get<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        expected_sha256: Option<Sha256Digest>,
+    ) -> BoxStorageFuture<'a, ObjectData>;
+
+    /// Reads an exact inclusive byte range from `key`.
+    ///
+    /// Rejects ranges exceeding `max_range_bytes`, out-of-bounds spans, and non-conforming server
+    /// responses.
+    fn get_range<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        range: ByteRange,
+    ) -> BoxStorageFuture<'a, RangeRead>;
+
+    /// Retrieves object metadata (`size`, optional `etag`/`content_type`) without reading body.
+    fn head<'a>(&'a self, key: &'a ObjectKey) -> BoxStorageFuture<'a, ObjectMeta>;
+
+    /// Deletes the object at `key` idempotently (deleting a non-existent key returns `Ok(())`).
+    fn delete<'a>(&'a self, key: &'a ObjectKey) -> BoxStorageFuture<'a, ()>;
+
+    /// Performs a bounded readiness check suitable for [`ReadinessRegistry`].
+    fn check_readiness<'a>(&'a self) -> BoxStorageFuture<'a, ()>;
+}
+
+/// Computes `data`'s SHA-256 digest, builds a sharded content-addressed [`ObjectKey`] under
+/// `prefix`, and stores `data` with verified SHA-256 enforcement.
+pub async fn put_content_addressed<S: ObjectStorage + ?Sized>(
+    storage: &S,
+    prefix: &str,
+    data: Bytes,
+    content_type: Option<String>,
+) -> Result<(ObjectKey, ObjectMeta), StorageError> {
+    let digest = Sha256Digest::of_bytes(&data);
+    let key = content_addressed_key_for_digest(prefix, &digest)?;
+    let mut options = PutOptions::new().with_expected_sha256(digest);
+    if let Some(ct) = content_type {
+        options = options.with_content_type(ct);
+    }
+    let meta = storage.put(&key, data, options).await?;
+    Ok((key, meta))
+}
+
+/// Extracts the expected [`Sha256Digest`] embedded in a sharded content-addressed `key` and reads
+/// the object while strictly verifying the returned bytes match that digest.
+pub async fn get_content_addressed<S: ObjectStorage + ?Sized>(
+    storage: &S,
+    key: &ObjectKey,
+) -> Result<ObjectData, StorageError> {
+    let expected = key.content_addressed_digest()?;
+    storage.get(key, Some(expected)).await
+}
+
+/// Registers an [`ObjectStorage`] backend's [`ObjectStorage::check_readiness`] probe with a
+/// [`svrkit_runtime::ReadinessRegistry`].
+///
+/// Works for both concrete backends (`Arc<LocalFsStorage>`, `Arc<S3Storage>`) and trait objects
+/// (`Arc<dyn ObjectStorage>`).
+pub fn register_storage_readiness<S: ObjectStorage + ?Sized + 'static>(
+    registry: &ReadinessRegistry,
+    spec: ProbeSpec,
+    storage: Arc<S>,
+) -> Result<(), ReadinessRegistrationError> {
+    registry.register_probe(spec, move || {
+        let storage = Arc::clone(&storage);
+        async move { storage.check_readiness().await }
+    })
+}

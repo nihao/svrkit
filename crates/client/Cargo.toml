@@ -1,0 +1,33 @@
+[package]
+name = "svrkit-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Outbound HTTP and multi-protocol streaming AI client primitives for svrkit"
+
+[features]
+default = []
+router = ["dep:axum", "dep:http-body-util", "dep:tower"]
+
+[dependencies]
+axum = { workspace = true, optional = true }
+bytes.workspace = true
+http-body-util = { workspace = true, optional = true }
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+svrkit-config.workspace = true
+svrkit-runtime = { workspace = true, features = ["tokio"] }
+thiserror.workspace = true
+tokio.workspace = true
+tower = { workspace = true, optional = true, features = ["util"] }
+url = "2"
+webpki-roots.workspace = true
+
+[dev-dependencies]
+futures-core = "0.3"
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
