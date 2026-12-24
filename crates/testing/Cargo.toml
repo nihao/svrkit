@@ -1,0 +1,30 @@
+[package]
+name = "svrkit-testing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "In-process HTTP test host and request builder helpers for svrkit"
+
+[features]
+default = []
+auth = ["svrkit-http/auth"]
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+http-body-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+svrkit-core.workspace = true
+svrkit-host.workspace = true
+svrkit-http.workspace = true
+svrkit-runtime = { workspace = true, features = ["tokio"] }
+thiserror.workspace = true
+tokio.workspace = true
+tower = { workspace = true, features = ["util"] }
+
+[dev-dependencies]
+svrkit-auth.workspace = true
+
+[lints]
+workspace = true
