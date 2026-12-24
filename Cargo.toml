@@ -1,55 +1,63 @@
-[package]
-name = "svrkit"
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/auth",
+    "crates/config",
+    "crates/runtime",
+    "crates/http",
+    "crates/host",
+    "crates/testing",
+    "crates/client",
+    "crates/storage",
+    "crates/openapi",
+    "crates/db-sqlite",
+    "crates/db-postgres",
+    "crates/mcp",
+    "xtask",
+]
+
+[workspace.package]
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Safe, lightweight Rust HTTP server foundation kit"
 
-[features]
-default = ["http", "host"]
-http = [
-    "dep:axum",
-    "dep:bytes",
-    "dep:http-body-util",
-    "dep:percent-encoding",
-    "dep:tokio",
-    "dep:tower",
-    "dep:tower-http",
-    "dep:tracing",
-]
-host = ["http"]
-s3-presign = ["dep:percent-encoding"]
-ai-client = ["dep:reqwest", "dep:rustls", "dep:tokio", "dep:webpki-roots"]
-dotenv = ["dep:dotenvy"]
-toml = ["dep:toml"]
-test-support = ["http", "host", "tower/util"]
-
-[dependencies]
+[workspace.dependencies]
+axum = "0.8"
+bytes = "1"
+dotenvy = "0.15"
+http-body-util = "0.1"
+percent-encoding = "2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+rustls = { version = "0.23.43", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "signal", "sync", "time", "net"] }
+toml = "0.8"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace", "timeout", "limit"] }
+tracing = "0.1"
+webpki-roots = "1"
 
-axum = { version = "0.8", optional = true }
-bytes = { version = "1", optional = true }
-http-body-util = { version = "0.1", optional = true }
-percent-encoding = { version = "2", optional = true }
-tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "signal", "sync", "time", "net"], optional = true }
-tower = { version = "0.5", optional = true }
-tower-http = { version = "0.6", features = ["cors", "trace", "timeout", "limit"], optional = true }
-tracing = { version = "0.1", optional = true }
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"], optional = true }
-rustls = { version = "0.23.43", default-features = false, features = ["ring", "logging", "std", "tls12"], optional = true }
-webpki-roots = { version = "1", optional = true }
-dotenvy = { version = "0.15", optional = true }
-toml = { version = "0.8", optional = true }
+svrkit-auth = { path = "crates/auth", version = "0.2.0" }
+svrkit-client = { path = "crates/client", version = "0.2.0" }
+svrkit-config = { path = "crates/config", version = "0.2.0" }
+svrkit-core = { path = "crates/core", version = "0.2.0" }
+svrkit-db-postgres = { path = "crates/db-postgres", version = "0.2.0" }
+svrkit-db-sqlite = { path = "crates/db-sqlite", version = "0.2.0" }
+svrkit-host = { path = "crates/host", version = "0.2.0" }
+svrkit-http = { path = "crates/http", version = "0.2.0" }
+svrkit-mcp = { path = "crates/mcp", version = "0.2.0" }
+svrkit-openapi = { path = "crates/openapi", version = "0.2.0" }
+svrkit-runtime = { path = "crates/runtime", version = "0.2.0", default-features = false }
+svrkit-storage = { path = "crates/storage", version = "0.2.0" }
+svrkit-testing = { path = "crates/testing", version = "0.2.0" }
 
-[dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
-
-[lints.rust]
+[workspace.lints.rust]
 unsafe_code = "forbid"
 
-[lints.clippy]
+[workspace.lints.clippy]
 allow_attributes = "deny"
 unwrap_used = "deny"
 print_stdout = "deny"
@@ -57,3 +65,78 @@ print_stderr = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+
+[package]
+name = "svrkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Safe, lightweight Rust HTTP server foundation kit"
+
+[features]
+default = ["http", "host"]
+runtime = ["svrkit-runtime/tokio"]
+auth = ["dep:svrkit-auth", "svrkit-http?/auth", "svrkit-testing?/auth"]
+http = ["runtime", "dep:svrkit-http"]
+host = ["http", "dep:svrkit-host"]
+telemetry-tracing = ["host", "svrkit-host/telemetry-tracing"]
+rustls-ring = ["host", "svrkit-host/rustls-ring"]
+telemetry = ["telemetry-tracing", "rustls-ring", "svrkit-host/telemetry"]
+s3-presign = ["dep:svrkit-storage"]
+storage = ["s3-presign", "svrkit-storage/backend"]
+client = ["dep:svrkit-client"]
+ai-client = ["client"]
+client-router = ["client", "svrkit-client/router"]
+openapi = ["dep:svrkit-openapi"]
+openapi-utoipa = ["openapi", "svrkit-openapi/utoipa"]
+openapi-schemars = ["openapi", "svrkit-openapi/schemars"]
+openapi-scalar = ["openapi", "svrkit-openapi/scalar"]
+db-sqlite = ["dep:svrkit-db-sqlite"]
+db-postgres = ["dep:svrkit-db-postgres"]
+mcp = ["http", "dep:svrkit-mcp"]
+dotenv = ["svrkit-config/dotenv"]
+toml = ["svrkit-config/toml"]
+test-support = ["http", "host", "dep:svrkit-testing"]
+
+[dependencies]
+svrkit-config.workspace = true
+svrkit-core.workspace = true
+svrkit-runtime.workspace = true
+
+svrkit-auth = { workspace = true, optional = true }
+svrkit-client = { workspace = true, optional = true }
+svrkit-db-postgres = { workspace = true, optional = true }
+svrkit-db-sqlite = { workspace = true, optional = true }
+svrkit-host = { workspace = true, optional = true }
+svrkit-http = { workspace = true, optional = true }
+svrkit-mcp = { workspace = true, optional = true }
+svrkit-openapi = { workspace = true, optional = true }
+svrkit-storage = { workspace = true, optional = true }
+svrkit-testing = { workspace = true, optional = true }
+
+[dev-dependencies]
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+thiserror.workspace = true
+tokio.workspace = true
+tower = { workspace = true, features = ["util"] }
+
+[[example]]
+name = "minimal"
+path = "examples/minimal/main.rs"
+required-features = ["host", "toml"]
+
+[[example]]
+name = "modular-fcis-api"
+path = "examples/modular-fcis-api/main.rs"
+required-features = ["host", "db-sqlite"]
+
+[[example]]
+name = "streaming-sse"
+path = "examples/streaming-sse/main.rs"
+required-features = ["host"]
+
+[lints]
+workspace = true

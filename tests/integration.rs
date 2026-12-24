@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 use svrkit::cancel::CancelToken;
 use svrkit::clock::EpochClock;
 use svrkit::config::{
-    ConfigIssues, SecretString, parse_bool_env, parse_optional_u64, parse_positive_u32,
-    parse_required_env, require_http_url, require_non_empty,
+    ConfigIssues, RuntimeEnv, SecretString, expand_env_template, parse_bool_env,
+    parse_optional_u64, parse_positive_u32, parse_required_env, require_host_port,
+    require_http_url, require_http_url_normalized, require_non_empty, validate_secret_env_template,
 };
 use svrkit::crypto::{
     base64_std_decode, base64_std_encode, base64url_decode, base64url_encode, constant_time_eq,
@@ -54,6 +55,31 @@ fn zero_io_core_contracts_work_without_default_features() {
     let _ = issues.record("URL", require_http_url("cfg", "url", "ws://bad"));
     let report = issues.finish::<()>(None).expect_err("issues recorded");
     assert!(report.contains("6 issue(s)"));
+
+    assert_eq!(
+        expand_env_template("${HOST:-127.0.0.1}:${PORT:-8080}", |k| {
+            (k == "PORT").then(|| "9000".into())
+        })
+        .expect("template"),
+        "127.0.0.1:9000"
+    );
+    assert_eq!(
+        "production".parse::<RuntimeEnv>().expect("env"),
+        RuntimeEnv::Production
+    );
+    assert_eq!(
+        require_host_port("server.toml", "bind_addr", "0.0.0.0:8080").expect("host_port"),
+        "0.0.0.0:8080"
+    );
+    assert_eq!(
+        require_http_url_normalized("server.toml", "url", "https://api.example.com/").expect("url"),
+        "https://api.example.com"
+    );
+    validate_secret_env_template(
+        "AUTH_HMAC_SECRET=\nLLM_API_KEY=\n",
+        &["AUTH_HMAC_SECRET", "LLM_API_KEY"],
+    )
+    .expect("secret-only .env.example");
 
     // Crypto
     let digest = sha256_hex(b"svrkit");
@@ -499,4 +525,89 @@ async fn test_support_helpers_and_app_builder_work_from_external_integration_tes
     let r2 = host.get("/readyz").send().await;
     assert_eq!(r2.status(), StatusCode::OK);
     assert!(r2.correlation_id().is_some());
+}
+
+#[cfg(feature = "toml")]
+#[test]
+fn config_first_toml_loader_and_secret_only_dotenv_compose_end_to_end() {
+    use std::collections::HashMap;
+
+    use svrkit::{
+        RuntimeEnv, SecretString, TomlConfigLoader, deserialize_optional_secret,
+        validate_dotenv_allowlist, validate_secret_env_template,
+    };
+
+    const EMBEDDED_TOML: &str = r#"
+[runtime]
+env = "${APP_ENV:-development}"
+log_filter = "${RUST_LOG:-info,server=debug}"
+
+[http]
+bind_addr = "${BIND_ADDR:-127.0.0.1:8080}"
+
+[secrets]
+auth_hmac = "${AUTH_HMAC_SECRET:?AUTH_HMAC_SECRET is required}"
+llm_api_key = "${LLM_API_KEY}"
+"#;
+
+    const ENV_EXAMPLE: &str = "\
+# Private credentials ONLY
+AUTH_HMAC_SECRET=
+LLM_API_KEY=
+";
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct AppConfig {
+        runtime: RuntimeCfg,
+        http: HttpCfg,
+        secrets: SecretsCfg,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RuntimeCfg {
+        env: RuntimeEnv,
+        log_filter: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct HttpCfg {
+        bind_addr: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SecretsCfg {
+        auth_hmac: SecretString,
+        #[serde(default, deserialize_with = "deserialize_optional_secret")]
+        llm_api_key: Option<SecretString>,
+    }
+
+    let allowed = ["AUTH_HMAC_SECRET", "LLM_API_KEY"];
+    validate_secret_env_template(ENV_EXAMPLE, &allowed).expect("valid .env.example");
+    validate_dotenv_allowlist("AUTH_HMAC_SECRET=live\"key\nLLM_API_KEY=\n", &allowed)
+        .expect("valid .env");
+
+    let loader = TomlConfigLoader::new("config/server.toml", EMBEDDED_TOML)
+        .with_default_path("config/server.toml")
+        .with_env_override_var("APP_CONFIG");
+
+    let cfg: AppConfig = loader
+        .load_with_map(&HashMap::from([
+            ("APP_ENV", "production"),
+            ("AUTH_HMAC_SECRET", "hmac\"quote\\slash\n${RAW}"),
+        ]))
+        .expect("load config");
+
+    assert!(cfg.runtime.env.is_production());
+    assert_eq!(cfg.runtime.log_filter, "info,server=debug");
+    assert_eq!(cfg.http.bind_addr, "127.0.0.1:8080");
+    assert_eq!(
+        cfg.secrets.auth_hmac.expose_secret(),
+        "hmac\"quote\\slash\n${RAW}"
+    );
+    assert!(cfg.secrets.llm_api_key.is_none());
+    assert!(!format!("{cfg:?}").contains("quote"));
 }
