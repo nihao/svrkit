@@ -1,0 +1,22 @@
+[package]
+name = "svrkit-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Clock, cooperative cancellation, lifecycle, readiness, and task supervision for svrkit"
+
+[features]
+default = []
+tokio = ["dep:tokio", "dep:tracing"]
+
+[dependencies]
+thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tracing-core = "0.1"
+
+[lints]
+workspace = true
