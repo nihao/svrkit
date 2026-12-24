@@ -1,0 +1,62 @@
+//! RFC 9728 OAuth 2.0 Protected Resource Metadata Axum response & router helpers.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse as _, Response};
+use axum::routing::get;
+use svrkit_core::ApplicationError;
+use svrkit_http::response::ApiError;
+
+use crate::pure::ProtectedResourceMetadata;
+
+/// Builds a `200 OK` `application/json` response with `Cache-Control: no-store` for `metadata`.
+#[must_use]
+pub fn protected_resource_metadata_response(metadata: &ProtectedResourceMetadata) -> Response {
+    match serde_json::to_vec(metadata) {
+        Ok(bytes) => {
+            let mut response = Response::new(Body::from(bytes));
+            *response.status_mut() = StatusCode::OK;
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+        Err(_) => ApiError::new(ApplicationError::internal(
+            "METADATA_SERIALIZATION_ERROR",
+            "Failed to serialize metadata",
+        ))
+        .with_no_store()
+        .into_response(),
+    }
+}
+
+/// Constructs an Axum [`Router`] serving RFC 9728 `GET` (and `HEAD`) metadata at
+/// [`ProtectedResourceMetadata::well_known_path`].
+///
+/// For path-bearing resources (e.g., `https://api.example.com/v1/mcp`), this automatically mounts
+/// `/.well-known/oauth-protected-resource/v1/mcp` per RFC 9728 §3.1.
+///
+/// **Discovery boundary**: Mount this route outside Bearer authentication middleware so
+/// unauthenticated OAuth clients can fetch authorization server discovery metadata after
+/// receiving `401` + `WWW-Authenticate: Bearer resource_metadata="..."`.
+pub fn protected_resource_metadata_router<S>(metadata: ProtectedResourceMetadata) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let path = metadata.well_known_path().to_owned();
+    let shared = Arc::new(metadata);
+    Router::new().route(
+        &path,
+        get(move || {
+            let metadata = Arc::clone(&shared);
+            async move { protected_resource_metadata_response(&metadata) }
+        }),
+    )
+}

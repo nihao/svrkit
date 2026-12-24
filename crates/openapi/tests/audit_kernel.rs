@@ -1,0 +1,930 @@
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::{Map, Value, json};
+use svrkit_openapi::{
+    AnonymousAccessReason, OpenApiAuditIssue, OpenApiAuditPolicy, OpenApiExportError,
+    OpenApiExportMode, OpenApiHttpMethod, OpenApiSnapshotOutcome, PublicOpenApiPath,
+    PublicPathError, SecurityAuditIssue, SecurityScope, audit_openapi_31,
+    audit_openapi_31_with_policy, audit_security_closure, canonical_openapi_sha256,
+    decode_json_pointer_token, encode_json_pointer_token, to_canonical_json,
+    to_canonical_json_pretty, verify_or_export_openapi,
+};
+
+fn minimal_valid_doc() -> Value {
+    json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Sample API",
+            "version": "1.0.0"
+        },
+        "security": [
+            { "bearerAuth": [] }
+        ],
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": {
+                    "type": "http",
+                    "scheme": "bearer"
+                }
+            },
+            "schemas": {
+                "Item": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" }
+                    }
+                }
+            }
+        },
+        "paths": {
+            "/health": {
+                "get": {
+                    "operationId": "getHealth",
+                    "security": [],
+                    "responses": {
+                        "200": { "description": "ok" }
+                    }
+                }
+            },
+            "/items/{item_id}": {
+                "parameters": [
+                    {
+                        "name": "item_id",
+                        "in": "path",
+                        "required": true,
+                        "schema": { "type": "string" }
+                    }
+                ],
+                "get": {
+                    "operationId": "getItem",
+                    "responses": {
+                        "200": {
+                            "description": "ok",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": "#/components/schemas/Item" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn temp_test_dir(prefix: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = env::temp_dir().join(format!(
+        "svrkit-openapi-{prefix}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
+
+// ---------- OAS 3.1.x & Basic Structure ----------
+
+#[test]
+fn valid_document_passes_structural_and_security_audits() {
+    let doc = minimal_valid_doc();
+    assert!(audit_openapi_31(&doc).is_ok());
+    let public = [PublicOpenApiPath::new("GET", "/health").expect("valid public path")];
+    assert!(audit_security_closure(&doc, &public).is_ok());
+}
+
+#[test]
+fn version_validation_accepts_3_1_x_and_rejects_other_versions() {
+    for good in ["3.1.0", "3.1.1", "3.1.12", "3.1.0-rc1"] {
+        let mut doc = minimal_valid_doc();
+        doc["openapi"] = json!(good);
+        assert!(
+            audit_openapi_31(&doc).is_ok(),
+            "expected version `{good}` to pass"
+        );
+    }
+
+    for bad in [
+        json!("3.0.3"),
+        json!("3.2.0"),
+        json!("3.1."),
+        json!("3.1.x"),
+        json!(""),
+        json!(3.1),
+    ] {
+        let mut doc = minimal_valid_doc();
+        doc["openapi"] = bad.clone();
+        let err = audit_openapi_31(&doc).expect_err("invalid openapi version must fail");
+        assert!(
+            err.issues()
+                .iter()
+                .any(|i| matches!(i, OpenApiAuditIssue::MissingOrInvalidVersion { .. })),
+            "expected MissingOrInvalidVersion for `{bad}`, got {err}"
+        );
+    }
+}
+
+#[test]
+fn basic_required_fields_are_validated() {
+    let err = audit_openapi_31(&json!([])).expect_err("non-object root must fail");
+    assert_eq!(err.issues(), &[OpenApiAuditIssue::RootNotObject]);
+
+    let missing_all = json!({});
+    let err = audit_openapi_31(&missing_all).expect_err("empty object must fail");
+    assert!(err.issues().iter().any(|i| matches!(
+        i,
+        OpenApiAuditIssue::MissingOrInvalidVersion { found: None }
+    )));
+    assert!(
+        err.issues()
+            .iter()
+            .any(|i| matches!(i, OpenApiAuditIssue::MissingOrInvalidInfo { .. }))
+    );
+    assert!(
+        err.issues()
+            .iter()
+            .any(|i| matches!(i, OpenApiAuditIssue::MissingOrInvalidPaths { .. }))
+    );
+
+    let blank_info = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "   ", "version": "" },
+        "paths": {},
+        "components": "bad",
+        "webhooks": []
+    });
+    let err =
+        audit_openapi_31(&blank_info).expect_err("invalid info/components/webhooks must fail");
+    assert!(
+        err.issues()
+            .iter()
+            .filter(|i| matches!(i, OpenApiAuditIssue::MissingOrInvalidInfo { .. }))
+            .count()
+            == 2
+    );
+    assert!(
+        err.issues()
+            .iter()
+            .any(|i| matches!(i, OpenApiAuditIssue::InvalidComponents { .. }))
+    );
+    assert!(
+        err.issues()
+            .iter()
+            .any(|i| matches!(i, OpenApiAuditIssue::InvalidWebhooks { .. }))
+    );
+}
+
+// ---------- Local `$ref` Resolution, Cycles, RFC 6901 Escapes, Orphans ----------
+
+#[test]
+fn local_refs_support_nested_recursive_cycles_and_rfc6901_escaped_tokens() {
+    assert_eq!(
+        decode_json_pointer_token("Foo~1Bar~0Baz~01Qux").expect("valid"),
+        "Foo/Bar~Baz~1Qux"
+    );
+    assert_eq!(
+        encode_json_pointer_token("Foo/Bar~Baz~1Qux"),
+        "Foo~1Bar~0Baz~01Qux"
+    );
+    assert!(decode_json_pointer_token("bad~2escape").is_err());
+    assert!(decode_json_pointer_token("dangling~").is_err());
+
+    let doc = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Graph API", "version": "1.0.0" },
+        "components": {
+            "parameters": {
+                "NodeId": {
+                    "name": "node_id",
+                    "in": "path",
+                    "required": true,
+                    "schema": { "$ref": "#/components/schemas/Id~1Token" }
+                }
+            },
+            "schemas": {
+                "Id/Token": { "type": "string" },
+                "A~B": {
+                    "type": "object",
+                    "properties": {
+                        "selfRef": { "$ref": "#/components/schemas/A~0B" },
+                        "tildeOne": { "$ref": "#/components/schemas/A~01B" },
+                        "$ref": { "type": "string" }
+                    },
+                    "example": { "$ref": "not-a-real-pointer" }
+                },
+                "A~1B": {
+                    "type": "object",
+                    "properties": {
+                        "back": { "$ref": "#/components/schemas/A~0B" }
+                    }
+                }
+            }
+        },
+        "paths": {
+            "/nodes/{node_id}": {
+                "parameters": [
+                    { "$ref": "#/components/parameters/NodeId" }
+                ],
+                "get": {
+                    "operationId": "getNode",
+                    "responses": {
+                        "200": {
+                            "description": "ok",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": "#/components/schemas/A~0B" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    audit_openapi_31(&doc).expect("nested, cyclic, and escaped local refs must resolve cleanly");
+}
+
+#[test]
+fn dangling_invalid_external_and_orphan_schemas_are_detected() {
+    let doc = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Broken Refs", "version": "1.0.0" },
+        "components": {
+            "schemas": {
+                "Reachable": {
+                    "type": "object",
+                    "properties": {
+                        "missing": { "$ref": "#/components/schemas/DoesNotExist" },
+                        "badEscape": { "$ref": "#/components/schemas/Bad~2Escape" },
+                        "external": { "$ref": "https://example.com/schema.json" },
+                        "nonString": { "$ref": 42 }
+                    }
+                },
+                "OrphanA": {
+                    "type": "object",
+                    "properties": {
+                        "b": { "$ref": "#/components/schemas/OrphanB" }
+                    }
+                },
+                "OrphanB": {
+                    "type": "object",
+                    "properties": {
+                        "a": { "$ref": "#/components/schemas/OrphanA" }
+                    }
+                }
+            }
+        },
+        "paths": {
+            "/items": {
+                "get": {
+                    "operationId": "listItems",
+                    "responses": {
+                        "200": {
+                            "description": "ok",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": "#/components/schemas/Reachable" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let err = audit_openapi_31(&doc).expect_err("broken refs and orphan cycle must fail");
+    assert!(err.issues().iter().any(|i| matches!(
+        i,
+        OpenApiAuditIssue::DanglingRef { reference, .. } if reference == "#/components/schemas/DoesNotExist"
+    )));
+    assert!(err.issues().iter().any(|i| matches!(
+        i,
+        OpenApiAuditIssue::InvalidRef { reference, .. } if reference == "#/components/schemas/Bad~2Escape"
+    )));
+    assert!(err.issues().iter().any(|i| matches!(
+        i,
+        OpenApiAuditIssue::InvalidRef { reference, .. } if reference == "https://example.com/schema.json"
+    )));
+    assert!(err.issues().iter().any(|i| matches!(
+        i,
+        OpenApiAuditIssue::InvalidRef { reference, .. } if reference == "<non-string>"
+    )));
+    assert!(err.issues().contains(&OpenApiAuditIssue::OrphanSchema {
+        name: "OrphanA".to_owned()
+    }));
+    assert!(err.issues().contains(&OpenApiAuditIssue::OrphanSchema {
+        name: "OrphanB".to_owned()
+    }));
+
+    // Disabling orphan checks suppresses OrphanSchema while preserving ref validation.
+    let relaxed = OpenApiAuditPolicy::default()
+        .with_orphan_schema_check(false)
+        .with_allow_external_refs(true);
+    let err2 = audit_openapi_31_with_policy(&doc, &relaxed).expect_err("dangling ref still fails");
+    assert!(
+        !err2
+            .issues()
+            .iter()
+            .any(|i| matches!(i, OpenApiAuditIssue::OrphanSchema { .. }))
+    );
+    assert!(
+        !err2.issues().iter().any(|i| matches!(
+            i,
+            OpenApiAuditIssue::InvalidRef { reference, .. } if reference == "https://example.com/schema.json"
+        ))
+    );
+}
+
+// ---------- Optional Kebab-Case Paths ----------
+
+#[test]
+fn optional_kebab_case_policy_enforces_static_segments_and_supports_exemptions() {
+    let doc = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Paths API", "version": "1.0.0" },
+        "paths": {
+            "/v1/user-profiles/{userId}": {
+                "parameters": [
+                    { "name": "userId", "in": "path", "required": true }
+                ],
+                "get": { "operationId": "getUserProfile", "responses": { "200": { "description": "ok" } } }
+            },
+            "/v1/user_orders": {
+                "get": { "operationId": "listUserOrders", "responses": { "200": { "description": "ok" } } }
+            },
+            "/v1/camelCase": {
+                "get": { "operationId": "camelOp", "responses": { "200": { "description": "ok" } } }
+            },
+            "/.well-known/oauth-protected-resource": {
+                "get": { "operationId": "oauthMeta", "responses": { "200": { "description": "ok" } } }
+            }
+        }
+    });
+
+    // Disabled by default: passes.
+    assert!(audit_openapi_31(&doc).is_ok());
+
+    // Strict kebab-case with exemption for `/.well-known/...`.
+    let policy = OpenApiAuditPolicy::strict()
+        .with_kebab_case_exempt_path("/.well-known/oauth-protected-resource");
+    let err =
+        audit_openapi_31_with_policy(&doc, &policy).expect_err("non-kebab segments must fail");
+    assert_eq!(
+        err.issues(),
+        &[
+            OpenApiAuditIssue::NonKebabCasePathSegment {
+                path: "/v1/camelCase".to_owned(),
+                segment: "camelCase".to_owned(),
+            },
+            OpenApiAuditIssue::NonKebabCasePathSegment {
+                path: "/v1/user_orders".to_owned(),
+                segment: "user_orders".to_owned(),
+            },
+        ]
+    );
+}
+
+// ---------- Path Parameters Inheritance, Override, and Bidirectional Consistency ----------
+
+#[test]
+fn path_parameters_inheritance_override_required_and_bidirectional_consistency() {
+    let valid_inheritance_and_override = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Params API", "version": "1.0.0" },
+        "paths": {
+            "/orgs/{org_id}/items/{item_id}": {
+                "parameters": [
+                    { "name": "org_id", "in": "path", "required": true },
+                    { "name": "item_id", "in": "query", "required": false }
+                ],
+                "get": {
+                    "operationId": "getOrgItem",
+                    "parameters": [
+                        { "name": "org_id", "in": "path", "required": true, "description": "overridden" },
+                        { "name": "item_id", "in": "path", "required": true }
+                    ],
+                    "responses": { "200": { "description": "ok" } }
+                }
+            }
+        }
+    });
+    audit_openapi_31(&valid_inheritance_and_override)
+        .expect("path inheritance, override, and distinct (name, in) must pass");
+
+    let invalid_params = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Bad Params", "version": "1.0.0" },
+        "paths": {
+            "/orgs/{org_id}/items/{item_id}": {
+                "parameters": [
+                    { "name": "org_id", "in": "path", "required": true },
+                    { "name": "ghost_path", "in": "path", "required": true }
+                ],
+                "get": {
+                    "operationId": "getBad",
+                    "parameters": [
+                        { "name": "org_id", "in": "path", "required": false },
+                        { "name": "extra_op", "in": "path", "required": true }
+                    ],
+                    "responses": { "200": { "description": "ok" } }
+                },
+                "delete": {
+                    "operationId": "deleteBad",
+                    "parameters": [
+                        { "name": "item_id", "in": "path", "required": true },
+                        { "name": "item_id", "in": "path", "required": true }
+                    ],
+                    "responses": { "204": { "description": "deleted" } }
+                }
+            }
+        }
+    });
+
+    let err = audit_openapi_31(&invalid_params).expect_err("parameter violations must fail");
+    assert!(
+        err.issues()
+            .contains(&OpenApiAuditIssue::ExtraPathParameter {
+                path: "/orgs/{org_id}/items/{item_id}".to_owned(),
+                method: None,
+                parameter: "ghost_path".to_owned(),
+            })
+    );
+    assert!(err.issues().iter().any(|i| matches!(
+        i,
+        OpenApiAuditIssue::InvalidPathParameter {
+            method: Some(OpenApiHttpMethod::Get),
+            name,
+            ..
+        } if name == "org_id"
+    )));
+    assert!(
+        err.issues()
+            .contains(&OpenApiAuditIssue::ExtraPathParameter {
+                path: "/orgs/{org_id}/items/{item_id}".to_owned(),
+                method: Some(OpenApiHttpMethod::Get),
+                parameter: "extra_op".to_owned(),
+            })
+    );
+    assert!(
+        err.issues()
+            .contains(&OpenApiAuditIssue::MissingPathParameter {
+                path: "/orgs/{org_id}/items/{item_id}".to_owned(),
+                method: OpenApiHttpMethod::Get,
+                parameter: "item_id".to_owned(),
+            })
+    );
+    assert!(
+        err.issues()
+            .contains(&OpenApiAuditIssue::DuplicateParameter {
+                path: "/orgs/{org_id}/items/{item_id}".to_owned(),
+                method: Some(OpenApiHttpMethod::Delete),
+                name: "item_id".to_owned(),
+                location: "path".to_owned(),
+            })
+    );
+}
+
+// ---------- OperationId Global Uniqueness & Non-Empty ----------
+
+#[test]
+fn operation_id_must_be_non_empty_and_globally_unique() {
+    let doc = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "OpId API", "version": "1.0.0" },
+        "paths": {
+            "/a": {
+                "get": { "operationId": "dupOp", "responses": { "200": { "description": "ok" } } },
+                "post": { "operationId": "   ", "responses": { "200": { "description": "ok" } } }
+            },
+            "/b": {
+                "delete": { "operationId": "dupOp", "responses": { "200": { "description": "ok" } } },
+                "put": { "responses": { "200": { "description": "ok" } } }
+            }
+        }
+    });
+
+    let err = audit_openapi_31(&doc).expect_err("duplicate and empty operationIds must fail");
+    assert!(
+        err.issues()
+            .contains(&OpenApiAuditIssue::MissingOrEmptyOperationId {
+                path: "/a".to_owned(),
+                method: OpenApiHttpMethod::Post,
+            })
+    );
+    assert!(
+        err.issues()
+            .contains(&OpenApiAuditIssue::MissingOrEmptyOperationId {
+                path: "/b".to_owned(),
+                method: OpenApiHttpMethod::Put,
+            })
+    );
+    assert!(
+        err.issues()
+            .contains(&OpenApiAuditIssue::DuplicateOperationId {
+                operation_id: "dupOp".to_owned(),
+                first_path: "/a".to_owned(),
+                first_method: OpenApiHttpMethod::Get,
+                duplicate_path: "/b".to_owned(),
+                duplicate_method: OpenApiHttpMethod::Delete,
+            })
+    );
+}
+
+// ---------- PublicOpenApiPath & Security Closure ----------
+
+#[test]
+fn public_openapi_path_parses_all_methods_and_rejects_malformed_inputs() {
+    for raw in [
+        "get", "GET", "Put", "POST", "delete", "options", "head", "patch", "trace",
+    ] {
+        let p = PublicOpenApiPath::new(raw, "/health/{check_id}").expect("valid method and path");
+        assert_eq!(p.path(), "/health/{check_id}");
+    }
+
+    assert!(matches!(
+        PublicOpenApiPath::new("BREW", "/coffee"),
+        Err(PublicPathError::InvalidMethod { .. })
+    ));
+    assert!(matches!(
+        PublicOpenApiPath::new(" GET ", "/health"),
+        Err(PublicPathError::InvalidMethod { .. })
+    ));
+    assert!(matches!(
+        PublicOpenApiPath::new("GET", "no-leading-slash"),
+        Err(PublicPathError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        PublicOpenApiPath::new("GET", "/bad//segment"),
+        Err(PublicPathError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        PublicOpenApiPath::new("GET", "/bad?query=1"),
+        Err(PublicPathError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        PublicOpenApiPath::new("GET", "/unclosed/{id"),
+        Err(PublicPathError::InvalidPath { .. })
+    ));
+}
+
+#[test]
+fn security_closure_handles_inheritance_override_anonymous_or_and_combinations() {
+    let doc = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Sec API", "version": "1.0.0" },
+        "security": [
+            { "bearerAuth": [] }
+        ],
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": { "type": "http", "scheme": "bearer" },
+                "apiKeyAuth": { "type": "apiKey", "name": "X-Api-Key", "in": "header" },
+                "mtlsAuth": { "type": "mutualTLS" },
+                "oidcAuth": { "type": "openIdConnect", "openIdConnectUrl": "https://auth.example.com/.well-known/openid-configuration" },
+                "oauthAuth": {
+                    "type": "oauth2",
+                    "flows": {
+                        "clientCredentials": {
+                            "tokenUrl": "https://auth.example.com/token",
+                            "scopes": { "items:read": "Read items" }
+                        }
+                    }
+                }
+            }
+        },
+        "paths": {
+            "/items": {
+                // Inherits top-level bearerAuth
+                "get": { "operationId": "listItems", "responses": { "200": { "description": "ok" } } },
+                // AND combination: both bearerAuth AND apiKeyAuth required
+                "post": {
+                    "operationId": "createItem",
+                    "security": [{ "bearerAuth": [], "apiKeyAuth": [] }],
+                    "responses": { "201": { "description": "created" } }
+                },
+                // OR combination (both branches require auth, no empty `{}`)
+                "put": {
+                    "operationId": "replaceItem",
+                    "security": [{ "mtlsAuth": [] }, { "oauthAuth": ["items:read"] }],
+                    "responses": { "200": { "description": "ok" } }
+                },
+                // Single override with OIDC
+                "patch": {
+                    "operationId": "patchItem",
+                    "security": [{ "oidcAuth": [] }],
+                    "responses": { "200": { "description": "ok" } }
+                },
+                // Inherits top-level
+                "delete": { "operationId": "deleteItem", "responses": { "204": { "description": "deleted" } } },
+                // Explicit empty array override -> public
+                "head": {
+                    "operationId": "headItems",
+                    "security": [],
+                    "responses": { "200": { "description": "ok" } }
+                },
+                // Optional auth OR branch with `{}` -> allows anonymous -> must be allowlisted
+                "options": {
+                    "operationId": "optionsItems",
+                    "security": [{ "bearerAuth": [] }, {}],
+                    "responses": { "200": { "description": "ok" } }
+                },
+                // Single `{}` -> anonymous -> must be allowlisted
+                "trace": {
+                    "operationId": "traceItems",
+                    "security": [{}],
+                    "responses": { "200": { "description": "ok" } }
+                }
+            }
+        }
+    });
+
+    let allowlist = [
+        PublicOpenApiPath::new("HEAD", "/items").expect("valid"),
+        PublicOpenApiPath::new("OPTIONS", "/items").expect("valid"),
+        PublicOpenApiPath::new("TRACE", "/items").expect("valid"),
+    ];
+    audit_security_closure(&doc, &allowlist).expect("full multi-method security closure must pass");
+
+    // Removing allowlist entries must fail for all three anonymous operations.
+    let err = audit_security_closure(&doc, &[]).expect_err("unlisted public ops must fail");
+    assert!(
+        err.issues()
+            .contains(&SecurityAuditIssue::UnprotectedOperation {
+                path: "/items".to_owned(),
+                method: OpenApiHttpMethod::Head,
+                reason: AnonymousAccessReason::ExplicitEmptySecurity,
+            })
+    );
+    assert!(
+        err.issues()
+            .contains(&SecurityAuditIssue::UnprotectedOperation {
+                path: "/items".to_owned(),
+                method: OpenApiHttpMethod::Options,
+                reason: AnonymousAccessReason::OptionalAnonymousBranch,
+            })
+    );
+    assert!(
+        err.issues()
+            .contains(&SecurityAuditIssue::UnprotectedOperation {
+                path: "/items".to_owned(),
+                method: OpenApiHttpMethod::Trace,
+                reason: AnonymousAccessReason::OptionalAnonymousBranch,
+            })
+    );
+
+    // Redundant allowlist: nonexistent path/method AND protected operation.
+    let redundant = [
+        PublicOpenApiPath::new("HEAD", "/items").expect("valid"),
+        PublicOpenApiPath::new("OPTIONS", "/items").expect("valid"),
+        PublicOpenApiPath::new("TRACE", "/items").expect("valid"),
+        PublicOpenApiPath::new("GET", "/items").expect("valid"),
+        PublicOpenApiPath::new("POST", "/does-not-exist").expect("valid"),
+    ];
+    let err = audit_security_closure(&doc, &redundant).expect_err("redundant allowlist must fail");
+    assert!(
+        err.issues()
+            .contains(&SecurityAuditIssue::PublicPathIsProtected {
+                path: "/items".to_owned(),
+                method: OpenApiHttpMethod::Get,
+            })
+    );
+    assert!(
+        err.issues()
+            .contains(&SecurityAuditIssue::PublicPathNotFound {
+                path: "/does-not-exist".to_owned(),
+                method: OpenApiHttpMethod::Post,
+            })
+    );
+}
+
+#[test]
+fn security_closure_rejects_missing_invalid_schemes_and_malformed_security_shapes() {
+    let doc = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Bad Sec", "version": "1.0.0" },
+        "security": "not-an-array",
+        "components": {
+            "securitySchemes": {
+                "validBearer": { "type": "http", "scheme": "bearer" },
+                "brokenHttp": { "type": "http" },
+                "brokenApiKey": { "type": "apiKey", "name": "X-Key", "in": "body" },
+                "brokenOAuth": { "type": "oauth2", "flows": {} }
+            }
+        },
+        "paths": {
+            "/a": {
+                // AND combination where one scheme is undeclared and one is invalidly declared
+                "get": {
+                    "operationId": "opA",
+                    "security": [{ "validBearer": [], "missingScheme": [], "brokenHttp": [] }],
+                    "responses": { "200": { "description": "ok" } }
+                },
+                // Non-object entry inside security array
+                "post": {
+                    "operationId": "opB",
+                    "security": ["validBearer"],
+                    "responses": { "200": { "description": "ok" } }
+                },
+                // Non-array scopes
+                "put": {
+                    "operationId": "opC",
+                    "security": [{ "validBearer": "admin" }],
+                    "responses": { "200": { "description": "ok" } }
+                },
+                // Non-string scope element
+                "patch": {
+                    "operationId": "opD",
+                    "security": [{ "validBearer": [123] }],
+                    "responses": { "200": { "description": "ok" } }
+                },
+                // Non-array security (null)
+                "delete": {
+                    "operationId": "opE",
+                    "security": null,
+                    "responses": { "200": { "description": "ok" } }
+                }
+            }
+        }
+    });
+
+    // Even if `/a DELETE` is allowlisted, malformed `security: null` must be rejected!
+    let allowlist = [PublicOpenApiPath::new("DELETE", "/a").expect("valid")];
+    let err = audit_security_closure(&doc, &allowlist).expect_err("malformed security must fail");
+
+    assert!(err.issues().iter().any(|i| matches!(
+        i,
+        SecurityAuditIssue::MalformedSecurityField {
+            scope: SecurityScope::Document,
+            ..
+        }
+    )));
+    assert!(err.issues().iter().any(|i| matches!(
+        i,
+        SecurityAuditIssue::InvalidSecurityScheme { name, .. } if name == "brokenHttp"
+    )));
+    assert!(err.issues().iter().any(|i| matches!(
+        i,
+        SecurityAuditIssue::InvalidSecurityScheme { name, .. } if name == "brokenApiKey"
+    )));
+    assert!(err.issues().iter().any(|i| matches!(
+        i,
+        SecurityAuditIssue::InvalidSecurityScheme { name, .. } if name == "brokenOAuth"
+    )));
+    assert!(err.issues().iter().any(|i| matches!(
+        i,
+        SecurityAuditIssue::UndeclaredSecurityScheme {
+            scope: SecurityScope::Operation {
+                method: OpenApiHttpMethod::Get,
+                ..
+            },
+            scheme,
+        } if scheme == "missingScheme"
+    )));
+    assert!(err.issues().iter().any(|i| matches!(
+        i,
+        SecurityAuditIssue::InvalidReferencedSecurityScheme {
+            scope: SecurityScope::Operation {
+                method: OpenApiHttpMethod::Get,
+                ..
+            },
+            scheme,
+            ..
+        } if scheme == "brokenHttp"
+    )));
+    for method in [
+        OpenApiHttpMethod::Post,
+        OpenApiHttpMethod::Put,
+        OpenApiHttpMethod::Patch,
+        OpenApiHttpMethod::Delete,
+    ] {
+        assert!(
+            err.issues().iter().any(|i| matches!(
+                i,
+                SecurityAuditIssue::MalformedSecurityField {
+                    scope: SecurityScope::Operation { method: m, .. },
+                    ..
+                } if *m == method
+            )),
+            "expected MalformedSecurityField for {method}, got {err}"
+        );
+    }
+}
+
+#[test]
+fn security_closure_rejects_unconfigured_operations_when_no_top_level_security() {
+    let doc = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "No Top Sec", "version": "1.0.0" },
+        "paths": {
+            "/open": {
+                "get": { "operationId": "open", "responses": { "200": { "description": "ok" } } }
+            }
+        }
+    });
+
+    let err = audit_security_closure(&doc, &[]).expect_err("unconfigured op must fail");
+    assert_eq!(
+        err.issues(),
+        &[SecurityAuditIssue::UnprotectedOperation {
+            path: "/open".to_owned(),
+            method: OpenApiHttpMethod::Get,
+            reason: AnonymousAccessReason::NoSecurityConfigured,
+        }]
+    );
+
+    let public = [PublicOpenApiPath::new("GET", "/open").expect("valid")];
+    assert!(audit_security_closure(&doc, &public).is_ok());
+}
+
+// ---------- Deterministic Canonical JSON & File Export Shell ----------
+
+#[test]
+fn canonical_json_is_insertion_order_independent_at_all_nesting_levels() {
+    let mut inner_a = Map::new();
+    inner_a.insert("z".to_owned(), json!(1));
+    inner_a.insert("a".to_owned(), json!(2));
+
+    let mut inner_b = Map::new();
+    inner_b.insert("a".to_owned(), json!(2));
+    inner_b.insert("z".to_owned(), json!(1));
+
+    let mut doc_a = Map::new();
+    doc_a.insert("paths".to_owned(), json!([{ "b": 1, "a": 2 }]));
+    doc_a.insert("openapi".to_owned(), json!("3.1.0"));
+    doc_a.insert("components".to_owned(), Value::Object(inner_a));
+
+    let mut doc_b = Map::new();
+    doc_b.insert("components".to_owned(), Value::Object(inner_b));
+    doc_b.insert("openapi".to_owned(), json!("3.1.0"));
+    doc_b.insert("paths".to_owned(), json!([{ "a": 2, "b": 1 }]));
+
+    let va = Value::Object(doc_a);
+    let vb = Value::Object(doc_b);
+
+    let compact_a = to_canonical_json(&va).expect("compact a");
+    let compact_b = to_canonical_json(&vb).expect("compact b");
+    assert_eq!(compact_a, compact_b);
+    assert_eq!(
+        compact_a,
+        r#"{"components":{"a":2,"z":1},"openapi":"3.1.0","paths":[{"a":2,"b":1}]}"#
+    );
+
+    let pretty_a = to_canonical_json_pretty(&va).expect("pretty a");
+    let pretty_b = to_canonical_json_pretty(&vb).expect("pretty b");
+    assert_eq!(pretty_a, pretty_b);
+    assert_eq!(
+        canonical_openapi_sha256(&va).expect("sha a"),
+        canonical_openapi_sha256(&vb).expect("sha b")
+    );
+}
+
+#[test]
+fn verify_or_export_openapi_detects_missing_and_drift_and_writes_canonically() {
+    let dir = temp_test_dir("snapshot");
+    let snapshot = dir.join("nested").join("openapi.json");
+    let doc = minimal_valid_doc();
+
+    // Verify before export -> MissingSnapshot
+    let missing = verify_or_export_openapi(&doc, &snapshot, OpenApiExportMode::Verify)
+        .expect_err("missing snapshot must fail");
+    assert!(matches!(
+        missing,
+        OpenApiExportError::MissingSnapshot { .. }
+    ));
+
+    // First export -> Written
+    let first = verify_or_export_openapi(&doc, &snapshot, OpenApiExportMode::Export)
+        .expect("export must succeed");
+    assert_eq!(first, OpenApiSnapshotOutcome::Written);
+
+    // Second export -> UpToDate
+    let second = verify_or_export_openapi(&doc, &snapshot, OpenApiExportMode::Export)
+        .expect("idempotent export");
+    assert_eq!(second, OpenApiSnapshotOutcome::UpToDate);
+
+    // Verify -> UpToDate
+    let verified = verify_or_export_openapi(&doc, &snapshot, OpenApiExportMode::Verify)
+        .expect("verify must match");
+    assert_eq!(verified, OpenApiSnapshotOutcome::UpToDate);
+
+    // Mutate file -> Verify reports SnapshotDrift with diff line
+    let mut drifted = doc.clone();
+    drifted["info"]["version"] = json!("2.0.0");
+    let drift_err = verify_or_export_openapi(&drifted, &snapshot, OpenApiExportMode::Verify)
+        .expect_err("drifted doc must fail verify");
+    assert!(matches!(
+        drift_err,
+        OpenApiExportError::SnapshotDrift {
+            first_diff_line: Some(_),
+            ..
+        }
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
