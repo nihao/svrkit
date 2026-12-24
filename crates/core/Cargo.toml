@@ -1,0 +1,18 @@
+[package]
+name = "svrkit-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Zero-I/O pure core primitives for svrkit"
+
+[dependencies]
+base64 = "0.22"
+hmac = "0.12"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+subtle = "2"
+thiserror.workspace = true
+
+[lints]
+workspace = true
