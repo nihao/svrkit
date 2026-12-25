@@ -1,4 +1,4 @@
-//! Local filesystem [`ObjectStorage`] backend with atomic same-directory temporary writes,
+//! Local filesystem [`crate::ObjectStorage`] backend with atomic same-directory temporary writes,
 //! stale temporary file cleanup, symlink/path-escape defenses, SHA-256 verification, bounded
 //! byte-range reads, and cancel-safe read/write concurrency bulkheads.
 //!
@@ -38,8 +38,8 @@ use svrkit_runtime::clock::EpochClock;
 
 use crate::pure::{ByteRange, ObjectKey, Sha256Digest};
 use crate::storage::{
-    BoxStorageFuture, DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, ObjectData, ObjectMeta,
-    ObjectStorage, PutOptions, RangeRead, StorageConcurrency, StorageError,
+    AsyncObjectStorage, DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, ObjectData, ObjectMeta,
+    PutOptions, RangeRead, StorageConcurrency, StorageError,
 };
 
 const TEMP_FILE_PREFIX: &str = ".svrkit-tmp-";
@@ -128,7 +128,7 @@ pub struct CleanupReport {
 #[cfg(test)]
 type BlockingHook = Arc<dyn Fn() + Send + Sync>;
 
-/// Local filesystem [`ObjectStorage`] implementation.
+/// Local filesystem [`crate::ObjectStorage`] implementation.
 #[derive(Clone)]
 pub struct LocalFsStorage {
     root_dir: Arc<PathBuf>,
@@ -251,122 +251,110 @@ where
         .map_err(|_| StorageError::Cancelled)?
 }
 
-impl ObjectStorage for LocalFsStorage {
-    fn put<'a>(
-        &'a self,
-        key: &'a ObjectKey,
+impl AsyncObjectStorage for LocalFsStorage {
+    async fn put(
+        &self,
+        key: &ObjectKey,
         data: Bytes,
         options: PutOptions,
-    ) -> BoxStorageFuture<'a, ObjectMeta> {
-        Box::pin(async move {
-            if data.len() > self.max_object_bytes {
-                return Err(StorageError::ObjectTooLarge {
-                    max_bytes: self.max_object_bytes,
-                });
-            }
+    ) -> Result<ObjectMeta, StorageError> {
+        if data.len() > self.max_object_bytes {
+            return Err(StorageError::ObjectTooLarge {
+                max_bytes: self.max_object_bytes,
+            });
+        }
 
-            let root = Arc::clone(&self.root_dir);
-            let key_owned = key.clone();
-            let now_secs = self.clock.now_secs();
-            let expected_sha256 = options.expected_sha256;
-            let content_type = options.content_type;
-            #[cfg(test)]
-            let write_hook = self.test_write_hook.clone();
+        let root = Arc::clone(&self.root_dir);
+        let key_owned = key.clone();
+        let now_secs = self.clock.now_secs();
+        let expected_sha256 = options.expected_sha256;
+        let content_type = options.content_type;
+        #[cfg(test)]
+        let write_hook = self.test_write_hook.clone();
 
-            run_blocking_op(&self.write_executor, move |ctx| {
-                put_blocking(PutBlockingInput {
-                    root: &root,
-                    key: &key_owned,
-                    data: &data,
-                    expected_sha256,
-                    content_type,
-                    now_secs,
-                    cancel: ctx.cancel_token(),
-                    #[cfg(test)]
-                    write_hook: write_hook.as_ref(),
-                })
+        run_blocking_op(&self.write_executor, move |ctx| {
+            put_blocking(PutBlockingInput {
+                root: &root,
+                key: &key_owned,
+                data: &data,
+                expected_sha256,
+                content_type,
+                now_secs,
+                cancel: ctx.cancel_token(),
+                #[cfg(test)]
+                write_hook: write_hook.as_ref(),
             })
-            .await
         })
+        .await
     }
 
-    fn get<'a>(
-        &'a self,
-        key: &'a ObjectKey,
+    async fn get(
+        &self,
+        key: &ObjectKey,
         expected_sha256: Option<Sha256Digest>,
-    ) -> BoxStorageFuture<'a, ObjectData> {
-        Box::pin(async move {
-            let root = Arc::clone(&self.root_dir);
-            let key_owned = key.clone();
-            let max_bytes = self.max_object_bytes;
+    ) -> Result<ObjectData, StorageError> {
+        let root = Arc::clone(&self.root_dir);
+        let key_owned = key.clone();
+        let max_bytes = self.max_object_bytes;
 
-            run_blocking_op(&self.read_executor, move |ctx| {
-                get_blocking(
-                    &root,
-                    &key_owned,
-                    expected_sha256,
-                    max_bytes,
-                    ctx.cancel_token(),
-                )
-            })
-            .await
+        run_blocking_op(&self.read_executor, move |ctx| {
+            get_blocking(
+                &root,
+                &key_owned,
+                expected_sha256,
+                max_bytes,
+                ctx.cancel_token(),
+            )
         })
+        .await
     }
 
-    fn get_range<'a>(
-        &'a self,
-        key: &'a ObjectKey,
+    async fn get_range(
+        &self,
+        key: &ObjectKey,
         range: ByteRange,
-    ) -> BoxStorageFuture<'a, RangeRead> {
-        Box::pin(async move {
-            let _ = range
-                .validate_max_bytes(u64::try_from(self.max_range_bytes).unwrap_or(u64::MAX))?;
+    ) -> Result<RangeRead, StorageError> {
+        let _ =
+            range.validate_max_bytes(u64::try_from(self.max_range_bytes).unwrap_or(u64::MAX))?;
 
-            let root = Arc::clone(&self.root_dir);
-            let key_owned = key.clone();
+        let root = Arc::clone(&self.root_dir);
+        let key_owned = key.clone();
 
-            run_blocking_op(&self.read_executor, move |ctx| {
-                get_range_blocking(&root, &key_owned, range, ctx.cancel_token())
-            })
-            .await
+        run_blocking_op(&self.read_executor, move |ctx| {
+            get_range_blocking(&root, &key_owned, range, ctx.cancel_token())
         })
+        .await
     }
 
-    fn head<'a>(&'a self, key: &'a ObjectKey) -> BoxStorageFuture<'a, ObjectMeta> {
-        Box::pin(async move {
-            let root = Arc::clone(&self.root_dir);
-            let key_owned = key.clone();
+    async fn head(&self, key: &ObjectKey) -> Result<ObjectMeta, StorageError> {
+        let root = Arc::clone(&self.root_dir);
+        let key_owned = key.clone();
 
-            run_blocking_op(&self.read_executor, move |ctx| {
-                head_blocking(&root, &key_owned, ctx.cancel_token())
-            })
-            .await
+        run_blocking_op(&self.read_executor, move |ctx| {
+            head_blocking(&root, &key_owned, ctx.cancel_token())
         })
+        .await
     }
 
-    fn delete<'a>(&'a self, key: &'a ObjectKey) -> BoxStorageFuture<'a, ()> {
-        Box::pin(async move {
-            let root = Arc::clone(&self.root_dir);
-            let key_owned = key.clone();
+    async fn delete(&self, key: &ObjectKey) -> Result<(), StorageError> {
+        let root = Arc::clone(&self.root_dir);
+        let key_owned = key.clone();
 
-            run_blocking_op(&self.write_executor, move |ctx| {
-                delete_blocking(&root, &key_owned, ctx.cancel_token())
-            })
-            .await
+        run_blocking_op(&self.write_executor, move |ctx| {
+            delete_blocking(&root, &key_owned, ctx.cancel_token())
         })
+        .await
     }
 
-    fn check_readiness<'a>(&'a self) -> BoxStorageFuture<'a, ()> {
-        Box::pin(async move {
-            let root = Arc::clone(&self.root_dir);
-            let now_secs = self.clock.now_secs();
+    async fn check_readiness(&self) -> Result<(), StorageError> {
+        let root = Arc::clone(&self.root_dir);
+        let now_secs = self.clock.now_secs();
 
-            // Isolated from `write_executor` so bursts of large uploads never starve `/health/ready`.
-            run_blocking_op(&self.readiness_executor, move |ctx| {
-                check_readiness_blocking(&root, now_secs, ctx.cancel_token())
-            })
-            .await
+        // Isolated from `write_executor` so bursts of large uploads never starve `/health/ready`.
+        run_blocking_op(&self.readiness_executor, move |ctx| {
+            check_readiness_blocking(&root, now_secs, ctx.cancel_token())
         })
+        .await
     }
 }
 
@@ -1263,7 +1251,7 @@ mod tests {
     #[tokio::test]
     async fn local_fs_readiness_probe_integrates_with_runtime_readiness_registry() {
         let tmp = TestTempDir::new("readiness");
-        let storage: Arc<dyn ObjectStorage> =
+        let storage: Arc<dyn crate::ObjectStorage> =
             Arc::new(LocalFsStorage::new(LocalFsConfig::new(tmp.path())).expect("init"));
 
         let lifecycle = Arc::new(Lifecycle::default());

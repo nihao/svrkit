@@ -7,12 +7,14 @@
 //! - RFC 9110 §8.8.3 / §13.1 entity-tag parsing, formatting, and conditional request evaluation
 //!   ([`etag`])
 //! - RFC 5987 / RFC 6266 safe `Content-Disposition: attachment` formatting ([`disposition`])
+//! - WHATWG Server-Sent Events wire encoding and incremental byte-stream decoding ([`sse`])
 
 pub mod disposition;
 pub mod etag;
 pub mod idempotency;
 pub mod origin;
 pub mod problem;
+pub mod sse;
 
 pub use disposition::format_content_disposition_attachment;
 pub use etag::{
@@ -35,4 +37,8 @@ pub use problem::{
     ProblemAlias, ProblemDetails, ProblemInvalidParam, ProblemLegacyMirror, ProblemPolicy,
     ProblemRenderOptions, TraceIds, kind_status_code, render_problem, render_problem_with_options,
     resolve_status_code, status_code,
+};
+pub use sse::{
+    DEFAULT_MAX_SSE_EVENT_BYTES, SseDecodeError, SseDecoder, SseFrame, SseItem, encode_sse_comment,
+    format_sse_comment, parse_sse_frames, parse_sse_items,
 };

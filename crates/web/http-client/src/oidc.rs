@@ -22,7 +22,11 @@ use std::time::Duration;
 use oauth2::{AsyncHttpClient, HttpRequest, HttpResponse};
 use url::{Host, Url};
 
-use crate::transport::{TransportFailureKind, build_reqwest_client, classify_reqwest_failure_kind};
+use crate::transport::TransportFailureKind;
+use crate::transport::client::{
+    BoundedReadError, HardenedClientConfig, build_hardened_reqwest_client,
+    classify_reqwest_failure_kind, read_bounded_response_bytes,
+};
 
 /// Default TCP/TLS connect timeout (`1s`).
 pub const DEFAULT_OIDC_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -229,12 +233,12 @@ impl OidcHttpClient {
     /// no automatic retries, no proxy).
     pub fn new(config: OidcHttpConfig) -> Result<Self, OidcHttpError> {
         config.validate()?;
-        let client = build_reqwest_client(
-            true,
-            Some(config.connect_timeout),
-            Some(config.total_timeout),
-        )
-        .map_err(|_| OidcHttpError::TlsConfig)?;
+        let client_cfg = HardenedClientConfig::new()
+            .with_no_proxy(true)
+            .with_connect_timeout(config.connect_timeout)
+            .with_request_timeout(config.total_timeout);
+        let client =
+            build_hardened_reqwest_client(&client_cfg).map_err(|_| OidcHttpError::TlsConfig)?;
         Ok(Self {
             client,
             config,
@@ -280,7 +284,7 @@ impl OidcHttpClient {
         }
 
         let (parts, body) = request.into_parts();
-        let mut response = self
+        let response = self
             .client
             .request(parts.method, url)
             .headers(parts.headers)
@@ -293,30 +297,16 @@ impl OidcHttpClient {
         let version = response.version();
         let headers = response.headers().clone();
 
-        if let Some(content_len) = response.content_length()
-            && content_len > u64::try_from(self.config.max_response_bytes).unwrap_or(u64::MAX)
-        {
-            return Err(OidcHttpError::ResponseTooLarge {
-                max_bytes: self.config.max_response_bytes,
-            });
-        }
-
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
+        let bytes = read_bounded_response_bytes(response, self.config.max_response_bytes)
             .await
-            .map_err(classify_oidc_reqwest_error)?
-        {
-            let next_total = bytes.len().checked_add(chunk.len());
-            if next_total.is_none_or(|total| total > self.config.max_response_bytes) {
-                return Err(OidcHttpError::ResponseTooLarge {
-                    max_bytes: self.config.max_response_bytes,
-                });
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+            .map_err(|err| match err {
+                BoundedReadError::TooLarge { max_bytes } => {
+                    OidcHttpError::ResponseTooLarge { max_bytes }
+                }
+                BoundedReadError::Reqwest(req_err) => classify_oidc_reqwest_error(req_err),
+            })?;
 
-        let mut result = oauth2::http::Response::new(bytes);
+        let mut result = oauth2::http::Response::new(bytes.to_vec());
         *result.status_mut() = status;
         *result.version_mut() = version;
         *result.headers_mut() = headers;

@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::Duration;
 
-use svrkit_config::SecretString;
+use svrkit_core::SecretString;
 use svrkit_http_client::{
     HttpBaseUrl, JsonTransport, RequestOptions, StreamResponse, TransportConfig, TransportError,
 };
@@ -104,7 +104,7 @@ impl LlmClient {
     }
 
     /// Constructs an [`LlmClient`] with an explicit [`LlmProvider`] and custom [`JsonTransport`]
-    /// (such as [`JsonTransport::from_handler`] or [`JsonTransport::from_router`]).
+    /// (such as `JsonTransport::from_router` with the `router` feature enabled).
     pub fn with_transport(
         provider: LlmProvider,
         base_url: impl AsRef<str>,
@@ -346,15 +346,34 @@ impl LlmEventStream {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+
+    use axum::Json;
+    use axum::body::Body;
+    use axum::extract::Query;
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::routing::post;
     use bytes::Bytes;
     use serde_json::json;
-    use svrkit_http_client::{MockResponse, TransportConfig};
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::net::TcpListener;
+    use svrkit_http_client::TransportConfig;
     use tokio::sync::mpsc;
 
     use super::*;
     use crate::chat::{ChatMessage, ToolCallAccumulator};
+
+    struct ReceiverStream<T>(mpsc::Receiver<T>);
+
+    impl<T> futures_core::Stream for ReceiverStream<T> {
+        type Item = T;
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx)
+        }
+    }
 
     #[test]
     fn llm_client_builds_without_global_crypto_provider_and_redacts_debug() {
@@ -387,47 +406,39 @@ mod tests {
         );
     }
 
-    async fn spawn_mock_http_server(
-        raw_response: Vec<u8>,
-        delay: Duration,
-    ) -> (String, tokio::task::JoinHandle<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("local_addr");
-        let handle = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            let mut req_buf = vec![0_u8; 4096];
-            let n = stream.read(&mut req_buf).await.expect("read");
-            let req_text = String::from_utf8_lossy(&req_buf[..n]).into_owned();
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-            let _ = stream.write_all(&raw_response).await;
-            let _ = stream.shutdown().await;
-            req_text
-        });
-        (format!("http://{addr}/v1"), handle)
-    }
-
     #[tokio::test]
-    async fn llm_client_completes_over_http_chunked_response_with_bearer_header() {
-        let body = r#"{"choices":[{"message":{"content":"hello world"}}]}"#;
-        let chunk1 = &body[..20];
-        let chunk2 = &body[20..];
-        let raw_resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
-            chunk1.len(),
-            chunk1,
-            chunk2.len(),
-            chunk2
-        );
-        let (base_url, server) =
-            spawn_mock_http_server(raw_resp.into_bytes(), Duration::ZERO).await;
+    async fn llm_client_completes_over_streamed_response_with_bearer_header() {
+        let seen_auth = Arc::new(Mutex::new(None::<String>));
+        let seen_auth_route = Arc::clone(&seen_auth);
 
-        let transport =
-            JsonTransport::new(TransportConfig::default().with_no_proxy(true)).expect("transport");
+        let router = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let seen_auth = Arc::clone(&seen_auth_route);
+                async move {
+                    *seen_auth.lock().expect("lock") = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                    tokio::spawn(async move {
+                        let body = br#"{"choices":[{"message":{"content":"hello world"}}]}"#;
+                        let _ = tx.send(Ok(Bytes::copy_from_slice(&body[..20]))).await;
+                        let _ = tx.send(Ok(Bytes::copy_from_slice(&body[20..]))).await;
+                    });
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        Body::from_stream(ReceiverStream(rx)),
+                    )
+                }
+            }),
+        );
+
+        let transport = JsonTransport::from_router(TransportConfig::default(), router);
         let client = LlmClient::with_transport(
             LlmProvider::OpenAiChat,
-            base_url,
+            "https://api.example.com/v1",
             SecretString::from_str_value("sk-test-token"),
             transport,
         )
@@ -436,32 +447,29 @@ mod tests {
         let req = ChatCompletionRequest::new("gpt-test", vec![ChatMessage::user("hi")]);
         let resp = client.complete(&req, None).await.expect("complete");
         assert_eq!(resp.text.as_deref(), Some("hello world"));
-
-        let received_req = server.await.expect("server join");
-        assert!(received_req.contains("POST /v1/chat/completions HTTP/1.1"));
-        assert!(
-            received_req
-                .to_ascii_lowercase()
-                .contains("authorization: bearer sk-test-token")
+        assert_eq!(
+            seen_auth.lock().expect("lock").as_deref(),
+            Some("Bearer sk-test-token")
         );
     }
 
     #[tokio::test]
     async fn llm_client_enforces_max_response_bytes_on_streamed_chunks() {
-        let big = "a".repeat(256);
-        let raw_resp = format!(
-            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
-            big.len(),
-            big
+        let router = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                tokio::spawn(async move {
+                    let _ = tx.send(Ok(Bytes::from(vec![b'a'; 256]))).await;
+                });
+                Body::from_stream(ReceiverStream(rx))
+            }),
         );
-        let (base_url, _server) =
-            spawn_mock_http_server(raw_resp.into_bytes(), Duration::ZERO).await;
 
-        let transport =
-            JsonTransport::new(TransportConfig::default().with_no_proxy(true)).expect("transport");
+        let transport = JsonTransport::from_router(TransportConfig::default(), router);
         let client = LlmClient::with_transport(
             LlmProvider::OpenAiChat,
-            base_url,
+            "https://api.example.com/v1",
             SecretString::from_str_value("sk-test"),
             transport,
         )
@@ -479,22 +487,18 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn llm_client_redacts_non_200_error_body_and_enforces_timeout() {
         let secret_body = "UPSTREAM_RAW_SECRET_PAYLOAD_SHOULD_NOT_LEAK_429";
-        let raw_resp = format!(
-            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            secret_body.len(),
-            secret_body
+        let err_router = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move { (StatusCode::TOO_MANY_REQUESTS, secret_body) }),
         );
-        let (base_url, _server) =
-            spawn_mock_http_server(raw_resp.into_bytes(), Duration::ZERO).await;
 
-        let transport =
-            JsonTransport::new(TransportConfig::default().with_no_proxy(true)).expect("transport");
+        let transport = JsonTransport::from_router(TransportConfig::default(), err_router);
         let client = LlmClient::with_transport(
             LlmProvider::OpenAiChat,
-            base_url,
+            "https://api.example.com/v1",
             SecretString::from_str_value("sk-test"),
             transport,
         )
@@ -509,16 +513,18 @@ mod tests {
         let rendered = format!("{err} | {err:?}");
         assert!(!rendered.contains(secret_body));
 
-        // Timeout handling
-        let ok_resp =
-            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec();
-        let (slow_url, _slow_server) =
-            spawn_mock_http_server(ok_resp, Duration::from_millis(200)).await;
-        let fast_transport =
-            JsonTransport::new(TransportConfig::default().with_no_proxy(true)).expect("transport");
+        // Deterministic first-byte / wall timeout handling without TCP
+        let slow_router = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                "{}"
+            }),
+        );
+        let fast_transport = JsonTransport::from_router(TransportConfig::default(), slow_router);
         let fast_client = LlmClient::with_transport(
             LlmProvider::OpenAiChat,
-            slow_url,
+            "https://api.example.com/v1",
             SecretString::from_str_value("sk-test"),
             fast_transport,
         )
@@ -540,12 +546,16 @@ mod tests {
     #[tokio::test]
     async fn llm_client_multi_protocol_streaming_openai_and_gemini_in_memory() {
         // OpenAI streaming with split UTF-8 + tool calls + [DONE]
-        let openai_transport = JsonTransport::from_handler(
-            TransportConfig::default(),
-            |req| async move {
-                assert_eq!(req.url.path(), "/v1/chat/completions");
-                assert_eq!(req.header("authorization"), Some("Bearer sk-openai"));
-                let (tx, rx) = mpsc::channel(8);
+        let openai_router = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(|headers: HeaderMap| async move {
+                assert_eq!(
+                    headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("Bearer sk-openai")
+                );
+                let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
                 let sse = concat!(
                     "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\r\n\r\n",
                     "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"sum\",\"arguments\":\"{\\\"a\\\":\"}}]}}]}\r\n\r\n",
@@ -557,9 +567,15 @@ mod tests {
                         let _ = tx.send(Ok(Bytes::copy_from_slice(chunk))).await;
                     }
                 });
-                Ok(MockResponse::stream(200, rx))
-            },
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(ReceiverStream(rx)),
+                )
+            }),
         );
+        let openai_transport =
+            JsonTransport::from_router(TransportConfig::default(), openai_router);
 
         let openai_client = LlmClient::with_transport(
             LlmProvider::OpenAiChat,
@@ -597,40 +613,54 @@ mod tests {
         assert_eq!(calls[0].arguments, json!({"a": 2}));
 
         // Gemini non-streaming & SSE streaming with x-goog-api-key + alt=sse
-        let gemini_transport = JsonTransport::from_handler(
-            TransportConfig::default(),
-            |req| async move {
-                assert_eq!(req.header("x-goog-api-key"), Some("gk-test"));
-                if req.url.path().ends_with(":generateContent") {
-                    MockResponse::json(
-                        200,
-                        &json!({
-                            "candidates": [{
-                                "finishReason": "STOP",
-                                "content": { "parts": [{ "text": "```json\n{\"ok\":true}\n```" }] }
-                            }]
-                        }),
-                    )
-                } else {
-                    assert!(req.url.path().ends_with(":streamGenerateContent"));
-                    assert_eq!(req.query_param("alt"), Some("sse"));
-                    let (tx, rx) = mpsc::channel(4);
-                    tokio::spawn(async move {
-                        let _ = tx
-                        .send(Ok(Bytes::from_static(
-                            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hel\"}]}}]}\n\n",
-                        )))
-                        .await;
-                        let _ = tx
-                        .send(Ok(Bytes::from_static(
-                            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"lo\"}]},\"finishReason\":\"STOP\"}]}\n\n",
-                        )))
-                        .await;
-                    });
-                    Ok(MockResponse::stream(200, rx))
-                }
-            },
-        );
+        let gemini_router = axum::Router::new()
+            .route(
+                "/v1beta/models/gemini-2.0-flash:generateContent",
+                post(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()),
+                        Some("gk-test")
+                    );
+                    Json(json!({
+                        "candidates": [{
+                            "finishReason": "STOP",
+                            "content": { "parts": [{ "text": "```json\n{\"ok\":true}\n```" }] }
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/v1beta/models/gemini-2.0-flash:streamGenerateContent",
+                post(
+                    |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| async move {
+                        assert_eq!(
+                            headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()),
+                            Some("gk-test")
+                        );
+                        assert_eq!(params.get("alt").map(String::as_str), Some("sse"));
+                        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                        tokio::spawn(async move {
+                            let _ = tx
+                                .send(Ok(Bytes::from_static(
+                                    b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hel\"}]}}]}\n\n",
+                                )))
+                                .await;
+                            let _ = tx
+                                .send(Ok(Bytes::from_static(
+                                    b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"lo\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+                                )))
+                                .await;
+                        });
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            Body::from_stream(ReceiverStream(rx)),
+                        )
+                    },
+                ),
+            );
+        let gemini_transport =
+            JsonTransport::from_router(TransportConfig::default(), gemini_router);
 
         let gemini_client = LlmClient::with_transport(
             LlmProvider::Gemini,
@@ -662,18 +692,26 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn llm_client_stream_complete_preempts_on_cancel_token() {
-        let transport = JsonTransport::from_handler(TransportConfig::default(), |_req| async {
-            let (tx, rx) = mpsc::channel(4);
-            tokio::spawn(async move {
-                let _ = tx
-                    .send(Ok(Bytes::from_static(
-                        b"data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n",
-                    )))
-                    .await;
-                std::future::pending::<()>().await;
-            });
-            Ok(MockResponse::stream(200, rx))
-        });
+        let router = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(Bytes::from_static(
+                            b"data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n",
+                        )))
+                        .await;
+                    std::future::pending::<()>().await;
+                });
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(ReceiverStream(rx)),
+                )
+            }),
+        );
+        let transport = JsonTransport::from_router(TransportConfig::default(), router);
 
         let client = LlmClient::with_transport(
             LlmProvider::OpenAiChat,

@@ -15,17 +15,20 @@
 //!
 //! ```
 //! # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+//! use axum::Json;
+//! use axum::routing::post;
 //! use serde_json::json;
-//! use svrkit_config::SecretString;
-//! use svrkit_http_client::{JsonTransport, MockResponse, TransportConfig};
+//! use svrkit_core::SecretString;
+//! use svrkit_http_client::{JsonTransport, TransportConfig};
 //! use svrkit_llm::{ChatCompletionRequest, ChatMessage, LlmClient, LlmProvider};
 //!
-//! let transport = JsonTransport::from_handler(TransportConfig::default(), |_req| async {
-//!     MockResponse::json(
-//!         200,
-//!         &json!({ "choices": [{ "message": { "content": "pong" } }] }),
-//!     )
-//! });
+//! let router = axum::Router::new().route(
+//!     "/v1/chat/completions",
+//!     post(|| async {
+//!         Json(json!({ "choices": [{ "message": { "content": "pong" } }] }))
+//!     }),
+//! );
+//! let transport = JsonTransport::from_router(TransportConfig::default(), router);
 //!
 //! let client = LlmClient::with_transport(
 //!     LlmProvider::OpenAiChat,

@@ -9,11 +9,9 @@ description = "Pure synchronous SigV4 presigning and object storage primitives f
 default = []
 backend = [
     "dep:bytes",
-    "dep:reqwest",
-    "dep:rustls",
+    "dep:svrkit-http-client",
     "dep:svrkit-runtime",
     "dep:tokio",
-    "dep:webpki-roots",
     "svrkit-runtime/tokio",
 ]
 
@@ -24,11 +22,9 @@ svrkit-core.workspace = true
 thiserror.workspace = true
 
 bytes = { workspace = true, optional = true }
-reqwest = { workspace = true, optional = true }
-rustls = { workspace = true, optional = true }
+svrkit-http-client = { workspace = true, optional = true }
 svrkit-runtime = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
-webpki-roots = { workspace = true, optional = true }
 
 [lints]
 workspace = true

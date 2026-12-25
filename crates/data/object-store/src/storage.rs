@@ -201,6 +201,95 @@ pub trait ObjectStorage: Send + Sync {
     fn check_readiness<'a>(&'a self) -> BoxStorageFuture<'a, ()>;
 }
 
+/// Rust 2024 native `async fn` / RPITIT counterpart to [`ObjectStorage`].
+///
+/// Implementors write ergonomic `async fn` methods without manual `Box::pin` boilerplate. A
+/// blanket implementation automatically implements [`ObjectStorage`] for every `T:
+/// AsyncObjectStorage`, boxing futures only when erased behind `dyn ObjectStorage` (such as
+/// `Arc<dyn ObjectStorage>`).
+pub trait AsyncObjectStorage: Send + Sync {
+    /// Stores `data` at `key`. If `options.expected_sha256` is set, verifies the digest before
+    /// committing the object.
+    fn put<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        data: Bytes,
+        options: PutOptions,
+    ) -> impl Future<Output = Result<ObjectMeta, StorageError>> + Send + 'a;
+
+    /// Reads the entire object at `key` up to the backend's configured `max_object_bytes`.
+    /// If `expected_sha256` is set, verifies the read bytes match before returning.
+    fn get<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        expected_sha256: Option<Sha256Digest>,
+    ) -> impl Future<Output = Result<ObjectData, StorageError>> + Send + 'a;
+
+    /// Reads an exact inclusive byte range from `key`.
+    ///
+    /// Rejects ranges exceeding `max_range_bytes`, out-of-bounds spans, and non-conforming server
+    /// responses.
+    fn get_range<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        range: ByteRange,
+    ) -> impl Future<Output = Result<RangeRead, StorageError>> + Send + 'a;
+
+    /// Retrieves object metadata (`size`, optional `etag`/`content_type`) without reading body.
+    fn head<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+    ) -> impl Future<Output = Result<ObjectMeta, StorageError>> + Send + 'a;
+
+    /// Deletes the object at `key` idempotently (deleting a non-existent key returns `Ok(())`).
+    fn delete<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send + 'a;
+
+    /// Performs a bounded readiness check suitable for [`ReadinessRegistry`].
+    fn check_readiness<'a>(&'a self) -> impl Future<Output = Result<(), StorageError>> + Send + 'a;
+}
+
+impl<T: AsyncObjectStorage> ObjectStorage for T {
+    fn put<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        data: Bytes,
+        options: PutOptions,
+    ) -> BoxStorageFuture<'a, ObjectMeta> {
+        Box::pin(AsyncObjectStorage::put(self, key, data, options))
+    }
+
+    fn get<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        expected_sha256: Option<Sha256Digest>,
+    ) -> BoxStorageFuture<'a, ObjectData> {
+        Box::pin(AsyncObjectStorage::get(self, key, expected_sha256))
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        range: ByteRange,
+    ) -> BoxStorageFuture<'a, RangeRead> {
+        Box::pin(AsyncObjectStorage::get_range(self, key, range))
+    }
+
+    fn head<'a>(&'a self, key: &'a ObjectKey) -> BoxStorageFuture<'a, ObjectMeta> {
+        Box::pin(AsyncObjectStorage::head(self, key))
+    }
+
+    fn delete<'a>(&'a self, key: &'a ObjectKey) -> BoxStorageFuture<'a, ()> {
+        Box::pin(AsyncObjectStorage::delete(self, key))
+    }
+
+    fn check_readiness<'a>(&'a self) -> BoxStorageFuture<'a, ()> {
+        Box::pin(AsyncObjectStorage::check_readiness(self))
+    }
+}
+
 /// Payload byte threshold above which SHA-256 hashing is offloaded off Tokio async worker threads.
 pub(crate) const ASYNC_HASH_OFFLOAD_THRESHOLD: usize = 64 * 1024;
 

@@ -1,4 +1,4 @@
-//! S3-compatible HTTP/HTTPS [`ObjectStorage`] backend using explicit local `rustls` (`ring` +
+//! S3-compatible HTTP/HTTPS [`crate::ObjectStorage`] backend using explicit local `rustls` (`ring` +
 //! `webpki-roots`), SigV4 header signing ([`sign_headers_unix`]), redirect-disabled bounded HTTP,
 //! strict `Range`/`Content-Range` validation, SHA-256 verification, and concurrency bulkheads.
 //!
@@ -18,8 +18,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use reqwest::StatusCode;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use svrkit_core::SecretString;
+use svrkit_http_client::reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use svrkit_http_client::reqwest::{self, StatusCode};
+use svrkit_http_client::{
+    BoundedReadError, HardenedClientConfig, build_hardened_reqwest_client,
+    read_bounded_response_bytes,
+};
 use svrkit_runtime::clock::EpochClock;
 use tokio::sync::Semaphore;
 
@@ -29,9 +34,8 @@ use crate::pure::{
     parse_content_range, presign_url_unix, redact_endpoint_for_debug, sign_headers_unix,
 };
 use crate::storage::{
-    BoxStorageFuture, DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, ObjectData, ObjectMeta,
-    ObjectStorage, PutOptions, RangeRead, StorageConcurrency, StorageError,
-    compute_sha256_offloaded,
+    AsyncObjectStorage, DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, ObjectData, ObjectMeta,
+    PutOptions, RangeRead, StorageConcurrency, StorageError, compute_sha256_offloaded,
 };
 
 /// Default TCP/TLS connect timeout for S3 requests (`5s`).
@@ -51,9 +55,9 @@ pub struct S3StorageConfig {
     pub endpoint_base_url: String,
     pub bucket: String,
     pub region: String,
-    pub access_key_id: String,
-    pub secret_access_key: String,
-    pub session_token: Option<String>,
+    pub access_key_id: SecretString,
+    pub secret_access_key: SecretString,
+    pub session_token: Option<SecretString>,
     pub addressing_style: S3AddressingStyle,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
@@ -95,8 +99,8 @@ impl S3StorageConfig {
         endpoint_base_url: impl Into<String>,
         bucket: impl Into<String>,
         region: impl Into<String>,
-        access_key_id: impl Into<String>,
-        secret_access_key: impl Into<String>,
+        access_key_id: impl Into<SecretString>,
+        secret_access_key: impl Into<SecretString>,
     ) -> Self {
         Self {
             endpoint_base_url: endpoint_base_url.into(),
@@ -118,7 +122,7 @@ impl S3StorageConfig {
 
     /// Sets an optional temporary session token (`X-Amz-Security-Token`).
     #[must_use]
-    pub fn with_session_token(mut self, token: impl Into<String>) -> Self {
+    pub fn with_session_token(mut self, token: impl Into<SecretString>) -> Self {
         self.session_token = Some(token.into());
         self
     }
@@ -178,73 +182,11 @@ impl S3StorageConfig {
     }
 }
 
-/// Internal zeroizing credential string kept inside [`S3Storage`] so credentials are overwritten
-/// on drop without altering the public [`S3StorageConfig`] struct layout.
-struct ZeroizedCredential(Vec<u8>);
-
-impl ZeroizedCredential {
-    fn from_string(value: String) -> Self {
-        Self(value.into_bytes())
-    }
-
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.0).unwrap_or("")
-    }
-}
-
-impl Drop for ZeroizedCredential {
-    fn drop(&mut self) {
-        self.0.fill(0);
-        std::hint::black_box(&self.0);
-    }
-}
-
-struct S3StorageInnerConfig {
-    endpoint_base_url: String,
-    bucket: String,
-    region: String,
-    access_key_id: ZeroizedCredential,
-    secret_access_key: ZeroizedCredential,
-    session_token: Option<ZeroizedCredential>,
-    addressing_style: S3AddressingStyle,
-    connect_timeout: Duration,
-    request_timeout: Duration,
-    max_object_bytes: usize,
-    max_range_bytes: usize,
-    concurrency: StorageConcurrency,
-    no_proxy: bool,
-    clock: EpochClock,
-}
-
-impl fmt::Debug for S3StorageInnerConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let safe_endpoint = redact_endpoint_for_debug(&self.endpoint_base_url);
-        f.debug_struct("S3StorageConfig")
-            .field("endpoint_base_url", &safe_endpoint)
-            .field("bucket", &self.bucket)
-            .field("region", &self.region)
-            .field("access_key_id", &"[REDACTED]")
-            .field("secret_access_key", &"[REDACTED]")
-            .field(
-                "session_token",
-                &self.session_token.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("addressing_style", &self.addressing_style)
-            .field("connect_timeout", &self.connect_timeout)
-            .field("request_timeout", &self.request_timeout)
-            .field("max_object_bytes", &self.max_object_bytes)
-            .field("max_range_bytes", &self.max_range_bytes)
-            .field("concurrency", &self.concurrency)
-            .field("no_proxy", &self.no_proxy)
-            .finish()
-    }
-}
-
-/// Async S3-compatible [`ObjectStorage`] backend.
+/// Async S3-compatible [`crate::ObjectStorage`] backend.
 #[derive(Clone)]
 pub struct S3Storage {
     client: reqwest::Client,
-    config: Arc<S3StorageInnerConfig>,
+    config: Arc<S3StorageConfig>,
     read_semaphore: Arc<Semaphore>,
     write_semaphore: Arc<Semaphore>,
 }
@@ -281,9 +223,12 @@ impl S3Storage {
             bucket: &config.bucket,
             target: SigV4Target::Bucket,
             region: &config.region,
-            access_key_id: &config.access_key_id,
-            secret_access_key: &config.secret_access_key,
-            session_token: config.session_token.as_deref(),
+            access_key_id: config.access_key_id.expose_secret(),
+            secret_access_key: config.secret_access_key.expose_secret(),
+            session_token: config
+                .session_token
+                .as_ref()
+                .map(SecretString::expose_secret),
             addressing_style: config.addressing_style,
             query_params: &[],
             extra_headers: &[],
@@ -293,55 +238,20 @@ impl S3Storage {
 
         config.concurrency = config.concurrency.clamped();
 
-        #[expect(
-            deprecated,
-            reason = "ring provider is explicitly used for portable cmake-free TLS without global CryptoProvider installation"
-        )]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let root_store = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        let tls_config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|err| StorageError::InvalidConfig(format!("TLS config error: {err}")))?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-
-        let mut builder = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls_config)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout);
-        if config.no_proxy {
-            builder = builder.no_proxy();
-        }
-        let client = builder.build().map_err(|err| {
-            StorageError::InvalidConfig(format!("HTTP client build error: {err}"))
+        let client_cfg = HardenedClientConfig::new()
+            .with_no_proxy(config.no_proxy)
+            .with_connect_timeout(config.connect_timeout)
+            .with_request_timeout(config.request_timeout);
+        let client = build_hardened_reqwest_client(&client_cfg).map_err(|err| {
+            StorageError::InvalidConfig(format!("HTTP/TLS client build error: {err}"))
         })?;
 
         let read_semaphore = Arc::new(Semaphore::new(config.concurrency.max_concurrent_reads));
         let write_semaphore = Arc::new(Semaphore::new(config.concurrency.max_concurrent_writes));
 
-        let inner_config = S3StorageInnerConfig {
-            endpoint_base_url: config.endpoint_base_url,
-            bucket: config.bucket,
-            region: config.region,
-            access_key_id: ZeroizedCredential::from_string(config.access_key_id),
-            secret_access_key: ZeroizedCredential::from_string(config.secret_access_key),
-            session_token: config.session_token.map(ZeroizedCredential::from_string),
-            addressing_style: config.addressing_style,
-            connect_timeout: config.connect_timeout,
-            request_timeout: config.request_timeout,
-            max_object_bytes: config.max_object_bytes,
-            max_range_bytes: config.max_range_bytes,
-            concurrency: config.concurrency,
-            no_proxy: config.no_proxy,
-            clock: config.clock,
-        };
-
         Ok(Self {
             client,
-            config: Arc::new(inner_config),
+            config: Arc::new(config),
             read_semaphore,
             write_semaphore,
         })
@@ -374,13 +284,13 @@ impl S3Storage {
             bucket: &self.config.bucket,
             object_key: key.as_str(),
             region: &self.config.region,
-            access_key_id: self.config.access_key_id.as_str(),
-            secret_access_key: self.config.secret_access_key.as_str(),
+            access_key_id: self.config.access_key_id.expose_secret(),
+            secret_access_key: self.config.secret_access_key.expose_secret(),
             session_token: self
                 .config
                 .session_token
                 .as_ref()
-                .map(ZeroizedCredential::as_str),
+                .map(SecretString::expose_secret),
             addressing_style: self.config.addressing_style,
             content_type,
             extra_headers: &[],
@@ -404,13 +314,13 @@ impl S3Storage {
             bucket: &self.config.bucket,
             target,
             region: &self.config.region,
-            access_key_id: self.config.access_key_id.as_str(),
-            secret_access_key: self.config.secret_access_key.as_str(),
+            access_key_id: self.config.access_key_id.expose_secret(),
+            secret_access_key: self.config.secret_access_key.expose_secret(),
             session_token: self
                 .config
                 .session_token
                 .as_ref()
-                .map(ZeroizedCredential::as_str),
+                .map(SecretString::expose_secret),
             addressing_style: self.config.addressing_style,
             query_params: &[],
             extra_headers,
@@ -448,361 +358,349 @@ impl S3Storage {
     }
 }
 
-impl ObjectStorage for S3Storage {
-    fn put<'a>(
-        &'a self,
-        key: &'a ObjectKey,
+impl AsyncObjectStorage for S3Storage {
+    async fn put(
+        &self,
+        key: &ObjectKey,
         data: Bytes,
         options: PutOptions,
-    ) -> BoxStorageFuture<'a, ObjectMeta> {
-        Box::pin(async move {
-            if data.len() > self.config.max_object_bytes {
-                return Err(StorageError::ObjectTooLarge {
-                    max_bytes: self.config.max_object_bytes,
-                });
-            }
+    ) -> Result<ObjectMeta, StorageError> {
+        if data.len() > self.config.max_object_bytes {
+            return Err(StorageError::ObjectTooLarge {
+                max_bytes: self.config.max_object_bytes,
+            });
+        }
 
-            let actual_sha256 = compute_sha256_offloaded(data.clone()).await?;
-            if let Some(expected) = options.expected_sha256
-                && actual_sha256 != expected
-            {
-                return Err(StorageError::DigestMismatch {
-                    expected,
-                    actual: actual_sha256,
-                });
-            }
+        let actual_sha256 = compute_sha256_offloaded(data.clone()).await?;
+        if let Some(expected) = options.expected_sha256
+            && actual_sha256 != expected
+        {
+            return Err(StorageError::DigestMismatch {
+                expected,
+                actual: actual_sha256,
+            });
+        }
 
-            let _permit = Arc::clone(&self.write_semaphore)
-                .acquire_owned()
-                .await
-                .map_err(|_| StorageError::Cancelled)?;
+        let _permit = Arc::clone(&self.write_semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| StorageError::Cancelled)?;
 
-            let sha_hex = actual_sha256.to_hex();
-            let mut extra_headers: Vec<(&str, &str)> = Vec::new();
-            if let Some(ct) = options.content_type.as_deref() {
-                extra_headers.push(("content-type", ct));
-            }
+        let sha_hex = actual_sha256.to_hex();
+        let mut extra_headers: Vec<(&str, &str)> = Vec::new();
+        if let Some(ct) = options.content_type.as_deref() {
+            extra_headers.push(("content-type", ct));
+        }
 
-            let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
-            let resp = self
-                .send_signed(
-                    SigV4Method::Put,
-                    SigV4Target::Object(key.as_str()),
-                    &extra_headers,
-                    SigV4Payload::Sha256Hex(&sha_hex),
-                    Some(data),
-                )
-                .await?;
+        let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        let resp = self
+            .send_signed(
+                SigV4Method::Put,
+                SigV4Target::Object(key.as_str()),
+                &extra_headers,
+                SigV4Payload::Sha256Hex(&sha_hex),
+                Some(data),
+            )
+            .await?;
 
-            let status = resp.status();
-            if status.is_redirection() {
-                return Err(StorageError::UnexpectedRedirect {
-                    status: status.as_u16(),
-                });
-            }
-            if !status.is_success() {
-                return Err(map_error_status(resp, &self.config).await);
-            }
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(StorageError::UnexpectedRedirect {
+                status: status.as_u16(),
+            });
+        }
+        if !status.is_success() {
+            return Err(map_error_status(resp, &self.config).await);
+        }
 
-            let etag = extract_header_str(resp.headers(), "etag");
-            Ok(ObjectMeta {
+        let etag = extract_header_str(resp.headers(), "etag");
+        Ok(ObjectMeta {
+            size,
+            sha256: Some(actual_sha256),
+            content_type: options.content_type,
+            etag,
+        })
+    }
+
+    async fn get(
+        &self,
+        key: &ObjectKey,
+        expected_sha256: Option<Sha256Digest>,
+    ) -> Result<ObjectData, StorageError> {
+        let _permit = Arc::clone(&self.read_semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| StorageError::Cancelled)?;
+
+        let resp = self
+            .send_signed(
+                SigV4Method::Get,
+                SigV4Target::Object(key.as_str()),
+                &[],
+                SigV4Payload::Empty,
+                None,
+            )
+            .await?;
+
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Err(StorageError::NotFound);
+        }
+        if status.is_redirection() {
+            return Err(StorageError::UnexpectedRedirect {
+                status: status.as_u16(),
+            });
+        }
+        if status != StatusCode::OK {
+            return Err(map_error_status(resp, &self.config).await);
+        }
+
+        let content_type = extract_header_str(resp.headers(), "content-type");
+        let etag = extract_header_str(resp.headers(), "etag");
+        let body = read_bounded_body(resp, self.config.max_object_bytes, &self.config).await?;
+
+        let actual_sha256 = compute_sha256_offloaded(body.clone()).await?;
+        if let Some(expected) = expected_sha256
+            && actual_sha256 != expected
+        {
+            return Err(StorageError::DigestMismatch {
+                expected,
+                actual: actual_sha256,
+            });
+        }
+
+        let size = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        Ok(ObjectData {
+            bytes: body,
+            meta: ObjectMeta {
                 size,
                 sha256: Some(actual_sha256),
-                content_type: options.content_type,
-                etag,
-            })
-        })
-    }
-
-    fn get<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-        expected_sha256: Option<Sha256Digest>,
-    ) -> BoxStorageFuture<'a, ObjectData> {
-        Box::pin(async move {
-            let _permit = Arc::clone(&self.read_semaphore)
-                .acquire_owned()
-                .await
-                .map_err(|_| StorageError::Cancelled)?;
-
-            let resp = self
-                .send_signed(
-                    SigV4Method::Get,
-                    SigV4Target::Object(key.as_str()),
-                    &[],
-                    SigV4Payload::Empty,
-                    None,
-                )
-                .await?;
-
-            let status = resp.status();
-            if status == StatusCode::NOT_FOUND {
-                return Err(StorageError::NotFound);
-            }
-            if status.is_redirection() {
-                return Err(StorageError::UnexpectedRedirect {
-                    status: status.as_u16(),
-                });
-            }
-            if status != StatusCode::OK {
-                return Err(map_error_status(resp, &self.config).await);
-            }
-
-            let content_type = extract_header_str(resp.headers(), "content-type");
-            let etag = extract_header_str(resp.headers(), "etag");
-            let body = read_bounded_body(resp, self.config.max_object_bytes, &self.config).await?;
-
-            let actual_sha256 = compute_sha256_offloaded(body.clone()).await?;
-            if let Some(expected) = expected_sha256
-                && actual_sha256 != expected
-            {
-                return Err(StorageError::DigestMismatch {
-                    expected,
-                    actual: actual_sha256,
-                });
-            }
-
-            let size = u64::try_from(body.len()).unwrap_or(u64::MAX);
-            Ok(ObjectData {
-                bytes: body,
-                meta: ObjectMeta {
-                    size,
-                    sha256: Some(actual_sha256),
-                    content_type,
-                    etag,
-                },
-            })
-        })
-    }
-
-    fn get_range<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-        range: ByteRange,
-    ) -> BoxStorageFuture<'a, RangeRead> {
-        Box::pin(async move {
-            let max_range_u64 = u64::try_from(self.config.max_range_bytes).unwrap_or(u64::MAX);
-            let expected_len = range.validate_max_bytes(max_range_u64)?;
-
-            let _permit = Arc::clone(&self.read_semaphore)
-                .acquire_owned()
-                .await
-                .map_err(|_| StorageError::Cancelled)?;
-
-            let range_header = range.to_http_header();
-            let resp = self
-                .send_signed(
-                    SigV4Method::Get,
-                    SigV4Target::Object(key.as_str()),
-                    &[("range", &range_header)],
-                    SigV4Payload::Empty,
-                    None,
-                )
-                .await?;
-
-            let status = resp.status();
-            if status == StatusCode::NOT_FOUND {
-                return Err(StorageError::NotFound);
-            }
-            if status.is_redirection() {
-                return Err(StorageError::UnexpectedRedirect {
-                    status: status.as_u16(),
-                });
-            }
-            if status == StatusCode::RANGE_NOT_SATISFIABLE {
-                let object_len = extract_header_str(resp.headers(), "content-range")
-                    .and_then(|raw| parse_content_range(&raw).ok())
-                    .map(|cr| match cr {
-                        ContentRange::Unsatisfied { total_len }
-                        | ContentRange::Bytes { total_len, .. } => total_len,
-                    });
-                return Err(StorageError::RangeOutOfBounds {
-                    start: range.start(),
-                    end_inclusive: range.end_inclusive(),
-                    object_len,
-                });
-            }
-            if status == StatusCode::OK {
-                return Err(StorageError::InvalidServerResponse(
-                    "server returned 200 OK instead of 206 Partial Content for range request",
-                ));
-            }
-            if status != StatusCode::PARTIAL_CONTENT {
-                return Err(map_error_status(resp, &self.config).await);
-            }
-
-            let raw_cr = extract_header_str(resp.headers(), "content-range").ok_or(
-                StorageError::InvalidServerResponse(
-                    "missing Content-Range header on 206 Partial Content response",
-                ),
-            )?;
-            let parsed_cr = parse_content_range(&raw_cr).map_err(|_| {
-                StorageError::InvalidServerResponse(
-                    "malformed Content-Range header on 206 Partial Content response",
-                )
-            })?;
-            let ContentRange::Bytes {
-                start: resp_start,
-                end_inclusive: resp_end,
-                total_len,
-            } = parsed_cr
-            else {
-                return Err(StorageError::InvalidServerResponse(
-                    "unexpected unsatisfied Content-Range on 206 Partial Content response",
-                ));
-            };
-
-            // Strictly detect out-of-bounds requested end even if server clamped `end_inclusive`.
-            if range.start() >= total_len || range.end_inclusive() >= total_len {
-                return Err(StorageError::RangeOutOfBounds {
-                    start: range.start(),
-                    end_inclusive: range.end_inclusive(),
-                    object_len: Some(total_len),
-                });
-            }
-            if resp_start != range.start() || resp_end != range.end_inclusive() {
-                return Err(StorageError::InvalidServerResponse(
-                    "server Content-Range span does not match requested byte range",
-                ));
-            }
-
-            let expected_usize =
-                usize::try_from(expected_len).map_err(|_| StorageError::ObjectTooLarge {
-                    max_bytes: self.config.max_range_bytes,
-                })?;
-            let body = read_bounded_body(
-                resp,
-                expected_usize.min(self.config.max_range_bytes),
-                &self.config,
-            )
-            .await
-            .map_err(|err| match err {
-                StorageError::ObjectTooLarge { .. } => StorageError::InvalidServerResponse(
-                    "206 Partial Content body exceeded requested byte range length",
-                ),
-                other => other,
-            })?;
-
-            if body.len() != expected_usize {
-                return Err(StorageError::InvalidServerResponse(
-                    "206 Partial Content body length does not match Content-Range span",
-                ));
-            }
-
-            Ok(RangeRead {
-                bytes: body,
-                range,
-                total_len,
-            })
-        })
-    }
-
-    fn head<'a>(&'a self, key: &'a ObjectKey) -> BoxStorageFuture<'a, ObjectMeta> {
-        Box::pin(async move {
-            let _permit = Arc::clone(&self.read_semaphore)
-                .acquire_owned()
-                .await
-                .map_err(|_| StorageError::Cancelled)?;
-
-            let resp = self
-                .send_signed(
-                    SigV4Method::Head,
-                    SigV4Target::Object(key.as_str()),
-                    &[],
-                    SigV4Payload::Empty,
-                    None,
-                )
-                .await?;
-
-            let status = resp.status();
-            if status == StatusCode::NOT_FOUND {
-                return Err(StorageError::NotFound);
-            }
-            if status.is_redirection() {
-                return Err(StorageError::UnexpectedRedirect {
-                    status: status.as_u16(),
-                });
-            }
-            if !status.is_success() {
-                return Err(map_error_status(resp, &self.config).await);
-            }
-
-            let size = extract_header_str(resp.headers(), "content-length")
-                .and_then(|v| v.parse::<u64>().ok())
-                .ok_or(StorageError::InvalidServerResponse(
-                    "missing or invalid Content-Length header on HEAD response",
-                ))?;
-            let content_type = extract_header_str(resp.headers(), "content-type");
-            let etag = extract_header_str(resp.headers(), "etag");
-
-            Ok(ObjectMeta {
-                size,
-                sha256: None,
                 content_type,
                 etag,
-            })
+            },
         })
     }
 
-    fn delete<'a>(&'a self, key: &'a ObjectKey) -> BoxStorageFuture<'a, ()> {
-        Box::pin(async move {
-            let _permit = Arc::clone(&self.write_semaphore)
-                .acquire_owned()
-                .await
-                .map_err(|_| StorageError::Cancelled)?;
+    async fn get_range(
+        &self,
+        key: &ObjectKey,
+        range: ByteRange,
+    ) -> Result<RangeRead, StorageError> {
+        let max_range_u64 = u64::try_from(self.config.max_range_bytes).unwrap_or(u64::MAX);
+        let expected_len = range.validate_max_bytes(max_range_u64)?;
 
-            let resp = self
-                .send_signed(
-                    SigV4Method::Delete,
-                    SigV4Target::Object(key.as_str()),
-                    &[],
-                    SigV4Payload::Empty,
-                    None,
-                )
-                .await?;
+        let _permit = Arc::clone(&self.read_semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| StorageError::Cancelled)?;
 
-            let status = resp.status();
-            if status.is_redirection() {
-                return Err(StorageError::UnexpectedRedirect {
-                    status: status.as_u16(),
+        let range_header = range.to_http_header();
+        let resp = self
+            .send_signed(
+                SigV4Method::Get,
+                SigV4Target::Object(key.as_str()),
+                &[("range", &range_header)],
+                SigV4Payload::Empty,
+                None,
+            )
+            .await?;
+
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Err(StorageError::NotFound);
+        }
+        if status.is_redirection() {
+            return Err(StorageError::UnexpectedRedirect {
+                status: status.as_u16(),
+            });
+        }
+        if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            let object_len = extract_header_str(resp.headers(), "content-range")
+                .and_then(|raw| parse_content_range(&raw).ok())
+                .map(|cr| match cr {
+                    ContentRange::Unsatisfied { total_len }
+                    | ContentRange::Bytes { total_len, .. } => total_len,
                 });
-            }
-            if status == StatusCode::NOT_FOUND || status.is_success() {
-                return Ok(());
-            }
+            return Err(StorageError::RangeOutOfBounds {
+                start: range.start(),
+                end_inclusive: range.end_inclusive(),
+                object_len,
+            });
+        }
+        if status == StatusCode::OK {
+            return Err(StorageError::InvalidServerResponse(
+                "server returned 200 OK instead of 206 Partial Content for range request",
+            ));
+        }
+        if status != StatusCode::PARTIAL_CONTENT {
+            return Err(map_error_status(resp, &self.config).await);
+        }
 
-            Err(map_error_status(resp, &self.config).await)
+        let raw_cr = extract_header_str(resp.headers(), "content-range").ok_or(
+            StorageError::InvalidServerResponse(
+                "missing Content-Range header on 206 Partial Content response",
+            ),
+        )?;
+        let parsed_cr = parse_content_range(&raw_cr).map_err(|_| {
+            StorageError::InvalidServerResponse(
+                "malformed Content-Range header on 206 Partial Content response",
+            )
+        })?;
+        let ContentRange::Bytes {
+            start: resp_start,
+            end_inclusive: resp_end,
+            total_len,
+        } = parsed_cr
+        else {
+            return Err(StorageError::InvalidServerResponse(
+                "unexpected unsatisfied Content-Range on 206 Partial Content response",
+            ));
+        };
+
+        // Strictly detect out-of-bounds requested end even if server clamped `end_inclusive`.
+        if range.start() >= total_len || range.end_inclusive() >= total_len {
+            return Err(StorageError::RangeOutOfBounds {
+                start: range.start(),
+                end_inclusive: range.end_inclusive(),
+                object_len: Some(total_len),
+            });
+        }
+        if resp_start != range.start() || resp_end != range.end_inclusive() {
+            return Err(StorageError::InvalidServerResponse(
+                "server Content-Range span does not match requested byte range",
+            ));
+        }
+
+        let expected_usize =
+            usize::try_from(expected_len).map_err(|_| StorageError::ObjectTooLarge {
+                max_bytes: self.config.max_range_bytes,
+            })?;
+        let body = read_bounded_body(
+            resp,
+            expected_usize.min(self.config.max_range_bytes),
+            &self.config,
+        )
+        .await
+        .map_err(|err| match err {
+            StorageError::ObjectTooLarge { .. } => StorageError::InvalidServerResponse(
+                "206 Partial Content body exceeded requested byte range length",
+            ),
+            other => other,
+        })?;
+
+        if body.len() != expected_usize {
+            return Err(StorageError::InvalidServerResponse(
+                "206 Partial Content body length does not match Content-Range span",
+            ));
+        }
+
+        Ok(RangeRead {
+            bytes: body,
+            range,
+            total_len,
         })
     }
 
-    fn check_readiness<'a>(&'a self) -> BoxStorageFuture<'a, ()> {
-        Box::pin(async move {
-            let _permit = Arc::clone(&self.read_semaphore)
-                .acquire_owned()
-                .await
-                .map_err(|_| StorageError::Cancelled)?;
+    async fn head(&self, key: &ObjectKey) -> Result<ObjectMeta, StorageError> {
+        let _permit = Arc::clone(&self.read_semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| StorageError::Cancelled)?;
 
-            let resp = self
-                .send_signed(
-                    SigV4Method::Head,
-                    SigV4Target::Bucket,
-                    &[],
-                    SigV4Payload::Empty,
-                    None,
-                )
-                .await?;
+        let resp = self
+            .send_signed(
+                SigV4Method::Head,
+                SigV4Target::Object(key.as_str()),
+                &[],
+                SigV4Payload::Empty,
+                None,
+            )
+            .await?;
 
-            let status = resp.status();
-            if status.is_redirection() {
-                return Err(StorageError::UnexpectedRedirect {
-                    status: status.as_u16(),
-                });
-            }
-            if status.is_success() {
-                return Ok(());
-            }
-            Err(map_error_status(resp, &self.config).await)
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Err(StorageError::NotFound);
+        }
+        if status.is_redirection() {
+            return Err(StorageError::UnexpectedRedirect {
+                status: status.as_u16(),
+            });
+        }
+        if !status.is_success() {
+            return Err(map_error_status(resp, &self.config).await);
+        }
+
+        let size = extract_header_str(resp.headers(), "content-length")
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or(StorageError::InvalidServerResponse(
+                "missing or invalid Content-Length header on HEAD response",
+            ))?;
+        let content_type = extract_header_str(resp.headers(), "content-type");
+        let etag = extract_header_str(resp.headers(), "etag");
+
+        Ok(ObjectMeta {
+            size,
+            sha256: None,
+            content_type,
+            etag,
         })
+    }
+
+    async fn delete(&self, key: &ObjectKey) -> Result<(), StorageError> {
+        let _permit = Arc::clone(&self.write_semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| StorageError::Cancelled)?;
+
+        let resp = self
+            .send_signed(
+                SigV4Method::Delete,
+                SigV4Target::Object(key.as_str()),
+                &[],
+                SigV4Payload::Empty,
+                None,
+            )
+            .await?;
+
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(StorageError::UnexpectedRedirect {
+                status: status.as_u16(),
+            });
+        }
+        if status == StatusCode::NOT_FOUND || status.is_success() {
+            return Ok(());
+        }
+
+        Err(map_error_status(resp, &self.config).await)
+    }
+
+    async fn check_readiness(&self) -> Result<(), StorageError> {
+        let _permit = Arc::clone(&self.read_semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| StorageError::Cancelled)?;
+
+        let resp = self
+            .send_signed(
+                SigV4Method::Head,
+                SigV4Target::Bucket,
+                &[],
+                SigV4Payload::Empty,
+                None,
+            )
+            .await?;
+
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(StorageError::UnexpectedRedirect {
+                status: status.as_u16(),
+            });
+        }
+        if status.is_success() {
+            return Ok(());
+        }
+        Err(map_error_status(resp, &self.config).await)
     }
 }
 
@@ -814,14 +712,14 @@ fn extract_header_str(headers: &HeaderMap, name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn redact_secrets(mut text: String, config: &S3StorageInnerConfig) -> String {
+fn redact_secrets(mut text: String, config: &S3StorageConfig) -> String {
     for secret in [
-        config.secret_access_key.as_str(),
-        config.access_key_id.as_str(),
+        config.secret_access_key.expose_secret(),
+        config.access_key_id.expose_secret(),
         config
             .session_token
             .as_ref()
-            .map_or("", ZeroizedCredential::as_str),
+            .map_or("", SecretString::expose_secret),
     ] {
         if !secret.is_empty() {
             text = text.replace(secret, "[REDACTED]");
@@ -830,7 +728,7 @@ fn redact_secrets(mut text: String, config: &S3StorageInnerConfig) -> String {
     text
 }
 
-fn map_transport_error(err: reqwest::Error, config: &S3StorageInnerConfig) -> StorageError {
+fn map_transport_error(err: reqwest::Error, config: &S3StorageConfig) -> StorageError {
     if err.is_timeout() {
         return StorageError::Timeout {
             timeout: config.request_timeout,
@@ -841,40 +739,19 @@ fn map_transport_error(err: reqwest::Error, config: &S3StorageInnerConfig) -> St
 }
 
 async fn read_bounded_body(
-    mut resp: reqwest::Response,
+    resp: reqwest::Response,
     max_bytes: usize,
-    config: &S3StorageInnerConfig,
+    config: &S3StorageConfig,
 ) -> Result<Bytes, StorageError> {
-    if let Some(len) = resp.content_length()
-        && len > u64::try_from(max_bytes).unwrap_or(u64::MAX)
-    {
-        return Err(StorageError::ObjectTooLarge { max_bytes });
-    }
-
-    let initial_cap = resp
-        .content_length()
-        .and_then(|l| usize::try_from(l).ok())
-        .map_or(0, |l| l.min(max_bytes));
-    let mut buf = Vec::with_capacity(initial_cap);
-
-    while let Some(chunk) = resp
-        .chunk()
+    read_bounded_response_bytes(resp, max_bytes)
         .await
-        .map_err(|err| map_transport_error(err, config))?
-    {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(StorageError::ObjectTooLarge { max_bytes });
-        }
-        buf.extend_from_slice(&chunk);
-    }
-
-    Ok(Bytes::from(buf))
+        .map_err(|err| match err {
+            BoundedReadError::TooLarge { max_bytes } => StorageError::ObjectTooLarge { max_bytes },
+            BoundedReadError::Reqwest(req_err) => map_transport_error(req_err, config),
+        })
 }
 
-async fn map_error_status(
-    mut resp: reqwest::Response,
-    config: &S3StorageInnerConfig,
-) -> StorageError {
+async fn map_error_status(mut resp: reqwest::Response, config: &S3StorageConfig) -> StorageError {
     let status = resp.status().as_u16();
     let mut snippet = Vec::new();
     while let Ok(Some(chunk)) = resp.chunk().await {
@@ -1255,6 +1132,46 @@ mod tests {
                 .with_clock(EpochClock::fixed_secs(1_700_000_000)),
         )
         .expect("build S3Storage without global rustls CryptoProvider")
+    }
+
+    #[test]
+    fn s3_config_uses_secret_string_accepts_str_string_secret_and_redacts_debug() {
+        let cfg = S3StorageConfig::new(
+            "https://s3.example.com",
+            MOCK_BUCKET,
+            MOCK_REGION,
+            SecretString::from(MOCK_AK),
+            MOCK_SK.to_owned(),
+        )
+        .with_session_token("TEMP_SESSION_TOKEN_SECRET")
+        .with_addressing_style(S3AddressingStyle::PathStyle)
+        .with_no_proxy(true)
+        .with_clock(EpochClock::fixed_secs(1_700_000_000));
+
+        assert_eq!(cfg.access_key_id.expose_secret(), MOCK_AK);
+        assert_eq!(cfg.secret_access_key.expose_secret(), MOCK_SK);
+        assert_eq!(
+            cfg.session_token.as_ref().map(SecretString::expose_secret),
+            Some("TEMP_SESSION_TOKEN_SECRET")
+        );
+
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(!cfg_dbg.contains(MOCK_AK));
+        assert!(!cfg_dbg.contains(MOCK_SK));
+        assert!(!cfg_dbg.contains("TEMP_SESSION_TOKEN_SECRET"));
+
+        let storage = S3Storage::new(cfg).expect("build S3Storage");
+        let storage_dbg = format!("{storage:?}");
+        assert!(!storage_dbg.contains(MOCK_AK));
+        assert!(!storage_dbg.contains(MOCK_SK));
+        assert!(!storage_dbg.contains("TEMP_SESSION_TOKEN_SECRET"));
+
+        let key = ObjectKey::parse("docs/hello.txt").unwrap();
+        let presigned = storage
+            .presign_url(SigV4Method::Get, &key, 300, None)
+            .expect("presign");
+        assert!(presigned.expose_url().contains("X-Amz-Security-Token="));
+        assert!(presigned.expose_url().contains("X-Amz-Signature="));
     }
 
     #[tokio::test]

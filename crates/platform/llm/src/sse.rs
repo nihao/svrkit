@@ -1,9 +1,10 @@
-//! Incremental, zero-I/O Server-Sent Events (`text/event-stream`) `data:` frame decoder.
+//! Incremental, zero-I/O Server-Sent Events (`text/event-stream`) `data:` frame decoder backed by
+//! [`svrkit_http::sse::SseDecoder`].
+
+pub use svrkit_http::sse::DEFAULT_MAX_SSE_EVENT_BYTES;
+use svrkit_http::sse::{SseDecodeError, SseDecoder, SseItem};
 
 use crate::chat::ProtocolError;
-
-/// Default upper bound on buffered bytes for a single SSE event (`1 MiB`).
-pub const DEFAULT_MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
 
 /// Decoded Server-Sent Events `data:` frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,12 +39,7 @@ pub enum SseDataFrame {
 /// ```
 #[derive(Debug, Clone)]
 pub struct SseDataDecoder {
-    max_event_bytes: usize,
-    line_buf: Vec<u8>,
-    event_data: String,
-    has_data_field: bool,
-    pending_cr: bool,
-    seen_first_line: bool,
+    decoder: SseDecoder,
 }
 
 impl Default for SseDataDecoder {
@@ -56,129 +52,58 @@ impl SseDataDecoder {
     /// Creates a decoder with [`DEFAULT_MAX_SSE_EVENT_BYTES`].
     #[must_use]
     pub const fn new() -> Self {
-        Self::with_max_event_bytes(DEFAULT_MAX_SSE_EVENT_BYTES)
+        Self {
+            decoder: SseDecoder::new(),
+        }
     }
 
     /// Creates a decoder enforcing a custom maximum buffered byte count per SSE event.
     #[must_use]
     pub const fn with_max_event_bytes(max_event_bytes: usize) -> Self {
         Self {
-            max_event_bytes,
-            line_buf: Vec::new(),
-            event_data: String::new(),
-            has_data_field: false,
-            pending_cr: false,
-            seen_first_line: false,
+            decoder: SseDecoder::with_max_event_bytes(max_event_bytes),
         }
     }
 
     /// Feeds raw bytes from the next network chunk and emits all completed [`SseDataFrame`]s.
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<SseDataFrame>, ProtocolError> {
-        let mut frames = Vec::new();
-        for &byte in chunk {
-            if self.pending_cr {
-                self.pending_cr = false;
-                if byte == b'\n' {
-                    continue;
-                }
-            }
-
-            match byte {
-                b'\r' => {
-                    self.pending_cr = true;
-                    self.process_completed_line(&mut frames)?;
-                }
-                b'\n' => {
-                    self.process_completed_line(&mut frames)?;
-                }
-                other => {
-                    let buffered = self.event_data.len().saturating_add(self.line_buf.len());
-                    if buffered >= self.max_event_bytes {
-                        return Err(ProtocolError::SseEventTooLarge {
-                            max_bytes: self.max_event_bytes,
-                        });
-                    }
-                    self.line_buf.push(other);
-                }
-            }
-        }
-        Ok(frames)
+        let items = self.decoder.push_bytes(chunk).map_err(map_decode_error)?;
+        Ok(map_sse_items(items))
     }
 
     /// Flushes any trailing unterminated line and pending `data:` payload at stream EOF.
     pub fn finish(&mut self) -> Result<Vec<SseDataFrame>, ProtocolError> {
-        self.pending_cr = false;
-        let mut frames = Vec::new();
-        if !self.line_buf.is_empty() {
-            self.process_completed_line(&mut frames)?;
-        }
-        self.flush_event(&mut frames);
-        Ok(frames)
+        let items = self
+            .decoder
+            .finish_flushing_trailing()
+            .map_err(map_decode_error)?;
+        Ok(map_sse_items(items))
     }
+}
 
-    fn process_completed_line(
-        &mut self,
-        frames: &mut Vec<SseDataFrame>,
-    ) -> Result<(), ProtocolError> {
-        let raw_line = std::mem::take(&mut self.line_buf);
-        let mut line = std::str::from_utf8(&raw_line).map_err(|_| ProtocolError::InvalidUtf8)?;
-        if !self.seen_first_line {
-            self.seen_first_line = true;
-            if let Some(stripped) = line.strip_prefix('\u{feff}') {
-                line = stripped;
-            }
+const fn map_decode_error(err: SseDecodeError) -> ProtocolError {
+    match err {
+        SseDecodeError::EventTooLarge { max_bytes } => {
+            ProtocolError::SseEventTooLarge { max_bytes }
         }
-
-        if line.is_empty() {
-            self.flush_event(frames);
-            return Ok(());
-        }
-
-        if line.starts_with(':') {
-            return Ok(());
-        }
-
-        if let Some(after_colon) = line.strip_prefix("data:") {
-            let value = after_colon.strip_prefix(' ').unwrap_or(after_colon);
-            let extra = usize::from(self.has_data_field) + value.len();
-            if self.event_data.len().saturating_add(extra) > self.max_event_bytes {
-                return Err(ProtocolError::SseEventTooLarge {
-                    max_bytes: self.max_event_bytes,
-                });
-            }
-            if self.has_data_field {
-                self.event_data.push('\n');
-            }
-            self.event_data.push_str(value);
-            self.has_data_field = true;
-        } else if line == "data" {
-            let extra = usize::from(self.has_data_field);
-            if self.event_data.len().saturating_add(extra) > self.max_event_bytes {
-                return Err(ProtocolError::SseEventTooLarge {
-                    max_bytes: self.max_event_bytes,
-                });
-            }
-            if self.has_data_field {
-                self.event_data.push('\n');
-            }
-            self.has_data_field = true;
-        }
-
-        Ok(())
+        SseDecodeError::InvalidUtf8(_) => ProtocolError::InvalidUtf8,
     }
+}
 
-    fn flush_event(&mut self, frames: &mut Vec<SseDataFrame>) {
-        if !self.has_data_field {
-            return;
-        }
-        self.has_data_field = false;
-        let payload = std::mem::take(&mut self.event_data);
-        if payload.trim() == "[DONE]" {
-            frames.push(SseDataFrame::Done);
-        } else {
-            frames.push(SseDataFrame::Data(payload));
-        }
-    }
+fn map_sse_items(items: Vec<SseItem>) -> Vec<SseDataFrame> {
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            SseItem::Frame(frame) => {
+                if frame.data.trim() == "[DONE]" {
+                    Some(SseDataFrame::Done)
+                } else {
+                    Some(SseDataFrame::Data(frame.data))
+                }
+            }
+            SseItem::Comment(_) => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -225,11 +150,11 @@ mod tests {
         assert!(
             eof_flush
                 .push_bytes(b"data: {\"eof\":true}")
-                .unwrap()
+                .expect("push")
                 .is_empty()
         );
         assert_eq!(
-            eof_flush.finish().unwrap(),
+            eof_flush.finish().expect("finish"),
             vec![SseDataFrame::Data("{\"eof\":true}".to_owned())]
         );
     }

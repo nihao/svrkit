@@ -1,19 +1,10 @@
-//! WHATWG Server-Sent Events (SSE) incremental parser supporting multi-line `data:` fields,
-//! `id:` / `event:` / `retry:` metadata, comment keep-alives, CRLF/CR/LF line endings, and
-//! arbitrary chunk boundaries without splitting UTF-8 characters.
+//! WHATWG Server-Sent Events (SSE) incremental parser helpers backed by [`svrkit_http::sse`].
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
-pub use svrkit_axum::response::SseFrame;
-
-/// A parsed SSE stream item: either a dispatched [`SseFrame`] or a `: comment` line (such as a
-/// keep-alive heartbeat).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SseItem {
-    Frame(SseFrame),
-    Comment(String),
-}
+use svrkit_http::sse::{SseDecodeError, SseDecoder};
+pub use svrkit_http::sse::{SseFrame, SseItem};
 
 /// Error returned when parsing SSE frames from collected response bytes fails.
 #[derive(Debug, thiserror::Error)]
@@ -77,192 +68,63 @@ impl SseReadLimits {
     }
 }
 
-/// Incremental WHATWG Server-Sent Events parser operating on raw byte chunks.
-#[derive(Debug, Default)]
+/// Incremental WHATWG Server-Sent Events parser operating on raw byte chunks, delegating to
+/// [`svrkit_http::sse::SseDecoder`].
+#[derive(Debug)]
 pub(crate) struct SseIncrementalParser {
-    buf: Vec<u8>,
-    started: bool,
-    pending_cr_check: bool,
-    id: Option<String>,
-    event: Option<String>,
-    data_lines: Vec<String>,
-    retry_ms: Option<u64>,
+    decoder: SseDecoder,
     ready: VecDeque<SseItem>,
+}
+
+impl Default for SseIncrementalParser {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SseIncrementalParser {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self {
+            // Outer response/stream byte limits are enforced by `TestResponse`/`TestStreamResponse`.
+            decoder: SseDecoder::unbounded(),
+            ready: VecDeque::new(),
+        }
     }
 
     /// Feeds raw bytes into the parser, extracting all complete lines and dispatching completed
     /// frames into the internal queue.
-    pub(crate) fn push_bytes(&mut self, mut chunk: &[u8]) -> Result<(), std::str::Utf8Error> {
-        if chunk.is_empty() {
-            return Ok(());
-        }
-
-        if self.pending_cr_check {
-            self.pending_cr_check = false;
-            if chunk[0] == b'\n' {
-                // Previous chunk ended with `\r` and this chunk begins with `\n` -> single CRLF.
-                chunk = &chunk[1..];
-                if chunk.is_empty() {
-                    return Ok(());
-                }
+    pub(crate) fn push_bytes(&mut self, chunk: &[u8]) -> Result<(), std::str::Utf8Error> {
+        match self.decoder.push_bytes(chunk) {
+            Ok(items) => {
+                self.ready.extend(items);
+                Ok(())
+            }
+            Err(SseDecodeError::InvalidUtf8(err)) => Err(err),
+            Err(SseDecodeError::EventTooLarge { .. }) => {
+                unreachable!("unbounded SseDecoder never emits EventTooLarge")
             }
         }
-
-        if !self.started {
-            self.buf.extend_from_slice(chunk);
-            if self.buf.len() < 3 && is_bom_prefix(&self.buf) {
-                return Ok(());
-            }
-            self.started = true;
-            if self.buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                self.buf.drain(..3);
-            }
-        } else {
-            self.buf.extend_from_slice(chunk);
-        }
-
-        self.drain_lines(false)
     }
 
     /// Signals EOF on the underlying stream, flushing any trailing line without waiting for more
     /// bytes. Per WHATWG SSE, an unterminated event block without a trailing blank line is not
     /// dispatched.
     pub(crate) fn finish(&mut self) -> Result<(), std::str::Utf8Error> {
-        if !self.started {
-            self.started = true;
-            if self.buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                self.buf.drain(..3);
+        match self.decoder.finish() {
+            Ok(items) => {
+                self.ready.extend(items);
+                Ok(())
+            }
+            Err(SseDecodeError::InvalidUtf8(err)) => Err(err),
+            Err(SseDecodeError::EventTooLarge { .. }) => {
+                unreachable!("unbounded SseDecoder never emits EventTooLarge")
             }
         }
-        self.pending_cr_check = false;
-        self.drain_lines(true)
     }
 
     pub(crate) fn pop_item(&mut self) -> Option<SseItem> {
         self.ready.pop_front()
     }
-
-    fn drain_lines(&mut self, eof: bool) -> Result<(), std::str::Utf8Error> {
-        let mut cursor = 0;
-        while cursor < self.buf.len() {
-            let remaining = &self.buf[cursor..];
-            let Some(rel_pos) = remaining.iter().position(|&b| b == b'\n' || b == b'\r') else {
-                break;
-            };
-            let abs_pos = cursor + rel_pos;
-            let delim = self.buf[abs_pos];
-
-            if delim == b'\r' {
-                if abs_pos + 1 < self.buf.len() {
-                    let line_bytes = &self.buf[cursor..abs_pos];
-                    let line = std::str::from_utf8(line_bytes)?.to_owned();
-                    let advance = if self.buf[abs_pos + 1] == b'\n' { 2 } else { 1 };
-                    cursor = abs_pos + advance;
-                    self.process_line(&line);
-                } else if eof {
-                    let line_bytes = &self.buf[cursor..abs_pos];
-                    let line = std::str::from_utf8(line_bytes)?.to_owned();
-                    cursor = abs_pos + 1;
-                    self.process_line(&line);
-                } else {
-                    // Trailing `\r` at chunk boundary: process the line now and remember to
-                    // consume a leading `\n` from the next chunk if CRLF was split.
-                    let line_bytes = &self.buf[cursor..abs_pos];
-                    let line = std::str::from_utf8(line_bytes)?.to_owned();
-                    cursor = abs_pos + 1;
-                    self.pending_cr_check = true;
-                    self.process_line(&line);
-                }
-            } else {
-                let line_bytes = &self.buf[cursor..abs_pos];
-                let line = std::str::from_utf8(line_bytes)?.to_owned();
-                cursor = abs_pos + 1;
-                self.process_line(&line);
-            }
-        }
-
-        if cursor > 0 {
-            self.buf.drain(..cursor);
-        }
-
-        if eof && !self.buf.is_empty() {
-            // Validate UTF-8 of any trailing unterminated bytes so corrupt streams still surface
-            // `InvalidUtf8`.
-            let _ = std::str::from_utf8(&self.buf)?;
-            self.buf.clear();
-        }
-
-        Ok(())
-    }
-
-    fn process_line(&mut self, line: &str) {
-        if line.is_empty() {
-            self.dispatch_if_ready();
-            return;
-        }
-
-        if let Some(comment) = line.strip_prefix(':') {
-            let trimmed = comment.strip_prefix(' ').unwrap_or(comment);
-            self.ready.push_back(SseItem::Comment(trimmed.to_owned()));
-            return;
-        }
-
-        let (field, raw_value) = match line.split_once(':') {
-            Some((k, v)) => (k, v.strip_prefix(' ').unwrap_or(v)),
-            None => (line, ""),
-        };
-
-        match field {
-            "data" => {
-                self.data_lines.push(raw_value.to_owned());
-            }
-            "event" => {
-                self.event = (!raw_value.is_empty()).then(|| raw_value.to_owned());
-            }
-            "id" => {
-                if !raw_value.contains('\0') {
-                    self.id = Some(raw_value.to_owned());
-                }
-            }
-            "retry" => {
-                if !raw_value.is_empty()
-                    && raw_value.bytes().all(|b| b.is_ascii_digit())
-                    && let Ok(ms) = raw_value.parse::<u64>()
-                {
-                    self.retry_ms = Some(ms);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn dispatch_if_ready(&mut self) {
-        if self.data_lines.is_empty() {
-            self.id = None;
-            self.event = None;
-            self.retry_ms = None;
-            return;
-        }
-        let data = self.data_lines.join("\n");
-        self.data_lines.clear();
-        let frame = SseFrame {
-            id: self.id.take(),
-            event: self.event.take(),
-            data,
-            retry_ms: self.retry_ms.take(),
-        };
-        self.ready.push_back(SseItem::Frame(frame));
-    }
-}
-
-fn is_bom_prefix(bytes: &[u8]) -> bool {
-    const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
-    BOM.starts_with(bytes)
 }
 
 /// Parses all [`SseItem`]s (dispatched event frames and comment lines) from raw SSE response bytes.

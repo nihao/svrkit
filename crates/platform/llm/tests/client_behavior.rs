@@ -1,18 +1,22 @@
 //! Behavioral integration tests for `svrkit-llm` covering unified `LlmClient` construction,
 //! multi-protocol completion & SSE streaming, cancellation, timeout/size bounds, secret redaction,
-//! and absence of implicit retries.
+//! and absence of implicit retries via real in-process `axum::Router` endpoints.
 
 use std::fmt::Debug;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use axum::Json;
+use axum::body::Body;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse as _, Response};
+use axum::routing::post;
 use bytes::Bytes;
-use serde_json::json;
-use svrkit_config::SecretString;
-use svrkit_http_client::{
-    HttpBaseUrlError, JsonTransport, MockResponse, TransportConfig, TransportError,
-};
+use serde_json::{Value, json};
+use svrkit_core::SecretString;
+use svrkit_http_client::{HttpBaseUrlError, JsonTransport, TransportConfig, TransportError};
 use svrkit_llm::{
     ChatCompletionRequest, ChatMessage, DEFAULT_LLM_TIMEOUT, DEFAULT_MAX_RESPONSE_BYTES, LlmClient,
     LlmError, LlmEventStream, LlmProvider, ProtocolError, StreamEvent,
@@ -20,6 +24,18 @@ use svrkit_llm::{
 };
 use svrkit_runtime::cancel::CancellationToken;
 use tokio::sync::mpsc;
+
+struct ReceiverStream<T>(mpsc::Receiver<T>);
+
+impl<T> futures_core::Stream for ReceiverStream<T> {
+    type Item = T;
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
 
 fn assert_client_traits<T: Clone + Debug + Send + Sync + 'static>() {}
 fn assert_error_traits<E: std::error::Error + Debug + Send + Sync + 'static>() {}
@@ -93,19 +109,21 @@ fn client_construction_trait_contracts_and_secret_redaction() {
 
 #[tokio::test]
 async fn complete_surfaces_structured_cancellation_and_protocol_errors() {
-    let transport = JsonTransport::from_handler(TransportConfig::default(), |req| async move {
-        let body: serde_json::Value =
-            serde_json::from_slice(req.body.as_deref().unwrap_or(&[])).unwrap();
-        match body["model"].as_str().unwrap_or("") {
-            "empty" => MockResponse::json(200, &json!({ "choices": [] })),
-            "invalid-json" => Ok(MockResponse::bytes(200, "NOT_JSON_RAW_SECRET_BODY")),
-            _ => MockResponse::json(
-                200,
-                &json!({ "choices": [{ "message": { "content": "```json\n{\"ok\":true}\n```" } }] }),
-            ),
-        }
-    });
+    let router = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            match body["model"].as_str().unwrap_or("") {
+                "empty" => Json(json!({ "choices": [] })).into_response(),
+                "invalid-json" => (StatusCode::OK, "NOT_JSON_RAW_SECRET_BODY").into_response(),
+                _ => Json(json!({
+                    "choices": [{ "message": { "content": "```json\n{\"ok\":true}\n```" } }]
+                }))
+                .into_response(),
+            }
+        }),
+    );
 
+    let transport = JsonTransport::from_router(TransportConfig::default(), router);
     let client = LlmClient::with_transport(
         LlmProvider::OpenAiChat,
         "https://api.example.com/v1",
@@ -146,26 +164,22 @@ async fn complete_surfaces_structured_cancellation_and_protocol_errors() {
 #[tokio::test(start_paused = true)]
 async fn errors_redact_upstream_bodies_enforce_stream_timeouts_and_never_implicitly_retry() {
     let hits = Arc::new(AtomicUsize::new(0));
-    let hits_handler = Arc::clone(&hits);
+    let hits_route = Arc::clone(&hits);
 
-    let transport = JsonTransport::from_handler(
-        TransportConfig::default()
-            .with_first_byte_timeout(Duration::from_secs(2))
-            .with_chunk_idle_timeout(Duration::from_secs(2))
-            .with_total_wall_timeout(Duration::from_secs(4)),
-        move |req| {
-            let hits = Arc::clone(&hits_handler);
+    let router = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let hits = Arc::clone(&hits_route);
             async move {
                 hits.fetch_add(1, Ordering::SeqCst);
-                let body: serde_json::Value =
-                    serde_json::from_slice(req.body.as_deref().unwrap_or(&[])).unwrap();
-                match body["model"].as_str().unwrap_or("") {
-                    "transient-503" => Ok(MockResponse::bytes(
-                        503,
+                let resp: Response = match body["model"].as_str().unwrap_or("") {
+                    "transient-503" => (
+                        StatusCode::SERVICE_UNAVAILABLE,
                         "INTERNAL_UPSTREAM_SECRET_503_DO_NOT_ECHO",
-                    )),
+                    )
+                        .into_response(),
                     "idle-stream" => {
-                        let (tx, rx) = mpsc::channel(4);
+                        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
                         tokio::spawn(async move {
                             let _ = tx
                                 .send(Ok(Bytes::from_static(
@@ -174,12 +188,26 @@ async fn errors_redact_upstream_bodies_enforce_stream_timeouts_and_never_implici
                                 .await;
                             tokio::time::sleep(Duration::from_secs(10)).await;
                         });
-                        Ok(MockResponse::stream(200, rx))
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            Body::from_stream(ReceiverStream(rx)),
+                        )
+                            .into_response()
                     }
-                    _ => Ok(MockResponse::bytes(404, "not found")),
-                }
+                    _ => (StatusCode::NOT_FOUND, "not found").into_response(),
+                };
+                resp
             }
-        },
+        }),
+    );
+
+    let transport = JsonTransport::from_router(
+        TransportConfig::default()
+            .with_first_byte_timeout(Duration::from_secs(2))
+            .with_chunk_idle_timeout(Duration::from_secs(2))
+            .with_total_wall_timeout(Duration::from_secs(4)),
+        router,
     );
 
     let client = LlmClient::with_transport(

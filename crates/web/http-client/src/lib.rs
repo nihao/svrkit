@@ -12,20 +12,25 @@
 //! # Example
 //!
 //! ```
-//! # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-//! use serde_json::{Value, json};
+//! use std::time::Duration;
+//! use svrkit_core::{RetryClass, SecretString};
 //! use svrkit_http_client::{
-//!     HttpBaseUrl, JsonTransport, MockResponse, RequestOptions, TransportConfig,
+//!     HttpBaseUrl, JsonTransport, RequestOptions, TransportConfig, classify_http_status,
 //! };
 //!
-//! let transport = JsonTransport::from_handler(TransportConfig::default(), |_req| async {
-//!     MockResponse::json(200, &json!({ "ok": true }))
-//! });
-//!
 //! let url = HttpBaseUrl::parse("https://api.example.com/v1/health").unwrap();
-//! let body: Value = transport.get(&url, &RequestOptions::new()).await.unwrap();
-//! assert_eq!(body["ok"], true);
-//! # });
+//! let config = TransportConfig::default()
+//!     .with_first_byte_timeout(Duration::from_secs(5))
+//!     .with_no_proxy(true);
+//! let transport = JsonTransport::new(config).unwrap();
+//! let opts = RequestOptions::new()
+//!     .with_bearer_token(SecretString::from_str_value("sk-demo-secret"))
+//!     .with_query_param("version", "1");
+//!
+//! assert_eq!(url.as_str(), "https://api.example.com/v1/health");
+//! assert!(!format!("{opts:?}").contains("sk-demo-secret"));
+//! assert_eq!(transport.config().first_byte_timeout, Duration::from_secs(5));
+//! assert_eq!(classify_http_status(503), RetryClass::Transient);
 //! ```
 
 #[cfg(feature = "oidc")]
@@ -34,10 +39,14 @@ pub mod retry;
 pub mod transport;
 pub mod url;
 
+pub use reqwest;
 pub use retry::{classify_http_status, is_transient_http_status};
+pub use transport::client;
 pub use transport::{
-    DEFAULT_CHUNK_IDLE_TIMEOUT, DEFAULT_FIRST_BYTE_TIMEOUT, DEFAULT_MAX_RESPONSE_BYTES,
-    DEFAULT_TOTAL_WALL_TIMEOUT, HttpMethod, JsonTransport, MockBody, MockRequest, MockResponse,
-    RequestOptions, StreamResponse, TransportConfig, TransportError, TransportFailureKind,
+    BoundedReadError, DEFAULT_CHUNK_IDLE_TIMEOUT, DEFAULT_FIRST_BYTE_TIMEOUT,
+    DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TOTAL_WALL_TIMEOUT, HardenedClientConfig, HttpMethod,
+    JsonTransport, RequestOptions, StreamResponse, TransportConfig, TransportError,
+    TransportFailureKind, build_hardened_reqwest_client, classify_reqwest_failure_kind,
+    read_bounded_response_bytes,
 };
 pub use url::{HttpBaseUrl, HttpBaseUrlError};
