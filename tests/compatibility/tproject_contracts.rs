@@ -1448,10 +1448,6 @@ mod openapi_contracts {
 /// Streamable HTTP MCP gateway (standard vs `tproject` `McpErrorPolicy`) + JSON-RPC redaction.
 #[cfg(feature = "mcp-gateway")]
 mod mcp_contracts {
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::sync::Arc;
-
     use axum::body::{Body, to_bytes};
     use axum::extract::Extension;
     use axum::http::{HeaderMap, Request, StatusCode, header};
@@ -1461,7 +1457,7 @@ mod mcp_contracts {
     use svrkit::core::{ApplicationError, DataIntegrityError, InvalidParameter};
     use svrkit::http::OriginTlsPolicy;
     use svrkit::mcp_gateway::{
-        BearerAuthError, BearerAuthPolicy, BearerVerificationRequest, BearerVerifier,
+        AsyncBearerVerifier, BearerAuthError, BearerAuthPolicy, BearerVerificationRequest,
         DEFAULT_MAX_BODY_BYTES, ErrorCode, McpErrorPolicy, McpGatewayConfig, OriginPolicy,
         ProtectedResourceMetadataBuilder, VerifiedBearerPrincipal,
         map_application_error_to_jsonrpc, map_application_error_to_jsonrpc_with_policy,
@@ -1475,21 +1471,16 @@ mod mcp_contracts {
 
     struct SyntheticBearerVerifier;
 
-    impl BearerVerifier for SyntheticBearerVerifier {
-        fn verify<'a>(
-            &'a self,
-            request: BearerVerificationRequest<'a>,
-        ) -> Pin<
-            Box<dyn Future<Output = Result<VerifiedBearerPrincipal, BearerAuthError>> + Send + 'a>,
-        > {
-            let token = request.token.to_owned();
-            Box::pin(async move {
-                if token == "synthetic-valid-mcp-token" {
-                    Ok(VerifiedBearerPrincipal::new("mcp-client-01").with_scopes(["mcp:read"]))
-                } else {
-                    Err(BearerAuthError::invalid_token("token rejected"))
-                }
-            })
+    impl AsyncBearerVerifier for SyntheticBearerVerifier {
+        async fn verify(
+            &self,
+            request: BearerVerificationRequest<'_>,
+        ) -> Result<VerifiedBearerPrincipal, BearerAuthError> {
+            if request.token == "synthetic-valid-mcp-token" {
+                Ok(VerifiedBearerPrincipal::new("mcp-client-01").with_scopes(["mcp:read"]))
+            } else {
+                Err(BearerAuthError::invalid_token("token rejected"))
+            }
         }
     }
 
@@ -1518,7 +1509,7 @@ mod mcp_contracts {
             &["api.bytron.test"],
             origin_policy,
             metadata.clone(),
-            BearerAuthPolicy::Verified(Arc::new(SyntheticBearerVerifier)),
+            BearerAuthPolicy::verified(SyntheticBearerVerifier),
         )
         .expect("valid gateway config");
         if let Some(policy) = error_policy {

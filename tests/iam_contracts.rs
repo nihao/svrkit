@@ -439,8 +439,6 @@ mod account_and_execution_contracts {
 
 #[cfg(all(feature = "iam-access", feature = "iam-identity", feature = "axum"))]
 mod iam_axum_contracts {
-    use std::future::Future;
-    use std::pin::Pin;
     use std::sync::Arc;
 
     use axum::Router;
@@ -448,9 +446,9 @@ mod iam_axum_contracts {
     use axum::http::{HeaderMap, Request, StatusCode, header};
     use axum::routing::get;
     use svrkit::axum::iam::{
-        AuthLookupOutcome, AuthenticatedIdentity, AuthenticatedPrincipal, IamErrorPolicy,
-        IdentityAuthConfig, IdentityAuthenticator, OwnedIdentityBinding, OwnedIdentityFact,
-        deny_reason_to_error, with_identity_auth,
+        AsyncIdentityAuthenticator, AuthLookupOutcome, AuthenticatedIdentity,
+        AuthenticatedPrincipal, IamErrorPolicy, IdentityAuthConfig, OwnedIdentityBinding,
+        OwnedIdentityFact, deny_reason_to_error, with_identity_auth,
     };
     use svrkit::core::EpochMs;
     use svrkit::iam::access::DenyReason;
@@ -462,32 +460,22 @@ mod iam_axum_contracts {
 
     struct StaticAuth;
 
-    impl IdentityAuthenticator for StaticAuth {
-        fn authenticate<'a>(
-            &'a self,
-            headers: &'a HeaderMap,
-        ) -> Pin<Box<dyn Future<Output = AuthLookupOutcome> + Send + 'a>> {
-            let token = headers
+    impl AsyncIdentityAuthenticator for StaticAuth {
+        async fn authenticate(&self, headers: &HeaderMap) -> AuthLookupOutcome {
+            match headers
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            Box::pin(async move {
-                match token.as_deref() {
-                    Some("Bearer good") => AuthLookupOutcome::Verified(OwnedIdentityFact {
-                        session: Some(active_session_record("u-axum-1", 100, 1_000)),
-                        binding: OwnedIdentityBinding::new(
-                            "https://idp.example",
-                            "core-api",
-                            "prod",
-                        ),
-                        principal_kind: PrincipalKind::User,
-                        source: PrincipalSource::OpaqueSession,
-                        revocation_watermark: Some(EpochMs(100)),
-                    }),
-                    Some("Bearer down") => AuthLookupOutcome::ServiceUnavailable,
-                    _ => AuthLookupOutcome::Unauthenticated,
-                }
-            })
+            {
+                Some("Bearer good") => AuthLookupOutcome::Verified(OwnedIdentityFact {
+                    session: Some(active_session_record("u-axum-1", 100, 1_000)),
+                    binding: OwnedIdentityBinding::new("https://idp.example", "core-api", "prod"),
+                    principal_kind: PrincipalKind::User,
+                    source: PrincipalSource::OpaqueSession,
+                    revocation_watermark: Some(EpochMs(100)),
+                }),
+                Some("Bearer down") => AuthLookupOutcome::ServiceUnavailable,
+                _ => AuthLookupOutcome::Unauthenticated,
+            }
         }
     }
 
@@ -688,5 +676,61 @@ mod iam_sqlite_contracts {
             })
             .expect("tx disable");
         assert_eq!(disabled.account.auth_version, 2);
+    }
+}
+
+#[cfg(all(feature = "iam-access", feature = "sqlite"))]
+mod iam_sqlite_access_contracts {
+    use svrkit::core::EpochMs;
+    use svrkit::iam::audit::{AuthzAuditRecord, AuthzOutcome};
+    use svrkit::sqlite::iam::authz_audit_schema_migration;
+    use svrkit::sqlite::{SqliteIamError, SqliteIamStore, SqlitePool};
+
+    #[test]
+    fn sqlite_iam_access_authz_audit_contract() {
+        let store = SqliteIamStore::new();
+        let pool = SqlitePool::open_in_memory().expect("in-memory pool");
+        pool.migrate(&[authz_audit_schema_migration(1)])
+            .expect("migrate audit table");
+
+        let allow = AuthzAuditRecord {
+            actor_id: "u-access-1".to_owned(),
+            actor_source: "opaque_session".to_owned(),
+            target_scope_kind: "global".to_owned(),
+            target_scope_id: None,
+            action: "policy.read".to_owned(),
+            outcome: AuthzOutcome::Allowed,
+            delegation_id: None,
+            delegator_id: None,
+            execution_id: None,
+            task_name: None,
+            correlation_id: Some("corr-access-1".to_owned()),
+            oauth_constrained: false,
+            occurred_at: EpochMs(10_000),
+        };
+        let deny = AuthzAuditRecord {
+            outcome: AuthzOutcome::Denied {
+                reason_code: "NO_MATCHING_GRANT".to_owned(),
+            },
+            occurred_at: EpochMs(12_000),
+            ..allow.clone()
+        };
+
+        let allow_c = allow.clone();
+        let deny_c = deny.clone();
+        pool.write_tx(move |tx| -> Result<(), SqliteIamError> {
+            store.insert_authz_audit_event(tx, "evt-1", &allow_c)?;
+            store.insert_authz_audit_event(tx, "evt-2", &deny_c)?;
+            Ok(())
+        })
+        .expect("insert audit events");
+
+        let events = pool
+            .read(|conn| store.list_authz_audit_events_for_actor(conn, "u-access-1", 10))
+            .expect("list audit events");
+        assert_eq!(
+            events,
+            vec![("evt-2".to_owned(), deny), ("evt-1".to_owned(), allow)]
+        );
     }
 }

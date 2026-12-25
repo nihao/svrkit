@@ -413,12 +413,13 @@ fn object_store_s3_presign_contract_works_independently() {
 }
 
 #[cfg(feature = "http-client")]
-#[tokio::test]
-async fn http_client_transport_and_status_retry_work_independently_of_llm() {
-    use serde_json::{Value, json};
+#[test]
+fn http_client_transport_construction_and_status_retry_work_independently_of_llm() {
+    use std::time::Duration;
+
     use svrkit::http_client::{
-        HttpBaseUrl, JsonTransport, MockResponse, RequestOptions, TransportConfig,
-        classify_http_status, is_transient_http_status,
+        HttpBaseUrl, JsonTransport, RequestOptions, TransportConfig, classify_http_status,
+        is_transient_http_status,
     };
 
     assert_eq!(classify_http_status(503), RetryClass::Transient);
@@ -427,9 +428,34 @@ async fn http_client_transport_and_status_retry_work_independently_of_llm() {
     assert!(is_transient_http_status(502));
     assert!(!is_transient_http_status(404));
 
-    let transport = JsonTransport::from_handler(TransportConfig::default(), |_req| async {
-        MockResponse::json(200, &json!({ "status": "ok" }))
-    });
+    let url = HttpBaseUrl::parse("https://api.example.com/v1/health").expect("base url");
+    assert_eq!(url.as_str(), "https://api.example.com/v1/health");
+
+    let transport = JsonTransport::new(
+        TransportConfig::default()
+            .with_first_byte_timeout(Duration::from_secs(5))
+            .with_no_proxy(true),
+    )
+    .expect("reqwest transport constructs without global crypto provider");
+    let opts = RequestOptions::new()
+        .with_bearer_token(SecretString::from_str_value("sk-http-client-secret"))
+        .with_query_param("page", "1");
+    assert!(!format!("{transport:?} {opts:?}").contains("sk-http-client-secret"));
+}
+
+#[cfg(feature = "http-client-router")]
+#[tokio::test]
+async fn http_client_from_router_drives_real_axum_router_in_process() {
+    use axum::Json;
+    use axum::routing::get;
+    use serde_json::{Value, json};
+    use svrkit::http_client::{HttpBaseUrl, JsonTransport, RequestOptions, TransportConfig};
+
+    let router = axum::Router::new().route(
+        "/v1/health",
+        get(|| async { Json(json!({ "status": "ok" })) }),
+    );
+    let transport = JsonTransport::from_router(TransportConfig::default(), router);
     let url = HttpBaseUrl::parse("https://api.example.com/v1/health").expect("base url");
     let body: Value = transport
         .get(&url, &RequestOptions::new())
@@ -439,13 +465,11 @@ async fn http_client_transport_and_status_retry_work_independently_of_llm() {
 }
 
 #[cfg(feature = "llm")]
-#[tokio::test]
-async fn llm_helpers_redaction_and_mock_completion_work_separately_from_axum() {
-    use serde_json::json;
-    use svrkit::http_client::{JsonTransport, MockResponse, TransportConfig};
+#[test]
+fn llm_helpers_codecs_and_client_redaction_work_separately_from_axum() {
     use svrkit::llm::{
-        ChatCompletionRequest, ChatMessage, LlmClient, LlmProvider, parse_openai_chat_response,
-        resolve_openai_chat_completions_url, strip_json_fence,
+        LlmClient, LlmProvider, parse_gemini_generate_content_response, parse_openai_chat_response,
+        resolve_gemini_generate_content_url, resolve_openai_chat_completions_url, strip_json_fence,
     };
 
     assert_eq!(
@@ -454,10 +478,24 @@ async fn llm_helpers_redaction_and_mock_completion_work_separately_from_axum() {
             .as_str(),
         "https://api.example.com/v1/chat/completions"
     );
+    assert_eq!(
+        resolve_gemini_generate_content_url(
+            "https://generativelanguage.googleapis.com",
+            "gemini-2.0-flash"
+        )
+        .expect("gemini url")
+        .as_str(),
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
+    );
     assert_eq!(strip_json_fence("```json\n{}\n```"), "{}");
     let parsed = parse_openai_chat_response(r#"{"choices":[{"message":{"content":"ok"}}]}"#)
         .expect("choice");
     assert_eq!(parsed.text.as_deref(), Some("ok"));
+    let gemini_parsed = parse_gemini_generate_content_response(
+        r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"hi"}]}}]}"#,
+    )
+    .expect("gemini choice");
+    assert_eq!(gemini_parsed.text.as_deref(), Some("hi"));
 
     let live_client = LlmClient::new(
         LlmProvider::OpenAiChat,
@@ -466,23 +504,65 @@ async fn llm_helpers_redaction_and_mock_completion_work_separately_from_axum() {
     )
     .expect("client constructs without global crypto provider");
     assert!(!format!("{live_client:?}").contains("sk-integration-secret"));
+}
 
-    let transport = JsonTransport::from_handler(TransportConfig::default(), |_req| async {
-        MockResponse::json(
-            200,
-            &json!({ "choices": [{ "message": { "content": "pong" } }] }),
-        )
-    });
-    let mocked = LlmClient::with_transport(
+#[cfg(all(feature = "llm", feature = "http-client-router"))]
+#[tokio::test]
+async fn llm_end_to_end_completion_and_sse_streaming_via_from_router() {
+    use axum::Json;
+    use axum::body::Body;
+    use axum::http::{StatusCode, header};
+    use axum::routing::post;
+    use serde_json::{Value, json};
+    use svrkit::http_client::{JsonTransport, TransportConfig};
+    use svrkit::llm::{ChatCompletionRequest, ChatMessage, LlmClient, LlmProvider, StreamEvent};
+
+    let router = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(payload): Json<Value>| async move {
+            if payload["stream"].as_bool() == Some(true) {
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"po\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ng\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                axum::response::IntoResponse::into_response((
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from(sse),
+                ))
+            } else {
+                axum::response::IntoResponse::into_response(Json(
+                    json!({ "choices": [{ "message": { "content": "pong" } }] }),
+                ))
+            }
+        }),
+    );
+
+    let transport = JsonTransport::from_router(TransportConfig::default(), router);
+    let client = LlmClient::with_transport(
         LlmProvider::OpenAiChat,
         "https://api.example.com/v1",
-        SecretString::from_str_value("sk-mock-secret"),
+        SecretString::from_str_value("sk-router-secret"),
         transport,
     )
-    .expect("mock client");
+    .expect("router client");
+
     let req = ChatCompletionRequest::new("gpt-test", vec![ChatMessage::user("ping")]);
-    let resp = mocked.complete(&req, None).await.expect("complete");
+    let resp = client.complete(&req, None).await.expect("complete");
     assert_eq!(resp.text.as_deref(), Some("pong"));
+
+    let mut stream = client.stream_complete(&req, None).await.expect("stream");
+    let mut streamed = String::new();
+    let mut saw_done = false;
+    while let Some(ev) = stream.next_event().await.expect("event") {
+        match ev {
+            StreamEvent::Delta(d) => streamed.push_str(&d.text),
+            StreamEvent::Done => saw_done = true,
+        }
+    }
+    assert_eq!(streamed, "pong");
+    assert!(saw_done);
 }
 
 #[cfg(feature = "server")]
