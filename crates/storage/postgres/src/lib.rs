@@ -8,6 +8,7 @@ pub mod error;
 pub mod iam;
 pub mod idempotency;
 pub mod migrations;
+pub mod outbox;
 pub mod pool;
 mod pure;
 pub mod retry;
@@ -16,6 +17,8 @@ pub mod sqlstate;
 pub mod timestamp;
 #[doc(hidden)]
 pub mod unnest;
+#[cfg(feature = "workflow")]
+pub mod workflow;
 
 pub use error::{PgError, PgSqlxError};
 #[cfg(feature = "iam-access")]
@@ -30,6 +33,9 @@ pub use idempotency::{
 };
 pub use migrations::{
     expected_migrations_from_migrator, load_applied_migrations, verify_migration_inventory,
+};
+pub use outbox::{
+    OUTBOX_JOBS_TABLE, PgOutboxError, PgOutboxFailure, PgOutboxStore, PgPoolOutboxStore,
 };
 pub use pool::{
     AFTER_RELEASE_HEALTH_SQL, DEFAULT_POOL_ACQUIRE_TIMEOUT, DEFAULT_POOL_IDLE_TIMEOUT,
@@ -62,6 +68,10 @@ pub use roles::{
 };
 pub use sqlstate::{classify_sqlstate, classify_sqlstate_in_phase};
 pub use timestamp::{PG_EPOCH_UNIX_MICROS, PgTimestamp};
+#[cfg(feature = "workflow")]
+pub use workflow::{
+    PgWorkflowError, PgWorkflowStore, WORKFLOW_EVENTS_TABLE, WORKFLOW_INSTANCES_TABLE,
+};
 
 /// Re-exported `sqlx` crate for downstream callers sharing the exact PostgreSQL driver version.
 pub use sqlx;
