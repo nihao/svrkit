@@ -2416,6 +2416,7 @@ dependencies = [
  "svrkit-core",
  "svrkit-iam",
  "svrkit-runtime",
+ "svrkit-workflow",
  "thiserror 2.0.24",
  "tokio",
  "tracing",

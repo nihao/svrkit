@@ -56,8 +56,11 @@ pub mod error;
 pub mod iam;
 pub mod idempotency;
 pub mod migrations;
+pub mod outbox;
 pub mod pool;
 mod pure;
+#[cfg(feature = "workflow")]
+pub mod workflow;
 
 pub use rusqlite;
 
@@ -80,6 +83,10 @@ pub use idempotency::{
     store_idempotency_record,
 };
 pub use migrations::{SCHEMA_MIGRATIONS_TABLE, apply_migrations_in_tx, load_applied_migrations};
+pub use outbox::{
+    OUTBOX_JOBS_DDL, OUTBOX_JOBS_TABLE, SqliteOutboxError, SqliteOutboxStore,
+    SqlitePoolOutboxStore, ensure_outbox_jobs_table, outbox_jobs_migration,
+};
 pub use pool::{
     DEFAULT_BUSY_TIMEOUT, DEFAULT_READ_POOL_SIZE, SqliteConfig, SqlitePool, SynchronousMode,
     WriteLockWaitStats,
@@ -87,4 +94,9 @@ pub use pool::{
 pub use pure::{
     AppliedMigration, Migration, MigrationReport, migration_checksum_sha256, plan_migrations,
     scope_key_from_scope,
+};
+#[cfg(feature = "workflow")]
+pub use workflow::{
+    SqliteWorkflowError, SqliteWorkflowStore, WORKFLOW_EVENTS_TABLE, WORKFLOW_INSTANCES_TABLE,
+    WORKFLOW_SCHEMA_DDL, ensure_workflow_tables, workflow_schema_migration,
 };

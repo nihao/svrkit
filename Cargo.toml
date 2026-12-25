@@ -62,6 +62,7 @@ svrkit-runtime = { path = "crates/base/runtime", version = "0.3.0", default-feat
 svrkit-server = { path = "crates/web/server", version = "0.3.0" }
 svrkit-sqlite = { path = "crates/storage/sqlite", version = "0.3.0" }
 svrkit-testing = { path = "crates/web/testing", version = "0.3.0" }
+svrkit-workflow = { path = "crates/base/workflow", version = "0.3.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

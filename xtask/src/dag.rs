@@ -50,7 +50,13 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
     ("svrkit-openapi", &["svrkit-core"]),
     (
         "svrkit-sqlite",
-        &["svrkit-core", "svrkit-runtime", "svrkit-auth", "svrkit-iam"],
+        &[
+            "svrkit-core",
+            "svrkit-runtime",
+            "svrkit-auth",
+            "svrkit-iam",
+            "svrkit-workflow",
+        ],
     ),
     (
         "svrkit-postgres",
@@ -921,7 +927,7 @@ fn verify_axum_iam_feature_gating(pkg: &Package, dep: &Dependency) -> Result<(),
 }
 
 fn verify_sqlite_features(pkg: &Package) -> Result<(), String> {
-    require_optional_deps(pkg, &["svrkit-auth", "svrkit-iam"])?;
+    require_optional_deps(pkg, &["svrkit-auth", "svrkit-iam", "svrkit-workflow"])?;
     if feature_enables_any(
         &pkg.features,
         "default",
@@ -933,10 +939,13 @@ fn verify_sqlite_features(pkg: &Package) -> Result<(), String> {
             "svrkit-iam",
             "dep:svrkit-auth",
             "svrkit-auth",
+            "workflow",
+            "dep:svrkit-workflow",
+            "svrkit-workflow",
         ],
     ) {
         return Err(
-            "SK-AR-01 violation: `svrkit-sqlite` default features must not enable `iam` / `svrkit-iam` / `svrkit-auth`"
+            "SK-AR-01 violation: `svrkit-sqlite` default features must not enable `iam` / `workflow`"
                 .to_owned(),
         );
     }
