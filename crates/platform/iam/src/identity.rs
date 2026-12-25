@@ -15,7 +15,9 @@
 use svrkit_core::EpochMs;
 use thiserror::Error;
 
-pub use svrkit_auth::{AccessSessionRecord, SessionRejectReason};
+pub use svrkit_auth::{
+    AccessSessionRecord, RefreshRotationPolicy, SessionPolicyError, SessionRejectReason,
+};
 
 use crate::is_valid_token;
 use crate::principal::{Principal, PrincipalId, PrincipalKind, PrincipalSource};
@@ -98,6 +100,26 @@ pub enum IdentityRejectReason {
     Session(#[from] SessionRejectReason),
     #[error("authenticated subject identifier is not a valid principal ID")]
     InvalidPrincipalId,
+}
+
+impl IdentityRejectReason {
+    /// Returns a stable, machine-readable `UPPER_SNAKE_CASE` code for this rejection reason.
+    #[must_use]
+    pub const fn reason_code(self) -> &'static str {
+        match self {
+            Self::InvalidBinding => "IDENTITY_BINDING_INVALID",
+            Self::IssuerMismatch => "IDENTITY_ISSUER_MISMATCH",
+            Self::ApplicationMismatch => "IDENTITY_APPLICATION_MISMATCH",
+            Self::EnvironmentMismatch => "IDENTITY_ENVIRONMENT_MISMATCH",
+            Self::Session(SessionRejectReason::Unrecognized) => "SESSION_UNRECOGNIZED",
+            Self::Session(SessionRejectReason::Revoked) => "SESSION_REVOKED",
+            Self::Session(SessionRejectReason::SubjectDisabled) => "ACCOUNT_DISABLED",
+            Self::Session(SessionRejectReason::Expired) => "SESSION_EXPIRED",
+            Self::Session(SessionRejectReason::ReplayDetected) => "SESSION_REPLAY_DETECTED",
+            Self::Session(SessionRejectReason::InvalidSessionState) => "SESSION_INVALID_STATE",
+            Self::InvalidPrincipalId => "INVALID_PRINCIPAL_ID",
+        }
+    }
 }
 
 /// Authenticated identity verified against expected binding and session lifecycle rules.
@@ -296,5 +318,61 @@ mod tests {
             evaluate_identity(&fact, expected, EpochMs(20_000)),
             Err(IdentityRejectReason::InvalidPrincipalId)
         );
+    }
+
+    #[test]
+    fn identity_reject_reason_codes_are_stable_and_unique() {
+        let cases = [
+            (
+                IdentityRejectReason::InvalidBinding,
+                "IDENTITY_BINDING_INVALID",
+            ),
+            (
+                IdentityRejectReason::IssuerMismatch,
+                "IDENTITY_ISSUER_MISMATCH",
+            ),
+            (
+                IdentityRejectReason::ApplicationMismatch,
+                "IDENTITY_APPLICATION_MISMATCH",
+            ),
+            (
+                IdentityRejectReason::EnvironmentMismatch,
+                "IDENTITY_ENVIRONMENT_MISMATCH",
+            ),
+            (
+                IdentityRejectReason::Session(SessionRejectReason::Unrecognized),
+                "SESSION_UNRECOGNIZED",
+            ),
+            (
+                IdentityRejectReason::Session(SessionRejectReason::Revoked),
+                "SESSION_REVOKED",
+            ),
+            (
+                IdentityRejectReason::Session(SessionRejectReason::SubjectDisabled),
+                "ACCOUNT_DISABLED",
+            ),
+            (
+                IdentityRejectReason::Session(SessionRejectReason::Expired),
+                "SESSION_EXPIRED",
+            ),
+            (
+                IdentityRejectReason::Session(SessionRejectReason::ReplayDetected),
+                "SESSION_REPLAY_DETECTED",
+            ),
+            (
+                IdentityRejectReason::Session(SessionRejectReason::InvalidSessionState),
+                "SESSION_INVALID_STATE",
+            ),
+            (
+                IdentityRejectReason::InvalidPrincipalId,
+                "INVALID_PRINCIPAL_ID",
+            ),
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for (reason, expected) in cases {
+            let code = reason.reason_code();
+            assert_eq!(code, expected);
+            assert!(seen.insert(code), "duplicate reason_code: {code}");
+        }
     }
 }

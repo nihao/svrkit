@@ -4,6 +4,7 @@ use core::borrow::Borrow;
 use core::fmt;
 use core::str::FromStr;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::is_valid_token;
@@ -87,7 +88,8 @@ impl TryFrom<&str> for PrincipalId {
 }
 
 /// Actor classification recorded by the identity store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PrincipalKind {
     User,
@@ -95,15 +97,67 @@ pub enum PrincipalKind {
     Client,
 }
 
+impl PrincipalKind {
+    /// Returns the stable canonical lowercase representation of this principal kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Service => "service",
+            Self::Client => "client",
+        }
+    }
+
+    /// Parses a canonical lowercase principal kind string.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "user" => Some(Self::User),
+            "service" => Some(Self::Service),
+            "client" => Some(Self::Client),
+            _ => None,
+        }
+    }
+}
+
 /// Upstream verification mechanism that established a [`Principal`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PrincipalSource {
     OpaqueSession,
     SignedToken,
+    #[serde(rename = "oauth_token")]
     OAuthToken,
     PasswordExchange,
     ServiceAssertion,
+}
+
+impl PrincipalSource {
+    /// Returns the stable canonical `snake_case` representation of this authentication source.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpaqueSession => "opaque_session",
+            Self::SignedToken => "signed_token",
+            Self::OAuthToken => "oauth_token",
+            Self::PasswordExchange => "password_exchange",
+            Self::ServiceAssertion => "service_assertion",
+        }
+    }
+
+    /// Parses a canonical `snake_case` authentication source string.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "opaque_session" => Some(Self::OpaqueSession),
+            "signed_token" => Some(Self::SignedToken),
+            "oauth_token" => Some(Self::OAuthToken),
+            "password_exchange" => Some(Self::PasswordExchange),
+            "service_assertion" => Some(Self::ServiceAssertion),
+            _ => None,
+        }
+    }
 }
 
 /// Authenticated actor identity and provenance (intentionally non-deserializable).
@@ -153,5 +207,44 @@ mod tests {
             PrincipalId::parse(&"x".repeat(MAX_PRINCIPAL_ID_LEN + 1)),
             Err(PrincipalIdError::TooLong { .. })
         ));
+    }
+
+    #[test]
+    fn principal_kind_and_source_as_str_parse_roundtrip() {
+        for kind in [
+            PrincipalKind::User,
+            PrincipalKind::Service,
+            PrincipalKind::Client,
+        ] {
+            assert_eq!(PrincipalKind::parse(kind.as_str()), Some(kind));
+            let json = serde_json::to_string(&kind).expect("serialize kind");
+            assert_eq!(json, format!("\"{}\"", kind.as_str()));
+            assert_eq!(
+                serde_json::from_str::<PrincipalKind>(&json).expect("deserialize kind"),
+                kind
+            );
+        }
+        assert_eq!(PrincipalKind::parse("USER"), None);
+        assert_eq!(PrincipalKind::parse(" user "), None);
+        assert_eq!(PrincipalKind::parse(""), None);
+
+        for source in [
+            PrincipalSource::OpaqueSession,
+            PrincipalSource::SignedToken,
+            PrincipalSource::OAuthToken,
+            PrincipalSource::PasswordExchange,
+            PrincipalSource::ServiceAssertion,
+        ] {
+            assert_eq!(PrincipalSource::parse(source.as_str()), Some(source));
+            let json = serde_json::to_string(&source).expect("serialize source");
+            assert_eq!(json, format!("\"{}\"", source.as_str()));
+            assert_eq!(
+                serde_json::from_str::<PrincipalSource>(&json).expect("deserialize source"),
+                source
+            );
+        }
+        assert_eq!(PrincipalSource::parse("OpaqueSession"), None);
+        assert_eq!(PrincipalSource::parse("oauth_token "), None);
+        assert_eq!(PrincipalSource::parse(""), None);
     }
 }

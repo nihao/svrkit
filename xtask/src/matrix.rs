@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::dag::CargoMetadata;
 
 pub const MIN_DOCTEST_COUNT: usize = 10;
-pub const MIN_PG_IGNORED_TESTS: usize = 5;
+pub const MIN_PG_IGNORED_TESTS: usize = 6;
 
 const REQUIRED_COMPAT_SUITES: &[&str] = &["sport_contracts", "tproject_contracts"];
 const REQUIRED_IAM_CONTRACT_SUITES: &[&str] = &[
@@ -16,6 +16,9 @@ const REQUIRED_IAM_CONTRACT_SUITES: &[&str] = &[
     "identity_contracts",
     "combined_iam_contracts",
     "password_contracts",
+    "account_and_execution_contracts",
+    "iam_axum_contracts",
+    "iam_sqlite_contracts",
 ];
 const EXTRA_ROOT_FEATURE_COMBOS: &[&str] = &[
     "toml,dotenv",
@@ -24,6 +27,12 @@ const EXTRA_ROOT_FEATURE_COMBOS: &[&str] = &[
     "testing,auth",
     "telemetry,rustls-ring",
     "iam,iam-password",
+    "iam,axum",
+    "iam,sqlite",
+    "iam,postgres",
+    "iam-access,axum",
+    "iam-identity,sqlite",
+    "iam-access,postgres",
 ];
 
 /// Zero-Tokio foundation crates verified together under `--no-default-features`.
@@ -46,6 +55,8 @@ pub const NO_DEFAULT_SUBCRATES: &[&str] = &[
     "svrkit-axum",
     "svrkit-testing",
     "svrkit-server",
+    "svrkit-sqlite",
+    "svrkit-postgres",
 ];
 
 /// Isolated sub-crate single-feature runs verifying sub-crate unit tests without workspace
@@ -59,9 +70,16 @@ pub const SUBCRATE_ISOLATED_FEATURES: &[(&str, &str)] = &[
     ("svrkit-http-client", "router"),
     ("svrkit-http-client", "oidc"),
     ("svrkit-axum", "auth"),
+    ("svrkit-axum", "iam-access"),
+    ("svrkit-axum", "iam-identity"),
+    ("svrkit-axum", "iam"),
     ("svrkit-testing", "auth"),
     ("svrkit-server", "telemetry"),
     ("svrkit-server", "rustls-ring"),
+    ("svrkit-sqlite", "iam"),
+    ("svrkit-postgres", "iam-identity"),
+    ("svrkit-postgres", "iam-access"),
+    ("svrkit-postgres", "iam"),
 ];
 
 // ---------- Shared forbidden normal-dependency groups ----------
@@ -206,6 +224,7 @@ pub const DEFAULT_FACADE_FORBIDDEN: &[&str] = &[
 
 pub const AXUM_DEFAULT_FORBIDDEN: &[&str] = &[
     "svrkit-auth",
+    "svrkit-iam",
     "svrkit-server",
     "svrkit-testing",
     "svrkit-http-client",
@@ -572,11 +591,46 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
     // MCP: zero server/testing/db/client/llm/storage/openapi/auth
     TreeCheck::default_of("svrkit-mcp-gateway", MCP_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "mcp-gateway", MCP_FORBIDDEN),
-    // DB adapters: mutually isolated and zero HTTP/server/axum/client/mcp
-    TreeCheck::default_of("svrkit-sqlite", SQLITE_FORBIDDEN),
-    TreeCheck::single_feature("svrkit", "sqlite", SQLITE_FORBIDDEN),
-    TreeCheck::default_of("svrkit-postgres", POSTGRES_FORBIDDEN),
-    TreeCheck::single_feature("svrkit", "postgres", POSTGRES_FORBIDDEN),
+    // DB adapters: mutually isolated, default excludes IAM/auth, and zero HTTP/server/axum/client/mcp
+    TreeCheck::default_of("svrkit-sqlite", SQLITE_FORBIDDEN)
+        .with_extra_forbidden(&["svrkit-iam", "svrkit-auth"]),
+    TreeCheck::single_feature("svrkit", "sqlite", SQLITE_FORBIDDEN)
+        .with_extra_forbidden(&["svrkit-iam", "svrkit-auth"]),
+    TreeCheck::single_feature("svrkit-sqlite", "iam", SQLITE_FORBIDDEN)
+        .with_required(&["svrkit-iam", "svrkit-auth"]),
+    TreeCheck::single_feature("svrkit", "iam,sqlite", SQLITE_FORBIDDEN).with_required(&[
+        "svrkit-sqlite",
+        "svrkit-iam",
+        "svrkit-auth",
+    ]),
+    TreeCheck::default_of("svrkit-postgres", POSTGRES_FORBIDDEN)
+        .with_extra_forbidden(&["svrkit-iam", "svrkit-auth"]),
+    TreeCheck::single_feature("svrkit", "postgres", POSTGRES_FORBIDDEN)
+        .with_extra_forbidden(&["svrkit-iam", "svrkit-auth"]),
+    TreeCheck::single_feature("svrkit-postgres", "iam", POSTGRES_FORBIDDEN)
+        .with_required(&["svrkit-iam", "svrkit-auth"]),
+    TreeCheck::single_feature("svrkit", "iam,postgres", POSTGRES_FORBIDDEN).with_required(&[
+        "svrkit-postgres",
+        "svrkit-iam",
+        "svrkit-auth",
+    ]),
+    TreeCheck::single_feature("svrkit", "iam-access,postgres", POSTGRES_FORBIDDEN)
+        .with_extra_forbidden(&["svrkit-auth"])
+        .with_required(&["svrkit-postgres", "svrkit-iam"]),
+    TreeCheck::single_feature(
+        "svrkit",
+        "iam-access,axum",
+        &[
+            "svrkit-auth",
+            "svrkit-server",
+            "svrkit-testing",
+            "svrkit-sqlite",
+            "svrkit-postgres",
+            "sqlx",
+            "rusqlite",
+        ],
+    )
+    .with_required(&["svrkit-axum", "svrkit-iam"]),
 ];
 
 pub fn verify_cargo_tree_isolation<F>(root: &Path, mut run_output: F) -> Result<(), String>
@@ -1294,17 +1348,20 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert!(verify_compatibility_output(compat_zero).is_err());
 
         let iam_ok = "\
-running 5 tests
+running 8 tests
 test access_contracts::club_relation_global_isolation_revocation_and_oauth ... ok
 test access_contracts::delegation_intersection_and_negative_bounds ... ok
 test identity_contracts::identity_binding_verify_and_watermark_cutoff ... ok
 test combined_iam_contracts::verified_oauth_identity_flows_into_club_access ... ok
 test password_contracts::argon2id_explicit_salt_bounds_and_redacted_debug ... ok
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test account_and_execution_contracts::account_lifecycle_task_lease_and_audit_record ... ok
+test iam_axum_contracts::axum_identity_auth_and_error_projection ... ok
+test iam_sqlite_contracts::sqlite_iam_account_session_and_rfc9700_rotation ... ok
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 ";
         let iam = verify_iam_contracts_output(iam_ok).expect("all iam contract suites non-zero");
-        assert_eq!(iam.summary.passed, 5);
-        assert_eq!(iam.suite_counts.len(), 4);
+        assert_eq!(iam.summary.passed, 8);
+        assert_eq!(iam.suite_counts.len(), 7);
         assert!(verify_iam_contracts_output(compat_zero).is_err());
         let iam_missing_pw = "\
 test access_contracts::a ... ok
@@ -1314,12 +1371,12 @@ test result: ok. 3 passed; 0 failed; 0 ignored;
 ";
         assert!(verify_iam_contracts_output(iam_missing_pw).is_err());
 
-        let pg_five =
-            "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n";
-        assert!(verify_min_passed("postgres", pg_five, MIN_PG_IGNORED_TESTS).is_ok());
+        let pg_six =
+            "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n";
+        assert!(verify_min_passed("postgres", pg_six, MIN_PG_IGNORED_TESTS).is_ok());
 
         let pg_failed =
-            "test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;\n";
+            "test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;\n";
         assert!(verify_min_passed("postgres", pg_failed, MIN_PG_IGNORED_TESTS).is_err());
     }
 }

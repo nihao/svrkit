@@ -41,6 +41,8 @@ pub mod admission;
 pub mod cors;
 pub mod headers;
 pub mod health;
+#[cfg(any(feature = "iam-access", feature = "iam-identity"))]
+pub mod iam;
 pub mod middleware;
 pub mod observation;
 mod problem;

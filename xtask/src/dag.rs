@@ -20,6 +20,7 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
             "svrkit-http",
             "svrkit-runtime",
             "svrkit-auth",
+            "svrkit-iam",
         ],
     ),
     ("svrkit-server", &["svrkit-runtime", "svrkit-config"]),
@@ -37,8 +38,14 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
     ),
     ("svrkit-object-store", &["svrkit-core", "svrkit-runtime"]),
     ("svrkit-openapi", &["svrkit-core"]),
-    ("svrkit-sqlite", &["svrkit-core", "svrkit-runtime"]),
-    ("svrkit-postgres", &["svrkit-core", "svrkit-runtime"]),
+    (
+        "svrkit-sqlite",
+        &["svrkit-core", "svrkit-runtime", "svrkit-auth", "svrkit-iam"],
+    ),
+    (
+        "svrkit-postgres",
+        &["svrkit-core", "svrkit-runtime", "svrkit-auth", "svrkit-iam"],
+    ),
     ("svrkit-iam", &["svrkit-core", "svrkit-auth"]),
     (
         "svrkit-mcp-gateway",
@@ -174,12 +181,41 @@ const FORBIDDEN_DEFAULT_FACADE_TARGETS: &[&str] = &[
     "svrkit-iam/access",
     "svrkit-iam/identity",
     "svrkit-iam/password",
+    "svrkit-axum/iam",
+    "svrkit-axum/iam-access",
+    "svrkit-axum/iam-identity",
+    "svrkit-axum?/iam-access",
+    "svrkit-axum?/iam-identity",
+    "svrkit-sqlite/iam",
+    "svrkit-sqlite?/iam",
+    "svrkit-postgres/iam",
+    "svrkit-postgres/iam-identity",
+    "svrkit-postgres/iam-access",
+    "svrkit-postgres?/iam-identity",
+    "svrkit-postgres?/iam-access",
     "svrkit-http-client/oidc",
 ];
 
 const ROOT_IAM_EXACT_FEATURES: &[(&str, &[&str])] = &[
-    ("iam-access", &["dep:svrkit-iam", "svrkit-iam/access"]),
-    ("iam-identity", &["dep:svrkit-iam", "svrkit-iam/identity"]),
+    (
+        "iam-access",
+        &[
+            "dep:svrkit-iam",
+            "svrkit-iam/access",
+            "svrkit-axum?/iam-access",
+            "svrkit-postgres?/iam-access",
+        ],
+    ),
+    (
+        "iam-identity",
+        &[
+            "dep:svrkit-iam",
+            "svrkit-iam/identity",
+            "svrkit-axum?/iam-identity",
+            "svrkit-postgres?/iam-identity",
+            "svrkit-sqlite?/iam",
+        ],
+    ),
     ("iam", &["iam-access", "iam-identity"]),
     ("iam-password", &["dep:svrkit-iam", "svrkit-iam/password"]),
     (
@@ -354,6 +390,10 @@ pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
                 verify_axum_auth_feature_gating(pkg, dep)?;
             }
 
+            if pkg.name == "svrkit-axum" && dep.name == "svrkit-iam" {
+                verify_axum_iam_feature_gating(pkg, dep)?;
+            }
+
             direct_ws_deps.push(dep.name.clone());
         }
 
@@ -365,6 +405,8 @@ pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
             "svrkit-http-client" => verify_http_client_features(pkg)?,
             "svrkit-iam" => verify_iam_features(pkg)?,
             "svrkit-object-store" => verify_object_store_features(pkg)?,
+            "svrkit-sqlite" => verify_sqlite_features(pkg)?,
+            "svrkit-postgres" => verify_postgres_features(pkg)?,
             _ => {}
         }
 
@@ -787,6 +829,108 @@ fn verify_axum_auth_feature_gating(pkg: &Package, dep: &Dependency) -> Result<()
             "SK-AR-01 violation: `svrkit-axum` default features must not enable `auth` / `svrkit-auth`"
                 .to_owned(),
         );
+    }
+    Ok(())
+}
+
+fn verify_axum_iam_feature_gating(pkg: &Package, dep: &Dependency) -> Result<(), String> {
+    if !dep.optional {
+        return Err(
+            "SK-AR-01 violation: `svrkit-axum` may only depend on `svrkit-iam` as an optional dependency behind explicit `iam-*` features"
+                .to_owned(),
+        );
+    }
+    if feature_enables_any(
+        &pkg.features,
+        "default",
+        &[
+            "iam",
+            "iam-access",
+            "iam-identity",
+            "dep:svrkit-iam",
+            "svrkit-iam",
+        ],
+    ) {
+        return Err(
+            "SK-AR-01 violation: `svrkit-axum` default features must not enable `iam` / `svrkit-iam`"
+                .to_owned(),
+        );
+    }
+    require_exact_features(
+        pkg,
+        &[
+            ("iam-access", &["dep:svrkit-iam", "svrkit-iam/access"]),
+            ("iam-identity", &["dep:svrkit-iam", "svrkit-iam/identity"]),
+            ("iam", &["iam-access", "iam-identity"]),
+        ],
+    )
+}
+
+fn verify_sqlite_features(pkg: &Package) -> Result<(), String> {
+    require_optional_deps(pkg, &["svrkit-auth", "svrkit-iam"])?;
+    if feature_enables_any(
+        &pkg.features,
+        "default",
+        &[
+            "iam",
+            "dep:svrkit-iam",
+            "svrkit-iam",
+            "dep:svrkit-auth",
+            "svrkit-auth",
+        ],
+    ) {
+        return Err(
+            "SK-AR-01 violation: `svrkit-sqlite` default features must not enable `iam` / `svrkit-iam` / `svrkit-auth`"
+                .to_owned(),
+        );
+    }
+    if pkg.features.contains_key("iam") {
+        require_exact_features(
+            pkg,
+            &[(
+                "iam",
+                &["dep:svrkit-auth", "dep:svrkit-iam", "svrkit-iam/identity"],
+            )],
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_postgres_features(pkg: &Package) -> Result<(), String> {
+    require_optional_deps(pkg, &["svrkit-auth", "svrkit-iam"])?;
+    if feature_enables_any(
+        &pkg.features,
+        "default",
+        &[
+            "iam",
+            "iam-identity",
+            "iam-access",
+            "dep:svrkit-iam",
+            "svrkit-iam",
+            "dep:svrkit-auth",
+            "svrkit-auth",
+        ],
+    ) {
+        return Err(
+            "SK-AR-01 violation: `svrkit-postgres` default features must not enable `iam` / `svrkit-iam` / `svrkit-auth`"
+                .to_owned(),
+        );
+    }
+    if pkg.features.contains_key("iam")
+        || pkg.features.contains_key("iam-identity")
+        || pkg.features.contains_key("iam-access")
+    {
+        require_exact_features(
+            pkg,
+            &[
+                (
+                    "iam-identity",
+                    &["dep:svrkit-auth", "dep:svrkit-iam", "svrkit-iam/identity"],
+                ),
+                ("iam-access", &["dep:svrkit-iam", "svrkit-iam/access"]),
+                ("iam", &["iam-identity", "iam-access"]),
+            ],
+        )?;
     }
     Ok(())
 }
@@ -1217,8 +1361,8 @@ mod tests {
                             "runtime": ["svrkit-runtime/tokio"],
                             "http": ["dep:svrkit-http"],
                             "auth": ["dep:svrkit-auth", "svrkit-axum?/auth", "svrkit-testing?/auth"],
-                            "iam-access": ["dep:svrkit-iam", "svrkit-iam/access"],
-                            "iam-identity": ["dep:svrkit-iam", "svrkit-iam/identity"],
+                            "iam-access": ["dep:svrkit-iam", "svrkit-iam/access", "svrkit-axum?/iam-access", "svrkit-postgres?/iam-access"],
+                            "iam-identity": ["dep:svrkit-iam", "svrkit-iam/identity", "svrkit-axum?/iam-identity", "svrkit-postgres?/iam-identity", "svrkit-sqlite?/iam"],
                             "iam": ["iam-access", "iam-identity"],
                             "iam-password": ["dep:svrkit-iam", "svrkit-iam/password"],
                             "iam-oidc": ["iam-identity", "http-client", "svrkit-http-client/oidc"],
@@ -1503,7 +1647,31 @@ mod tests {
         };
 
         assert_dag_err("svrkit-iam", |p| add_dep(p, "svrkit-http"));
-        assert_dag_err("svrkit-axum", |p| add_dep(p, "svrkit-iam"));
+        assert_dag_err("svrkit-axum", |p| dep_mut(p, "svrkit-iam").optional = false);
+        assert_dag_err("svrkit-sqlite", |p| {
+            dep_mut(p, "svrkit-iam").optional = false
+        });
+        assert_dag_err("svrkit-postgres", |p| {
+            dep_mut(p, "svrkit-iam").optional = false;
+        });
+        assert_dag_err("svrkit-axum", |p| {
+            p.features
+                .get_mut("default")
+                .expect("default")
+                .push("iam".into());
+        });
+        assert_dag_err("svrkit-sqlite", |p| {
+            p.features
+                .get_mut("default")
+                .expect("default")
+                .push("iam".into());
+        });
+        assert_dag_err("svrkit-postgres", |p| {
+            p.features
+                .get_mut("default")
+                .expect("default")
+                .push("iam".into());
+        });
         assert_dag_err("svrkit", |p| dep_mut(p, "svrkit-iam").optional = false);
         assert_dag_err("svrkit-iam", |p| dep_mut(p, "svrkit-auth").optional = false);
         assert_dag_err("svrkit-iam", |p| {

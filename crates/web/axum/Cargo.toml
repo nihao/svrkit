@@ -8,6 +8,9 @@ description = "Composable Axum HTTP middleware, headers, CORS, observation, and 
 [features]
 default = []
 auth = ["dep:svrkit-auth"]
+iam-access = ["dep:svrkit-iam", "svrkit-iam/access"]
+iam-identity = ["dep:svrkit-iam", "svrkit-iam/identity"]
+iam = ["iam-access", "iam-identity"]
 
 [dependencies]
 axum.workspace = true
@@ -20,6 +23,7 @@ serde_json.workspace = true
 svrkit-auth = { workspace = true, optional = true }
 svrkit-core.workspace = true
 svrkit-http.workspace = true
+svrkit-iam = { workspace = true, optional = true }
 svrkit-runtime = { workspace = true, features = ["tokio"] }
 thiserror.workspace = true
 tokio.workspace = true

@@ -263,6 +263,37 @@ pub enum DenyReason {
     DelegatorGrant(GrantRejectCause),
 }
 
+impl DenyReason {
+    /// Returns a stable, machine-readable `UPPER_SNAKE_CASE` code for this denial reason.
+    #[must_use]
+    pub const fn reason_code(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "INVALID_REQUEST",
+            Self::SnapshotPrincipalMismatch => "SNAPSHOT_PRINCIPAL_MISMATCH",
+            Self::ActorDisabled => "ACTOR_DISABLED",
+            Self::ActorRevoked => "ACTOR_REVOKED",
+            Self::ActorGrant(GrantRejectCause::NotGranted) => "ACTOR_NOT_GRANTED",
+            Self::ActorGrant(GrantRejectCause::Revoked) => "ACTOR_GRANT_REVOKED",
+            Self::ActorGrant(GrantRejectCause::Expired) => "ACTOR_GRANT_EXPIRED",
+            Self::ActorGrant(GrantRejectCause::NotYetValid) => "ACTOR_GRANT_NOT_YET_VALID",
+            Self::OAuthScopeDenied => "OAUTH_SCOPE_DENIED",
+            Self::InvalidDelegation => "INVALID_DELEGATION",
+            Self::DelegationPrincipalMismatch => "DELEGATION_PRINCIPAL_MISMATCH",
+            Self::DelegatorDisabled => "DELEGATOR_DISABLED",
+            Self::DelegatorRevoked => "DELEGATOR_REVOKED",
+            Self::DelegationRevoked => "DELEGATION_REVOKED",
+            Self::DelegationExpired => "DELEGATION_EXPIRED",
+            Self::DelegationNotYetValid => "DELEGATION_NOT_YET_VALID",
+            Self::DelegationScopeExceeded => "DELEGATION_SCOPE_EXCEEDED",
+            Self::DelegationActionNotAllowed => "DELEGATION_ACTION_NOT_ALLOWED",
+            Self::DelegatorGrant(GrantRejectCause::NotGranted) => "DELEGATOR_NOT_GRANTED",
+            Self::DelegatorGrant(GrantRejectCause::Revoked) => "DELEGATOR_GRANT_REVOKED",
+            Self::DelegatorGrant(GrantRejectCause::Expired) => "DELEGATOR_GRANT_EXPIRED",
+            Self::DelegatorGrant(GrantRejectCause::NotYetValid) => "DELEGATOR_GRANT_NOT_YET_VALID",
+        }
+    }
+}
+
 /// Pure fail-closed scope/action authorization decision at explicit timestamp `now`.
 ///
 /// Evaluation order (fail-closed):
@@ -765,5 +796,78 @@ mod tests {
             evaluate_access(&edge, now),
             Err(DenyReason::InvalidDelegation)
         );
+    }
+
+    #[test]
+    fn deny_reason_codes_are_stable_and_unique() {
+        let cases = [
+            (DenyReason::InvalidRequest, "INVALID_REQUEST"),
+            (
+                DenyReason::SnapshotPrincipalMismatch,
+                "SNAPSHOT_PRINCIPAL_MISMATCH",
+            ),
+            (DenyReason::ActorDisabled, "ACTOR_DISABLED"),
+            (DenyReason::ActorRevoked, "ACTOR_REVOKED"),
+            (
+                DenyReason::ActorGrant(GrantRejectCause::NotGranted),
+                "ACTOR_NOT_GRANTED",
+            ),
+            (
+                DenyReason::ActorGrant(GrantRejectCause::Revoked),
+                "ACTOR_GRANT_REVOKED",
+            ),
+            (
+                DenyReason::ActorGrant(GrantRejectCause::Expired),
+                "ACTOR_GRANT_EXPIRED",
+            ),
+            (
+                DenyReason::ActorGrant(GrantRejectCause::NotYetValid),
+                "ACTOR_GRANT_NOT_YET_VALID",
+            ),
+            (DenyReason::OAuthScopeDenied, "OAUTH_SCOPE_DENIED"),
+            (DenyReason::InvalidDelegation, "INVALID_DELEGATION"),
+            (
+                DenyReason::DelegationPrincipalMismatch,
+                "DELEGATION_PRINCIPAL_MISMATCH",
+            ),
+            (DenyReason::DelegatorDisabled, "DELEGATOR_DISABLED"),
+            (DenyReason::DelegatorRevoked, "DELEGATOR_REVOKED"),
+            (DenyReason::DelegationRevoked, "DELEGATION_REVOKED"),
+            (DenyReason::DelegationExpired, "DELEGATION_EXPIRED"),
+            (
+                DenyReason::DelegationNotYetValid,
+                "DELEGATION_NOT_YET_VALID",
+            ),
+            (
+                DenyReason::DelegationScopeExceeded,
+                "DELEGATION_SCOPE_EXCEEDED",
+            ),
+            (
+                DenyReason::DelegationActionNotAllowed,
+                "DELEGATION_ACTION_NOT_ALLOWED",
+            ),
+            (
+                DenyReason::DelegatorGrant(GrantRejectCause::NotGranted),
+                "DELEGATOR_NOT_GRANTED",
+            ),
+            (
+                DenyReason::DelegatorGrant(GrantRejectCause::Revoked),
+                "DELEGATOR_GRANT_REVOKED",
+            ),
+            (
+                DenyReason::DelegatorGrant(GrantRejectCause::Expired),
+                "DELEGATOR_GRANT_EXPIRED",
+            ),
+            (
+                DenyReason::DelegatorGrant(GrantRejectCause::NotYetValid),
+                "DELEGATOR_GRANT_NOT_YET_VALID",
+            ),
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for (reason, expected) in cases {
+            let code = reason.reason_code();
+            assert_eq!(code, expected);
+            assert!(seen.insert(code), "duplicate reason_code: {code}");
+        }
     }
 }

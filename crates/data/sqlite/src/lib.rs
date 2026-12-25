@@ -52,6 +52,8 @@
 //! ```
 
 pub mod error;
+#[cfg(feature = "iam")]
+pub mod iam;
 pub mod idempotency;
 pub mod migrations;
 pub mod pool;

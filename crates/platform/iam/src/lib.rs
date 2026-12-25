@@ -19,12 +19,14 @@
 //!
 //! # Real Contracts and Caller Responsibilities
 //!
-//! - `identity`: fail-closed `(issuer, application, environment)` deployment-binding check and
+//! - `identity`: fail-closed `(issuer, application, environment)` deployment-binding check,
 //!   opaque session lifecycle evaluation reusing `svrkit_auth::evaluate_access_session` with
-//!   monotonic revocation-watermark merging. Does not parse transport headers, verify JWT/OIDC
+//!   monotonic revocation-watermark merging (`identity`), and pure account lifecycle / external
+//!   identity link transitions (`account`). Does not parse transport headers, verify JWT/OIDC
 //!   signatures, fetch JWKS, or query databases.
 //! - `access`: fail-closed exact-scope/action evaluation, non-amplifying bounded delegation
-//!   intersection, and OAuth action ceilings. `Scope::Global` never implicitly matches
+//!   intersection, OAuth action ceilings (`access`), bounded task execution leases (`execution`),
+//!   and secret-free serializable audit records (`audit`). `Scope::Global` never implicitly matches
 //!   `Scope::Resource`, and callers must expand any application-specific hierarchy or inheritance
 //!   into explicit `Grant` facts before evaluation.
 //! - `password`: synchronous Argon2id `v=19` PHC hashing and bounded verification using
@@ -34,10 +36,11 @@
 //!
 //! # Features
 //! - `default = []`: exports strongly-typed actor identity/provenance types ([`principal`]).
-//! - `access`: pure scope/action/delegation evaluation (`access` module; does not depend on
-//!   `svrkit-auth`).
+//! - `access`: pure scope/action/delegation evaluation (`access`), task execution lease
+//!   authorization (`execution`), and audit records (`audit`); does not depend on `svrkit-auth`.
 //! - `identity`: `(issuer, application, environment)` binding and session-lifecycle verification
-//!   reusing `svrkit_auth::evaluate_access_session` (`identity` module).
+//!   reusing `svrkit_auth::evaluate_access_session` (`identity`), plus account lifecycle state
+//!   machine (`account`).
 //! - `password`: synchronous Argon2id PHC hashing/verification using caller-supplied salts and
 //!   `secrecy::SecretString` (`password` module).
 
@@ -45,6 +48,12 @@ pub mod principal;
 
 #[cfg(feature = "access")]
 pub mod access;
+#[cfg(feature = "identity")]
+pub mod account;
+#[cfg(feature = "access")]
+pub mod audit;
+#[cfg(feature = "access")]
+pub mod execution;
 #[cfg(feature = "identity")]
 pub mod identity;
 #[cfg(feature = "password")]

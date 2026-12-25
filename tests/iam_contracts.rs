@@ -320,3 +320,373 @@ mod password_contracts {
         assert!(!format!("{phc:?}").contains("$argon2id$"));
     }
 }
+
+#[cfg(all(feature = "iam-access", feature = "iam-identity"))]
+mod account_and_execution_contracts {
+    use svrkit::core::EpochMs;
+    use svrkit::iam::access::{DelegationFact, GrantSource, PrincipalSnapshot, Scope};
+    use svrkit::iam::account::{AccountError, AccountRecord, AccountStatus, ExternalIdentityLink};
+    use svrkit::iam::audit::{AuthzAuditRecord, AuthzOutcome};
+    use svrkit::iam::execution::{
+        ExecutionLease, ExecutionMode, TaskDenyReason, TaskExecutionRequest,
+        evaluate_task_execution,
+    };
+    use svrkit::iam::{Principal, PrincipalId, PrincipalKind, PrincipalSource};
+
+    use super::access_contracts::{active_grant, active_snapshot, user_principal};
+
+    #[test]
+    fn account_lifecycle_task_lease_and_audit_record_contract() {
+        let user_id = PrincipalId::parse("acct-100").expect("valid id");
+        let created = AccountRecord::create(user_id.clone(), PrincipalKind::User, EpochMs(1_000));
+        assert_eq!(created.account.version, 1);
+        assert_eq!(created.account.auth_version, 1);
+        assert!(!created.invalidate_sessions);
+
+        // External link validation + CAS status transition.
+        let link = ExternalIdentityLink::new("oidc", "core-app", "sub-999").expect("valid link");
+        assert_eq!(link.provider(), "oidc");
+        assert_eq!(
+            created
+                .account
+                .set_status(99, AccountStatus::Disabled, EpochMs(2_000)),
+            Err(AccountError::VersionConflict {
+                expected: 99,
+                actual: 1
+            })
+        );
+        let disabled = created
+            .account
+            .set_status(1, AccountStatus::Disabled, EpochMs(2_000))
+            .expect("disable account");
+        assert!(disabled.invalidate_sessions);
+        assert_eq!(disabled.account.auth_version, 2);
+        assert_eq!(disabled.account.revocation_watermark, Some(EpochMs(2_000)));
+
+        // Task execution lease acting on behalf of an owner, with audit record output.
+        let owner = user_principal("u-owner", PrincipalSource::OpaqueSession);
+        let worker = Principal::new(
+            PrincipalId::parse("svc-worker").expect("valid worker id"),
+            PrincipalKind::Service,
+            PrincipalSource::ServiceAssertion,
+        );
+        let scope = Scope::resource("job_space", "js-1");
+        let owner_grants = [active_grant(
+            GrantSource::Relation("owner"),
+            scope,
+            &["job.run", "job.delete"],
+        )];
+        let worker_grants = [active_grant(
+            GrantSource::Role("runner"),
+            scope,
+            &["job.run"],
+        )];
+        let req = TaskExecutionRequest {
+            lease: ExecutionLease {
+                execution_id: "exec-001",
+                task_name: "routine:reconcile",
+                executor: &worker,
+                issued_at: EpochMs(1_000),
+                not_before: Some(EpochMs(1_000)),
+                expires_at: EpochMs(121_000),
+                max_lease_duration_ms: Some(120_000),
+                revoked: false,
+                allowed_scope: scope,
+                allowed_actions: &["job.run"],
+                mode: ExecutionMode::ActingOnBehalfOf(DelegationFact {
+                    delegation_id: "del-task-1",
+                    delegator: &owner.id,
+                    delegatee: &worker.id,
+                    revoked: false,
+                    not_before: Some(EpochMs(1_000)),
+                    expires_at: EpochMs(121_000),
+                    scope,
+                    allowed_actions: &["job.run"],
+                    delegator_snapshot: PrincipalSnapshot {
+                        principal: &owner.id,
+                        active: true,
+                        revoked: false,
+                        grants: &owner_grants,
+                    },
+                }),
+            },
+            executor_snapshot: active_snapshot(&worker.id, &worker_grants),
+            target: scope,
+            action: "job.run",
+            oauth_allowed_actions: None,
+        };
+
+        let evidence = evaluate_task_execution(&req, EpochMs(5_000)).expect("task lease allowed");
+        let allow_audit =
+            AuthzAuditRecord::from_task_allow(&evidence, EpochMs(5_000), Some("corr-1"));
+        assert_eq!(allow_audit.outcome, AuthzOutcome::Allowed);
+        assert_eq!(allow_audit.execution_id.as_deref(), Some("exec-001"));
+        assert_eq!(allow_audit.delegator_id.as_deref(), Some("u-owner"));
+
+        let deny =
+            evaluate_task_execution(&req, EpochMs(121_000)).expect_err("lease expired at boundary");
+        assert_eq!(deny, TaskDenyReason::LeaseExpired);
+        let deny_audit =
+            AuthzAuditRecord::from_task_deny(&req, deny, EpochMs(121_000), Some("corr-2"));
+        assert_eq!(
+            deny_audit.outcome,
+            AuthzOutcome::Denied {
+                reason_code: TaskDenyReason::LeaseExpired.reason_code().to_owned()
+            }
+        );
+    }
+}
+
+#[cfg(all(feature = "iam-access", feature = "iam-identity", feature = "axum"))]
+mod iam_axum_contracts {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Request, StatusCode, header};
+    use axum::routing::get;
+    use svrkit::axum::iam::{
+        AuthLookupOutcome, AuthenticatedIdentity, AuthenticatedPrincipal, IamErrorPolicy,
+        IdentityAuthConfig, IdentityAuthenticator, OwnedIdentityBinding, OwnedIdentityFact,
+        deny_reason_to_error, with_identity_auth,
+    };
+    use svrkit::core::EpochMs;
+    use svrkit::iam::access::DenyReason;
+    use svrkit::iam::{PrincipalKind, PrincipalSource};
+    use svrkit::runtime::EpochClock;
+    use tower::ServiceExt as _;
+
+    use super::identity_contracts::active_session_record;
+
+    struct StaticAuth;
+
+    impl IdentityAuthenticator for StaticAuth {
+        fn authenticate<'a>(
+            &'a self,
+            headers: &'a HeaderMap,
+        ) -> Pin<Box<dyn Future<Output = AuthLookupOutcome> + Send + 'a>> {
+            let token = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            Box::pin(async move {
+                match token.as_deref() {
+                    Some("Bearer good") => AuthLookupOutcome::Verified(OwnedIdentityFact {
+                        session: Some(active_session_record("u-axum-1", 100, 1_000)),
+                        binding: OwnedIdentityBinding::new(
+                            "https://idp.example",
+                            "core-api",
+                            "prod",
+                        ),
+                        principal_kind: PrincipalKind::User,
+                        source: PrincipalSource::OpaqueSession,
+                        revocation_watermark: Some(EpochMs(100)),
+                    }),
+                    Some("Bearer down") => AuthLookupOutcome::ServiceUnavailable,
+                    _ => AuthLookupOutcome::Unauthenticated,
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn axum_identity_auth_and_error_projection_contract() {
+        let binding = OwnedIdentityBinding::new("https://idp.example", "core-api", "prod");
+        let clock = EpochClock::fixed_millis(250);
+        let config = IdentityAuthConfig::new(binding).with_clock(clock);
+
+        let app = with_identity_auth(
+            Router::new().route(
+                "/me",
+                get(
+                    |AuthenticatedIdentity(id): AuthenticatedIdentity,
+                     AuthenticatedPrincipal(p): AuthenticatedPrincipal| async move {
+                        format!("{}:{}", id.session_id(), p.id.as_str())
+                    },
+                ),
+            ),
+            Arc::new(StaticAuth),
+            config,
+        );
+
+        let ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/me")
+                    .header(header::AUTHORIZATION, "Bearer good")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/me")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauth
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let unavailable = app
+            .oneshot(
+                Request::builder()
+                    .uri("/me")
+                    .header(header::AUTHORIZATION, "Bearer down")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Concealed policy collapses detailed 403 reason codes.
+        let concealed = deny_reason_to_error(
+            DenyReason::DelegationScopeExceeded,
+            IamErrorPolicy::concealed(),
+        );
+        assert_eq!(concealed.code(), "FORBIDDEN");
+        let detailed = deny_reason_to_error(
+            DenyReason::DelegationScopeExceeded,
+            IamErrorPolicy::detailed(),
+        );
+        assert_eq!(detailed.code(), "DELEGATION_SCOPE_EXCEEDED");
+    }
+}
+
+#[cfg(all(feature = "iam-identity", feature = "sqlite"))]
+mod iam_sqlite_contracts {
+    use svrkit::core::EpochMs;
+    use svrkit::iam::account::{AccountStatus, ExternalIdentityLink};
+    use svrkit::iam::identity::{IdentityBinding, RefreshRotationPolicy};
+    use svrkit::iam::{PrincipalId, PrincipalKind, PrincipalSource};
+    use svrkit::sqlite::SqlitePool;
+    use svrkit::sqlite::iam::{
+        NewSqliteSession, SqliteRefreshOutcome, bind_external_identity, create_account,
+        iam_schema_migration, insert_session, resolve_external_identity, rotate_refresh_token_hash,
+        update_account_status, verify_access_token_hash,
+    };
+
+    #[test]
+    fn sqlite_iam_account_session_and_rfc9700_rotation_contract() {
+        let pool = SqlitePool::open_in_memory().expect("in-memory pool");
+        let migrations = [iam_schema_migration(1)];
+        pool.migrate(&migrations).expect("migrate iam");
+
+        let uid = PrincipalId::parse("u-sqlite-1").expect("valid id");
+        let link = ExternalIdentityLink::new("wechat", "mini-app", "wx-sub-1").expect("valid link");
+        let binding = IdentityBinding::new("https://idp.example", "core-api", "prod");
+
+        let uid_c = uid.clone();
+        let link_c = link.clone();
+        pool.write_tx(
+            move |tx| -> Result<(), svrkit::sqlite::iam::SqliteIamError> {
+                let created =
+                    create_account(tx, uid_c.clone(), PrincipalKind::User, EpochMs(1_000))?;
+                bind_external_identity(tx, &link_c, &uid_c, EpochMs(1_000))?;
+                insert_session(
+                    tx,
+                    &NewSqliteSession {
+                        session_id: "sess-sq-1",
+                        principal_id: &uid_c,
+                        binding,
+                        auth_version: created.account.auth_version,
+                        access_token_hash: "acc_hash_1",
+                        refresh_token_hash: Some("ref_hash_1"),
+                        issued_at: EpochMs(1_000),
+                        access_expires_at: EpochMs(10_000),
+                        refresh_expires_at: Some(EpochMs(50_000)),
+                        absolute_expires_at: Some(EpochMs(100_000)),
+                    },
+                )?;
+                Ok(())
+            },
+        )
+        .expect("tx 1");
+
+        let resolved = pool
+            .read(move |conn| resolve_external_identity(conn, &link))
+            .expect("read");
+        assert_eq!(resolved, Some(uid.clone()));
+
+        let verified = pool
+            .read(move |conn| {
+                verify_access_token_hash(
+                    conn,
+                    "acc_hash_1",
+                    binding,
+                    PrincipalSource::OpaqueSession,
+                    EpochMs(2_000),
+                )
+            })
+            .expect("read");
+        assert_eq!(verified.principal().id, uid);
+
+        let policy = RefreshRotationPolicy::new(10_000, 50_000).expect("valid policy");
+        let outcome = pool
+            .write_tx(move |tx| {
+                rotate_refresh_token_hash(
+                    tx,
+                    "ref_hash_1",
+                    "acc_hash_2",
+                    "ref_hash_2",
+                    binding,
+                    policy,
+                    EpochMs(3_000),
+                )
+            })
+            .expect("tx rotate");
+        assert!(matches!(outcome, SqliteRefreshOutcome::Rotated { .. }));
+
+        // Replay of ref_hash_1 triggers RFC 9700 family revocation and persists across commit.
+        let replay = pool
+            .write_tx(move |tx| {
+                rotate_refresh_token_hash(
+                    tx,
+                    "ref_hash_1",
+                    "acc_hash_3",
+                    "ref_hash_3",
+                    binding,
+                    policy,
+                    EpochMs(4_000),
+                )
+            })
+            .expect("tx replay");
+        assert!(matches!(replay, SqliteRefreshOutcome::FamilyRevoked { .. }));
+
+        let post_replay = pool.read(move |conn| {
+            verify_access_token_hash(
+                conn,
+                "acc_hash_2",
+                binding,
+                PrincipalSource::OpaqueSession,
+                EpochMs(4_001),
+            )
+        });
+        assert!(post_replay.is_err());
+
+        // Disabling account increments version & auth_version.
+        let uid_d = uid.clone();
+        let disabled = pool
+            .write_tx(move |tx| {
+                update_account_status(tx, &uid_d, 1, AccountStatus::Disabled, EpochMs(5_000))
+            })
+            .expect("tx disable");
+        assert_eq!(disabled.account.auth_version, 2);
+    }
+}

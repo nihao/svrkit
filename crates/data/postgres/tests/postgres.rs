@@ -1120,3 +1120,502 @@ async fn tx_retry_real_serialization_failure_and_permanent_non_retry() {
     .await
     .expect("tx_retry_real_serialization_failure_and_permanent_non_retry timed out");
 }
+
+#[cfg(all(feature = "iam-identity", feature = "iam-access"))]
+#[tokio::test]
+#[ignore = "requires SVRKIT_TEST_PG_URL"]
+async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_pool() {
+    use svrkit_auth::{RefreshRotationPolicy, SessionRejectReason, hash_opaque_token};
+    use svrkit_core::EpochMs;
+    use svrkit_iam::access::{
+        AccessRequest, Grant, GrantSource, PrincipalSnapshot, Scope, ValidityWindow,
+        evaluate_access,
+    };
+    use svrkit_iam::account::{AccountError, AccountStatus, ExternalIdentityLink};
+    use svrkit_iam::audit::{AuthzAuditRecord, AuthzOutcome};
+    use svrkit_iam::identity::{IdentityBinding, IdentityRejectReason};
+    use svrkit_iam::{Principal, PrincipalId, PrincipalKind, PrincipalSource};
+    use svrkit_postgres::{NewPgSession, PgIamError, PgIamStore, PgRefreshOutcome};
+
+    timeout(TEST_TIMEOUT, async {
+        let url = test_pg_url();
+        let pool = connect_pool(&url, &PgPoolConfig::hardened(4))
+            .await
+            .expect("connect hardened pool");
+        let schema = ephemeral_name("svrkit_test_iam");
+
+        let result = async {
+            pool.execute(format!("CREATE SCHEMA {schema}").as_str())
+                .await
+                .expect("create schema");
+
+            let store = PgIamStore::new(&schema).expect("valid iam store");
+            pool.execute(store.identity_schema_ddl().as_str())
+                .await
+                .expect("create identity schema under search_path = pg_catalog");
+            pool.execute(store.authz_audit_schema_ddl().as_str())
+                .await
+                .expect("create authz audit schema under search_path = pg_catalog");
+
+            // 1. Account create, duplicate rejection, load, CAS mismatch, disable, reactivate, invalidate.
+            let pid = PrincipalId::parse("acct-pg-001").expect("valid principal id");
+            let mut tx = pool.begin().await.expect("begin create account");
+            let created = store
+                .create_account(&mut tx, pid.clone(), PrincipalKind::User, EpochMs(1_000))
+                .await
+                .expect("create account");
+            assert_eq!(created.account.version, 1);
+            assert_eq!(created.account.auth_version, 1);
+            tx.commit().await.expect("commit create account");
+
+            let mut dup_tx = pool.begin().await.expect("begin dup account");
+            let dup_err = store
+                .create_account(
+                    &mut dup_tx,
+                    pid.clone(),
+                    PrincipalKind::User,
+                    EpochMs(1_100),
+                )
+                .await
+                .expect_err("duplicate account must fail");
+            assert!(matches!(
+                dup_err,
+                PgIamError::AlreadyExists { entity: "account" }
+            ));
+            dup_tx.rollback().await.expect("rollback dup account");
+
+            let loaded = store
+                .load_account(&pool, &pid)
+                .await
+                .expect("load account")
+                .expect("account must exist");
+            assert_eq!(loaded, created.account);
+
+            // 2. External identity bind, duplicate check, and resolve.
+            let link = ExternalIdentityLink::new("https://idp.example", "app-prod", "ext-sub-1")
+                .expect("valid external link");
+            let missing_link =
+                ExternalIdentityLink::new("https://idp.example", "app-prod", "ext-sub-none")
+                    .expect("valid missing link");
+            let mut ext_tx = pool.begin().await.expect("begin bind ext");
+            store
+                .bind_external_identity(&mut ext_tx, &link, &pid, EpochMs(1_200))
+                .await
+                .expect("bind external identity");
+            ext_tx.commit().await.expect("commit bind ext");
+
+            let mut dup_ext_tx = pool.begin().await.expect("begin dup ext");
+            let dup_ext = store
+                .bind_external_identity(&mut dup_ext_tx, &link, &pid, EpochMs(1_300))
+                .await
+                .expect_err("duplicate external link must fail");
+            assert!(matches!(
+                dup_ext,
+                PgIamError::AlreadyExists {
+                    entity: "external_identity"
+                }
+            ));
+            dup_ext_tx.rollback().await.expect("rollback dup ext");
+
+            assert_eq!(
+                store
+                    .resolve_external_identity(&pool, &link)
+                    .await
+                    .expect("resolve bound link"),
+                Some(pid.clone())
+            );
+            assert_eq!(
+                store
+                    .resolve_external_identity(&pool, &missing_link)
+                    .await
+                    .expect("resolve unbound link"),
+                None
+            );
+
+            // 3. Session insert & access verification (including binding & expiry checks).
+            let binding = IdentityBinding::new("https://id.example", "core-api", "prod");
+            let wrong_binding = IdentityBinding::new("https://id.example", "core-api", "staging");
+            let a1 = hash_opaque_token("raw-access-v1");
+            let r1 = hash_opaque_token("raw-refresh-v1");
+
+            let mut sess_tx = pool.begin().await.expect("begin insert session");
+            store
+                .insert_session(
+                    &mut sess_tx,
+                    &NewPgSession {
+                        session_id: "sess-pg-1",
+                        principal_id: &pid,
+                        binding,
+                        auth_version: 1,
+                        access_token_hash: &a1,
+                        refresh_token_hash: Some(&r1),
+                        issued_at: EpochMs(2_000),
+                        access_expires_at: EpochMs(12_000),
+                        refresh_expires_at: Some(EpochMs(62_000)),
+                        absolute_expires_at: Some(EpochMs(100_000)),
+                    },
+                )
+                .await
+                .expect("insert session");
+            sess_tx.commit().await.expect("commit insert session");
+
+            let verified = store
+                .verify_access_token_hash(
+                    &pool,
+                    &a1,
+                    binding,
+                    PrincipalSource::OpaqueSession,
+                    EpochMs(5_000),
+                )
+                .await
+                .expect("verify active access token");
+            assert_eq!(verified.principal().id, pid);
+            assert_eq!(verified.principal().kind, PrincipalKind::User);
+            assert_eq!(verified.session_id(), "sess-pg-1");
+
+            let env_err = store
+                .verify_access_token_hash(
+                    &pool,
+                    &a1,
+                    wrong_binding,
+                    PrincipalSource::OpaqueSession,
+                    EpochMs(5_000),
+                )
+                .await
+                .expect_err("wrong environment must fail");
+            assert!(matches!(
+                env_err,
+                PgIamError::Identity(IdentityRejectReason::EnvironmentMismatch)
+            ));
+
+            // 4. RFC 9700 refresh rotation + replay FamilyRevoked persistence.
+            let policy = RefreshRotationPolicy::new(10_000, 60_000).expect("valid policy");
+            let a2 = hash_opaque_token("raw-access-v2");
+            let r2 = hash_opaque_token("raw-refresh-v2");
+            let a3 = hash_opaque_token("raw-access-v3");
+            let r3 = hash_opaque_token("raw-refresh-v3");
+
+            let mut rot_tx = pool.begin().await.expect("begin refresh rotation");
+            let rotated = store
+                .rotate_refresh_token_hash(
+                    &mut rot_tx,
+                    &r1,
+                    &a2,
+                    &r2,
+                    binding,
+                    policy,
+                    EpochMs(6_000),
+                )
+                .await
+                .expect("rotate r1 -> r2");
+            assert_eq!(
+                rotated,
+                PgRefreshOutcome::Rotated {
+                    session_id: "sess-pg-1".to_owned(),
+                    principal_id: pid.clone(),
+                    principal_kind: PrincipalKind::User,
+                    access_expires_at: EpochMs(16_000),
+                    refresh_expires_at: EpochMs(66_000),
+                }
+            );
+            rot_tx.commit().await.expect("commit rotation");
+
+            // Old access hash is no longer valid; new access hash verifies.
+            assert!(matches!(
+                store
+                    .verify_access_token_hash(
+                        &pool,
+                        &a1,
+                        binding,
+                        PrincipalSource::OpaqueSession,
+                        EpochMs(7_000),
+                    )
+                    .await,
+                Err(PgIamError::Identity(IdentityRejectReason::Session(
+                    SessionRejectReason::Unrecognized
+                )))
+            ));
+            assert!(
+                store
+                    .verify_access_token_hash(
+                        &pool,
+                        &a2,
+                        binding,
+                        PrincipalSource::OpaqueSession,
+                        EpochMs(7_000),
+                    )
+                    .await
+                    .is_ok()
+            );
+
+            // Replaying r1 revokes the entire session family and MUST persist on commit.
+            let mut replay_tx = pool.begin().await.expect("begin replay tx");
+            let replay_outcome = store
+                .rotate_refresh_token_hash(
+                    &mut replay_tx,
+                    &r1,
+                    &a3,
+                    &r3,
+                    binding,
+                    policy,
+                    EpochMs(8_000),
+                )
+                .await
+                .expect("replay detection returns FamilyRevoked");
+            assert_eq!(
+                replay_outcome,
+                PgRefreshOutcome::FamilyRevoked {
+                    session_id: "sess-pg-1".to_owned(),
+                    principal_id: pid.clone(),
+                    revoked_at: EpochMs(8_000),
+                    reason: SessionRejectReason::ReplayDetected,
+                }
+            );
+            replay_tx.commit().await.expect("commit replay revocation");
+
+            // Both legitimate r2 and a2 are now rejected as Revoked.
+            let mut after_replay_tx = pool.begin().await.expect("begin post-replay tx");
+            let r2_err = store
+                .rotate_refresh_token_hash(
+                    &mut after_replay_tx,
+                    &r2,
+                    &a3,
+                    &r3,
+                    binding,
+                    policy,
+                    EpochMs(8_500),
+                )
+                .await
+                .expect_err("r2 must be revoked after replay");
+            assert!(matches!(
+                r2_err,
+                PgIamError::Session(SessionRejectReason::Revoked)
+            ));
+            after_replay_tx
+                .rollback()
+                .await
+                .expect("rollback post-replay tx");
+
+            assert!(matches!(
+                store
+                    .verify_access_token_hash(
+                        &pool,
+                        &a2,
+                        binding,
+                        PrincipalSource::OpaqueSession,
+                        EpochMs(8_500),
+                    )
+                    .await,
+                Err(PgIamError::Identity(IdentityRejectReason::Session(
+                    SessionRejectReason::Revoked
+                )))
+            ));
+
+            // 5. Account CAS mismatch, disable (revokes new session), reactivate, and invalidate.
+            let a_fresh = hash_opaque_token("raw-access-fresh");
+            let mut s2_tx = pool.begin().await.expect("begin second session");
+            store
+                .insert_session(
+                    &mut s2_tx,
+                    &NewPgSession {
+                        session_id: "sess-pg-2",
+                        principal_id: &pid,
+                        binding,
+                        auth_version: 1,
+                        access_token_hash: &a_fresh,
+                        refresh_token_hash: None,
+                        issued_at: EpochMs(9_000),
+                        access_expires_at: EpochMs(30_000),
+                        refresh_expires_at: None,
+                        absolute_expires_at: None,
+                    },
+                )
+                .await
+                .expect("insert second session");
+            s2_tx.commit().await.expect("commit second session");
+
+            let mut cas_tx = pool.begin().await.expect("begin cas mismatch tx");
+            let cas_err = store
+                .update_account_status(
+                    &mut cas_tx,
+                    &pid,
+                    99,
+                    AccountStatus::Disabled,
+                    EpochMs(10_000),
+                )
+                .await
+                .expect_err("wrong expected_version must fail");
+            assert!(matches!(
+                cas_err,
+                PgIamError::Account(AccountError::VersionConflict {
+                    expected: 99,
+                    actual: 1
+                })
+            ));
+            cas_tx.rollback().await.expect("rollback cas mismatch tx");
+
+            let mut disable_tx = pool.begin().await.expect("begin disable tx");
+            let disabled = store
+                .update_account_status(
+                    &mut disable_tx,
+                    &pid,
+                    1,
+                    AccountStatus::Disabled,
+                    EpochMs(10_000),
+                )
+                .await
+                .expect("disable account");
+            assert!(disabled.invalidate_sessions);
+            assert_eq!(disabled.account.version, 2);
+            assert_eq!(disabled.account.auth_version, 2);
+            disable_tx.commit().await.expect("commit disable tx");
+
+            assert!(matches!(
+                store
+                    .verify_access_token_hash(
+                        &pool,
+                        &a_fresh,
+                        binding,
+                        PrincipalSource::OpaqueSession,
+                        EpochMs(10_500),
+                    )
+                    .await,
+                Err(PgIamError::Identity(IdentityRejectReason::Session(
+                    SessionRejectReason::Revoked
+                )))
+            ));
+
+            let mut reactivate_tx = pool.begin().await.expect("begin reactivate tx");
+            let reactivated = store
+                .update_account_status(
+                    &mut reactivate_tx,
+                    &pid,
+                    2,
+                    AccountStatus::Active,
+                    EpochMs(11_000),
+                )
+                .await
+                .expect("reactivate account");
+            assert!(!reactivated.invalidate_sessions);
+            assert_eq!(reactivated.account.version, 3);
+            assert_eq!(reactivated.account.auth_version, 2);
+            reactivate_tx.commit().await.expect("commit reactivate tx");
+
+            let a_v2 = hash_opaque_token("raw-access-auth-v2");
+            let mut s3_tx = pool.begin().await.expect("begin v2 session");
+            store
+                .insert_session(
+                    &mut s3_tx,
+                    &NewPgSession {
+                        session_id: "sess-pg-3",
+                        principal_id: &pid,
+                        binding,
+                        auth_version: 2,
+                        access_token_hash: &a_v2,
+                        refresh_token_hash: None,
+                        issued_at: EpochMs(11_500),
+                        access_expires_at: EpochMs(40_000),
+                        refresh_expires_at: None,
+                        absolute_expires_at: None,
+                    },
+                )
+                .await
+                .expect("insert v2 session");
+            s3_tx.commit().await.expect("commit v2 session");
+
+            let mut inv_tx = pool.begin().await.expect("begin invalidate tx");
+            let invalidated = store
+                .invalidate_account_credentials(&mut inv_tx, &pid, 3, EpochMs(12_000))
+                .await
+                .expect("invalidate credentials");
+            assert_eq!(invalidated.account.version, 4);
+            assert_eq!(invalidated.account.auth_version, 3);
+            inv_tx.commit().await.expect("commit invalidate tx");
+
+            assert!(matches!(
+                store
+                    .verify_access_token_hash(
+                        &pool,
+                        &a_v2,
+                        binding,
+                        PrincipalSource::OpaqueSession,
+                        EpochMs(12_500),
+                    )
+                    .await,
+                Err(PgIamError::Identity(IdentityRejectReason::Session(
+                    SessionRejectReason::Revoked
+                )))
+            ));
+
+            // 6. Authz audit persistence roundtrip for both allow & deny records.
+            let actor = Principal::new(
+                pid.clone(),
+                PrincipalKind::User,
+                PrincipalSource::OpaqueSession,
+            );
+            let grants = [Grant {
+                source: GrantSource::Role("editor"),
+                scope: Scope::resource("doc", "doc-1"),
+                actions: &["doc.read"],
+                revoked: false,
+                validity: ValidityWindow::always(),
+            }];
+            let allow_req = AccessRequest {
+                actor: &actor,
+                actor_snapshot: PrincipalSnapshot {
+                    principal: &actor.id,
+                    active: true,
+                    revoked: false,
+                    grants: &grants,
+                },
+                target: Scope::resource("doc", "doc-1"),
+                action: "doc.read",
+                oauth_allowed_actions: None,
+                delegation: None,
+            };
+            let allow_ev = evaluate_access(&allow_req, EpochMs(20_000)).expect("allowed");
+            let allow_rec =
+                AuthzAuditRecord::from_access_allow(&allow_ev, EpochMs(20_000), Some("corr-allow"));
+
+            let deny_req = AccessRequest {
+                action: "doc.delete",
+                ..allow_req
+            };
+            let deny_reason = evaluate_access(&deny_req, EpochMs(21_000)).expect_err("denied");
+            let deny_rec = AuthzAuditRecord::from_access_deny(
+                &deny_req,
+                deny_reason,
+                EpochMs(21_000),
+                Some("corr-deny"),
+            );
+
+            let allow_id = Uuid::new_v4();
+            let deny_id = Uuid::new_v4();
+            store
+                .insert_authz_audit_event(&pool, allow_id, &allow_rec)
+                .await
+                .expect("insert allow audit event");
+            store
+                .insert_authz_audit_event(&pool, deny_id, &deny_rec)
+                .await
+                .expect("insert deny audit event");
+
+            let events = store
+                .list_authz_audit_events_for_actor(&pool, pid.as_str(), 10)
+                .await
+                .expect("list audit events");
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0], (deny_id, deny_rec));
+            assert_eq!(events[1], (allow_id, allow_rec));
+            assert!(matches!(events[0].1.outcome, AuthzOutcome::Denied { .. }));
+            assert_eq!(events[1].1.outcome, AuthzOutcome::Allowed);
+        };
+
+        result.await;
+
+        drop_schema_cascade(&pool, &schema).await;
+        pool.close().await;
+    })
+    .await
+    .expect("iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_pool timed out");
+}

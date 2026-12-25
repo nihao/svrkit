@@ -4,6 +4,8 @@
 //! transaction retry helpers for `svrkit`.
 
 pub mod error;
+#[cfg(any(feature = "iam-identity", feature = "iam-access"))]
+pub mod iam;
 pub mod idempotency;
 pub mod migrations;
 pub mod pool;
@@ -16,6 +18,12 @@ pub mod timestamp;
 pub mod unnest;
 
 pub use error::{PgError, PgSqlxError};
+#[cfg(feature = "iam-access")]
+pub use iam::MAX_AUTHZ_AUDIT_LIST_LIMIT;
+#[cfg(feature = "iam-identity")]
+pub use iam::{NewPgSession, PgRefreshOutcome};
+#[cfg(any(feature = "iam-identity", feature = "iam-access"))]
+pub use iam::{PgIamError, PgIamStore};
 pub use idempotency::{
     IdempotencyReceipt, IdempotencyReplay, IdempotencyRequest, NewIdempotencyReceipt,
     PgIdempotencyError, PgIdempotencyStore,
