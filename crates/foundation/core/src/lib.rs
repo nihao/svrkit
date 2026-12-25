@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Zero-I/O, zero-Tokio, protocol-agnostic core primitives for `svrkit`:
 //! - Audited cryptographic & encoding helpers ([`crypto`])
+//! - Redacted, zeroizing secret wrappers ([`secret`])
 //! - Strongly-typed epoch timestamps ([`time`]) and typed identifiers ([`id`])
 //! - Pointer-sized semantic [`ApplicationError`], fail-closed [`ErrorExposure`], and [`SafeDiagnostic`] ([`error`])
 //! - Dual-track pagination and bounded Base64URL JSON cursors ([`pagination`])
@@ -13,6 +14,7 @@ pub mod id;
 pub mod idempotency;
 pub mod pagination;
 pub mod retry;
+pub mod secret;
 pub mod time;
 
 pub use error::{
@@ -20,7 +22,7 @@ pub use error::{
     DiagnosticRedactor, ErrorDefinition, ErrorExposure, ErrorKind, InvalidParameter,
     SafeDiagnostic, ValidationErrors, format_safe_diagnostic,
 };
-pub use id::{IdFormatError, MAX_ID_LEN, TypedId};
+pub use id::{IdFormatError, MAX_ID_LEN, TypedId, is_valid_token};
 pub use idempotency::{
     DigestBindingOutcome, GLOBAL_SCOPE_KIND, IdempotencyKey, IdempotencyKeyCharset,
     IdempotencyKeyError, IdempotencyOutcome, IdempotencyPolicy, IdempotencyScope,
@@ -38,4 +40,5 @@ pub use retry::{
     classify_application_error_in_phase, classify_error_chain, classify_error_chain_in_phase,
     classify_io_error, classify_io_error_in_phase, contains_corrupt_fact,
 };
+pub use secret::{Secret, SecretString, deserialize_optional_secret};
 pub use time::{EpochMicros, EpochMs, EpochSecs};

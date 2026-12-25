@@ -25,7 +25,7 @@ use thiserror::Error;
 
 pub use argon2::password_hash::SaltString;
 pub use argon2::{Params, ParamsBuilder};
-pub use secrecy::{ExposeSecret, SecretString};
+pub use svrkit_core::secret::{ExposeSecret, SecretString};
 
 /// Minimum raw salt length in bytes (128 bits).
 pub const MIN_RAW_SALT_BYTES: usize = 16;

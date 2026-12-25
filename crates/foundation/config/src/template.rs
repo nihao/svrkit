@@ -103,22 +103,6 @@ where
     Ok(out)
 }
 
-/// Expands `${...}` placeholders against process environment variables (`std::env::var`),
-/// surfacing invalid UTF-8 values as [`TemplateError::NonUnicodeEnv`].
-pub fn expand_env_template_os(template: &str) -> Result<String, TemplateError> {
-    try_expand_env_template(template, &os_env_lookup)
-}
-
-pub(crate) fn os_env_lookup(name: &str) -> Result<Option<String>, TemplateError> {
-    match std::env::var(name) {
-        Ok(val) => Ok(Some(val)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(TemplateError::NonUnicodeEnv {
-            name: name.to_owned(),
-        }),
-    }
-}
-
 fn find_matching_brace(template: &str, start: usize) -> Result<usize, TemplateError> {
     let mut depth = 1_usize;
     for (offset, ch) in template[start..].char_indices() {

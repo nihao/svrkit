@@ -8,6 +8,7 @@ description = "Zero-I/O pure core primitives for svrkit"
 [dependencies]
 base64 = "0.22"
 hmac = "0.12"
+secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

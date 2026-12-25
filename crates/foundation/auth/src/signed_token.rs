@@ -11,6 +11,7 @@ use std::fmt;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use svrkit_core::EpochSecs;
 use svrkit_core::crypto::{base64url_decode, base64url_encode, constant_time_eq, hmac_sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -184,6 +185,16 @@ impl SignedTokenCodec {
         self.decode_with_exp(token, now_epoch_secs, ExpiringClaims::exp_epoch_secs)
     }
 
+    /// Verifies and decodes a token whose claims implement [`ExpiringClaims`] at an explicit
+    /// typed [`EpochSecs`] timestamp.
+    pub fn decode_at<T: DeserializeOwned + ExpiringClaims>(
+        &self,
+        token: &str,
+        now: EpochSecs,
+    ) -> Result<T, SignedTokenError> {
+        self.decode(token, now.as_secs())
+    }
+
     /// Verifies and decodes a token using an explicit expiration accessor `exp_epoch_secs` and
     /// caller-supplied `now_epoch_secs`.
     ///
@@ -347,6 +358,16 @@ mod tests {
         );
         assert_eq!(
             codec.decode::<SyntheticPrincipalClaims>(&token, 2_000_000_001),
+            Err(SignedTokenError::Expired)
+        );
+        assert_eq!(
+            codec
+                .decode_at::<SyntheticPrincipalClaims>(&token, EpochSecs(1_999_999_999))
+                .unwrap(),
+            claims
+        );
+        assert_eq!(
+            codec.decode_at::<SyntheticPrincipalClaims>(&token, EpochSecs(2_000_000_000)),
             Err(SignedTokenError::Expired)
         );
 

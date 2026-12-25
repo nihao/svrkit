@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use svrkit_core::{EpochMicros, EpochMs, EpochSecs};
+
 /// Wall-clock time source returning signed microseconds since the UNIX epoch.
 ///
 /// Supports live system time, custom function pointers (constructible in `const` contexts),
@@ -77,6 +79,24 @@ impl EpochClock {
         Self::fixed_micros(secs.saturating_mul(1_000_000))
     }
 
+    /// Returns a deterministic mutable clock initialized to typed [`EpochMs`].
+    #[must_use]
+    pub fn fixed(ms: EpochMs) -> Self {
+        Self::fixed_millis(ms.as_ms())
+    }
+
+    /// Returns a deterministic mutable clock initialized to typed [`EpochMicros`].
+    #[must_use]
+    pub fn fixed_epoch_micros(us: EpochMicros) -> Self {
+        Self::fixed_micros(us.as_micros())
+    }
+
+    /// Returns a deterministic mutable clock initialized to typed [`EpochSecs`].
+    #[must_use]
+    pub fn fixed_epoch_secs(secs: EpochSecs) -> Self {
+        Self::fixed_secs(secs.as_secs())
+    }
+
     /// Returns the current timestamp in microseconds since UNIX epoch.
     #[must_use]
     pub fn now_micros(&self) -> i64 {
@@ -103,6 +123,24 @@ impl EpochClock {
     #[must_use]
     pub fn now_secs(&self) -> i64 {
         self.now_micros() / 1_000_000
+    }
+
+    /// Returns the current timestamp as a typed [`EpochMs`].
+    #[must_use]
+    pub fn now(&self) -> EpochMs {
+        EpochMs(self.now_millis())
+    }
+
+    /// Returns the current timestamp as a typed [`EpochMicros`].
+    #[must_use]
+    pub fn now_epoch_micros(&self) -> EpochMicros {
+        EpochMicros(self.now_micros())
+    }
+
+    /// Returns the current timestamp as a typed [`EpochSecs`].
+    #[must_use]
+    pub fn now_epoch_secs(&self) -> EpochSecs {
+        EpochSecs(self.now_secs())
     }
 
     /// Advances a fixed clock by `delta` microseconds and returns the new timestamp.
@@ -188,5 +226,32 @@ mod tests {
         assert!(clock.set_micros(i64::MAX));
         assert_eq!(clock.advance_micros(1), None);
         assert!(format!("{clock:?}").contains("EpochClock::Fixed"));
+    }
+
+    #[test]
+    fn typed_epoch_constructors_and_getters_match_raw_units() {
+        let from_ms = EpochClock::fixed(EpochMs(1_700_000_000_500));
+        assert_eq!(from_ms.now(), EpochMs(1_700_000_000_500));
+        assert_eq!(
+            from_ms.now_epoch_micros(),
+            EpochMicros(1_700_000_000_500_000)
+        );
+        assert_eq!(from_ms.now_epoch_secs(), EpochSecs(1_700_000_000));
+
+        let from_us = EpochClock::fixed_epoch_micros(EpochMicros(1_700_000_000_123_456));
+        assert_eq!(
+            from_us.now_epoch_micros(),
+            EpochMicros(1_700_000_000_123_456)
+        );
+        assert_eq!(from_us.now(), EpochMs(1_700_000_000_123));
+        assert_eq!(from_us.now_epoch_secs(), EpochSecs(1_700_000_000));
+
+        let from_secs = EpochClock::fixed_epoch_secs(EpochSecs(1_700_000_042));
+        assert_eq!(from_secs.now_epoch_secs(), EpochSecs(1_700_000_042));
+        assert_eq!(from_secs.now(), EpochMs(1_700_000_042_000));
+        assert_eq!(
+            from_secs.now_epoch_micros(),
+            EpochMicros(1_700_000_042_000_000)
+        );
     }
 }

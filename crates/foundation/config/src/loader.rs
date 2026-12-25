@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 
-use super::template::{TemplateError, os_env_lookup, try_expand_env_template};
+use super::os_env_lookup;
+use super::template::{TemplateError, try_expand_env_template};
 
 /// Origin of the raw TOML document resolved by [`TomlConfigLoader`].
 #[derive(Debug, Clone, PartialEq, Eq)]

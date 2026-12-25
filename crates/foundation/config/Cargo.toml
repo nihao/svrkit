@@ -12,8 +12,8 @@ toml = ["dep:toml"]
 
 [dependencies]
 dotenvy = { workspace = true, optional = true }
-secrecy = { version = "0.10.3", features = ["serde"] }
 serde.workspace = true
+svrkit-core.workspace = true
 thiserror.workspace = true
 toml = { workspace = true, optional = true }
 

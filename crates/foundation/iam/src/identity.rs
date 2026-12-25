@@ -181,9 +181,9 @@ pub fn evaluate_identity(
                 min_issued_at_ms: Some(watermark),
                 ..record.clone()
             };
-            svrkit_auth::evaluate_access_session(Some(&adjusted), now.as_ms())?
+            svrkit_auth::evaluate_access_session_at(Some(&adjusted), now)?
         }
-        (session, _) => svrkit_auth::evaluate_access_session(session, now.as_ms())?,
+        (session, _) => svrkit_auth::evaluate_access_session_at(session, now)?,
     };
 
     let principal_id = PrincipalId::parse(&active.subject_id)

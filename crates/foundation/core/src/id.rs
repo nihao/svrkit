@@ -17,6 +17,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// Maximum UTF-8 byte length permitted for a validated [`TypedId`].
 pub const MAX_ID_LEN: usize = 128;
 
+/// Returns `true` when `value` is non-empty, has no leading/trailing whitespace, and contains no
+/// Unicode control characters.
+#[must_use]
+pub fn is_valid_token(value: &str) -> bool {
+    !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
+}
+
 /// Validation error returned when parsing or deserializing a [`TypedId`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IdFormatError {
@@ -354,5 +361,27 @@ mod tests {
         let i = ItemId::try_from(String::from("item-1")).unwrap();
         assert_eq!(serde_json::to_string(&t).unwrap(), r#""tenant-1""#);
         assert_eq!(i.into_inner(), "item-1");
+    }
+
+    #[test]
+    fn is_valid_token_enforces_non_empty_trimmed_and_no_control_chars() {
+        for valid in ["a", "acct-42", "https://id.example", "two words", "😀"] {
+            assert!(is_valid_token(valid), "expected valid token: `{valid}`");
+        }
+        for invalid in [
+            "",
+            " ",
+            " leading",
+            "trailing ",
+            "\tindent",
+            "line\nbreak",
+            "has\0nul",
+            "del\u{007f}char",
+        ] {
+            assert!(
+                !is_valid_token(invalid),
+                "expected invalid token: `{invalid:?}`"
+            );
+        }
     }
 }

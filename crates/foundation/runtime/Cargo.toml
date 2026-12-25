@@ -10,6 +10,7 @@ default = []
 tokio = ["dep:tokio", "dep:tokio-util", "dep:tracing"]
 
 [dependencies]
+svrkit-core.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 tokio-util = { version = "0.7", default-features = false, optional = true }

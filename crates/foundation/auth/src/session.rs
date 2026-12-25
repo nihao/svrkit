@@ -18,6 +18,7 @@
 
 use std::fmt;
 
+use svrkit_core::EpochMs;
 use svrkit_core::crypto::{constant_time_eq, sha256_hex};
 use thiserror::Error;
 
@@ -267,6 +268,14 @@ pub fn evaluate_access_session(
     })
 }
 
+/// Typed-[`EpochMs`] entrypoint delegating to [`evaluate_access_session`].
+pub fn evaluate_access_session_at(
+    record: Option<&AccessSessionRecord>,
+    now: EpochMs,
+) -> Result<ActiveAccessSession, SessionRejectReason> {
+    evaluate_access_session(record, now.as_ms())
+}
+
 /// Pure RFC 9700 refresh token rotation and replay-detection decision at explicit `now_ms`.
 ///
 /// # Transactional Semantics
@@ -377,6 +386,17 @@ pub fn decide_refresh_rotation(
     }
 }
 
+/// Typed-[`EpochMs`] entrypoint delegating to [`decide_refresh_rotation`].
+#[must_use]
+pub fn decide_refresh_rotation_at(
+    record: Option<&RefreshSessionRecord>,
+    presented_refresh_hash: &str,
+    now: EpochMs,
+    policy: &RefreshRotationPolicy,
+) -> RefreshDecision {
+    decide_refresh_rotation(record, presented_refresh_hash, now.as_ms(), policy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,6 +445,14 @@ mod tests {
                 subject_id: "user-001".to_owned(),
                 effective_expires_at_ms: 5_000,
             })
+        );
+        assert_eq!(
+            evaluate_access_session_at(Some(&base), EpochMs(4_999)),
+            evaluate_access_session(Some(&base), 4_999)
+        );
+        assert_eq!(
+            evaluate_access_session_at(Some(&base), EpochMs(5_000)),
+            Err(SessionRejectReason::Expired)
         );
 
         // Absolute cap lowers effective expiry.
@@ -500,6 +528,10 @@ mod tests {
                 next_access_expires_at_ms: 7_000,
                 next_refresh_expires_at_ms: 15_000,
             }
+        );
+        assert_eq!(
+            decide_refresh_rotation_at(Some(&rec), &h2, EpochMs(5_000), &policy),
+            decide_refresh_rotation(Some(&rec), &h2, 5_000, &policy)
         );
 
         // Absolute family expiry caps rotated expiries.

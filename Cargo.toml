@@ -5,6 +5,7 @@ members = [
     "crates/foundation/auth",
     "crates/foundation/config",
     "crates/foundation/runtime",
+    "crates/foundation/iam",
     "crates/web/http",
     "crates/web/axum",
     "crates/web/server",
@@ -14,7 +15,6 @@ members = [
     "crates/data/postgres",
     "crates/data/sqlite",
     "crates/data/object-store",
-    "crates/platform/iam",
     "crates/platform/llm",
     "crates/platform/mcp-gateway",
     "xtask",
@@ -33,6 +33,7 @@ http-body-util = "0.1"
 percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
 rustls = { version = "0.23.43", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -49,7 +50,7 @@ svrkit-config = { path = "crates/foundation/config", version = "0.3.0" }
 svrkit-core = { path = "crates/foundation/core", version = "0.3.0" }
 svrkit-http = { path = "crates/web/http", version = "0.3.0" }
 svrkit-http-client = { path = "crates/web/http-client", version = "0.3.0" }
-svrkit-iam = { path = "crates/platform/iam", version = "0.3.0", default-features = false }
+svrkit-iam = { path = "crates/foundation/iam", version = "0.3.0", default-features = false }
 svrkit-llm = { path = "crates/platform/llm", version = "0.3.0" }
 svrkit-mcp-gateway = { path = "crates/platform/mcp-gateway", version = "0.3.0" }
 svrkit-object-store = { path = "crates/data/object-store", version = "0.3.0" }
@@ -84,8 +85,8 @@ default = ["server"]
 runtime = ["svrkit-runtime/tokio"]
 http = ["dep:svrkit-http"]
 auth = ["dep:svrkit-auth", "svrkit-axum?/auth", "svrkit-testing?/auth"]
-iam-access = ["dep:svrkit-iam", "svrkit-iam/access", "svrkit-axum?/iam-access", "svrkit-postgres?/iam-access"]
-iam-identity = ["dep:svrkit-iam", "svrkit-iam/identity", "svrkit-axum?/iam-identity", "svrkit-postgres?/iam-identity", "svrkit-sqlite?/iam"]
+iam-access = ["dep:svrkit-iam", "svrkit-iam/access", "svrkit-axum?/iam-access", "svrkit-postgres?/iam-access", "svrkit-sqlite?/iam-access"]
+iam-identity = ["dep:svrkit-iam", "svrkit-iam/identity", "svrkit-axum?/iam-identity", "svrkit-postgres?/iam-identity", "svrkit-sqlite?/iam-identity"]
 iam = ["iam-access", "iam-identity"]
 iam-password = ["dep:svrkit-iam", "svrkit-iam/password"]
 iam-oidc = ["iam-identity", "http-client", "svrkit-http-client/oidc"]
@@ -99,6 +100,7 @@ http-client = ["dep:svrkit-http-client"]
 http-client-router = ["http-client", "svrkit-http-client/router"]
 llm = ["http-client", "dep:svrkit-llm"]
 openapi = ["dep:svrkit-openapi"]
+openapi-export = ["openapi", "svrkit-openapi/fs"]
 openapi-axum = ["openapi", "svrkit-openapi/axum"]
 openapi-utoipa = ["openapi", "svrkit-openapi/utoipa"]
 openapi-schemars = ["openapi", "svrkit-openapi/schemars"]

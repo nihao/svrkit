@@ -88,7 +88,8 @@ pub use csrf::{
 pub use session::{
     AccessSessionRecord, ActiveAccessSession, RefreshDecision, RefreshRotationPolicy,
     RefreshSessionRecord, SessionPolicyError, SessionRejectReason, decide_refresh_rotation,
-    evaluate_access_session, hash_opaque_token,
+    decide_refresh_rotation_at, evaluate_access_session, evaluate_access_session_at,
+    hash_opaque_token,
 };
 pub use signed_token::{
     DEFAULT_MAX_TOKEN_PAYLOAD_BYTES, ExpiringClaims, MAX_TOKEN_PREFIX_LEN, SignedTokenCodec,

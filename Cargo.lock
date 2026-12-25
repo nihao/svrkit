@@ -2213,9 +2213,9 @@ name = "svrkit-config"
 version = "0.3.0"
 dependencies = [
  "dotenvy",
- "secrecy",
  "serde",
  "serde_json",
+ "svrkit-core",
  "thiserror 2.0.24",
  "toml",
 ]
@@ -2226,6 +2226,7 @@ version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "hmac",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2",
@@ -2257,7 +2258,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "svrkit-config",
  "svrkit-core",
  "svrkit-runtime",
  "thiserror 2.0.24",
@@ -2272,7 +2272,6 @@ name = "svrkit-iam"
 version = "0.3.0"
 dependencies = [
  "argon2",
- "secrecy",
  "serde",
  "serde_json",
  "svrkit-auth",
@@ -2284,10 +2283,13 @@ dependencies = [
 name = "svrkit-llm"
 version = "0.3.0"
 dependencies = [
+ "axum",
  "bytes",
+ "futures-core",
  "serde",
  "serde_json",
- "svrkit-config",
+ "svrkit-core",
+ "svrkit-http",
  "svrkit-http-client",
  "svrkit-runtime",
  "thiserror 2.0.24",
@@ -2320,13 +2322,11 @@ dependencies = [
  "bytes",
  "jiff",
  "percent-encoding",
- "reqwest",
- "rustls",
  "svrkit-core",
+ "svrkit-http-client",
  "svrkit-runtime",
  "thiserror 2.0.24",
  "tokio",
- "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -2366,6 +2366,7 @@ dependencies = [
 name = "svrkit-runtime"
 version = "0.3.0"
 dependencies = [
+ "svrkit-core",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
@@ -3263,6 +3264,7 @@ name = "xtask"
 version = "0.3.0"
 dependencies = [
  "proc-macro2",
+ "quote",
  "serde",
  "serde_json",
  "syn 2.0.119",

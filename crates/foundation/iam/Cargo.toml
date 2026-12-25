@@ -9,11 +9,10 @@ description = "Zero-I/O pure identity, access decision, and optional password ha
 default = []
 access = ["dep:svrkit-core"]
 identity = ["dep:svrkit-auth", "dep:svrkit-core"]
-password = ["dep:argon2", "dep:secrecy"]
+password = ["dep:argon2", "dep:svrkit-core"]
 
 [dependencies]
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash", "zeroize"], optional = true }
-secrecy = { version = "0.10.3", default-features = false, optional = true }
 serde.workspace = true
 svrkit-auth = { workspace = true, optional = true }
 svrkit-core = { workspace = true, optional = true }

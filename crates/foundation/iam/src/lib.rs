@@ -30,7 +30,7 @@
 //!   `Scope::Resource`, and callers must expand any application-specific hierarchy or inheritance
 //!   into explicit `Grant` facts before evaluation.
 //! - `password`: synchronous Argon2id `v=19` PHC hashing and bounded verification using
-//!   caller-supplied CSPRNG salts and `secrecy::SecretString`. Async services must offload
+//!   caller-supplied CSPRNG salts and `svrkit_core::SecretString`. Async services must offload
 //!   hashing/verification to a blocking worker pool, and callers own CSPRNG salt generation,
 //!   rehash-on-upgrade policy, rate limiting/lockout, and missing-account timing equalization.
 //!
@@ -42,7 +42,7 @@
 //!   reusing `svrkit_auth::evaluate_access_session` (`identity`), plus account lifecycle state
 //!   machine (`account`).
 //! - `password`: synchronous Argon2id PHC hashing/verification using caller-supplied salts and
-//!   `secrecy::SecretString` (`password` module).
+//!   `svrkit_core::SecretString` (`password` module).
 
 pub mod principal;
 
@@ -63,8 +63,12 @@ pub use principal::{
     MAX_PRINCIPAL_ID_LEN, Principal, PrincipalId, PrincipalIdError, PrincipalKind, PrincipalSource,
 };
 
+#[cfg(any(feature = "access", feature = "identity", feature = "password"))]
+pub(crate) use svrkit_core::is_valid_token;
+
 /// Returns `true` when `value` is non-empty, has no leading/trailing whitespace, and contains no
 /// Unicode control characters.
+#[cfg(not(any(feature = "access", feature = "identity", feature = "password")))]
 pub(crate) fn is_valid_token(value: &str) -> bool {
     !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
 }
