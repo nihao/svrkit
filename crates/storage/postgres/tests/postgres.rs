@@ -334,6 +334,8 @@ async fn least_privilege_runtime_role_and_migration_inventory_readiness() {
                 QualifiedTable::new(&schema, "_sqlx_migrations").expect("ledger table");
             let idem_tbl =
                 QualifiedTable::new(&schema, "idempotency_receipts").expect("idem table");
+            let upsert_tbl =
+                QualifiedTable::new(&schema, "stateful_records").expect("insert_update table");
             let mutable_tbl = QualifiedTable::new(&schema, "items").expect("mutable table");
             let secret_tbl = QualifiedTable::new(&schema, "secret_admin").expect("secret table");
 
@@ -341,9 +343,11 @@ async fn least_privilege_runtime_role_and_migration_inventory_readiness() {
                 .execute(
                     format!(
                         "CREATE TABLE {ledger} (version bigint PRIMARY KEY, success boolean NOT NULL, checksum bytea NOT NULL); \
+                         CREATE TABLE {upsert} (id uuid PRIMARY KEY, state text NOT NULL); \
                          CREATE TABLE {mutable} (id uuid PRIMARY KEY, label text NOT NULL); \
                          CREATE TABLE {secret} (id uuid PRIMARY KEY);",
                         ledger = ledger_tbl,
+                        upsert = upsert_tbl,
                         mutable = mutable_tbl,
                         secret = secret_tbl,
                     )
@@ -398,6 +402,7 @@ async fn least_privilege_runtime_role_and_migration_inventory_readiness() {
                          REVOKE ALL ON ALL TABLES IN SCHEMA {schema} FROM PUBLIC, {role_name}; \
                          GRANT SELECT ON TABLE {ledger_tbl} TO {role_name}; \
                          GRANT SELECT, INSERT ON TABLE {idem_tbl} TO {role_name}; \
+                         GRANT SELECT, INSERT, UPDATE ON TABLE {upsert_tbl} TO {role_name}; \
                          GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {mutable_tbl} TO {role_name};"
                     )
                     .as_str(),
@@ -411,6 +416,7 @@ async fn least_privilege_runtime_role_and_migration_inventory_readiness() {
                 .with_forbidden_schemas([forbidden_schema.as_str()])
                 .with_read_only_tables([ledger_tbl.qualified_name()])
                 .with_append_only_tables([idem_tbl.qualified_name()])
+                .with_insert_update_tables([upsert_tbl.qualified_name()])
                 .with_mutable_tables([mutable_tbl.qualified_name()])
                 .with_forbidden_tables([secret_tbl.qualified_name()]);
             policy.forbid_database_temp = !public_has_temp;

@@ -57,7 +57,8 @@ pub use retry::{
     retry_transaction, retry_transaction_with,
 };
 pub use roles::{
-    RoleVerificationReport, RuntimeRolePolicy, assert_runtime_role, verify_runtime_role,
+    DbPrivilegePolicy, RoleVerificationReport, RuntimeRolePolicy, TablePrivilegeRule,
+    TablePrivileges, assert_runtime_role, verify_runtime_role,
 };
 pub use sqlstate::{classify_sqlstate, classify_sqlstate_in_phase};
 pub use timestamp::{PG_EPOCH_UNIX_MICROS, PgTimestamp};
