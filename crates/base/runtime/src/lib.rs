@@ -12,6 +12,8 @@ pub mod blocking;
 #[cfg(feature = "tokio")]
 pub mod lifecycle;
 #[cfg(feature = "tokio")]
+pub mod outbox;
+#[cfg(feature = "tokio")]
 pub mod supervisor;
 
 pub use cancel::{CancelOnDrop, CancellationToken, CancelledError};
@@ -29,6 +31,10 @@ pub use blocking::{
 };
 #[cfg(feature = "tokio")]
 pub use lifecycle::{Lifecycle, ShutdownListener, ShutdownSignal};
+#[cfg(feature = "tokio")]
+pub use outbox::{
+    AsyncOutboxStore, BoxOutboxFuture, OutboxStore, OutboxWorker, OutboxWorkerConfig,
+};
 #[cfg(feature = "tokio")]
 pub use readiness::ReadinessRegistry;
 #[cfg(feature = "tokio")]

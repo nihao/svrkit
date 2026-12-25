@@ -12,6 +12,7 @@ pub mod crypto;
 pub mod error;
 pub mod id;
 pub mod idempotency;
+pub mod outbox;
 pub mod pagination;
 pub mod retry;
 pub mod secret;
@@ -29,6 +30,13 @@ pub use idempotency::{
     IdempotencyScopeError, MAX_PRINTABLE_IDEMPOTENCY_KEY_LEN, MAX_SAFE_IDEMPOTENCY_KEY_LEN,
     MAX_SCOPE_KEY_LEN, MAX_SCOPE_KIND_LEN, StoredIdempotencyRecord, compute_payload_sha256,
     compute_payload_sha256_bytes, evaluate_digest_binding, evaluate_idempotency_replay,
+};
+pub use outbox::{
+    MAX_OUTBOX_DEDUP_KEY_LEN, MAX_OUTBOX_ERROR_LEN, MAX_OUTBOX_OWNER_LEN, MAX_OUTBOX_TOPIC_LEN,
+    OutboxBatchSummary, OutboxDispatchOutcome, OutboxEnqueueOutcome, OutboxFailureAction,
+    OutboxJob, OutboxJobSpec, OutboxRetryPolicy, OutboxStatus, OutboxTopic, OutboxValidationError,
+    decide_outbox_failure, sanitize_outbox_error, validate_outbox_dedup_key,
+    validate_outbox_job_id, validate_outbox_owner,
 };
 pub use pagination::{
     CursorError, CursorPage, DEFAULT_MAX_CURSOR_BYTES, DEFAULT_MAX_PAGE_LIMIT, DEFAULT_PAGE_LIMIT,
