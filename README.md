@@ -4,7 +4,7 @@
 
 > **Breaking Version（`0.3.0`）**：`0.3.0` 为破坏性版本，不保留 `0.2` 旧模块名、旧类型名或旧 Feature 别名（如 `ai-client`、`telemetry-tracing`、`host`、`test-support`、`ServerHost`、`AppBuilder`、`HttpStack`）。从 `0.2` 升级请直接对照下方[旧 → 新迁移速查](#02--03-用户迁移速查)。
 
-`svrkit` 采用 **「零协议纯核 + 独立纯 HTTP 协议层 + 框架/传输适配器 + 组合根宿主」** 分层，工作区包含 **16 个子包**（按 `crates/{foundation,web,data,platform}/<pkg>` 分组，另根保留门面 `svrkit` 与验证工具 `xtask`）：
+`svrkit` 采用 **「零协议纯核 + 独立纯 HTTP 协议层 + 框架/传输适配器 + 组合根宿主」** 分层，工作区包含 **16 个子包**（按 `crates/{base,security,web,storage,ai}/<pkg>` 分组，另根保留门面 `svrkit` 与验证工具 `xtask`）：
 
 - **零 Tokio 纯核边界**：`--no-default-features`（`core` + `config` + 同步 `runtime`）以及 `http`、`auth`、`iam-access`/`iam-identity`/`iam`/`iam-password`、`toml`/`dotenv`、`s3-presign`、`openapi` 子集均零 Tokio、零网络 I/O；
 - **协议与框架彻底解耦**：`svrkit::core` 不含 HTTP 状态码、RFC 9457 Problem Details 或 `SQLSTATE`；`svrkit::http` 是纯同步 HTTP 协议层；`svrkit::axum` 负责 Axum 0.8 集成；`svrkit::server` 负责监听、探针自动调度与双阶段优雅停机；`svrkit::testing` 零 `svrkit-server` 依赖；
@@ -28,13 +28,14 @@
 | crates/web/        | `http` (零 Tokio 协议/SSE) | `axum` (RouterBuilder/health)  |
 | (6 个子包)         | `server` (宿主/停机) | `testing` (零 server 内存测试)    |
 |                    | `openapi` (3.1 审计/导出) | `http-client` (含 opt `oidc`) |
-| crates/platform/   | `llm` (零 Axum 多协议流式) | `mcp-gateway` (安全网关)       |
+| crates/ai/         | `llm` (零 Axum 多协议流式) | `mcp-gateway` (安全网关)       |
 | (2 个子包)         |                                                           |
-| crates/data/       | `postgres` (sqlx 0.8) | `sqlite` (rusqlite WAL)           |
+| crates/storage/    | `postgres` (sqlx 0.8) | `sqlite` (rusqlite WAL)           |
 | (3 个子包)         | `object-store` (默认零 Tokio SigV4; opt `backend`)        |
-| crates/foundation/ | `core` (L0 协议无关纯核/Secret) | `auth` (零 Tokio 认证纯核) |
-| (5 个子包)         | `config` (TOML/${ENV}) | `runtime` (opt `tokio`)          |
-|                    | `iam` (零 Tokio 纯决策: access/identity/password)          |
+| crates/security/   | `auth` (零 Tokio 认证纯核)                                 |
+| (2 个子包)         | `iam` (零 Tokio 纯决策: access/identity/password)          |
+| crates/base/       | `core` (L0 协议无关纯核/Secret) | `config` (TOML/${ENV})  |
+| (3 个子包，常驻)    | `runtime` (同步默认，opt `tokio`)                          |
 +-----------------------------------------------------------------------------+
 ```
 
@@ -371,7 +372,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features --lock
 
 ### 条件 PostgreSQL 真实实例测试（一次性库纪律）
 
-[crates/data/postgres/tests/postgres.rs](crates/data/postgres/tests/postgres.rs) 中的 6 个集成测试（含硬化连接池、角色/迁移校验、幂等、事务重试及 IAM 账户/会话/RFC 9700 刷新轮换/授权审计落库）默认标记 `#[ignore = "requires SVRKIT_TEST_PG_URL"]`。测试会创建并清理临时 schema 与角色，**必须仅指向专门的一次性测试数据库，严禁指向共享或生产库**：
+[crates/storage/postgres/tests/postgres.rs](crates/storage/postgres/tests/postgres.rs) 中的 6 个集成测试（含硬化连接池、角色/迁移校验、幂等、事务重试及 IAM 账户/会话/RFC 9700 刷新轮换/授权审计落库）默认标记 `#[ignore = "requires SVRKIT_TEST_PG_URL"]`。测试会创建并清理临时 schema 与角色，**必须仅指向专门的一次性测试数据库，严禁指向共享或生产库**：
 
 ```bash
 SVRKIT_TEST_PG_URL="postgres://postgres:postgres@127.0.0.1:5432/svrkit_disposable_test" \

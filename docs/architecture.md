@@ -8,15 +8,17 @@
 
 ## 1. Workspace 拓扑与实际直接依赖 DAG
 
-工作区包含 **16 个子包**，按职责归入 `crates/{foundation,web,data,platform}/<pkg>`（分组目录不设 `Cargo.toml`），另于根目录保留门面 `svrkit` 与验证器 `xtask`。约定：**`A → B`** 表示 crate `A` 在 `[dependencies]`（**normal 生产依赖**，对应 `cargo tree -e normal`）中实际直接依赖工作区 crate `B`；`(opt: <feature>)` 表示仅在对应 Feature 启用时拉入。白名单由 [xtask/src/dag.rs](../xtask/src/dag.rs) 与根 [Cargo.toml](../Cargo.toml) 共同锁定。
+工作区包含 **16 个子包**，按职责归入 `crates/{base,security,web,storage,ai}/<pkg>`（分组目录不设 `Cargo.toml`，目录级依赖严格单向无环：`base` ← `security` ← `{web, storage}` ← `ai`），另于根目录保留门面 `svrkit` 与验证器 `xtask`。约定：**`A → B`** 表示 crate `A` 在 `[dependencies]`（**normal 生产依赖**，对应 `cargo tree -e normal`）中实际直接依赖工作区 crate `B`；`(opt: <feature>)` 表示仅在对应 Feature 启用时拉入。白名单由 [xtask/src/dag.rs](../xtask/src/dag.rs) 与根 [Cargo.toml](../Cargo.toml) 共同锁定。
 
 ```text
-# crates/foundation/（5 个子包：零 Tokio 基础层、纯认证核与纯 IAM 决策核）
-svrkit-core        (crates/foundation/core)        无工作区依赖；协议无关纯核，统一 Secret/SecretString、EpochMs、无 HTTP/Problem/SQLSTATE
-svrkit-config      (crates/foundation/config)      → svrkit-core；opt: toml, dotenv
-svrkit-runtime     (crates/foundation/runtime)     → svrkit-core（typed EpochClock::now() -> EpochMs）；opt: tokio 启异步监督/阻塞池
-svrkit-auth        (crates/foundation/auth)        → svrkit-core（零 Tokio 纯认证决策核）
-svrkit-iam         (crates/foundation/iam)         → svrkit-core (opt: access/identity/password), svrkit-auth (opt: identity)（default = []；零 Tokio；opt: password → argon2）
+# crates/base/（3 个子包：根门面常驻底座，默认零 Tokio）
+svrkit-core        (crates/base/core)              无工作区依赖；协议无关纯核，统一 Secret/SecretString、EpochMs、无 HTTP/Problem/SQLSTATE
+svrkit-config      (crates/base/config)            → svrkit-core；opt: toml, dotenv
+svrkit-runtime     (crates/base/runtime)           → svrkit-core（typed EpochClock::now() -> EpochMs）；opt: tokio 启异步监督/阻塞池
+
+# crates/security/（2 个子包：零 Tokio 协议无关认证/授权纯决策核；传输/中间件安全适配归各协议域，基础 Secret/crypto 留 base/core）
+svrkit-auth        (crates/security/auth)          → svrkit-core（零 Tokio 纯认证决策核）
+svrkit-iam         (crates/security/iam)           → svrkit-core (opt: access/identity/password), svrkit-auth (opt: identity)（default = []；零 Tokio；opt: password → argon2）
 
 # crates/web/（6 个子包：纯 HTTP 协议/SSE、Axum 集成、运行宿主、测试、OpenAPI 与出站客户端）
 svrkit-http        (crates/web/http)               → svrkit-core（零 Tokio / 零 Axum 纯同步 HTTP 协议层，含 `sse` 协议解码）
@@ -26,14 +28,14 @@ svrkit-testing     (crates/web/testing)            → svrkit-axum, svrkit-http,
 svrkit-openapi     (crates/web/openapi)            → svrkit-core（opt: fs/axum/scalar/utoipa/schemars）
 svrkit-http-client (crates/web/http-client)        → svrkit-core, svrkit-runtime[tokio]（无 svrkit-config；opt: router → axum/tower; opt: oidc → oauth2 5）
 
-# crates/data/（3 个子包：持久化与对象存储，全部零 HTTP/Axum/server 依赖）
-svrkit-postgres    (crates/data/postgres)          → svrkit-core, svrkit-runtime[tokio], svrkit-auth/svrkit-iam (opt: iam-identity/iam-access/iam)（sqlx 0.8）
-svrkit-sqlite      (crates/data/sqlite)            → svrkit-core, svrkit-runtime[tokio], svrkit-auth/svrkit-iam (opt: iam-identity/iam-access/iam)（rusqlite WAL）
-svrkit-object-store(crates/data/object-store)      → svrkit-core, svrkit-runtime[tokio] (opt: backend), svrkit-http-client (opt: backend)（默认零 Tokio SigV4）
+# crates/storage/（3 个子包：SQL 持久化与对象存储，全部零 HTTP/Axum/server 依赖）
+svrkit-postgres    (crates/storage/postgres)       → svrkit-core, svrkit-runtime[tokio], svrkit-auth/svrkit-iam (opt: iam-identity/iam-access/iam)（sqlx 0.8）
+svrkit-sqlite      (crates/storage/sqlite)         → svrkit-core, svrkit-runtime[tokio], svrkit-auth/svrkit-iam (opt: iam-identity/iam-access/iam)（rusqlite WAL）
+svrkit-object-store(crates/storage/object-store)   → svrkit-core, svrkit-runtime[tokio] (opt: backend), svrkit-http-client (opt: backend)（默认零 Tokio SigV4）
 
-# crates/platform/（2 个子包：LLM 与 MCP 网关，全部禁止依赖 svrkit-server）
-svrkit-llm         (crates/platform/llm)           → svrkit-core, svrkit-http, svrkit-http-client, svrkit-runtime[tokio]（无 svrkit-config，零 Axum）
-svrkit-mcp-gateway (crates/platform/mcp-gateway)   → svrkit-core, svrkit-http, svrkit-axum
+# crates/ai/（2 个子包：多协议 LLM 客户端与 MCP 网关，全部禁止依赖 svrkit-server）
+svrkit-llm         (crates/ai/llm)                 → svrkit-core, svrkit-http, svrkit-http-client, svrkit-runtime[tokio]（无 svrkit-config，零 Axum）
+svrkit-mcp-gateway (crates/ai/mcp-gateway)         → svrkit-core, svrkit-http, svrkit-axum
 
 # 根门面（仅聚合工作区子包，无外部 normal 依赖；default = ["server"]）
 svrkit             → svrkit-core, svrkit-config, svrkit-runtime (default-features = false)
@@ -88,14 +90,14 @@ svrkit             → svrkit-core, svrkit-config, svrkit-runtime (default-featu
 | 编号 / 门禁 | 规则定义 | 类型 | 实际验证入口 |
 | :--- | :--- | :--- | :--- |
 | **`SK-AR-01`** | **单向无环 DAG 与 Feature 门控**：严格执行允许边白名单（16 子包 + 根 + `xtask`）；全部适配器、`svrkit-iam` 与 `svrkit-testing` 禁止 normal 依赖 `svrkit-server`；`svrkit-testing` 默认与 `auth` 隔离；`svrkit-iam` 默认空特性且 5 个根 IAM Feature 均不默认启用；根包 `default = ["server"]` 不启用可选适配器/IAM/遥测/TLS/配置解析器；禁止全部 **10 个** `0.2` 已移除 Feature 别名（`ai-client`、`telemetry-tracing`、`host`、`client`、`client-router`、`storage`、`db-postgres`、`db-sqlite`、`mcp`、`test-support`）回流。 | 机械门禁 | [xtask/src/dag.rs](../xtask/src/dag.rs) + [xtask/src/matrix.rs](../xtask/src/matrix.rs) |
-| **`SK-AR-02`** | **纯核与纯协议零副作用**：`crates/foundation/{core,auth,iam}/src/**`、`crates/web/http/src/**`、`crates/web/http-client/src/{url,retry}.rs`、`crates/platform/llm/src/{chat,sse,openai,gemini}.rs`、`crates/data/postgres/src/sqlstate.rs` 及所有 `**/protocol/**`、`**/pure.rs`、`**/model.rs` 生产源码禁止引用异步/I/O/隐式 RNG crate（含 `oauth2`/`getrandom`/`rand`）、`std::{fs,net,env}`、`SystemTime::now`/`Instant::now`。 | 机械门禁 | [xtask/src/dag.rs](../xtask/src/dag.rs) + [xtask/src/audit.rs](../xtask/src/audit.rs) |
-| **Core 协议纯洁性** | `crates/foundation/core/src/**` 禁止公开任何 HTTP 状态码（`status_code`/`with_status_override`）、RFC 9457 Problem（`ProblemDetails`/`ProblemPolicy`/`render_problem`）、`IdempotencyMismatchPolicy`、`classify_http_status`、`SQLSTATE`、`WebOrigin` 或 `EntityTag` 符号。 | 机械门禁 | [xtask/src/audit.rs](../xtask/src/audit.rs)（`verify_core_protocol_purity`） |
-| **DB HTTP 隔离** | `crates/data/{sqlite,postgres}/src/**` 禁止依赖或引用 `svrkit-http`/`svrkit-axum`/`axum` 及 `IdempotencyMismatchPolicy`/`Conflict409`/`Rejected422`/`Problem*`。 | 机械门禁 | [xtask/src/dag.rs](../xtask/src/dag.rs) + [xtask/src/audit.rs](../xtask/src/audit.rs)（`verify_db_http_isolation`） |
+| **`SK-AR-02`** | **纯核与纯协议零副作用**：`crates/base/core/src/**`、`crates/security/{auth,iam}/src/**`、`crates/web/http/src/**`、`crates/web/http-client/src/{url,retry}.rs`、`crates/ai/llm/src/{chat,sse,openai,gemini}.rs`、`crates/storage/postgres/src/sqlstate.rs` 及所有 `**/protocol/**`、`**/pure.rs`、`**/model.rs` 生产源码禁止引用异步/I/O/隐式 RNG crate（含 `oauth2`/`getrandom`/`rand`）、`std::{fs,net,env}`、`SystemTime::now`/`Instant::now`。 | 机械门禁 | [xtask/src/dag.rs](../xtask/src/dag.rs) + [xtask/src/audit.rs](../xtask/src/audit.rs) |
+| **Core 协议纯洁性** | `crates/base/core/src/**` 禁止公开任何 HTTP 状态码（`status_code`/`with_status_override`）、RFC 9457 Problem（`ProblemDetails`/`ProblemPolicy`/`render_problem`）、`IdempotencyMismatchPolicy`、`classify_http_status`、`SQLSTATE`、`WebOrigin` 或 `EntityTag` 符号。 | 机械门禁 | [xtask/src/audit.rs](../xtask/src/audit.rs)（`verify_core_protocol_purity`） |
+| **DB HTTP 隔离** | `crates/storage/{sqlite,postgres}/src/**` 禁止依赖或引用 `svrkit-http`/`svrkit-axum`/`axum` 及 `IdempotencyMismatchPolicy`/`Conflict409`/`Rejected422`/`Problem*`。 | 机械门禁 | [xtask/src/dag.rs](../xtask/src/dag.rs) + [xtask/src/audit.rs](../xtask/src/audit.rs)（`verify_db_http_isolation`） |
 | **Prelude 符号预算** | 根 [src/prelude.rs](../src/prelude.rs) 公开导出符号数 `<= 15`，且严禁 `pub use ...::*` glob 重导出。 | 机械门禁 | [xtask/src/audit.rs](../xtask/src/audit.rs)（`verify_prelude_budget`） |
 | **`SK-AR-03`** | **数据策略优于 `dyn Trait`**：跨项目差异以值类型建模（`ProblemPolicy`、`IdempotencyPolicy`、`IdempotencyMismatchPolicy`、`HttpDefaults`、`CsrfPolicy`、`OpenApiAuditPolicy`、`PgSessionConfig`、`McpErrorPolicy`）；仅在真实 I/O 或多后端边界使用 Trait（`ObjectStorage`/`AsyncObjectStorage`、`ObservationHook`、`BearerVerifier`/`AsyncBearerVerifier`、`IdentityAuthenticator`/`AsyncIdentityAuthenticator`、`SecurityAuditSink`），并以 Rust 2024 原生 RPITIT `Async*` 扩展 Trait + 毯式实现兼顾零 `Box::pin` 样板与 `Arc<dyn ...>` 兼容。 | 人工评审 | 公共 API 评审 |
 | **`SK-AR-04`** | **Parse, Don't Validate**：边界输入在入口解析为不可构造非法状态的强类型值（`TypedId`、`IdempotencyKey`、`IdempotencyScope`、`WebOrigin`、`HttpBaseUrl`、`ObjectKey`、`QualifiedTable`、`ParsedJson<Raw, Domain>`）。 | 机械门禁 + 人工评审 | 边界单测 + API 评审 |
 | **`SK-AR-05`** | **薄命令式外壳**：Handler、中间件与 DB 适配器仅编排「加载事实 → 纯决策 → 落副作用」；严禁持有数据库连接或 SQLite 写锁期间 `.await` `BlockingExecutor` 或出站网络 I/O。 | 人工评审 + 集成测试 | 代码评审 + 并发阻塞测试 |
-| **`SK-AR-06`** | **指针大小错误与 Fail-Closed 损坏短路**：`size_of::<ApplicationError>() == size_of::<usize>()` 且 `size_of::<Result<(), ApplicationError>>() == size_of::<usize>()`；任何链上携带 `DataIntegrityError` 的错误强制归类 `ErrorExposure::CorruptFact`，重试首行短路 `RetryClass::Permanent`，对外映射为脱敏 `500 corrupt_fact` 且不可降级。 | 机械门禁 | [crates/foundation/core/src/error.rs](../crates/foundation/core/src/error.rs) 编译期 `const assert!` + 单测 |
+| **`SK-AR-06`** | **指针大小错误与 Fail-Closed 损坏短路**：`size_of::<ApplicationError>() == size_of::<usize>()` 且 `size_of::<Result<(), ApplicationError>>() == size_of::<usize>()`；任何链上携带 `DataIntegrityError` 的错误强制归类 `ErrorExposure::CorruptFact`，重试首行短路 `RetryClass::Permanent`，对外映射为脱敏 `500 corrupt_fact` 且不可降级。 | 机械门禁 | [crates/base/core/src/error.rs](../crates/base/core/src/error.rs) 编译期 `const assert!` + 单测 |
 | **`SK-AR-07`** | **库源码领域中立**：`src/**` 与 `crates/**/src/**` 生产源码（跳过 `#[cfg(test)]` 与文档注释）禁止出现下游产品词；`docs/**` 与 `tests/compatibility/**` 不受此限。 | 机械门禁 | [xtask/src/audit.rs](../xtask/src/audit.rs)（`verify_product_neutrality`） |
 | **`SK-AR-08`** | **零 Unsafe 与严苛静态门禁**：全工作区 `#![forbid(unsafe_code)]`，Clippy `deny` `allow_attributes`、`unwrap_used`、`print_stdout`、`print_stderr`、`dbg_macro`、`todo`、`unimplemented`（见根 [Cargo.toml](../Cargo.toml)）。 | 机械门禁 | `cargo clippy --workspace --all-targets --all-features -- -D warnings` |
 
@@ -181,7 +183,7 @@ svrkit             → svrkit-core, svrkit-config, svrkit-runtime (default-featu
 | **`HttpDefaults` / `RouteGroup` `request_timeout`** | **仅覆盖请求进入至响应头返回**（`next.run(req)`） | 超时返 `408 REQUEST_TIMEOUT` Problem JSON；**不覆盖**流式响应头发出后的 body 传输（SSE/流式组应显式设 `.with_request_timeout(None)`） |
 | **`RouteGroup` `ConcurrencyBudget`** | **覆盖整个响应体生命周期**（直至 body EOF、错误或 Drop） | 满载立拒或等待 `acquire_timeout` 后返 `503`，防止 SSE/大下载无限占槽 |
 | **有界 SSE（`SseConfig`）** | 响应头发出后的事件流 | 显式 `capacity` + 三选一背压（`Block` / `DropNewest` / `DisconnectSlowSubscriber`）；`spawn_sse_response` 断连立即触发 `CancellationToken`；`spawn_sequenced_sse_response` 订阅断连**不误杀** `SequencedSseHub` 生产者；心跳/空闲支持 `SseClock::Tokio` 或确定性 `ManualSseClock`；自动写 `Cache-Control: no-store` 与 `x-accel-buffering: no` |
-| **阻塞计算舱壁（`BlockingExecutor`）** | 有界 `Semaphore` 排队 + `spawn_blocking`（见 [crates/foundation/runtime/src/blocking.rs](../crates/foundation/runtime/src/blocking.rs)） | **协作式取消，不强杀 OS 线程**：Future Drop、触发 `CancellationToken` 或超 `deadline` 时 `CancelOnDrop` 立即置位，由闭包调用 `BlockingContext::checkpoint()` 主动退出；**`OwnedSemaphorePermit` 移入 `spawn_blocking` 闭包**，直到闭包真正返回或 panic 展开才释放；自动传播 `tracing::Dispatch` 与 `Span` |
+| **阻塞计算舱壁（`BlockingExecutor`）** | 有界 `Semaphore` 排队 + `spawn_blocking`（见 [crates/base/runtime/src/blocking.rs](../crates/base/runtime/src/blocking.rs)） | **协作式取消，不强杀 OS 线程**：Future Drop、触发 `CancellationToken` 或超 `deadline` 时 `CancelOnDrop` 立即置位，由闭包调用 `BlockingContext::checkpoint()` 主动退出；**`OwnedSemaphorePermit` 移入 `spawn_blocking` 闭包**，直到闭包真正返回或 panic 展开才释放；自动传播 `tracing::Dispatch` 与 `Span` |
 | **出站传输（`JsonTransport`）** | `get` / `post_json` / `post_json_stream` | 三级独立超时：`first_byte_timeout`、`chunk_idle_timeout`、`total_wall_timeout`，叠加 `max_response_bytes` 与 `CancellationToken` 抢占取消 |
 
 ---
@@ -205,20 +207,20 @@ svrkit             → svrkit-core, svrkit-config, svrkit-runtime (default-featu
 - **`svrkit-sqlite`**：文件模式 `1` 专用 `IMMEDIATE` 写连接（带微秒级 `WriteLockWaitStats`）+ `N` 只读 WAL 连接（`PRAGMA query_only = ON`）；`:memory:` 测试模式同样在读路径强制 `query_only`。提供 `SqliteIdempotencyStore` 与对称 `iam-access`/`iam-identity` 门控的 `SqliteIamStore`；仅在 `SqlitePool::migrate` 时管理 `_schema_migrations`（历史迁移 SQL 篡改报 `DataIntegrityError`）；幂等表 DDL 由应用通过 `IDEMPOTENCY_RECORDS_DDL` / `idempotency_records_migration` 显式纳入。
 - **`svrkit-postgres`**：`PgPoolConfig::hardened` 强制连接初始化执行 `SET search_path = pg_catalog` 及分别安全钳制的 `statement_timeout`、`lock_timeout`、`idle_in_transaction_session_timeout`，并在 `after_release` 检查淘汰脏事务连接；提供最小权限角色校验（`verify_runtime_role`）、迁移清点就绪检查（`verify_migration_inventory`）、`assert_unnest_bounds!`、`PgIdempotencyStore`（`pg_advisory_xact_lock` + 规范排序防死锁 + `ROWS FROM (pg_catalog.unnest(...))` 批量收据）及独立纯模块 `sqlstate::classify_sqlstate*`。
 - **三态重试分类与事务重试**：`svrkit-sqlite` 提供失败关闭的重试分类而非自动重试；`svrkit-postgres` 的事务重试辅助仅允许只读或显式可重放事务对 `RetryClass::Transient` 重试。两者均将 `DataIntegrityError` 首行短路为 `RetryClass::Permanent`；**提交期不确定失败归类为 `RetryClass::UnknownOutcome`，严禁盲目重试**，必须通过幂等收据或业务对账恢复。
-- **PG 一次性测试库纪律**：[crates/data/postgres/tests/postgres.rs](../crates/data/postgres/tests/postgres.rs) 中的 6 个真实库测试均标记 `#[ignore = "requires SVRKIT_TEST_PG_URL"]`，会创建并清理临时 schema 与角色，**必须仅指向专门的一次性测试数据库**并通过 `SVRKIT_TEST_PG_URL=... cargo test --locked -p svrkit-postgres --all-features --test postgres -- --ignored` 运行；未设变量时在验收中显式记为 `skipped (SVRKIT_TEST_PG_URL unset)`。
+- **PG 一次性测试库纪律**：[crates/storage/postgres/tests/postgres.rs](../crates/storage/postgres/tests/postgres.rs) 中的 6 个真实库测试均标记 `#[ignore = "requires SVRKIT_TEST_PG_URL"]`，会创建并清理临时 schema 与角色，**必须仅指向专门的一次性测试数据库**并通过 `SVRKIT_TEST_PG_URL=... cargo test --locked -p svrkit-postgres --all-features --test postgres -- --ignored` 运行；未设变量时在验收中显式记为 `skipped (SVRKIT_TEST_PG_URL unset)`。
 
 ### 6.4 出站传输、OIDC、LLM、对象存储与 MCP 安全边界
 
 - **`svrkit-http-client` & `svrkit-llm`**：真实 `reqwest` 传输层自带局部 `rustls` Ring + `webpki-roots`（不依赖进程全局 `CryptoProvider`）、默认禁重定向、禁自动重试、支持 `no_proxy` 且错误脱敏密钥与上游响应体；契约测试统一通过 `JsonTransport::from_router`（`router` 特性）驱动真实内存 `axum::Router` 完成。**明确边界：`HttpBaseUrl::parse` 仅校验基础 URL 语法卫生，不等于出站授权，也不单独构成完整 SSRF 防护**（不拦截私网/回环 IP、不做 DNS 解析或防重绑定），业务或网络出口层必须独立实施 Host/IP/CIDR 白名单。
 - **`svrkit-http-client/oidc`（根 `iam-oidc`）工程边界**：[crates/web/http-client/src/oidc.rs](../crates/web/http-client/src/oidc.rs) 提供有界原始 HTTP 传输 `OidcHttpClient`，实现 `oauth2` 5 的 `AsyncHttpClient` Trait 供上游 `openidconnect` / `oauth2` 客户端执行发现、JWKS 与换票请求，**绝非 IdP（不签发令牌、不维护登录/会话状态机、不验证 JWT/JWKS 签名）**。默认强制局部 `rustls` Ring、禁重定向/禁重试/禁环境代理、`1s` 连接超时、`2s` 总超时、逐块 `64 KiB` 响应体上限、严格 `https://` 且禁 userinfo/fragment（仅显式测试标志允许 `http://127.0.0.1`），错误结构化脱敏且原样透传 2xx/非 2xx 响应；出口白名单由调用方通过 `with_outbound_policy` 或网络出口层补齐。
 - **`svrkit-object-store`**：默认 `s3-presign` 为零 Tokio 显式时间戳 SigV4 纯核；`object-store`（`backend` 特性）提供带读写并发舱壁与 SHA-256 校验的 `LocalFsStorage`（原子临时文件写入）与 `S3Storage`（复用 `svrkit-http-client` 硬化客户端，二者均通过 Rust 2024 原生 `AsyncObjectStorage` 实现并毯式兼容 `Arc<dyn ObjectStorage>`）。
-- **`svrkit-mcp-gateway`**：[crates/platform/mcp-gateway/src/gateway.rs](../crates/platform/mcp-gateway/src/gateway.rs) 强制 `Host`/`:authority` 与 `Origin` 白名单（`403`）、拒绝任意 `Cookie`（`401` + `WWW-Authenticate: Bearer resource_metadata="..."`）、含 chunked 的 `64 KiB` 体限（`413`）、无条件 `Cache-Control: no-store`，同步拒止路径走零堆分配 `svrkit_axum::middleware::ResponseFuture::immediate`，并将 `ApplicationError` Fail-Closed 映射为真实 `rmcp::ErrorData`（内部/`ServiceNotReady`/`DataIntegrityError` 强制脱敏）。**明确边界**：
+- **`svrkit-mcp-gateway`**：[crates/ai/mcp-gateway/src/gateway.rs](../crates/ai/mcp-gateway/src/gateway.rs) 强制 `Host`/`:authority` 与 `Origin` 白名单（`403`）、拒绝任意 `Cookie`（`401` + `WWW-Authenticate: Bearer resource_metadata="..."`）、含 chunked 的 `64 KiB` 体限（`413`）、无条件 `Cache-Control: no-store`，同步拒止路径走零堆分配 `svrkit_axum::middleware::ResponseFuture::immediate`，并将 `ApplicationError` Fail-Closed 映射为真实 `rmcp::ErrorData`（内部/`ServiceNotReady`/`DataIntegrityError` 强制脱敏）。**明确边界**：
   - 网关绝不以 `Authorization: Bearer` 存在性冒充鉴权，必须注入 `BearerAuthPolicy::Verified(Arc<dyn BearerVerifier>)`（或通过 `BearerAuthPolicy::verified(...)` 传入 `AsyncBearerVerifier` 实现）或显式 `BearerAuthPolicy::DelegatedToUpstream`；
   - **后端故障 `500`/`503` 脱敏**：认证存储或强一致持久化审计库不可用时，`BearerVerifier` 应返回 `BearerAuthError::ServiceUnavailable`（`503`）；内部异常返回 `BearerAuthError::Internal`（`500`）——两者均无明细字段，由网关按 RFC 9457 `5xx` Fail-Closed 脱敏、强制 `no-store` 且不下发 `WWW-Authenticate` 挑战，避免误映射为 `401`/`403`；
   - **强一致审计不归 sink**：`SecurityAuditSink` 仅用于观测性（observation-only）拒止事件记录；**强一致持久化安全审计**归属外部 `BearerVerifier`（审计写入失败返回 `ServiceUnavailable` 以 `503` 失败关闭）或应用业务事务层。
 - **组合根全局单例**：`telemetry`（`svrkit::server::telemetry::try_init_tracing`）与 `rustls-ring`（`svrkit::server::tls::ensure_rustls_ring_provider`）完全独立、幂等且仅在二进制 `fn main` 显式调用；`ensure_rustls_ring_provider` 准确区分 `InstalledRing` / `AlreadyInstalledRing` / `AlreadyInstalledOther`。
 
-### 6.5 IAM 纯决策与 Argon2 密码哈希边界（[crates/foundation/iam/src/lib.rs](../crates/foundation/iam/src/lib.rs)）
+### 6.5 IAM 纯决策与 Argon2 密码哈希边界（[crates/security/iam/src/lib.rs](../crates/security/iam/src/lib.rs)）
 
 - **用户事实与产品资格边界**：`svrkit-iam` 全部决策函数仅消费上游服务端权威加载的可信事实（`IdentityFact`、`AccessSessionRecord`、`Principal`、`PrincipalSnapshot`、`Grant`、`DelegationFact`）与显式 `EpochMs`；`Principal` 刻意不实现 `Deserialize`，严禁直接从客户端头或请求体构造；账户状态、租户/产品资格及角色/资源层级展开均由上游服务端加载并传入。
 - **`Scope` 精确匹配**：`Scope::Global` 仅匹配 `Scope::Global`，绝不隐式覆盖具体资源 `Scope::Resource { kind, id }`；`GrantSource::Relation` 仅在 `Scope::Resource` 上合法。

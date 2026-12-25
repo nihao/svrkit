@@ -1,22 +1,22 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/foundation/core",
-    "crates/foundation/auth",
-    "crates/foundation/config",
-    "crates/foundation/runtime",
-    "crates/foundation/iam",
+    "crates/base/core",
+    "crates/base/config",
+    "crates/base/runtime",
+    "crates/security/auth",
+    "crates/security/iam",
     "crates/web/http",
     "crates/web/axum",
     "crates/web/server",
     "crates/web/openapi",
     "crates/web/testing",
     "crates/web/http-client",
-    "crates/data/postgres",
-    "crates/data/sqlite",
-    "crates/data/object-store",
-    "crates/platform/llm",
-    "crates/platform/mcp-gateway",
+    "crates/storage/postgres",
+    "crates/storage/sqlite",
+    "crates/storage/object-store",
+    "crates/ai/llm",
+    "crates/ai/mcp-gateway",
     "xtask",
 ]
 
@@ -44,21 +44,21 @@ tower-http = { version = "0.6", features = ["cors", "trace", "timeout", "limit"]
 tracing = "0.1"
 webpki-roots = "1"
 
-svrkit-auth = { path = "crates/foundation/auth", version = "0.3.0" }
+svrkit-auth = { path = "crates/security/auth", version = "0.3.0" }
 svrkit-axum = { path = "crates/web/axum", version = "0.3.0" }
-svrkit-config = { path = "crates/foundation/config", version = "0.3.0" }
-svrkit-core = { path = "crates/foundation/core", version = "0.3.0" }
+svrkit-config = { path = "crates/base/config", version = "0.3.0" }
+svrkit-core = { path = "crates/base/core", version = "0.3.0" }
 svrkit-http = { path = "crates/web/http", version = "0.3.0" }
 svrkit-http-client = { path = "crates/web/http-client", version = "0.3.0" }
-svrkit-iam = { path = "crates/foundation/iam", version = "0.3.0", default-features = false }
-svrkit-llm = { path = "crates/platform/llm", version = "0.3.0" }
-svrkit-mcp-gateway = { path = "crates/platform/mcp-gateway", version = "0.3.0" }
-svrkit-object-store = { path = "crates/data/object-store", version = "0.3.0" }
+svrkit-iam = { path = "crates/security/iam", version = "0.3.0", default-features = false }
+svrkit-llm = { path = "crates/ai/llm", version = "0.3.0" }
+svrkit-mcp-gateway = { path = "crates/ai/mcp-gateway", version = "0.3.0" }
+svrkit-object-store = { path = "crates/storage/object-store", version = "0.3.0" }
 svrkit-openapi = { path = "crates/web/openapi", version = "0.3.0" }
-svrkit-postgres = { path = "crates/data/postgres", version = "0.3.0" }
-svrkit-runtime = { path = "crates/foundation/runtime", version = "0.3.0", default-features = false }
+svrkit-postgres = { path = "crates/storage/postgres", version = "0.3.0" }
+svrkit-runtime = { path = "crates/base/runtime", version = "0.3.0", default-features = false }
 svrkit-server = { path = "crates/web/server", version = "0.3.0" }
-svrkit-sqlite = { path = "crates/data/sqlite", version = "0.3.0" }
+svrkit-sqlite = { path = "crates/storage/sqlite", version = "0.3.0" }
 svrkit-testing = { path = "crates/web/testing", version = "0.3.0" }
 
 [workspace.lints.rust]

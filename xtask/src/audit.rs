@@ -1,7 +1,7 @@
 //! AST-based source audits powered by `syn` 2 (`full` + `visit`):
 //! - `SK-AR-02`: pure-core & pure-protocol zero side effects (`core`, `auth`, `http`, pure parsers/codecs)
-//! - Core protocol-purity boundary (`crates/foundation/core` must not publicly expose HTTP/Problem/SQLSTATE/mismatch policies)
-//! - Database HTTP-policy isolation (`crates/data/sqlite` and `crates/data/postgres` must not introduce HTTP/mismatch policies)
+//! - Core protocol-purity boundary (`crates/base/core` must not publicly expose HTTP/Problem/SQLSTATE/mismatch policies)
+//! - Database HTTP-policy isolation (`crates/storage/sqlite` and `crates/storage/postgres` must not introduce HTTP/mismatch policies)
 //! - Root prelude symbol budget (`src/prelude.rs` <= 15 exported names, no glob re-exports)
 //! - `SK-AR-07`: library production product-neutrality
 //!
@@ -50,7 +50,7 @@ const FORBIDDEN_CLOCK_TYPES: &[&str] = &["SystemTime", "Instant"];
 
 const FORBIDDEN_PRODUCT_WORDS: &[&str] = &["sport", "bytron", "tproject"];
 
-/// Protocol-specific symbols that `crates/foundation/core` must never expose publicly.
+/// Protocol-specific symbols that `crates/base/core` must never expose publicly.
 const FORBIDDEN_CORE_PUBLIC_SYMBOLS: &[&str] = &[
     "status_code",
     "kind_status_code",
@@ -1437,11 +1437,11 @@ mod tests {
     #[test]
     fn pure_core_path_matcher_covers_core_auth_http_pure_parsers_and_excludes_tests() {
         for included in [
-            "crates/foundation/core/src/lib.rs",
-            "crates/foundation/auth/src/decision.rs",
-            "crates/foundation/iam/src/lib.rs",
-            "crates/foundation/iam/src/access.rs",
-            "crates/foundation/iam/src/password.rs",
+            "crates/base/core/src/lib.rs",
+            "crates/security/auth/src/decision.rs",
+            "crates/security/iam/src/lib.rs",
+            "crates/security/iam/src/access.rs",
+            "crates/security/iam/src/password.rs",
             "crates/web/http/src/lib.rs",
             "crates/web/http/src/problem.rs",
             "crates/web/http/src/etag.rs",
@@ -1450,23 +1450,23 @@ mod tests {
             "crates/web/http/src/disposition.rs",
             "crates/web/http-client/src/url.rs",
             "crates/web/http-client/src/retry.rs",
-            "crates/platform/llm/src/chat.rs",
-            "crates/platform/llm/src/sse.rs",
-            "crates/platform/llm/src/openai.rs",
-            "crates/platform/llm/src/gemini.rs",
-            "crates/data/postgres/src/sqlstate.rs",
-            "crates/data/object-store/src/pure.rs",
-            "crates/data/object-store/src/pure/mod.rs",
-            "crates/data/object-store/src/pure/sigv4.rs",
+            "crates/ai/llm/src/chat.rs",
+            "crates/ai/llm/src/sse.rs",
+            "crates/ai/llm/src/openai.rs",
+            "crates/ai/llm/src/gemini.rs",
+            "crates/storage/postgres/src/sqlstate.rs",
+            "crates/storage/object-store/src/pure.rs",
+            "crates/storage/object-store/src/pure/mod.rs",
+            "crates/storage/object-store/src/pure/sigv4.rs",
             "crates/web/openapi/src/pure.rs",
             "crates/web/openapi/src/pure/audit.rs",
             "crates/web/openapi/src/model.rs",
             "crates/web/openapi/src/model/types.rs",
-            "crates/data/sqlite/src/pure.rs",
-            "crates/data/postgres/src/pure.rs",
-            "crates/platform/mcp-gateway/src/pure.rs",
-            "crates/platform/mcp-gateway/src/protocol.rs",
-            "crates/platform/mcp-gateway/src/protocol/codec.rs",
+            "crates/storage/sqlite/src/pure.rs",
+            "crates/storage/postgres/src/pure.rs",
+            "crates/ai/mcp-gateway/src/pure.rs",
+            "crates/ai/mcp-gateway/src/protocol.rs",
+            "crates/ai/mcp-gateway/src/protocol/codec.rs",
         ] {
             assert!(
                 is_pure_core_source_path(Path::new(included)),
@@ -1478,14 +1478,14 @@ mod tests {
             "crates/web/axum/src/lib.rs",
             "crates/web/axum/src/admission.rs",
             "crates/web/http-client/src/transport.rs",
-            "crates/platform/llm/src/client.rs",
-            "crates/data/object-store/src/pure/tests.rs",
+            "crates/ai/llm/src/client.rs",
+            "crates/storage/object-store/src/pure/tests.rs",
             "crates/web/http/src/tests.rs",
-            "crates/foundation/core/src/tests.rs",
-            "crates/foundation/core/src/tests/helpers.rs",
-            "crates/foundation/core/tests/integration.rs",
-            "crates/foundation/auth/src/jwt_test.rs",
-            "crates/foundation/iam/tests/contracts.rs",
+            "crates/base/core/src/tests.rs",
+            "crates/base/core/src/tests/helpers.rs",
+            "crates/base/core/tests/integration.rs",
+            "crates/security/auth/src/jwt_test.rs",
+            "crates/security/iam/tests/contracts.rs",
             "crates/web/testing/src/lib.rs",
         ] {
             assert!(
@@ -1499,23 +1499,23 @@ mod tests {
     fn workspace_metadata_collects_grouped_crates_and_catches_nested_violations() {
         // Grouped path matcher checks for core & DB boundaries.
         assert!(is_core_crate_source_path(Path::new(
-            "crates/foundation/core/src/error.rs"
+            "crates/base/core/src/error.rs"
         )));
         for non_core in [
-            "crates/foundation/core/tests/error.rs",
-            "crates/foundation/auth/src/lib.rs",
+            "crates/base/core/tests/error.rs",
+            "crates/security/auth/src/lib.rs",
             "src/lib.rs",
         ] {
             assert!(!is_core_crate_source_path(Path::new(non_core)));
         }
         assert!(is_db_adapter_source_path(Path::new(
-            "crates/data/sqlite/src/idempotency.rs"
+            "crates/storage/sqlite/src/idempotency.rs"
         )));
         assert!(is_db_adapter_source_path(Path::new(
-            "crates/data/postgres/src/pool.rs"
+            "crates/storage/postgres/src/pool.rs"
         )));
         assert!(!is_db_adapter_source_path(Path::new(
-            "crates/data/postgres/tests/postgres.rs"
+            "crates/storage/postgres/tests/postgres.rs"
         )));
 
         // Real workspace cargo metadata discovery and clean aggregate gates.
@@ -1544,14 +1544,14 @@ mod tests {
             .collect();
         for expected in [
             "src/lib.rs",
-            "crates/foundation/core/src/error.rs",
+            "crates/base/core/src/error.rs",
             "crates/web/http/src/problem.rs",
             "crates/web/http-client/src/url.rs",
-            "crates/data/sqlite/src/idempotency.rs",
-            "crates/data/postgres/src/sqlstate.rs",
-            "crates/foundation/iam/src/password.rs",
-            "crates/platform/llm/src/openai.rs",
-            "crates/platform/mcp-gateway/src/gateway.rs",
+            "crates/storage/sqlite/src/idempotency.rs",
+            "crates/storage/postgres/src/sqlstate.rs",
+            "crates/security/iam/src/password.rs",
+            "crates/ai/llm/src/openai.rs",
+            "crates/ai/mcp-gateway/src/gateway.rs",
         ] {
             assert!(rels.contains(Path::new(expected)), "missing `{expected}`");
         }
@@ -1593,31 +1593,31 @@ mod tests {
         assert_catches(
             is_pure_core_source_path,
             audit_pure_core_source,
-            "crates/data/postgres/src/sqlstate.rs",
+            "crates/storage/postgres/src/sqlstate.rs",
             "pub fn bad() { let _ = std::env::var(\"X\"); }",
         );
         assert_catches(
             is_pure_core_source_path,
             audit_pure_core_source,
-            "crates/foundation/iam/src/password.rs",
+            "crates/security/iam/src/password.rs",
             "use getrandom::getrandom;",
         );
         assert_catches(
             is_core_crate_source_path,
             audit_core_protocol_purity_source,
-            "crates/foundation/core/src/error.rs",
+            "crates/base/core/src/error.rs",
             "pub struct ProblemDetails { pub status: u16 }",
         );
         assert_catches(
             is_db_adapter_source_path,
             audit_db_http_isolation_source,
-            "crates/data/sqlite/src/idempotency.rs",
+            "crates/storage/sqlite/src/idempotency.rs",
             "use svrkit_http::IdempotencyMismatchPolicy;",
         );
         assert_catches(
             |p| !is_test_source_path(p),
             audit_product_neutrality_source,
-            "crates/platform/mcp-gateway/src/gateway.rs",
+            "crates/ai/mcp-gateway/src/gateway.rs",
             "pub const LEAK: &str = \"urn:bytron:mcp\";",
         );
 
@@ -1675,11 +1675,8 @@ mod tests {
             r#"const CSTR: &core::ffi::CStr = c"tproject";"#,
         ] {
             assert!(
-                audit_product_neutrality_source(
-                    Path::new("crates/foundation/core/src/lib.rs"),
-                    leak
-                )
-                .is_err(),
+                audit_product_neutrality_source(Path::new("crates/base/core/src/lib.rs"), leak)
+                    .is_err(),
                 "expected product leak detection for `{leak}`"
             );
         }
@@ -1728,11 +1725,8 @@ mod tests {
             fn helper() { let _ = std::env::var("HOME"); }
         "#;
         assert!(
-            audit_pure_core_source(
-                Path::new("crates/foundation/core/src/helper.rs"),
-                cfg_test_file
-            )
-            .is_ok()
+            audit_pure_core_source(Path::new("crates/base/core/src/helper.rs"), cfg_test_file)
+                .is_ok()
         );
 
         // False-negative regressions: nested use groups, aliases, macros, attributes, cfg(not(test))
@@ -1798,11 +1792,8 @@ mod tests {
             }
         "#;
         assert!(
-            audit_core_protocol_purity_source(
-                Path::new("crates/foundation/core/src/error.rs"),
-                clean
-            )
-            .is_ok()
+            audit_core_protocol_purity_source(Path::new("crates/base/core/src/error.rs"), clean)
+                .is_ok()
         );
 
         for leak in [
@@ -1820,11 +1811,8 @@ mod tests {
             "pub trait ErrorExt { fn status_code(&self) -> u16; }",
         ] {
             assert!(
-                audit_core_protocol_purity_source(
-                    Path::new("crates/foundation/core/src/error.rs"),
-                    leak
-                )
-                .is_err(),
+                audit_core_protocol_purity_source(Path::new("crates/base/core/src/error.rs"), leak)
+                    .is_err(),
                 "expected core protocol-purity violation for `{leak}`"
             );
         }
@@ -1854,7 +1842,7 @@ mod tests {
         "#;
         assert!(
             audit_db_http_isolation_source(
-                Path::new("crates/data/sqlite/src/idempotency.rs"),
+                Path::new("crates/storage/sqlite/src/idempotency.rs"),
                 clean
             )
             .is_ok()
@@ -1874,7 +1862,7 @@ mod tests {
         ] {
             assert!(
                 audit_db_http_isolation_source(
-                    Path::new("crates/data/postgres/src/idempotency.rs"),
+                    Path::new("crates/storage/postgres/src/idempotency.rs"),
                     leak
                 )
                 .is_err(),

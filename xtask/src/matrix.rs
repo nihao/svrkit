@@ -1314,7 +1314,7 @@ mod tests {
     fn doctest_and_compatibility_parsers_reject_silent_zero_and_missing_suites() {
         let doctest_ok = "\
 running 6 tests
-test crates/foundation/core/src/lib.rs - a (line 1) ... ok
+test crates/base/core/src/lib.rs - a (line 1) ... ok
 test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.10s
 
 running 5 tests
