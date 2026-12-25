@@ -1,9 +1,9 @@
 [package]
-name = "svrkit-client"
+name = "svrkit-http-client"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Outbound HTTP and multi-protocol streaming AI client primitives for svrkit"
+description = "Outbound bounded HTTP/JSON transport, strict syntactic URL hygiene, and HTTP retry classification for svrkit"
 
 [features]
 default = []
@@ -18,6 +18,7 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 svrkit-config.workspace = true
+svrkit-core.workspace = true
 svrkit-runtime = { workspace = true, features = ["tokio"] }
 thiserror.workspace = true
 tokio.workspace = true

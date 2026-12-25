@@ -1,5 +1,5 @@
 //! Bounded async HTTP/JSON transport with explicit local `rustls` TLS (`ring` + `webpki-roots`),
-//! truly incremental streaming, first-byte / chunk-idle / total-wall timeouts, `CancelToken`
+//! truly incremental streaming, first-byte / chunk-idle / total-wall timeouts, `CancellationToken`
 //! preemption, secret/URL/body redaction, and zero-port in-memory test backends.
 
 use std::fmt;
@@ -12,10 +12,10 @@ use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use svrkit_config::SecretString;
-use svrkit_runtime::cancel::CancelToken;
+use svrkit_runtime::cancel::CancellationToken;
 use tokio::sync::mpsc;
 
-use crate::url::{CleanUrl, CleanUrlError};
+use crate::url::{HttpBaseUrl, HttpBaseUrlError};
 
 /// Default timeout waiting for the response status line and headers (`12s`).
 pub const DEFAULT_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(12);
@@ -123,7 +123,7 @@ impl fmt::Display for TransportFailureKind {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TransportError {
     #[error("invalid endpoint URL: {0}")]
-    InvalidUrl(#[from] CleanUrlError),
+    InvalidUrl(#[from] HttpBaseUrlError),
     #[error("TLS client configuration failed")]
     TlsConfig,
     #[error("invalid outbound request: {reason}")]
@@ -163,7 +163,7 @@ pub struct RequestOptions {
     headers: Vec<(String, String)>,
     secret_headers: Vec<(String, SecretString)>,
     query: Vec<(String, String)>,
-    cancel: Option<CancelToken>,
+    cancel: Option<CancellationToken>,
     first_byte_timeout: Option<Duration>,
     chunk_idle_timeout: Option<Duration>,
     total_wall_timeout: Option<Duration>,
@@ -244,9 +244,9 @@ impl RequestOptions {
         self
     }
 
-    /// Attaches a cooperative [`CancelToken`] that preempts both first-byte and streaming reads.
+    /// Attaches a cooperative [`CancellationToken`] that preempts both first-byte and streaming reads.
     #[must_use]
-    pub fn with_cancel_token(mut self, token: CancelToken) -> Self {
+    pub fn with_cancel_token(mut self, token: CancellationToken) -> Self {
         self.cancel = Some(token);
         self
     }
@@ -283,7 +283,7 @@ impl RequestOptions {
 /// Request snapshot delivered to [`JsonTransport::from_handler`] callbacks.
 pub struct MockRequest {
     pub method: HttpMethod,
-    pub url: CleanUrl,
+    pub url: HttpBaseUrl,
     pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
     pub body: Option<Bytes>,
@@ -500,7 +500,7 @@ impl JsonTransport {
     /// Sends an HTTP `GET` request and deserializes a bounded JSON response body.
     pub async fn get<T: DeserializeOwned>(
         &self,
-        url: &CleanUrl,
+        url: &HttpBaseUrl,
         options: &RequestOptions,
     ) -> Result<T, TransportError> {
         let stream = self
@@ -512,7 +512,7 @@ impl JsonTransport {
     /// Sends an HTTP `GET` request and collects a bounded UTF-8 response body.
     pub async fn get_text(
         &self,
-        url: &CleanUrl,
+        url: &HttpBaseUrl,
         options: &RequestOptions,
     ) -> Result<String, TransportError> {
         let stream = self
@@ -524,7 +524,7 @@ impl JsonTransport {
     /// Sends an HTTP `POST` request with a JSON body and deserializes a bounded JSON response.
     pub async fn post_json<B: Serialize + ?Sized, T: DeserializeOwned>(
         &self,
-        url: &CleanUrl,
+        url: &HttpBaseUrl,
         body: &B,
         options: &RequestOptions,
     ) -> Result<T, TransportError> {
@@ -544,7 +544,7 @@ impl JsonTransport {
     /// Sends an HTTP `POST` request with a JSON body and collects a bounded UTF-8 response string.
     pub async fn post_json_text<B: Serialize + ?Sized>(
         &self,
-        url: &CleanUrl,
+        url: &HttpBaseUrl,
         body: &B,
         options: &RequestOptions,
     ) -> Result<String, TransportError> {
@@ -568,7 +568,7 @@ impl JsonTransport {
     /// raw upstream body.
     pub async fn post_json_stream<B: Serialize + ?Sized>(
         &self,
-        url: &CleanUrl,
+        url: &HttpBaseUrl,
         body: &B,
         options: &RequestOptions,
     ) -> Result<StreamResponse, TransportError> {
@@ -588,7 +588,7 @@ impl JsonTransport {
     /// prefixes explicitly.
     pub async fn send_json_stream_raw<B: Serialize + ?Sized>(
         &self,
-        url: &CleanUrl,
+        url: &HttpBaseUrl,
         body: &B,
         options: &RequestOptions,
     ) -> Result<StreamResponse, TransportError> {
@@ -606,13 +606,13 @@ impl JsonTransport {
     async fn dispatch(
         &self,
         method: HttpMethod,
-        url: &CleanUrl,
+        url: &HttpBaseUrl,
         body: Option<Bytes>,
         options: &RequestOptions,
         fail_on_non_2xx: bool,
     ) -> Result<StreamResponse, TransportError> {
         let cancel = options.cancel.clone();
-        if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
             return Err(TransportError::Cancelled);
         }
 
@@ -683,7 +683,7 @@ impl JsonTransport {
     async fn send_backend(
         &self,
         method: HttpMethod,
-        url: &CleanUrl,
+        url: &HttpBaseUrl,
         body: Option<Bytes>,
         options: &RequestOptions,
     ) -> Result<RawResponseHead, TransportError> {
@@ -909,7 +909,7 @@ impl RawChunkSource {
 }
 
 /// Truly incremental, bounded HTTP response stream enforcing `chunk_idle_timeout`,
-/// `total_wall_timeout`, `max_response_bytes`, and [`CancelToken`] preemption on every chunk.
+/// `total_wall_timeout`, `max_response_bytes`, and [`CancellationToken`] preemption on every chunk.
 pub struct StreamResponse {
     status: u16,
     headers: Vec<(String, String)>,
@@ -919,7 +919,7 @@ pub struct StreamResponse {
     total_wall_timeout: Duration,
     max_response_bytes: usize,
     bytes_read: usize,
-    cancel: Option<CancelToken>,
+    cancel: Option<CancellationToken>,
     finished: bool,
 }
 
@@ -957,14 +957,18 @@ impl StreamResponse {
     }
 
     /// Reads the next non-empty byte chunk incrementally, enforcing `chunk_idle_timeout`,
-    /// `total_wall_timeout`, `max_response_bytes`, and [`CancelToken`] preemption.
+    /// `total_wall_timeout`, `max_response_bytes`, and [`CancellationToken`] preemption.
     pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, TransportError> {
         if self.finished {
             return Ok(None);
         }
 
         loop {
-            if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
                 self.finished = true;
                 return Err(TransportError::Cancelled);
             }
@@ -1025,66 +1029,6 @@ impl StreamResponse {
         }
     }
 
-    /// Reads at most `limit` bytes from the stream without triggering [`TransportError::ResponseTooLarge`],
-    /// stopping early once `limit` bytes have been collected.
-    pub(crate) async fn read_bounded_prefix(
-        mut self,
-        limit: usize,
-    ) -> Result<Vec<u8>, TransportError> {
-        let mut buf = Vec::new();
-        if limit == 0 {
-            return Ok(buf);
-        }
-
-        loop {
-            if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
-                return Err(TransportError::Cancelled);
-            }
-
-            let now = tokio::time::Instant::now();
-            let wall_deadline = self.started_at + self.total_wall_timeout;
-            if now >= wall_deadline {
-                return Err(TransportError::TotalWallTimeout {
-                    timeout: self.total_wall_timeout,
-                });
-            }
-
-            let idle_deadline = now + self.chunk_idle_timeout;
-            let effective_deadline = idle_deadline.min(wall_deadline);
-
-            let chunk_res = tokio::select! {
-                biased;
-                () = wait_for_cancel(self.cancel.as_ref()) => {
-                    return Err(TransportError::Cancelled);
-                }
-                () = tokio::time::sleep_until(effective_deadline) => {
-                    return Err(if wall_deadline <= idle_deadline {
-                        TransportError::TotalWallTimeout { timeout: self.total_wall_timeout }
-                    } else {
-                        TransportError::ChunkIdleTimeout { timeout: self.chunk_idle_timeout }
-                    });
-                }
-                next = self.source.next_raw_chunk() => next,
-            };
-
-            match chunk_res? {
-                None => break,
-                Some(chunk) => {
-                    let remaining = limit.saturating_sub(buf.len());
-                    if remaining == 0 {
-                        break;
-                    }
-                    let take = chunk.len().min(remaining);
-                    buf.extend_from_slice(&chunk[..take]);
-                    if buf.len() >= limit {
-                        break;
-                    }
-                }
-            }
-        }
-        Ok(buf)
-    }
-
     /// Incrementally collects the full response body into [`Bytes`] within `max_response_bytes`.
     pub async fn into_bytes(mut self) -> Result<Bytes, TransportError> {
         let mut buf = Vec::new();
@@ -1107,7 +1051,7 @@ impl StreamResponse {
     }
 }
 
-async fn wait_for_cancel(token: Option<&CancelToken>) {
+async fn wait_for_cancel(token: Option<&CancellationToken>) {
     match token {
         Some(t) => t.cancelled().await,
         None => std::future::pending().await,
@@ -1166,7 +1110,6 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::url::parse_clean_url;
 
     #[test]
     fn transport_builds_without_global_crypto_provider_and_redacts_debug() {
@@ -1230,14 +1173,14 @@ mod tests {
             }
         });
 
-        let get_url = parse_clean_url("https://api.example.com/items").unwrap();
+        let get_url = HttpBaseUrl::parse("https://api.example.com/items").unwrap();
         let get_opts = RequestOptions::new()
             .with_bearer_token(SecretString::from_str_value("sk-demo"))
             .with_query_param("page", "2");
         let get_val: Value = transport.get(&get_url, &get_opts).await.unwrap();
         assert_eq!(get_val, json!({ "ok": true, "items": [1, 2] }));
 
-        let post_url = parse_clean_url("https://api.example.com/echo").unwrap();
+        let post_url = HttpBaseUrl::parse("https://api.example.com/echo").unwrap();
         let post_val: Value = transport
             .post_json(&post_url, &json!({ "msg": "hi" }), &RequestOptions::new())
             .await
@@ -1245,7 +1188,7 @@ mod tests {
         assert_eq!(post_val, json!({ "echo": { "msg": "hi" } }));
 
         // Verify true incremental streaming: chunk-1 arrives BEFORE chunk-2 is even sent!
-        let stream_url = parse_clean_url("https://api.example.com/stream").unwrap();
+        let stream_url = HttpBaseUrl::parse("https://api.example.com/stream").unwrap();
         let mut stream = transport
             .post_json_stream(&stream_url, &json!({}), &RequestOptions::new())
             .await
@@ -1258,7 +1201,7 @@ mod tests {
         assert_eq!(stream.next_chunk().await.unwrap(), None);
 
         // Verify non-2xx error never leaks raw upstream body
-        let err_url = parse_clean_url("https://api.example.com/secret-error").unwrap();
+        let err_url = HttpBaseUrl::parse("https://api.example.com/secret-error").unwrap();
         let err = transport
             .post_json::<Value, Value>(&err_url, &json!({}), &RequestOptions::new())
             .await
@@ -1306,7 +1249,7 @@ mod tests {
         });
 
         let transport = JsonTransport::new(TransportConfig::default().with_no_proxy(true)).unwrap();
-        let url = parse_clean_url(&format!("http://{addr}/start")).unwrap();
+        let url = HttpBaseUrl::parse(&format!("http://{addr}/start")).unwrap();
         let err = transport
             .get_text(&url, &RequestOptions::new())
             .await
@@ -1329,10 +1272,10 @@ mod tests {
                 std::future::pending::<Result<MockResponse, TransportError>>().await
             }
         });
-        let url = parse_clean_url("https://api.example.com/slow").unwrap();
+        let url = HttpBaseUrl::parse("https://api.example.com/slow").unwrap();
 
         // Pre-cancelled token never invokes handler
-        let pre = CancelToken::new();
+        let pre = CancellationToken::new();
         pre.cancel();
         assert_eq!(
             transport
@@ -1343,7 +1286,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         // Cancelled during first-byte wait preempts immediately
-        let mid = CancelToken::new();
+        let mid = CancellationToken::new();
         let canceller = mid.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1397,7 +1340,7 @@ mod tests {
         });
 
         // 1. First-byte timeout
-        let fb_url = parse_clean_url("https://api.example.com/slow-first-byte").unwrap();
+        let fb_url = HttpBaseUrl::parse("https://api.example.com/slow-first-byte").unwrap();
         let fb_err = transport
             .get_text(&fb_url, &RequestOptions::new())
             .await
@@ -1410,7 +1353,7 @@ mod tests {
         );
 
         // 2. Chunk-idle timeout after chunk 1 arrives
-        let idle_url = parse_clean_url("https://api.example.com/slow-idle").unwrap();
+        let idle_url = HttpBaseUrl::parse("https://api.example.com/slow-idle").unwrap();
         let mut idle_stream = transport
             .post_json_stream(&idle_url, &json!({}), &RequestOptions::new())
             .await
@@ -1431,7 +1374,7 @@ mod tests {
         );
 
         // 3. Total wall timeout despite chunks trickling faster than chunk_idle_timeout
-        let wall_url = parse_clean_url("https://api.example.com/trickle-wall").unwrap();
+        let wall_url = HttpBaseUrl::parse("https://api.example.com/trickle-wall").unwrap();
         let wall_err = transport
             .post_json_text(&wall_url, &json!({}), &RequestOptions::new())
             .await
@@ -1471,7 +1414,7 @@ mod tests {
             },
         );
 
-        let big_url = parse_clean_url("https://api.example.com/too-big").unwrap();
+        let big_url = HttpBaseUrl::parse("https://api.example.com/too-big").unwrap();
         let mut big_stream = transport
             .post_json_stream(&big_url, &json!({}), &RequestOptions::new())
             .await
@@ -1485,10 +1428,10 @@ mod tests {
             Err(TransportError::ResponseTooLarge { max_bytes: 8 })
         );
 
-        // CancelToken preempts in-flight streaming wait immediately
-        let token = CancelToken::new();
+        // CancellationToken preempts in-flight streaming wait immediately
+        let token = CancellationToken::new();
         let canceller = token.clone();
-        let hang_url = parse_clean_url("https://api.example.com/hang").unwrap();
+        let hang_url = HttpBaseUrl::parse("https://api.example.com/hang").unwrap();
         let mut hang_stream = transport
             .post_json_stream(
                 &hang_url,
@@ -1556,14 +1499,14 @@ mod tests {
 
         let transport = JsonTransport::from_router(TransportConfig::default(), app);
 
-        let health_url = parse_clean_url("https://internal.local/health").unwrap();
+        let health_url = HttpBaseUrl::parse("https://internal.local/health").unwrap();
         let health: Value = transport
             .get(&health_url, &RequestOptions::new())
             .await
             .unwrap();
         assert_eq!(health, json!({ "status": "ok" }));
 
-        let echo_url = parse_clean_url("https://internal.local/echo").unwrap();
+        let echo_url = HttpBaseUrl::parse("https://internal.local/echo").unwrap();
         let echoed: Value = transport
             .post_json(&echo_url, &json!({ "k": 42 }), &RequestOptions::new())
             .await
@@ -1571,7 +1514,7 @@ mod tests {
         assert_eq!(echoed, json!({ "received": { "k": 42 } }));
 
         // Truly incremental Axum Body::from_stream without TCP port binding!
-        let sse_url = parse_clean_url("https://internal.local/sse").unwrap();
+        let sse_url = HttpBaseUrl::parse("https://internal.local/sse").unwrap();
         let mut sse = transport
             .post_json_stream(&sse_url, &json!({}), &RequestOptions::new())
             .await
@@ -1583,7 +1526,7 @@ mod tests {
         assert_eq!(&c2[..], b"data: [DONE]\n\n");
         assert_eq!(sse.next_chunk().await.unwrap(), None);
 
-        // Router chunk_idle_timeout, max_response_bytes, and CancelToken preemption
+        // Router chunk_idle_timeout, max_response_bytes, and CancellationToken preemption
         let stalled_app = axum::Router::new()
             .route(
                 "/stall",
@@ -1615,7 +1558,7 @@ mod tests {
             stalled_app,
         );
 
-        let stall_url = parse_clean_url("https://internal.local/stall").unwrap();
+        let stall_url = HttpBaseUrl::parse("https://internal.local/stall").unwrap();
         let mut s_idle = router_t
             .post_json_stream(&stall_url, &json!({}), &RequestOptions::new())
             .await
@@ -1631,7 +1574,7 @@ mod tests {
             })
         );
 
-        let token = CancelToken::new();
+        let token = CancellationToken::new();
         let cancel_trigger = token.clone();
         let mut s_cancel = router_t
             .post_json_stream(
@@ -1651,7 +1594,7 @@ mod tests {
         });
         assert_eq!(s_cancel.next_chunk().await, Err(TransportError::Cancelled));
 
-        let big_url = parse_clean_url("https://internal.local/oversized").unwrap();
+        let big_url = HttpBaseUrl::parse("https://internal.local/oversized").unwrap();
         assert_eq!(
             router_t
                 .post_json_text(&big_url, &json!({}), &RequestOptions::new())

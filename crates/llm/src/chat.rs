@@ -1,15 +1,16 @@
-//! Pure protocol ADTs for OpenAI Chat Completions and Gemini `generateContent` /
-//! `streamGenerateContent`.
+//! Provider-neutral conversation types, tool-call assembly, JSON Schema specs, stream events,
+//! and pure protocol errors shared across OpenAI and Gemini codecs.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
+use svrkit_http_client::HttpBaseUrlError;
 
-use crate::url::CleanUrlError;
-
-/// Supported upstream AI wire protocols.
+/// Supported upstream LLM wire protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AiProvider {
+pub enum LlmProvider {
     OpenAiChat,
     Gemini,
 }
@@ -289,18 +290,9 @@ impl ChatCompletionResponse {
     pub fn stripped_json_text(&self) -> Option<&str> {
         self.text
             .as_deref()
-            .map(super::pure::strip_json_fence)
+            .map(strip_json_fence)
             .filter(|s| !s.is_empty())
     }
-}
-
-/// Decoded Server-Sent Events `data:` frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SseDataFrame {
-    /// Joined multi-line `data:` payload for a single SSE event.
-    Data(String),
-    /// Terminal `[DONE]` sentinel frame.
-    Done,
 }
 
 /// Provider-neutral streaming delta extracted from an SSE `data:` frame.
@@ -325,7 +317,7 @@ pub enum StreamEvent {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProtocolError {
     #[error("invalid endpoint URL: {0}")]
-    InvalidUrl(#[from] CleanUrlError),
+    InvalidUrl(#[from] HttpBaseUrlError),
     #[error("invalid model identifier")]
     InvalidModel,
     #[error("SSE stream contained invalid UTF-8")]
@@ -340,4 +332,110 @@ pub enum ProtocolError {
     MissingField(&'static str),
     #[error("tool call arguments are not valid JSON")]
     InvalidToolArguments,
+}
+
+/// Strips optional Markdown code fences (```` ```json ... ``` ```` or ```` ``` ... ``` ````)
+/// surrounding a JSON payload, supporting both LF and CRLF line endings.
+#[must_use]
+pub fn strip_json_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(after_open) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let Some((header, rest)) = after_open.split_once('\n') else {
+        return trimmed;
+    };
+    let header_trimmed = header.trim();
+    if !header_trimmed.is_empty()
+        && !header_trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return trimmed;
+    }
+    let Some(inner) = rest.trim_end().strip_suffix("```") else {
+        return trimmed;
+    };
+    inner.trim()
+}
+
+/// Pure accumulator that stitches streaming [`ToolCallDelta`] chunks into finalized [`ToolCall`]s.
+#[derive(Debug, Default, Clone)]
+pub struct ToolCallAccumulator {
+    entries: BTreeMap<usize, PendingToolCall>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct PendingToolCall {
+    id: Option<String>,
+    name: String,
+    arguments_buf: String,
+    arguments_value: Option<Value>,
+}
+
+impl ToolCallAccumulator {
+    /// Creates an empty accumulator.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Merges a streaming [`ToolCallDelta`] into its indexed slot.
+    pub fn push(&mut self, delta: ToolCallDelta) {
+        let entry = self.entries.entry(delta.index).or_default();
+        if let Some(id) = delta.id {
+            entry.id = Some(id);
+        }
+        if let Some(name) = delta.name {
+            entry.name.push_str(&name);
+        }
+        if !delta.arguments_delta.is_empty() {
+            entry.arguments_buf.push_str(&delta.arguments_delta);
+        }
+        if let Some(val) = delta.arguments_value {
+            entry.arguments_value = Some(val);
+        }
+    }
+
+    /// Consumes the accumulator and parses all accumulated tool calls into [`ToolCall`]s.
+    pub fn finish(self) -> Result<Vec<ToolCall>, ProtocolError> {
+        let mut calls = Vec::with_capacity(self.entries.len());
+        for (_, pending) in self.entries {
+            if pending.name.is_empty() {
+                return Err(ProtocolError::MissingField("tool_calls[].function.name"));
+            }
+            let arguments = if let Some(val) = pending.arguments_value {
+                val
+            } else if pending.arguments_buf.trim().is_empty() {
+                Value::Object(Map::new())
+            } else {
+                serde_json::from_str::<Value>(&pending.arguments_buf)
+                    .map_err(|_| ProtocolError::InvalidToolArguments)?
+            };
+            calls.push(ToolCall {
+                id: pending.id,
+                name: pending.name,
+                arguments,
+            });
+        }
+        Ok(calls)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_json_fence_handles_labeled_unlabeled_plain_and_unclosed_inputs() {
+        assert_eq!(
+            strip_json_fence("```json\n{\"ok\":true}\n```"),
+            "{\"ok\":true}"
+        );
+        assert_eq!(strip_json_fence("```\r\n[1, 2]\r\n```"), "[1, 2]");
+        assert_eq!(strip_json_fence("  {\"plain\":1}  "), "{\"plain\":1}");
+        assert_eq!(strip_json_fence("```json\nunclosed"), "```json\nunclosed");
+    }
 }

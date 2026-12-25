@@ -1,5 +1,5 @@
 //! S3-compatible HTTP/HTTPS [`ObjectStorage`] backend using explicit local `rustls` (`ring` +
-//! `webpki-roots`), SigV4 header signing from [`crate::pure`], redirect-disabled bounded HTTP,
+//! `webpki-roots`), SigV4 header signing ([`sign_headers_unix`]), redirect-disabled bounded HTTP,
 //! strict `Range`/`Content-Range` validation, SHA-256 verification, and concurrency bulkheads.
 //!
 //! # Security & Trust Boundary

@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
-use svrkit_runtime::cancel::CancelToken;
+use svrkit_runtime::cancel::CancellationToken;
 use svrkit_runtime::clock::EpochClock;
 use tokio::sync::Semaphore;
 
@@ -234,7 +234,7 @@ impl LocalFsStorage {
             .await
             .map_err(|_| StorageError::Cancelled)?;
 
-        let cancel = CancelToken::new();
+        let cancel = CancellationToken::new();
         let guard = cancel.drop_guard();
         let root = Arc::clone(&self.root_dir);
         let now_secs = self.clock.now_secs();
@@ -280,7 +280,7 @@ impl ObjectStorage for LocalFsStorage {
                 .await
                 .map_err(|_| StorageError::Cancelled)?;
 
-            let cancel = CancelToken::new();
+            let cancel = CancellationToken::new();
             let guard = cancel.drop_guard();
             let root = Arc::clone(&self.root_dir);
             let key_owned = key.clone();
@@ -323,7 +323,7 @@ impl ObjectStorage for LocalFsStorage {
                 .await
                 .map_err(|_| StorageError::Cancelled)?;
 
-            let cancel = CancelToken::new();
+            let cancel = CancellationToken::new();
             let guard = cancel.drop_guard();
             let root = Arc::clone(&self.root_dir);
             let key_owned = key.clone();
@@ -355,7 +355,7 @@ impl ObjectStorage for LocalFsStorage {
                 .await
                 .map_err(|_| StorageError::Cancelled)?;
 
-            let cancel = CancelToken::new();
+            let cancel = CancellationToken::new();
             let guard = cancel.drop_guard();
             let root = Arc::clone(&self.root_dir);
             let key_owned = key.clone();
@@ -379,7 +379,7 @@ impl ObjectStorage for LocalFsStorage {
                 .await
                 .map_err(|_| StorageError::Cancelled)?;
 
-            let cancel = CancelToken::new();
+            let cancel = CancellationToken::new();
             let guard = cancel.drop_guard();
             let root = Arc::clone(&self.root_dir);
             let key_owned = key.clone();
@@ -403,7 +403,7 @@ impl ObjectStorage for LocalFsStorage {
                 .await
                 .map_err(|_| StorageError::Cancelled)?;
 
-            let cancel = CancelToken::new();
+            let cancel = CancellationToken::new();
             let guard = cancel.drop_guard();
             let root = Arc::clone(&self.root_dir);
             let key_owned = key.clone();
@@ -427,7 +427,7 @@ impl ObjectStorage for LocalFsStorage {
                 .await
                 .map_err(|_| StorageError::Cancelled)?;
 
-            let cancel = CancelToken::new();
+            let cancel = CancellationToken::new();
             let guard = cancel.drop_guard();
             let root = Arc::clone(&self.root_dir);
             let now_secs = self.clock.now_secs();
@@ -472,7 +472,7 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn check_cancel(cancel: &CancelToken) -> Result<(), StorageError> {
+fn check_cancel(cancel: &CancellationToken) -> Result<(), StorageError> {
     cancel.checkpoint().map_err(|_| StorageError::Cancelled)
 }
 
@@ -626,7 +626,7 @@ struct PutBlockingInput<'a> {
     expected_sha256: Option<Sha256Digest>,
     content_type: Option<String>,
     now_secs: i64,
-    cancel: &'a CancelToken,
+    cancel: &'a CancellationToken,
     #[cfg(test)]
     write_hook: Option<&'a BlockingHook>,
 }
@@ -727,7 +727,7 @@ fn get_blocking(
     key: &ObjectKey,
     expected_sha256: Option<Sha256Digest>,
     max_bytes: usize,
-    cancel: &CancelToken,
+    cancel: &CancellationToken,
 ) -> Result<ObjectData, StorageError> {
     check_cancel(cancel)?;
     let (target, meta) = resolve_existing_file(root, key)?;
@@ -798,7 +798,7 @@ fn get_range_blocking(
     root: &Path,
     key: &ObjectKey,
     range: ByteRange,
-    cancel: &CancelToken,
+    cancel: &CancellationToken,
 ) -> Result<RangeRead, StorageError> {
     check_cancel(cancel)?;
     let (target, _) = resolve_existing_file(root, key)?;
@@ -868,7 +868,7 @@ fn get_range_blocking(
 fn head_blocking(
     root: &Path,
     key: &ObjectKey,
-    cancel: &CancelToken,
+    cancel: &CancellationToken,
 ) -> Result<ObjectMeta, StorageError> {
     check_cancel(cancel)?;
     let (_, meta) = resolve_existing_file(root, key)?;
@@ -880,7 +880,11 @@ fn head_blocking(
     })
 }
 
-fn delete_blocking(root: &Path, key: &ObjectKey, cancel: &CancelToken) -> Result<(), StorageError> {
+fn delete_blocking(
+    root: &Path,
+    key: &ObjectKey,
+    cancel: &CancellationToken,
+) -> Result<(), StorageError> {
     check_cancel(cancel)?;
     match resolve_existing_file(root, key) {
         Ok((target, _)) => match fs::remove_file(&target) {
@@ -896,7 +900,7 @@ fn delete_blocking(root: &Path, key: &ObjectKey, cancel: &CancelToken) -> Result
 fn check_readiness_blocking(
     root: &Path,
     now_secs: i64,
-    cancel: &CancelToken,
+    cancel: &CancellationToken,
 ) -> Result<(), StorageError> {
     check_cancel(cancel)?;
     verify_root_intact(root)?;
@@ -920,7 +924,7 @@ fn cleanup_stale_temp_files_blocking(
     root: &Path,
     now_secs: i64,
     max_age: Duration,
-    cancel: &CancelToken,
+    cancel: &CancellationToken,
 ) -> Result<CleanupReport, StorageError> {
     verify_root_intact(root)?;
     let max_age_secs = i64::try_from(max_age.as_secs()).unwrap_or(i64::MAX);
@@ -1010,7 +1014,7 @@ mod tests {
         fn new(label: &str) -> Self {
             let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
-                "svrkit-storage-{label}-{}-{seq}",
+                "svrkit-object-store-{label}-{}-{seq}",
                 std::process::id()
             ));
             fs::create_dir_all(&dir).expect("create temp test dir");

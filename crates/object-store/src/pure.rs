@@ -96,7 +96,7 @@ impl fmt::Display for SigV4Method {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum S3AddressingStyle {
     /// Auto-detects path-style for bare `s3.*` / `*.r2.cloudflarestorage.com` endpoints
-    /// (preserving `0.2` `s3_presign` compatibility) and otherwise relies on endpoint path/host.
+    /// and otherwise relies on the endpoint path or virtual-hosted hostname.
     #[default]
     Auto,
     /// Always includes `/{bucket}` in the canonical request path (MinIO, local mocks, path-style S3).
@@ -509,42 +509,6 @@ pub fn parse_content_range(header: &str) -> Result<ContentRange, RangeError> {
     })
 }
 
-/// Pure parameters for generating an AWS Signature Version 4 presigned S3/R2 `PUT` URL
-/// using an explicit UNIX timestamp in seconds (`0.2` compatible API).
-///
-/// [`fmt::Debug`] redacts `secret_access_key`.
-#[derive(Clone, Copy)]
-pub struct PresignPutUnixParams<'a> {
-    pub endpoint_base_url: &'a str,
-    pub bucket: &'a str,
-    pub object_key: &'a str,
-    pub region: &'a str,
-    pub access_key_id: &'a str,
-    pub secret_access_key: &'a str,
-    pub content_type: &'a str,
-    pub expires_in_secs: u64,
-    pub now_unix_secs: i64,
-}
-
-impl fmt::Debug for PresignPutUnixParams<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PresignPutUnixParams")
-            .field(
-                "endpoint_base_url",
-                &redact_endpoint_for_debug(self.endpoint_base_url),
-            )
-            .field("bucket", &self.bucket)
-            .field("object_key", &self.object_key)
-            .field("region", &self.region)
-            .field("access_key_id", &"[REDACTED]")
-            .field("secret_access_key", &"[REDACTED]")
-            .field("content_type", &self.content_type)
-            .field("expires_in_secs", &self.expires_in_secs)
-            .field("now_unix_secs", &self.now_unix_secs)
-            .finish()
-    }
-}
-
 /// Parameters for generating an AWS SigV4 query-string presigned URL for
 /// `GET`, `PUT`, `HEAD`, or `DELETE`.
 ///
@@ -770,28 +734,6 @@ impl fmt::Debug for SignedRequest {
             .field("signature", &"[REDACTED]")
             .finish()
     }
-}
-
-/// Pure, deterministic AWS Signature Version 4 (`AWS4-HMAC-SHA256`) query-string presigned
-/// `PUT` URL generator taking explicit UNIX epoch seconds (`0.2` compatibility entry point).
-pub fn presign_put_url_unix(params: &PresignPutUnixParams<'_>) -> Result<String, PresignError> {
-    let presigned = presign_url_unix(&PresignRequestUnixParams {
-        method: SigV4Method::Put,
-        endpoint_base_url: params.endpoint_base_url,
-        bucket: params.bucket,
-        object_key: params.object_key,
-        region: params.region,
-        access_key_id: params.access_key_id,
-        secret_access_key: params.secret_access_key,
-        session_token: None,
-        addressing_style: S3AddressingStyle::Auto,
-        content_type: Some(params.content_type),
-        extra_headers: &[],
-        extra_query_params: &[],
-        expires_in_secs: params.expires_in_secs,
-        now_unix_secs: params.now_unix_secs,
-    })?;
-    Ok(presigned.into_url())
 }
 
 /// Pure, deterministic AWS Signature Version 4 (`AWS4-HMAC-SHA256`) query-string presigned
@@ -1498,7 +1440,24 @@ mod tests {
     const AWS_2013_05_24_TS: i64 = 1_369_353_600;
 
     #[test]
-    fn pure_unix_timestamps_and_presign_reject_negative_epoch_and_sign_deterministically() {
+    fn safe_path_segment_rejects_traversal_and_special_chars() {
+        assert!(validate_safe_path_segment("session_id", "sess-100_ok").is_ok());
+        assert!(matches!(
+            validate_safe_path_segment("session_id", ""),
+            Err(PresignError::BadRequest(_))
+        ));
+        assert!(matches!(
+            validate_safe_path_segment("session_id", "../secret"),
+            Err(PresignError::BadRequest(_))
+        ));
+        assert!(validate_safe_path_segment("highlight_id", "a/b").is_err());
+        assert!(validate_safe_path_segment("highlight_id", "a\\b").is_err());
+        assert!(validate_safe_path_segment("highlight_id", "has space").is_err());
+        assert!(validate_safe_path_segment("highlight_id", &"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn utc_timestamp_formatting_handles_leap_years_and_boundaries() {
         assert!(matches!(
             format_amz_timestamps_unix(-1),
             Err(PresignError::InvalidConfig(_))
@@ -1508,24 +1467,176 @@ mod tests {
             Err(PresignError::InvalidConfig(_))
         ));
         assert_eq!(
-            format_amz_timestamps_unix(1_709_251_199).unwrap(),
-            ("20240229".into(), "20240229T235959Z".into())
+            format_amz_timestamps_unix(0).unwrap(),
+            ("19700101".to_owned(), "19700101T000000Z".to_owned())
         );
+        // 2000-02-29T00:00:00Z (century leap year)
+        assert_eq!(
+            format_amz_timestamps_unix(951_782_400).unwrap(),
+            ("20000229".to_owned(), "20000229T000000Z".to_owned())
+        );
+        // 2024-02-29T23:59:59Z (leap year end of day)
+        assert_eq!(
+            format_amz_timestamps_unix(1_709_251_199).unwrap(),
+            ("20240229".to_owned(), "20240229T235959Z".to_owned())
+        );
+        // 2023-03-01T00:00:00Z (non-leap year)
+        assert_eq!(
+            format_amz_timestamps_unix(1_677_628_800).unwrap(),
+            ("20230301".to_owned(), "20230301T000000Z".to_owned())
+        );
+    }
 
-        let url = presign_put_url_unix(&PresignPutUnixParams {
+    #[test]
+    fn presign_put_produces_deterministic_aws_sigv4_query() {
+        let params = PresignRequestUnixParams {
+            method: SigV4Method::Put,
             endpoint_base_url: "https://oss.example.com",
             bucket: "media-bucket",
-            object_key: "uploads/item-1.bin",
+            object_key: "sessions/sess-100/highlights/hl-0001.mp4",
             region: "auto",
             access_key_id: AWS_AK,
             secret_access_key: AWS_SK,
-            content_type: "application/octet-stream",
-            expires_in_secs: 600,
+            session_token: None,
+            addressing_style: S3AddressingStyle::Auto,
+            content_type: Some("video/mp4"),
+            extra_headers: &[],
+            extra_query_params: &[],
+            expires_in_secs: 900,
             now_unix_secs: 1_709_251_199,
+        };
+
+        let dbg = format!("{params:?}");
+        assert!(!dbg.contains(AWS_SK));
+        assert!(!dbg.contains(AWS_AK));
+
+        let url1 = presign_url_unix(&params).unwrap();
+        let url2 = presign_url_unix(&params).unwrap();
+        assert_eq!(url1, url2);
+
+        let raw = url1.expose_url();
+        assert!(
+            raw.starts_with("https://oss.example.com/sessions/sess-100/highlights/hl-0001.mp4?")
+        );
+        assert!(raw.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+        assert!(raw.contains(
+            "X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20240229%2Fauto%2Fs3%2Faws4_request"
+        ));
+        assert!(raw.contains("X-Amz-Date=20240229T235959Z"));
+        assert!(raw.contains("X-Amz-Expires=900"));
+        assert!(raw.contains("X-Amz-SignedHeaders=content-type%3Bhost"));
+
+        let sig = raw
+            .split("X-Amz-Signature=")
+            .nth(1)
+            .expect("signature parameter present");
+        assert_eq!(sig.len(), 64);
+        assert!(sig.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+    }
+
+    #[test]
+    fn presign_put_handles_r2_auto_path_style_and_validation_errors() {
+        let fixed_ts = 1_709_251_199;
+
+        let prefixed = presign_url_unix(&PresignRequestUnixParams {
+            method: SigV4Method::Put,
+            endpoint_base_url: "https://acct.r2.cloudflarestorage.com/media-bucket",
+            bucket: "media-bucket",
+            object_key: "sessions/s1/highlights/hl-0001.jpg",
+            region: "auto",
+            access_key_id: "AKIA_TEST",
+            secret_access_key: "SECRET_TEST",
+            session_token: None,
+            addressing_style: S3AddressingStyle::Auto,
+            content_type: Some("image/jpeg"),
+            extra_headers: &[],
+            extra_query_params: &[],
+            expires_in_secs: 900,
+            now_unix_secs: fixed_ts,
         })
         .unwrap();
-        assert!(url.contains("X-Amz-Date=20240229T235959Z"));
-        assert!(url.contains("X-Amz-Signature="));
+        assert!(prefixed.expose_url().starts_with(
+            "https://acct.r2.cloudflarestorage.com/media-bucket/sessions/s1/highlights/hl-0001.jpg?"
+        ));
+
+        let bare_r2 = presign_url_unix(&PresignRequestUnixParams {
+            method: SigV4Method::Put,
+            endpoint_base_url: "https://acct.r2.cloudflarestorage.com",
+            bucket: "media-bucket",
+            object_key: "sessions/s1/highlights/hl-0001.jpg",
+            region: "auto",
+            access_key_id: "AKIA_TEST",
+            secret_access_key: "SECRET_TEST",
+            session_token: None,
+            addressing_style: S3AddressingStyle::Auto,
+            content_type: Some("image/jpeg"),
+            extra_headers: &[],
+            extra_query_params: &[],
+            expires_in_secs: 900,
+            now_unix_secs: fixed_ts,
+        })
+        .unwrap();
+        assert_eq!(prefixed, bare_r2);
+
+        assert!(matches!(
+            presign_url_unix(&PresignRequestUnixParams {
+                method: SigV4Method::Put,
+                endpoint_base_url: "https://oss.example.com",
+                bucket: "b",
+                object_key: "k",
+                region: "auto",
+                access_key_id: "",
+                secret_access_key: "secret",
+                session_token: None,
+                addressing_style: S3AddressingStyle::Auto,
+                content_type: Some("application/octet-stream"),
+                extra_headers: &[],
+                extra_query_params: &[],
+                expires_in_secs: 60,
+                now_unix_secs: fixed_ts,
+            }),
+            Err(PresignError::InvalidConfig(_))
+        ));
+
+        assert!(matches!(
+            presign_url_unix(&PresignRequestUnixParams {
+                method: SigV4Method::Put,
+                endpoint_base_url: "https://oss.example.com",
+                bucket: "b",
+                object_key: "k",
+                region: "auto",
+                access_key_id: "ak",
+                secret_access_key: "secret",
+                session_token: None,
+                addressing_style: S3AddressingStyle::Auto,
+                content_type: Some("application/octet-stream"),
+                extra_headers: &[],
+                extra_query_params: &[],
+                expires_in_secs: 0,
+                now_unix_secs: fixed_ts,
+            }),
+            Err(PresignError::BadRequest(_))
+        ));
+
+        assert!(matches!(
+            presign_url_unix(&PresignRequestUnixParams {
+                method: SigV4Method::Put,
+                endpoint_base_url: "https://oss.example.com",
+                bucket: "b",
+                object_key: "k",
+                region: "auto",
+                access_key_id: "ak",
+                secret_access_key: "secret",
+                session_token: None,
+                addressing_style: S3AddressingStyle::Auto,
+                content_type: Some("application/octet-stream"),
+                extra_headers: &[],
+                extra_query_params: &[],
+                expires_in_secs: MAX_PRESIGN_EXPIRES_SECS + 1,
+                now_unix_secs: fixed_ts,
+            }),
+            Err(PresignError::BadRequest(_))
+        ));
     }
 
     #[test]
@@ -1898,28 +2009,35 @@ mod tests {
         let token = "SECRET_SESSION_TOKEN_888";
         let ak = "AKIA_SENSITIVE_ACCESS_KEY";
 
-        let put_params = PresignPutUnixParams {
+        let bad_endpoint_params = PresignRequestUnixParams {
+            method: SigV4Method::Put,
             endpoint_base_url: "https://user:pass@evil.example.com?leak=1",
             bucket: "b",
             object_key: "k",
             region: "us-east-1",
             access_key_id: ak,
             secret_access_key: secret,
-            content_type: "application/octet-stream",
+            session_token: Some(token),
+            addressing_style: S3AddressingStyle::Auto,
+            content_type: Some("application/octet-stream"),
+            extra_headers: &[],
+            extra_query_params: &[],
             expires_in_secs: 60,
             now_unix_secs: AWS_2013_05_24_TS,
         };
-        let dbg = format!("{put_params:?}");
+        let dbg = format!("{bad_endpoint_params:?}");
         assert!(!dbg.contains(secret));
+        assert!(!dbg.contains(token));
         assert!(!dbg.contains(ak));
         assert!(!dbg.contains("pass"));
         assert!(!dbg.contains("leak=1"));
 
-        let err = presign_put_url_unix(&put_params).unwrap_err();
+        let err = presign_url_unix(&bad_endpoint_params).unwrap_err();
         let err_str = format!("{err} | {err:?}");
         assert!(!err_str.contains("pass"));
         assert!(!err_str.contains("leak=1"));
         assert!(!err_str.contains(secret));
+        assert!(!err_str.contains(token));
 
         let req_params = PresignRequestUnixParams {
             method: SigV4Method::Get,

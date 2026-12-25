@@ -1,0 +1,67 @@
+#![forbid(unsafe_code)]
+//! Multi-protocol async LLM client and pure wire protocol codecs (OpenAI Chat Completions &
+//! Google Gemini `generateContent` / `streamGenerateContent`) built on `svrkit-http-client`.
+//!
+//! # Core Invariants
+//!
+//! - **Unified entry points**: [`LlmClient`], [`LlmProvider`], [`LlmError`], and [`LlmEventStream`].
+//! - **Bounded streaming & cancellation**: incremental SSE decoding ([`SseDataDecoder`]), first-byte /
+//!   chunk-idle / total-wall timeouts, `max_response_bytes`, and [`svrkit_runtime::cancel::CancellationToken`]
+//!   preemption.
+//! - **Redaction & no implicit retries**: credentials, sensitive query parameters, and raw upstream
+//!   error bodies never appear in `Debug`/`Display` output; callers decide retry policy explicitly.
+//!
+//! # Example
+//!
+//! ```
+//! # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+//! use serde_json::json;
+//! use svrkit_config::SecretString;
+//! use svrkit_http_client::{JsonTransport, MockResponse, TransportConfig};
+//! use svrkit_llm::{ChatCompletionRequest, ChatMessage, LlmClient, LlmProvider};
+//!
+//! let transport = JsonTransport::from_handler(TransportConfig::default(), |_req| async {
+//!     MockResponse::json(
+//!         200,
+//!         &json!({ "choices": [{ "message": { "content": "pong" } }] }),
+//!     )
+//! });
+//!
+//! let client = LlmClient::with_transport(
+//!     LlmProvider::OpenAiChat,
+//!     "https://api.example.com/v1",
+//!     SecretString::from_str_value("sk-demo"),
+//!     transport,
+//! )
+//! .unwrap();
+//!
+//! let req = ChatCompletionRequest::new("model-a", vec![ChatMessage::user("ping")]);
+//! let resp = client.complete(&req, None).await.unwrap();
+//! assert_eq!(resp.text.as_deref(), Some("pong"));
+//! # });
+//! ```
+
+pub mod chat;
+pub mod client;
+pub mod gemini;
+pub mod openai;
+pub mod sse;
+
+pub use chat::{
+    ChatCompletionRequest, ChatCompletionResponse, ChatMessage, ChatRole, GeminiSchemaField,
+    JsonSchemaSpec, LlmProvider, ProtocolError, StreamDelta, StreamEvent, TokenUsage, ToolCall,
+    ToolCallAccumulator, ToolCallDelta, ToolDefinition, strip_json_fence,
+};
+pub use client::{
+    DEFAULT_LLM_TIMEOUT, DEFAULT_MAX_RESPONSE_BYTES, LlmClient, LlmError, LlmEventStream,
+};
+pub use gemini::{
+    build_gemini_generate_content_request, build_gemini_json_schema_config,
+    parse_gemini_generate_content_response, parse_gemini_sse_data,
+    resolve_gemini_generate_content_url, resolve_gemini_stream_generate_content_url,
+};
+pub use openai::{
+    build_openai_chat_request, build_openai_json_schema_response_format,
+    parse_openai_chat_response, parse_openai_sse_data, resolve_openai_chat_completions_url,
+};
+pub use sse::{DEFAULT_MAX_SSE_EVENT_BYTES, SseDataDecoder, SseDataFrame};
