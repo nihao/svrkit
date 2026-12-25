@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS _schema_migrations (
 ///
 /// - Creates `_schema_migrations` if it does not yet exist.
 /// - Verifies all previously applied rows against `migrations` (version order, name, and SHA-256
-///   SQL digest), returning [`SqliteError::CorruptFact`] on tampering, missing history, gaps, or
+///   SQL digest), returning [`SqliteError::DataIntegrityError`] on tampering, missing history, gaps, or
 ///   duplicates.
 /// - Applies all pending migrations in strict ascending order within `tx`. Any failure causes the
 ///   enclosing transaction to roll back atomically.

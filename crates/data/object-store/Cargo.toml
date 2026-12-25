@@ -18,6 +18,7 @@ backend = [
 ]
 
 [dependencies]
+jiff = { version = "1.1", default-features = false }
 percent-encoding.workspace = true
 svrkit-core.workspace = true
 thiserror.workspace = true

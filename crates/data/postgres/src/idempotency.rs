@@ -24,9 +24,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::{PgExecutor, Postgres, Transaction};
-use svrkit_core::crypto::constant_time_eq;
 use svrkit_core::{
-    ApplicationError, CorruptFact, EpochMicros, IdempotencyMismatchPolicy, IdempotencyScope,
+    DataIntegrityError, DigestBindingOutcome, EpochMicros, IdempotencyScope,
+    evaluate_digest_binding,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -48,40 +48,22 @@ const _: () = {
     assert!(DEFAULT_IDEMPOTENCY_BATCH_CHUNK_SIZE * IDEMPOTENCY_INSERT_COLS <= 30_000);
 };
 
-/// Errors produced by PostgreSQL idempotency receipt operations.
+/// Protocol-agnostic errors produced by PostgreSQL idempotency receipt operations.
 #[derive(Debug, Error)]
 pub enum PgIdempotencyError {
     #[error("invalid idempotency input: {reason}")]
     InvalidInput { reason: &'static str },
-    #[error("idempotency key was already used for another command")]
-    Conflict,
+    #[error("idempotency key was already bound to another command or digest")]
+    Mismatch,
     #[error("duplicate (resource_kind, idempotency_key) entry in batch request")]
     DuplicateBatchKey,
     #[error("corrupt idempotency receipt: {0}")]
-    Corrupt(#[from] CorruptFact),
+    Corrupt(#[from] DataIntegrityError),
     #[error("PostgreSQL idempotency database error: {0}")]
     Database(#[from] sqlx::Error),
 }
 
-impl PgIdempotencyError {
-    /// Converts this error into an [`ApplicationError`] using `mismatch_policy` (`409` or `422`).
-    #[must_use]
-    pub fn into_application_error(
-        self,
-        mismatch_policy: IdempotencyMismatchPolicy,
-    ) -> ApplicationError {
-        match self {
-            Self::InvalidInput { reason } => {
-                ApplicationError::bad_request("INVALID_IDEMPOTENCY_INPUT", reason)
-            }
-            Self::Conflict | Self::DuplicateBatchKey => mismatch_policy.to_application_error(),
-            Self::Corrupt(fact) => ApplicationError::corrupt_fact(fact),
-            Self::Database(err) => ApplicationError::internal_with_source(err),
-        }
-    }
-}
-
-/// Incoming single-key idempotency request to lock and check for replay.
+/// Incoming idempotency request to lock and check for replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdempotencyRequest<'a> {
     pub idempotency_key: &'a str,
@@ -97,12 +79,6 @@ pub struct NewIdempotencyReceipt<'a> {
     pub created_at: EpochMicros,
     pub receipt_payload: Option<serde_json::Value>,
 }
-
-/// Batch replay request item (alias shape aligned with [`IdempotencyRequest`]).
-pub type BatchIdempotencyRequest<'a> = IdempotencyRequest<'a>;
-
-/// Batch receipt insert item (alias shape aligned with [`NewIdempotencyReceipt`]).
-pub type BatchIdempotencyReceipt<'a> = NewIdempotencyReceipt<'a>;
 
 /// Decoded persisted receipt binding loaded from PostgreSQL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,7 +97,7 @@ pub struct IdempotencyReplay {
 }
 
 impl IdempotencyReplay {
-    /// Decodes the optional `receipt_payload` JSONB column into `T`, returning [`CorruptFact`] if
+    /// Decodes the optional `receipt_payload` JSONB column into `T`, returning [`DataIntegrityError`] if
     /// missing or malformed.
     pub fn decode_payload<T: DeserializeOwned>(self) -> Result<(Uuid, T), PgIdempotencyError> {
         let payload = decode_typed_payload(self.receipt_payload)?;
@@ -302,7 +278,7 @@ impl PgIdempotencyStore {
 
     /// Inserts a single idempotency receipt within `tx`.
     ///
-    /// Maps unique constraint violation (`23505`) to [`PgIdempotencyError::Conflict`].
+    /// Maps unique constraint violation (`23505`) to [`PgIdempotencyError::Mismatch`].
     pub async fn insert(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -330,7 +306,7 @@ impl PgIdempotencyStore {
             .map_err(map_insert_error)?
             .rows_affected();
         if rows != 1 {
-            return Err(PgIdempotencyError::Corrupt(CorruptFact::row_count(
+            return Err(PgIdempotencyError::Corrupt(DataIntegrityError::row_count(
                 IDEMPOTENCY_ENTITY,
                 1,
                 rows,
@@ -350,7 +326,7 @@ impl PgIdempotencyStore {
         payload: &T,
     ) -> Result<(), PgIdempotencyError> {
         let value = serde_json::to_value(payload).map_err(|err| {
-            PgIdempotencyError::Corrupt(CorruptFact::with_source(
+            PgIdempotencyError::Corrupt(DataIntegrityError::with_source(
                 IDEMPOTENCY_ENTITY,
                 "receipt_payload",
                 "receipt payload serialization failed",
@@ -441,7 +417,7 @@ impl PgIdempotencyStore {
         &self,
         tx: &mut Transaction<'_, Postgres>,
         scope: &IdempotencyScope,
-        requests: &[BatchIdempotencyRequest<'_>],
+        requests: &[IdempotencyRequest<'_>],
     ) -> Result<Vec<Option<IdempotencyReplay>>, PgIdempotencyError> {
         if requests.is_empty() {
             return Ok(Vec::new());
@@ -501,7 +477,7 @@ impl PgIdempotencyStore {
         let mut by_key = BTreeMap::new();
         for (key, digest, kind, resource_id, payload) in raw_rows {
             if key.trim().is_empty() {
-                return Err(PgIdempotencyError::Corrupt(CorruptFact::new(
+                return Err(PgIdempotencyError::Corrupt(DataIntegrityError::new(
                     IDEMPOTENCY_ENTITY,
                     "idempotency_key",
                     "stored idempotency key is blank",
@@ -534,7 +510,7 @@ impl PgIdempotencyStore {
         &self,
         tx: &mut Transaction<'_, Postgres>,
         scope: &IdempotencyScope,
-        receipts: &[BatchIdempotencyReceipt<'_>],
+        receipts: &[NewIdempotencyReceipt<'_>],
     ) -> Result<(), PgIdempotencyError> {
         if receipts.is_empty() {
             return Ok(());
@@ -550,7 +526,7 @@ impl PgIdempotencyStore {
             }
         }
 
-        let mut ordered_receipts: Vec<&BatchIdempotencyReceipt<'_>> = receipts.iter().collect();
+        let mut ordered_receipts: Vec<&NewIdempotencyReceipt<'_>> = receipts.iter().collect();
         ordered_receipts
             .sort_unstable_by_key(|r| (r.request.resource_kind, r.request.idempotency_key));
 
@@ -614,7 +590,7 @@ impl PgIdempotencyStore {
                 .rows_affected();
 
             if rows != expected {
-                return Err(PgIdempotencyError::Corrupt(CorruptFact::row_count(
+                return Err(PgIdempotencyError::Corrupt(DataIntegrityError::row_count(
                     IDEMPOTENCY_ENTITY,
                     expected,
                     rows,
@@ -720,7 +696,7 @@ fn validate_new_receipt(receipt: &NewIdempotencyReceipt<'_>) -> Result<(), PgIde
 
 fn map_insert_error(error: sqlx::Error) -> PgIdempotencyError {
     if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("23505") {
-        PgIdempotencyError::Conflict
+        PgIdempotencyError::Mismatch
     } else {
         PgIdempotencyError::Database(error)
     }
@@ -733,21 +709,21 @@ pub(crate) fn decode_receipt_row(
     receipt_payload: Option<serde_json::Value>,
 ) -> Result<IdempotencyReceipt, PgIdempotencyError> {
     let command_digest: [u8; 32] = digest.try_into().map_err(|_| {
-        PgIdempotencyError::Corrupt(CorruptFact::new(
+        PgIdempotencyError::Corrupt(DataIntegrityError::new(
             IDEMPOTENCY_ENTITY,
             "command_digest",
             "stored command digest must be 32 bytes",
         ))
     })?;
     if !is_valid_resource_kind(&resource_kind) {
-        return Err(PgIdempotencyError::Corrupt(CorruptFact::new(
+        return Err(PgIdempotencyError::Corrupt(DataIntegrityError::new(
             IDEMPOTENCY_ENTITY,
             "resource_kind",
             "stored resource_kind is blank, exceeds 96 bytes, or contains control characters",
         )));
     }
     if resource_id.is_nil() {
-        return Err(PgIdempotencyError::Corrupt(CorruptFact::new(
+        return Err(PgIdempotencyError::Corrupt(DataIntegrityError::new(
             IDEMPOTENCY_ENTITY,
             "resource_id",
             "stored resource_id must not be nil",
@@ -766,15 +742,17 @@ pub(crate) fn evaluate_receipt_replay(
     expected_digest: [u8; 32],
     expected_resource_kind: &str,
 ) -> Result<IdempotencyReplay, PgIdempotencyError> {
-    if receipt.resource_kind == expected_resource_kind
-        && constant_time_eq(&receipt.command_digest, &expected_digest)
-    {
-        Ok(IdempotencyReplay {
+    match evaluate_digest_binding(
+        expected_resource_kind,
+        &expected_digest,
+        &receipt.resource_kind,
+        &receipt.command_digest,
+    )? {
+        DigestBindingOutcome::Matched => Ok(IdempotencyReplay {
             resource_id: receipt.resource_id,
             receipt_payload: receipt.receipt_payload,
-        })
-    } else {
-        Err(PgIdempotencyError::Conflict)
+        }),
+        DigestBindingOutcome::Mismatch => Err(PgIdempotencyError::Mismatch),
     }
 }
 
@@ -782,14 +760,14 @@ fn decode_typed_payload<T: DeserializeOwned>(
     raw: Option<serde_json::Value>,
 ) -> Result<T, PgIdempotencyError> {
     let value = raw.ok_or_else(|| {
-        PgIdempotencyError::Corrupt(CorruptFact::new(
+        PgIdempotencyError::Corrupt(DataIntegrityError::new(
             IDEMPOTENCY_ENTITY,
             "receipt_payload",
             "missing stored idempotency receipt_payload",
         ))
     })?;
     serde_json::from_value(value).map_err(|err| {
-        PgIdempotencyError::Corrupt(CorruptFact::decode(
+        PgIdempotencyError::Corrupt(DataIntegrityError::decode(
             IDEMPOTENCY_ENTITY,
             "receipt_payload",
             err,
@@ -799,12 +777,12 @@ fn decode_typed_payload<T: DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
-    use svrkit_core::{ClassifyRetry as _, RetryClass};
+    use svrkit_core::{ApplicationError, ClassifyRetry as _, ErrorExposure, ErrorKind, RetryClass};
 
     use super::*;
 
     #[test]
-    fn decode_and_evaluate_receipt_handle_match_conflict_and_corrupt_facts() {
+    fn decode_and_evaluate_receipt_handle_match_mismatch_and_corrupt_facts() {
         let id = Uuid::from_u128(42);
         let dig_a = [0xAA_u8; 32];
         let dig_b = [0xBB_u8; 32];
@@ -823,19 +801,20 @@ mod tests {
         assert_eq!(decoded_id, id);
         assert_eq!(val, serde_json::json!({"ok": true}));
 
-        // Digest or kind mismatch -> Conflict.
-        assert!(matches!(
-            evaluate_receipt_replay(receipt.clone(), dig_b, "ORDER_CREATE"),
-            Err(PgIdempotencyError::Conflict)
-        ));
-        assert!(matches!(
-            evaluate_receipt_replay(receipt, dig_a, "OTHER_KIND"),
-            Err(PgIdempotencyError::Conflict)
-        ));
+        // Digest or kind mismatch -> typed protocol-agnostic Mismatch (Permanent retry class).
+        let digest_err =
+            evaluate_receipt_replay(receipt.clone(), dig_b, "ORDER_CREATE").unwrap_err();
+        assert!(matches!(digest_err, PgIdempotencyError::Mismatch));
+        assert_eq!(digest_err.retry_class(), RetryClass::Permanent);
 
-        // Corrupt stored rows fail closed as CorruptFact (Permanent retry class, 500 corrupt_fact).
+        let kind_err = evaluate_receipt_replay(receipt, dig_a, "OTHER_KIND").unwrap_err();
+        assert!(matches!(kind_err, PgIdempotencyError::Mismatch));
+        assert_eq!(kind_err.retry_class(), RetryClass::Permanent);
+
+        // Corrupt stored rows fail closed as DataIntegrityError (Permanent retry class, CorruptFact).
         let bad_cases = [
             decode_receipt_row(vec![0xAA; 31], "ORDER".into(), id, None),
+            decode_receipt_row(vec![0xAA; 33], "ORDER".into(), id, None),
             decode_receipt_row(dig_a.to_vec(), "   ".into(), id, None),
             decode_receipt_row(
                 dig_a.to_vec(),
@@ -846,14 +825,30 @@ mod tests {
             decode_receipt_row(dig_a.to_vec(), "ORDER".into(), Uuid::nil(), None),
         ];
         for err in bad_cases.into_iter().map(Result::unwrap_err) {
-            assert!(matches!(err, PgIdempotencyError::Corrupt(_)));
             assert_eq!(err.retry_class(), RetryClass::Permanent);
-            let app = err.into_application_error(IdempotencyMismatchPolicy::Conflict409);
+            let PgIdempotencyError::Corrupt(fact) = err else {
+                panic!("expected PgIdempotencyError::Corrupt");
+            };
+            let app = ApplicationError::from(fact);
             assert!(app.is_corrupt_fact());
-            assert_eq!(app.status_code(), 500);
+            assert_eq!(app.kind(), ErrorKind::Internal);
+            assert!(app.is_internal());
+            assert_eq!(app.exposure(), ErrorExposure::CorruptFact);
         }
 
-        // Missing or invalid typed payload -> CorruptFact.
+        // Direct corrupt receipt passed to evaluate_receipt_replay also fails closed via evaluate_digest_binding.
+        let blank_receipt = IdempotencyReceipt {
+            command_digest: dig_a,
+            resource_kind: "   ".to_owned(),
+            resource_id: id,
+            receipt_payload: None,
+        };
+        assert!(matches!(
+            evaluate_receipt_replay(blank_receipt, dig_a, "ORDER_CREATE"),
+            Err(PgIdempotencyError::Corrupt(_))
+        ));
+
+        // Missing or invalid typed payload -> DataIntegrityError.
         let missing_payload = IdempotencyReplay {
             resource_id: id,
             receipt_payload: None,
@@ -874,7 +869,7 @@ mod tests {
     }
 
     #[test]
-    fn store_ddl_and_mismatch_policy_conversions_match_contract() {
+    fn store_ddl_matches_contract() {
         let store = PgIdempotencyStore::default_database_table();
         let ddl = store.create_table_ddl();
         assert!(ddl.contains("CREATE TABLE IF NOT EXISTS database.idempotency_receipts"));
@@ -884,13 +879,49 @@ mod tests {
         assert!(ddl.contains("command_digest bytea NOT NULL"));
         assert!(ddl.contains("resource_id uuid NOT NULL"));
         assert!(ddl.contains("receipt_payload jsonb"));
+    }
 
-        let err_409 = PgIdempotencyError::Conflict
-            .into_application_error(IdempotencyMismatchPolicy::Conflict409);
-        assert_eq!(err_409.status_code(), 409);
+    #[test]
+    fn map_insert_error_maps_unique_violation_to_mismatch_and_preserves_other_errors() {
+        use std::borrow::Cow;
+        use std::fmt;
 
-        let err_422 = PgIdempotencyError::Conflict
-            .into_application_error(IdempotencyMismatchPolicy::Rejected422);
-        assert_eq!(err_422.status_code(), 422);
+        #[derive(Debug)]
+        struct FakeDbErr(&'static str);
+
+        impl fmt::Display for FakeDbErr {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for FakeDbErr {}
+        impl sqlx::error::DatabaseError for FakeDbErr {
+            fn message(&self) -> &str {
+                self.0
+            }
+            fn code(&self) -> Option<Cow<'_, str>> {
+                Some(Cow::Borrowed(self.0))
+            }
+            fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+                self
+            }
+            fn kind(&self) -> sqlx::error::ErrorKind {
+                sqlx::error::ErrorKind::UniqueViolation
+            }
+        }
+
+        let unique_err = map_insert_error(sqlx::Error::Database(Box::new(FakeDbErr("23505"))));
+        assert!(matches!(unique_err, PgIdempotencyError::Mismatch));
+        assert_eq!(unique_err.retry_class(), RetryClass::Permanent);
+
+        let serial_err = map_insert_error(sqlx::Error::Database(Box::new(FakeDbErr("40001"))));
+        assert!(matches!(serial_err, PgIdempotencyError::Database(_)));
+        assert_eq!(serial_err.retry_class(), RetryClass::Transient);
     }
 }

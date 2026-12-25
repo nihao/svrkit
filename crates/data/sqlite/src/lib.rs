@@ -20,8 +20,8 @@
 //! ```
 //! use serde::{Deserialize, Serialize};
 //! use svrkit_core::{ApplicationError, IdempotencyKey, compute_payload_sha256};
-//! use svrkit_db_sqlite::{
-//!     IdempotentResponse, Migration, SqliteIdempotencySpec, SqlitePool,
+//! use svrkit_sqlite::{
+//!     IdempotencyReceipt, IdempotentExecution, Migration, SqliteIdempotencySpec, SqlitePool,
 //!     execute_idempotent, idempotency_records_migration,
 //! };
 //!
@@ -37,15 +37,17 @@
 //! let key = IdempotencyKey::parse_printable_128("req-1")?;
 //! let digest = compute_payload_sha256(&"create-item")?;
 //! let out = pool.write_tx::<_, ApplicationError, _>(|tx| {
-//!     let spec = SqliteIdempotencySpec::new("GLOBAL", &key, "POST /items", &digest, 1_700_000_000_000);
+//!     let spec = SqliteIdempotencySpec::new("GLOBAL", &key, "create_item", &digest, 1_700_000_000_000);
 //!     execute_idempotent(tx, &spec, |tx| {
 //!         tx.execute("INSERT INTO items (id) VALUES (1)", [])
-//!             .map_err(svrkit_db_sqlite::SqliteError::from)?;
-//!         Ok(IdempotentResponse::created(CreatedItem { id: 1 }))
+//!             .map_err(svrkit_sqlite::SqliteError::from)?;
+//!         Ok(IdempotencyReceipt::with_code(201, CreatedItem { id: 1 }))
 //!     })
 //! })?;
-//! assert_eq!(out.status_code, 201);
-//! assert!(!out.replayed);
+//! assert_eq!(
+//!     out,
+//!     IdempotentExecution::Executed(IdempotencyReceipt::with_code(201, CreatedItem { id: 1 }))
+//! );
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
@@ -53,16 +55,20 @@ pub mod error;
 pub mod idempotency;
 pub mod migrations;
 pub mod pool;
-pub mod pure;
+mod pure;
 
 pub use rusqlite;
 
-pub use error::{SqliteError, classify_rusqlite_error, classify_rusqlite_error_in_phase};
+pub use error::{
+    SqliteError, classify_rusqlite_error, classify_rusqlite_error_in_phase,
+    classify_sqlite_error_chain, classify_sqlite_error_chain_in_phase,
+};
 pub use idempotency::{
-    IDEMPOTENCY_RECORDS_DDL, IDEMPOTENCY_RECORDS_TABLE, IdempotentExecution, IdempotentResponse,
-    SqliteIdempotencySpec, ensure_idempotency_records_table, execute_idempotent,
-    execute_optional_idempotent, idempotency_record_exists, idempotency_records_migration,
-    lookup_idempotency_record, store_idempotency_record,
+    DEFAULT_RECEIPT_CODE, IDEMPOTENCY_RECORDS_DDL, IDEMPOTENCY_RECORDS_TABLE, IdempotencyReceipt,
+    IdempotentExecution, MAX_RECEIPT_CODE, MIN_RECEIPT_CODE, SqliteIdempotencySpec,
+    ensure_idempotency_records_table, execute_idempotent, execute_optional_idempotent,
+    idempotency_record_exists, idempotency_records_migration, lookup_idempotency_record,
+    store_idempotency_record,
 };
 pub use migrations::{SCHEMA_MIGRATIONS_TABLE, apply_migrations_in_tx, load_applied_migrations};
 pub use pool::{

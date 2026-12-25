@@ -1,8 +1,8 @@
-//! Error types and orphan-rule-compliant wrappers for `svrkit-db-postgres`.
+//! Error types and orphan-rule-compliant wrappers for `svrkit-postgres`.
 
 use std::fmt;
 
-use svrkit_core::{ApplicationError, CorruptFact, ErrorKind};
+use svrkit_core::{ApplicationError, DataIntegrityError, ErrorKind};
 use thiserror::Error;
 
 use crate::pure::{IdentifierError, MigrationDrift, UnnestBoundsError};
@@ -67,7 +67,7 @@ pub enum PgError {
     #[error("database migration inventory mismatch: {0}")]
     SchemaMismatch(#[from] MigrationDrift),
     #[error("corrupt persisted fact: {0}")]
-    Corrupt(#[from] CorruptFact),
+    Corrupt(#[from] DataIntegrityError),
     #[error("PostgreSQL driver error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("PostgreSQL migration error: {0}")]
@@ -81,5 +81,30 @@ impl From<PgError> for ApplicationError {
             other => Self::new(ErrorKind::Internal, "DATABASE_ERROR", "Database error")
                 .with_source(other),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use svrkit_core::{ClassifyRetry as _, ErrorExposure, RetryClass};
+
+    use super::*;
+
+    #[test]
+    fn pg_error_to_application_error_preserves_semantic_kind_and_corrupt_exposure() {
+        let corrupt = PgError::Corrupt(DataIntegrityError::new("receipts", "digest", "bad"));
+        let app_corrupt: ApplicationError = corrupt.into();
+        assert_eq!(app_corrupt.kind(), ErrorKind::Internal);
+        assert!(app_corrupt.is_internal());
+        assert!(app_corrupt.is_corrupt_fact());
+        assert_eq!(app_corrupt.exposure(), ErrorExposure::CorruptFact);
+        assert_eq!(app_corrupt.retry_class(), RetryClass::Permanent);
+
+        let generic: ApplicationError = PgError::SearchPathNotPinned.into();
+        assert_eq!(generic.kind(), ErrorKind::Internal);
+        assert!(generic.is_internal());
+        assert!(!generic.is_corrupt_fact());
+        assert_eq!(generic.exposure(), ErrorExposure::RedactedInternal);
+        assert_eq!(generic.retry_class(), RetryClass::Permanent);
     }
 }

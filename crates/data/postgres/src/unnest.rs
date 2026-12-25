@@ -39,7 +39,7 @@ pub fn __assert_unnest_bounds_impl(
 /// # Examples
 ///
 /// ```
-/// use svrkit_db_postgres::assert_unnest_bounds;
+/// use svrkit_postgres::assert_unnest_bounds;
 ///
 /// let ids = [1_i64, 2, 3];
 /// let labels = ["a", "b", "c"];

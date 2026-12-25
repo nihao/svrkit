@@ -26,7 +26,7 @@ use tokio::sync::Semaphore;
 use crate::pure::{
     ByteRange, ContentRange, ObjectKey, PresignError, PresignRequestUnixParams, PresignedUrl,
     S3AddressingStyle, Sha256Digest, SigV4Method, SigV4Payload, SigV4Target, SignHeadersUnixParams,
-    parse_content_range, parse_endpoint_url, presign_url_unix, sign_headers_unix,
+    parse_content_range, presign_url_unix, redact_endpoint_for_debug, sign_headers_unix,
 };
 use crate::storage::{
     BoxStorageFuture, DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, ObjectData, ObjectMeta,
@@ -65,16 +65,7 @@ pub struct S3StorageConfig {
 
 impl fmt::Debug for S3StorageConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let safe_endpoint = parse_endpoint_url(&self.endpoint_base_url).map_or_else(
-            |_| "<invalid-endpoint-redacted>".to_owned(),
-            |p| {
-                if p.base_path.is_empty() {
-                    format!("{}://{}", p.scheme, p.host)
-                } else {
-                    format!("{}://{}/{}", p.scheme, p.host, p.base_path)
-                }
-            },
-        );
+        let safe_endpoint = redact_endpoint_for_debug(&self.endpoint_base_url);
         f.debug_struct("S3StorageConfig")
             .field("endpoint_base_url", &safe_endpoint)
             .field("bucket", &self.bucket)

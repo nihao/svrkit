@@ -2,12 +2,15 @@
 //! request header signing, validated object keys, content-addressed SHA-256 paths, and
 //! bounded HTTP byte-range parsing/validation.
 //!
-//! All time-dependent functions take explicit UNIX epoch seconds (`i64`) and delegate
-//! cryptography to `svrkit_core::crypto` (audited `sha2`, `hmac`, `subtle`).
+//! All time-dependent functions take explicit UNIX epoch seconds (`i64`), format UTC timestamps
+//! via `jiff` (with default features disabled so no implicit local clock or tzdb is pulled in),
+//! and delegate cryptography to `svrkit_core::crypto` (audited `sha2`, `hmac`, `subtle`).
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::Duration;
 
+use jiff::civil::DateTime as CivilDateTime;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use svrkit_core::crypto::{constant_time_eq, hex_lower, hmac_sha256, sha256, sha256_hex};
 
@@ -30,9 +33,6 @@ pub const MAX_OBJECT_KEY_LEN: usize = 1024;
 
 /// Maximum byte length of a single [`ObjectKey`] path segment (POSIX filename ceiling).
 pub const MAX_OBJECT_KEY_SEGMENT_LEN: usize = 255;
-
-/// Upper bound for 4-digit UTC years (`9999-12-31T23:59:59Z`).
-const MAX_UNIX_SECS: i64 = 253_402_300_799;
 
 /// SHA-256 hex digest of an empty byte slice (`""`).
 pub const EMPTY_PAYLOAD_SHA256_HEX: &str =
@@ -579,10 +579,7 @@ impl PresignedUrl {
     /// Returns a log-safe URL with query parameters replaced by `?[REDACTED]`.
     #[must_use]
     pub fn redacted_url(&self) -> String {
-        match self.0.split_once('?') {
-            Some((prefix, _)) => format!("{prefix}?[REDACTED]"),
-            None => self.0.clone(),
-        }
+        redact_query_url(&self.0)
     }
 }
 
@@ -719,13 +716,9 @@ impl SignedRequest {
 
 impl fmt::Debug for SignedRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let redacted_url = match self.url.split_once('?') {
-            Some((prefix, _)) => format!("{prefix}?[REDACTED]"),
-            None => self.url.clone(),
-        };
         f.debug_struct("SignedRequest")
             .field("method", &self.method)
-            .field("url", &redacted_url)
+            .field("url", &redact_query_url(&self.url))
             .field("host", &self.host)
             .field("amz_date", &self.amz_date)
             .field("content_sha256", &self.content_sha256)
@@ -736,16 +729,98 @@ impl fmt::Debug for SignedRequest {
     }
 }
 
+struct SigV4Context<'a> {
+    creds: ValidatedCredentials<'a>,
+    parsed: ParsedEndpoint,
+    canonical_uri: String,
+    date_stamp: String,
+    amz_date: String,
+    credential_scope: String,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper consolidating shared SigV4 request validation and canonical URI/scope setup"
+)]
+fn prepare_sigv4_context<'a>(
+    endpoint_base_url: &str,
+    bucket: &str,
+    target: SigV4Target<'a>,
+    region: &'a str,
+    access_key_id: &'a str,
+    secret_access_key: &'a str,
+    session_token: Option<&'a str>,
+    addressing_style: S3AddressingStyle,
+    now_unix_secs: i64,
+) -> Result<SigV4Context<'a>, PresignError> {
+    let creds = validate_credentials(access_key_id, secret_access_key, session_token, region)?;
+    let bucket = validate_bucket_name(bucket)?;
+    let validated_target = match target {
+        SigV4Target::Bucket => SigV4Target::Bucket,
+        SigV4Target::Object(key) => SigV4Target::Object(validate_sigv4_object_key(key)?),
+    };
+    let parsed = parse_endpoint_url(endpoint_base_url)?;
+    let canonical_uri = build_canonical_uri(
+        &parsed.host,
+        &parsed.base_path,
+        bucket,
+        validated_target,
+        addressing_style,
+    );
+    let (date_stamp, amz_date) = format_amz_timestamps_unix(now_unix_secs)?;
+    let credential_scope = format!("{date_stamp}/{}/s3/aws4_request", creds.region);
+    Ok(SigV4Context {
+        creds,
+        parsed,
+        canonical_uri,
+        date_stamp,
+        amz_date,
+        credential_scope,
+    })
+}
+
+fn compute_sigv4_signature(
+    ctx: &SigV4Context<'_>,
+    method: SigV4Method,
+    canonical_query: &str,
+    canonical_headers: &str,
+    signed_headers: &str,
+    payload_hash: &str,
+) -> String {
+    let canonical_request = format!(
+        "{}\n{}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
+        method.as_str(),
+        ctx.canonical_uri
+    );
+    let hashed_canonical_request = sha256_hex(canonical_request.as_bytes());
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{}\n{}\n{hashed_canonical_request}",
+        ctx.amz_date, ctx.credential_scope
+    );
+    let signing_key = derive_signing_key(
+        ctx.creds.secret_access_key,
+        &ctx.date_stamp,
+        ctx.creds.region,
+        "s3",
+    );
+    hex_lower(&hmac_sha256(&signing_key, string_to_sign.as_bytes()))
+}
+
 /// Pure, deterministic AWS Signature Version 4 (`AWS4-HMAC-SHA256`) query-string presigned
 /// URL generator supporting `GET`, `PUT`, `HEAD`, and `DELETE`.
 pub fn presign_url_unix(
     params: &PresignRequestUnixParams<'_>,
 ) -> Result<PresignedUrl, PresignError> {
-    let creds = validate_credentials(
+    let ctx = prepare_sigv4_context(
+        params.endpoint_base_url,
+        params.bucket,
+        SigV4Target::Object(params.object_key),
+        params.region,
         params.access_key_id,
         params.secret_access_key,
         params.session_token,
-        params.region,
+        params.addressing_style,
+        params.now_unix_secs,
     )?;
     if params.expires_in_secs == 0 || params.expires_in_secs > MAX_PRESIGN_EXPIRES_SECS {
         return Err(PresignError::BadRequest(format!(
@@ -753,23 +828,8 @@ pub fn presign_url_unix(
         )));
     }
 
-    let bucket = validate_bucket_name(params.bucket)?;
-    let object_key = validate_sigv4_object_key(params.object_key)?;
-    let parsed = parse_endpoint_url(params.endpoint_base_url)?;
-    let canonical_uri = build_canonical_uri(
-        &parsed.host,
-        &parsed.base_path,
-        bucket,
-        SigV4Target::Object(object_key),
-        params.addressing_style,
-    );
-
-    let (date_stamp, amz_date) = format_amz_timestamps_unix(params.now_unix_secs)?;
-    let credential_scope = format!("{date_stamp}/{}/s3/aws4_request", creds.region);
-    let credential = format!("{}/{credential_scope}", creds.access_key_id);
-
     let mut canonical_headers_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    insert_canonical_header(&mut canonical_headers_map, "host", &parsed.host)?;
+    insert_canonical_header(&mut canonical_headers_map, "host", &ctx.parsed.host)?;
     if let Some(content_type) = params.content_type {
         insert_canonical_header(&mut canonical_headers_map, "content-type", content_type)?;
     }
@@ -779,6 +839,7 @@ pub fn presign_url_unix(
 
     let (canonical_headers, signed_headers) = format_canonical_headers(&canonical_headers_map);
 
+    let credential = format!("{}/{}", ctx.creds.access_key_id, ctx.credential_scope);
     let expires_str = params.expires_in_secs.to_string();
     let mut query_entries: Vec<(&str, &str)> =
         Vec::with_capacity(params.extra_query_params.len() + 6);
@@ -800,29 +861,26 @@ pub fn presign_url_unix(
     }
     query_entries.push(("X-Amz-Algorithm", "AWS4-HMAC-SHA256"));
     query_entries.push(("X-Amz-Credential", &credential));
-    query_entries.push(("X-Amz-Date", &amz_date));
+    query_entries.push(("X-Amz-Date", &ctx.amz_date));
     query_entries.push(("X-Amz-Expires", &expires_str));
-    if let Some(token) = creds.session_token {
+    if let Some(token) = ctx.creds.session_token {
         query_entries.push(("X-Amz-Security-Token", token));
     }
     query_entries.push(("X-Amz-SignedHeaders", &signed_headers));
 
     let canonical_query = build_canonical_query_string(&query_entries);
-    let canonical_request = format!(
-        "{}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\nUNSIGNED-PAYLOAD",
-        params.method.as_str()
+    let signature = compute_sigv4_signature(
+        &ctx,
+        params.method,
+        &canonical_query,
+        &canonical_headers,
+        &signed_headers,
+        "UNSIGNED-PAYLOAD",
     );
 
-    let hashed_canonical_request = sha256_hex(canonical_request.as_bytes());
-    let string_to_sign =
-        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{hashed_canonical_request}");
-
-    let signing_key = derive_signing_key(creds.secret_access_key, &date_stamp, creds.region, "s3");
-    let signature = hex_lower(&hmac_sha256(&signing_key, string_to_sign.as_bytes()));
-
     Ok(PresignedUrl(format!(
-        "{}://{}{canonical_uri}?{canonical_query}&X-Amz-Signature={signature}",
-        parsed.scheme, parsed.host
+        "{}://{}{}?{canonical_query}&X-Amz-Signature={signature}",
+        ctx.parsed.scheme, ctx.parsed.host, ctx.canonical_uri
     )))
 }
 
@@ -831,28 +889,18 @@ pub fn presign_url_unix(
 pub fn sign_headers_unix(
     params: &SignHeadersUnixParams<'_>,
 ) -> Result<SignedRequest, PresignError> {
-    let creds = validate_credentials(
+    let ctx = prepare_sigv4_context(
+        params.endpoint_base_url,
+        params.bucket,
+        params.target,
+        params.region,
         params.access_key_id,
         params.secret_access_key,
         params.session_token,
-        params.region,
-    )?;
-    let bucket = validate_bucket_name(params.bucket)?;
-    let validated_target = match params.target {
-        SigV4Target::Bucket => SigV4Target::Bucket,
-        SigV4Target::Object(key) => SigV4Target::Object(validate_sigv4_object_key(key)?),
-    };
-
-    let parsed = parse_endpoint_url(params.endpoint_base_url)?;
-    let canonical_uri = build_canonical_uri(
-        &parsed.host,
-        &parsed.base_path,
-        bucket,
-        validated_target,
         params.addressing_style,
-    );
+        params.now_unix_secs,
+    )?;
 
-    let (date_stamp, amz_date) = format_amz_timestamps_unix(params.now_unix_secs)?;
     let content_sha256 = resolve_payload_hash(params.payload)?;
 
     for &(k, v) in params.query_params {
@@ -861,14 +909,14 @@ pub fn sign_headers_unix(
     let canonical_query = build_canonical_query_string(params.query_params);
 
     let mut canonical_headers_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    insert_canonical_header(&mut canonical_headers_map, "host", &parsed.host)?;
-    insert_canonical_header(&mut canonical_headers_map, "x-amz-date", &amz_date)?;
+    insert_canonical_header(&mut canonical_headers_map, "host", &ctx.parsed.host)?;
+    insert_canonical_header(&mut canonical_headers_map, "x-amz-date", &ctx.amz_date)?;
     insert_canonical_header(
         &mut canonical_headers_map,
         "x-amz-content-sha256",
         &content_sha256,
     )?;
-    if let Some(token) = creds.session_token {
+    if let Some(token) = ctx.creds.session_token {
         insert_canonical_header(&mut canonical_headers_map, "x-amz-security-token", token)?;
     }
     for &(name, value) in params.extra_headers {
@@ -889,21 +937,17 @@ pub fn sign_headers_unix(
     }
 
     let (canonical_headers, signed_headers) = format_canonical_headers(&canonical_headers_map);
-    let canonical_request = format!(
-        "{}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{content_sha256}",
-        params.method.as_str()
+    let signature = compute_sigv4_signature(
+        &ctx,
+        params.method,
+        &canonical_query,
+        &canonical_headers,
+        &signed_headers,
+        &content_sha256,
     );
-
-    let credential_scope = format!("{date_stamp}/{}/s3/aws4_request", creds.region);
-    let hashed_canonical_request = sha256_hex(canonical_request.as_bytes());
-    let string_to_sign =
-        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{hashed_canonical_request}");
-
-    let signing_key = derive_signing_key(creds.secret_access_key, &date_stamp, creds.region, "s3");
-    let signature = hex_lower(&hmac_sha256(&signing_key, string_to_sign.as_bytes()));
     let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}",
-        creds.access_key_id
+        "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={signed_headers}, Signature={signature}",
+        ctx.creds.access_key_id, ctx.credential_scope
     );
 
     let mut headers = Vec::with_capacity(canonical_headers_map.len());
@@ -916,19 +960,22 @@ pub fn sign_headers_unix(
     }
 
     let url = if canonical_query.is_empty() {
-        format!("{}://{}{canonical_uri}", parsed.scheme, parsed.host)
+        format!(
+            "{}://{}{}",
+            ctx.parsed.scheme, ctx.parsed.host, ctx.canonical_uri
+        )
     } else {
         format!(
-            "{}://{}{canonical_uri}?{canonical_query}",
-            parsed.scheme, parsed.host
+            "{}://{}{}?{canonical_query}",
+            ctx.parsed.scheme, ctx.parsed.host, ctx.canonical_uri
         )
     };
 
     Ok(SignedRequest {
         method: params.method,
         url,
-        host: parsed.host,
-        amz_date,
+        host: ctx.parsed.host,
+        amz_date: ctx.amz_date,
         content_sha256,
         signed_headers,
         authorization,
@@ -1170,13 +1217,13 @@ fn build_canonical_query_string(params: &[(&str, &str)]) -> String {
     out
 }
 
-pub(crate) struct ParsedEndpoint {
-    pub(crate) scheme: String,
-    pub(crate) host: String,
-    pub(crate) base_path: String,
+struct ParsedEndpoint {
+    scheme: String,
+    host: String,
+    base_path: String,
 }
 
-pub(crate) fn parse_endpoint_url(url: &str) -> Result<ParsedEndpoint, PresignError> {
+fn parse_endpoint_url(url: &str) -> Result<ParsedEndpoint, PresignError> {
     let trimmed = url.trim();
     let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         ("https", r)
@@ -1298,7 +1345,14 @@ fn normalize_authority(scheme: &str, authority: &str) -> Result<String, PresignE
     }
 }
 
-fn redact_endpoint_for_debug(url: &str) -> String {
+fn redact_query_url(url: &str) -> String {
+    match url.split_once('?') {
+        Some((prefix, _)) => format!("{prefix}?[REDACTED]"),
+        None => url.to_owned(),
+    }
+}
+
+pub(crate) fn redact_endpoint_for_debug(url: &str) -> String {
     match parse_endpoint_url(url) {
         Ok(parsed) => {
             if parsed.base_path.is_empty() {
@@ -1367,44 +1421,18 @@ fn build_canonical_uri(
 /// Formats explicit UNIX epoch seconds (`0..=253_402_300_799`) as
 /// `(YYYYMMDD, YYYYMMDDTHHMMSSZ)` in UTC.
 pub fn format_amz_timestamps_unix(now_unix_secs: i64) -> Result<(String, String), PresignError> {
-    if now_unix_secs < 0 {
-        return Err(PresignError::InvalidConfig(
-            "system clock is before UNIX_EPOCH".into(),
-        ));
-    }
-    if now_unix_secs > MAX_UNIX_SECS {
-        return Err(PresignError::InvalidConfig(
-            "timestamp exceeds maximum supported 4-digit UTC year (9999)".into(),
-        ));
-    }
     let secs = u64::try_from(now_unix_secs)
         .map_err(|_| PresignError::InvalidConfig("system clock is before UNIX_EPOCH".into()))?;
-
-    let days = secs / 86_400;
-    let rem = secs % 86_400;
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-
-    let (year, month, day) = civil_from_days(days as i64);
-    let date_stamp = format!("{year:04}{month:02}{day:02}");
-    let amz_date = format!("{date_stamp}T{hour:02}{minute:02}{second:02}Z");
+    let dt = CivilDateTime::constant(1970, 1, 1, 0, 0, 0, 0)
+        .checked_add(Duration::from_secs(secs))
+        .map_err(|_| {
+            PresignError::InvalidConfig(
+                "timestamp exceeds maximum supported 4-digit UTC year (9999)".into(),
+            )
+        })?;
+    let amz_date = dt.strftime("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = amz_date[..8].to_owned();
     Ok((date_stamp, amz_date))
-}
-
-/// Howard Hinnant's civil-from-days conversion (proleptic Gregorian calendar, UTC).
-fn civil_from_days(days_since_unix_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_unix_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = y + i64::from(month <= 2);
-    (year, month, day)
 }
 
 fn derive_signing_key(secret_key: &str, date_stamp: &str, region: &str, service: &str) -> [u8; 32] {
@@ -1438,6 +1466,8 @@ mod tests {
     const AWS_SK: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
     // 2013-05-24T00:00:00Z
     const AWS_2013_05_24_TS: i64 = 1_369_353_600;
+    // 9999-12-31T23:59:59Z
+    const MAX_UNIX_SECS: i64 = 253_402_300_799;
 
     #[test]
     fn safe_path_segment_rejects_traversal_and_special_chars() {
@@ -1484,6 +1514,11 @@ mod tests {
         assert_eq!(
             format_amz_timestamps_unix(1_677_628_800).unwrap(),
             ("20230301".to_owned(), "20230301T000000Z".to_owned())
+        );
+        // 9999-12-31T23:59:59Z (exact upper 4-digit UTC boundary)
+        assert_eq!(
+            format_amz_timestamps_unix(MAX_UNIX_SECS).unwrap(),
+            ("99991231".to_owned(), "99991231T235959Z".to_owned())
         );
     }
 
@@ -2151,5 +2186,69 @@ mod tests {
                 "must reject endpoint `{bad_url}`"
             );
         }
+    }
+
+    #[test]
+    fn presign_preserves_encoded_query_sort_duplicate_headers_and_session_token() {
+        // AWS SigV4 requires sorting query params AFTER percent-encoding:
+        // "a/b" -> "a%2Fb" ('%'=0x25) sorts before "a-b" ('-'=0x2D),
+        // whereas pre-encoding ASCII sort would place "a-b" before "a/b".
+        let url = presign_url_unix(&PresignRequestUnixParams {
+            method: SigV4Method::Get,
+            endpoint_base_url: "https://examplebucket.s3.amazonaws.com",
+            bucket: "examplebucket",
+            object_key: "test.txt",
+            region: "us-east-1",
+            access_key_id: AWS_AK,
+            secret_access_key: AWS_SK,
+            session_token: Some("oej5cie4uctureturdtuc5dctd"),
+            addressing_style: S3AddressingStyle::Auto,
+            content_type: None,
+            extra_headers: &[("X-Custom", "  a\t b "), ("x-custom", "c")],
+            extra_query_params: &[("a-b", "1"), ("a/b", "2"), ("dup", "z"), ("dup", "a")],
+            expires_in_secs: 86_400,
+            now_unix_secs: AWS_2013_05_24_TS,
+        })
+        .unwrap();
+        let raw = url.expose_url();
+        let pos_encoded_slash = raw.find("a%2Fb=2").expect("a%2Fb present");
+        let pos_hyphen = raw.find("a-b=1").expect("a-b present");
+        assert!(
+            pos_encoded_slash < pos_hyphen,
+            "query params must sort after RFC 3986 encoding: {raw}"
+        );
+        assert!(raw.contains("dup=a&dup=z"));
+        assert!(raw.contains("X-Amz-Security-Token=oej5cie4uctureturdtuc5dctd"));
+        assert!(raw.contains("X-Amz-SignedHeaders=host%3Bx-custom"));
+
+        // Verify AWS reference session-token presigned GET vector matches byte-for-byte.
+        let tok_url = presign_url_unix(&PresignRequestUnixParams {
+            method: SigV4Method::Get,
+            endpoint_base_url: "https://examplebucket.s3.amazonaws.com",
+            bucket: "examplebucket",
+            object_key: "test.txt",
+            region: "us-east-1",
+            access_key_id: AWS_AK,
+            secret_access_key: AWS_SK,
+            session_token: Some("oej5cie4uctureturdtuc5dctd"),
+            addressing_style: S3AddressingStyle::Auto,
+            content_type: None,
+            extra_headers: &[],
+            extra_query_params: &[],
+            expires_in_secs: 86_400,
+            now_unix_secs: AWS_2013_05_24_TS,
+        })
+        .unwrap();
+        assert_eq!(
+            tok_url.expose_url(),
+            "https://examplebucket.s3.amazonaws.com/test.txt\
+            ?X-Amz-Algorithm=AWS4-HMAC-SHA256\
+            &X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request\
+            &X-Amz-Date=20130524T000000Z\
+            &X-Amz-Expires=86400\
+            &X-Amz-Security-Token=oej5cie4uctureturdtuc5dctd\
+            &X-Amz-SignedHeaders=host\
+            &X-Amz-Signature=bf77b83a7135594046c90a7e7e10cf1a4c8f8ecc1d541d0f42bea6b7670870c7"
+        );
     }
 }

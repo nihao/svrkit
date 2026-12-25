@@ -7,16 +7,18 @@ pub mod error;
 pub mod idempotency;
 pub mod migrations;
 pub mod pool;
-pub mod pure;
+mod pure;
 pub mod retry;
 pub mod roles;
+pub mod sqlstate;
 pub mod timestamp;
+#[doc(hidden)]
 pub mod unnest;
 
 pub use error::{PgError, PgSqlxError};
 pub use idempotency::{
-    BatchIdempotencyReceipt, BatchIdempotencyRequest, IdempotencyReceipt, IdempotencyReplay,
-    IdempotencyRequest, NewIdempotencyReceipt, PgIdempotencyError, PgIdempotencyStore,
+    IdempotencyReceipt, IdempotencyReplay, IdempotencyRequest, NewIdempotencyReceipt,
+    PgIdempotencyError, PgIdempotencyStore,
 };
 pub use migrations::{
     expected_migrations_from_migrator, load_applied_migrations, verify_migration_inventory,
@@ -48,6 +50,7 @@ pub use retry::{
 pub use roles::{
     RoleVerificationReport, RuntimeRolePolicy, assert_runtime_role, verify_runtime_role,
 };
+pub use sqlstate::{classify_sqlstate, classify_sqlstate_in_phase};
 pub use timestamp::{PG_EPOCH_UNIX_MICROS, PgTimestamp};
 
 /// Re-exported `sqlx` crate for downstream callers sharing the exact PostgreSQL driver version.

@@ -1,5 +1,5 @@
 //! Pure, zero-I/O, zero-Tokio decision kernels and validated value types for
-//! `svrkit-db-postgres` (`SK-AR-02`).
+//! `svrkit-postgres` (`SK-AR-02`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

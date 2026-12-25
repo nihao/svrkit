@@ -2,7 +2,7 @@
 //! retry helpers.
 //!
 //! Core safety invariants:
-//! - [`svrkit_core::CorruptFact`] anywhere in an error's `.source()` chain is ALWAYS checked first and
+//! - [`svrkit_core::DataIntegrityError`] anywhere in an error's `.source()` chain is ALWAYS checked first and
 //!   short-circuits immediately to [`RetryClass::Permanent`].
 //! - Uncertain commit outcomes (`CommitPhase::DuringCommit` I/O drops, SQLSTATE `08007`, protocol
 //!   errors during commit, etc.) classify as [`RetryClass::UnknownOutcome`] and are NEVER retried.
@@ -15,19 +15,20 @@ use std::future::Future;
 use sqlx::{PgPool, Postgres, Transaction};
 use svrkit_core::{
     ClassifyRetry, CommitPhase, RetryClass, UnknownOutcomeError, classify_error_chain_in_phase,
-    classify_io_error_in_phase, classify_sqlstate_in_phase, contains_corrupt_fact,
+    classify_io_error_in_phase, contains_corrupt_fact,
 };
-use svrkit_runtime::CancelToken;
+use svrkit_runtime::CancellationToken;
 use thiserror::Error;
 
 use crate::error::{PgError, PgSqlxError};
 use crate::idempotency::PgIdempotencyError;
 use crate::pure::{TxReplayability, TxRetryDecision, TxRetryPolicy, decide_tx_retry};
+use crate::sqlstate::classify_sqlstate_in_phase;
 
 /// Classifies a [`sqlx::Error`] assuming [`CommitPhase::BeforeCommit`].
 ///
 /// Priority:
-/// 1. Any [`svrkit_core::CorruptFact`] in the error chain -> [`RetryClass::Permanent`].
+/// 1. Any [`svrkit_core::DataIntegrityError`] in the error chain -> [`RetryClass::Permanent`].
 /// 2. Any [`UnknownOutcomeError`] in the error chain -> [`RetryClass::UnknownOutcome`].
 /// 3. SQLSTATE / I/O / pool classification.
 #[must_use]
@@ -97,7 +98,7 @@ pub fn classify_pg_error_chain(err: &(dyn Error + 'static)) -> RetryClass {
 /// explicit [`CommitPhase`] awareness.
 ///
 /// Priority:
-/// 1. [`svrkit_core::CorruptFact`] anywhere in `.source()` -> [`RetryClass::Permanent`].
+/// 1. [`svrkit_core::DataIntegrityError`] anywhere in `.source()` -> [`RetryClass::Permanent`].
 /// 2. [`UnknownOutcomeError`] anywhere in `.source()` -> [`RetryClass::UnknownOutcome`].
 /// 3. [`PgSqlxError`] / [`sqlx::Error`] anywhere in `.source()` -> [`classify_sqlx_error_in_phase`].
 /// 4. Falls back to [`classify_error_chain_in_phase`] (`ApplicationError`, `std::io::Error`, else
@@ -256,7 +257,7 @@ impl<E: Error + Send + Sync + 'static> ClassifyRetry for TxRetryError<E> {
 /// - Commit failures are classified under [`CommitPhase::DuringCommit`]: any
 ///   [`RetryClass::UnknownOutcome`] immediately returns [`TxRetryError::UnknownCommitOutcome`]
 ///   without retrying.
-/// - Any [`svrkit_core::CorruptFact`] in the error chain immediately classifies as
+/// - Any [`svrkit_core::DataIntegrityError`] in the error chain immediately classifies as
 ///   [`RetryClass::Permanent`] and stops without retrying.
 pub async fn retry_transaction<T, E, Op>(
     pool: &PgPool,
@@ -312,15 +313,15 @@ where
 }
 
 /// Executes a full PostgreSQL transaction with custom pre-commit error classification and optional
-/// cooperative cancellation via [`CancelToken`].
+/// cooperative cancellation via [`CancellationToken`].
 ///
-/// Note: Even if `classify_op` returns `Transient`, any [`svrkit_core::CorruptFact`] in `E`'s
+/// Note: Even if `classify_op` returns `Transient`, any [`svrkit_core::DataIntegrityError`] in `E`'s
 /// `.source()` chain is unconditionally overridden to [`RetryClass::Permanent`].
 pub async fn retry_transaction_with<T, E, Classify, Op>(
     pool: &PgPool,
     replayability: TxReplayability,
     policy: TxRetryPolicy,
-    cancel: Option<CancelToken>,
+    cancel: Option<CancellationToken>,
     mut classify_op: Classify,
     mut op: Op,
 ) -> Result<T, TxRetryError<E>>
@@ -335,7 +336,7 @@ where
     let mut attempt: u32 = 0;
 
     loop {
-        if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
             return Err(TxRetryError::Cancelled { attempts: attempt });
         }
         attempt = attempt.saturating_add(1);
@@ -436,7 +437,7 @@ where
 
 async fn sleep_or_cancel<E>(
     backoff: std::time::Duration,
-    cancel: Option<&CancelToken>,
+    cancel: Option<&CancellationToken>,
     attempts: u32,
 ) -> Result<(), TxRetryError<E>> {
     if backoff.is_zero() {
@@ -464,7 +465,7 @@ mod tests {
     use std::time::Duration;
 
     use sqlx::error::{DatabaseError, ErrorKind};
-    use svrkit_core::CorruptFact;
+    use svrkit_core::DataIntegrityError;
 
     use super::*;
 
@@ -595,10 +596,14 @@ mod tests {
             RetryClass::Permanent
         );
 
-        // CorruptFact ALWAYS short-circuits to Permanent even inside Io or ColumnDecode.
+        // DataIntegrityError ALWAYS short-circuits to Permanent even inside Io or ColumnDecode.
         let corrupt_in_decode = sqlx::Error::ColumnDecode {
             index: "command_digest".into(),
-            source: Box::new(CorruptFact::new("receipts", "command_digest", "bad len")),
+            source: Box::new(DataIntegrityError::new(
+                "receipts",
+                "command_digest",
+                "bad len",
+            )),
         };
         assert_eq!(
             classify_sqlx_error(&corrupt_in_decode),
@@ -611,7 +616,7 @@ mod tests {
 
         let corrupt_in_io = sqlx::Error::Io(io::Error::new(
             io::ErrorKind::ConnectionReset,
-            CorruptFact::new("receipts", "payload", "bad json"),
+            DataIntegrityError::new("receipts", "payload", "bad json"),
         ));
         assert_eq!(classify_sqlx_error(&corrupt_in_io), RetryClass::Permanent);
         assert_eq!(
@@ -619,11 +624,53 @@ mod tests {
             RetryClass::Permanent
         );
 
+        // Root re-exports match direct sqlstate module classifiers.
+        assert_eq!(crate::classify_sqlstate("40001"), RetryClass::Transient);
+        assert_eq!(
+            crate::classify_sqlstate_in_phase("08006", CommitPhase::DuringCommit),
+            RetryClass::UnknownOutcome
+        );
+        assert_eq!(
+            crate::sqlstate::classify_sqlstate("08007"),
+            RetryClass::UnknownOutcome
+        );
+        assert_eq!(
+            crate::sqlstate::classify_sqlstate("23505"),
+            RetryClass::Permanent
+        );
+
         // Local newtype ClassifyRetry compliance (orphan-rule safe).
         let wrapped = PgSqlxError(sqlx_db_err("40001"));
         assert_eq!(wrapped.retry_class(), RetryClass::Transient);
-        let pg_corrupt = PgError::Corrupt(CorruptFact::new("t", "c", "corrupt"));
+        let pg_corrupt = PgError::Corrupt(DataIntegrityError::new("t", "c", "corrupt"));
         assert_eq!(pg_corrupt.retry_class(), RetryClass::Permanent);
+
+        // Error-chain classification across ApplicationError, PgError, PgIdempotencyError, and UnknownOutcomeError.
+        let app_wrapped =
+            svrkit_core::ApplicationError::internal_with_source(PgSqlxError(sqlx_db_err("08006")));
+        assert_eq!(classify_pg_error_chain(&app_wrapped), RetryClass::Transient);
+        assert_eq!(
+            classify_pg_error_chain_in_phase(&app_wrapped, CommitPhase::DuringCommit),
+            RetryClass::UnknownOutcome
+        );
+        assert!(
+            !classify_pg_error_chain_in_phase(&app_wrapped, CommitPhase::DuringCommit)
+                .may_retry_safely()
+        );
+
+        let idem_mismatch = PgIdempotencyError::Mismatch;
+        assert_eq!(idem_mismatch.retry_class(), RetryClass::Permanent);
+        assert_eq!(
+            classify_pg_error_chain(&idem_mismatch),
+            RetryClass::Permanent
+        );
+
+        let idem_transient = PgIdempotencyError::Database(sqlx_db_err("40P01"));
+        assert_eq!(idem_transient.retry_class(), RetryClass::Transient);
+        assert_eq!(
+            classify_pg_error_chain(&idem_transient),
+            RetryClass::Transient
+        );
     }
 
     /// Pure deterministic driver verifying all retry state transitions without a live DB.
@@ -638,12 +685,12 @@ mod tests {
     async fn run_mock_tx_retry(
         replayability: TxReplayability,
         policy: TxRetryPolicy,
-        cancel: Option<CancelToken>,
+        cancel: Option<CancellationToken>,
         mut steps: std::collections::VecDeque<MockStep>,
     ) -> Result<(u64, u32), TxRetryError<PgIdempotencyError>> {
         let mut attempt = 0_u32;
         loop {
-            if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
                 return Err(TxRetryError::Cancelled { attempts: attempt });
             }
             attempt = attempt.saturating_add(1);
@@ -767,13 +814,13 @@ mod tests {
         ));
         assert_eq!(err_unknown.retry_class(), RetryClass::UnknownOutcome);
 
-        // 3. CorruptFact -> Permanent, stops immediately on attempt 1!
+        // 3. DataIntegrityError -> Permanent, stops immediately on attempt 1!
         let err_corrupt = run_mock_tx_retry(
             TxReplayability::Idempotent,
             fast,
             None,
             std::collections::VecDeque::from([
-                MockStep::OpErr(PgIdempotencyError::Corrupt(CorruptFact::new(
+                MockStep::OpErr(PgIdempotencyError::Corrupt(DataIntegrityError::new(
                     "receipts", "digest", "bad",
                 ))),
                 MockStep::CommitOk(1),
@@ -806,7 +853,7 @@ mod tests {
         assert_eq!(err_non_replay.attempts(), 1);
 
         // 5. Cancelled token aborts before starting attempt.
-        let token = CancelToken::new();
+        let token = CancellationToken::new();
         token.cancel();
         let err_cancel = run_mock_tx_retry(
             TxReplayability::ReadOnly,

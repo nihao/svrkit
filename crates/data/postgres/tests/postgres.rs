@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
-//! Conditional real PostgreSQL integration tests for `svrkit-db-postgres`.
+//! Conditional real PostgreSQL integration tests for `svrkit-postgres`.
 //!
 //! All tests are marked `#[ignore = "requires SVRKIT_TEST_PG_URL"]` so running
-//! `cargo test -p svrkit-db-postgres` without a live database explicitly marks them ignored
+//! `cargo test -p svrkit-postgres` without a live database explicitly marks them ignored
 //! rather than falsely claiming they passed.
 //!
 //! Run against a disposable PostgreSQL 17 superuser instance with:
 //! ```text
 //! SVRKIT_TEST_PG_URL="postgres://postgres:postgres@127.0.0.1:5432/postgres" \
-//!   cargo test -p svrkit-db-postgres --test postgres -- --ignored
+//!   cargo test -p svrkit-postgres --test postgres -- --ignored
 //! ```
 
 use std::str::FromStr;
@@ -20,14 +20,14 @@ use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Executor as _, PgPool};
 use svrkit_core::{ClassifyRetry as _, EpochMicros, IdempotencyScope, RetryClass};
-use svrkit_db_postgres::{
-    BatchIdempotencyReceipt, BatchIdempotencyRequest, ExpectedMigration, IdempotencyRequest,
-    MigrationDrift, NewIdempotencyReceipt, PgError, PgIdempotencyError, PgIdempotencyStore,
-    PgPoolConfig, PgSessionConfig, QualifiedTable, ReadinessCheckConfig, RuntimeRolePolicy,
-    TxIsolation, TxReplayability, TxRetryError, TxRetryPolicy, assert_runtime_role,
-    check_connection_clean, check_database_readiness, classify_sqlx_error, connect_pool,
-    connect_pool_with_options, connect_pool_with_role_check, database_readiness_probe, ping_pool,
-    retry_idempotent_tx, retry_read_only_tx, retry_transaction, verify_runtime_role,
+use svrkit_postgres::{
+    ExpectedMigration, IdempotencyRequest, MigrationDrift, NewIdempotencyReceipt, PgError,
+    PgIdempotencyError, PgIdempotencyStore, PgPoolConfig, PgSessionConfig, QualifiedTable,
+    ReadinessCheckConfig, RuntimeRolePolicy, TxIsolation, TxReplayability, TxRetryError,
+    TxRetryPolicy, assert_runtime_role, check_connection_clean, check_database_readiness,
+    classify_sqlx_error, connect_pool, connect_pool_with_options, connect_pool_with_role_check,
+    database_readiness_probe, ping_pool, retry_idempotent_tx, retry_read_only_tx,
+    retry_transaction, verify_runtime_role,
 };
 use svrkit_runtime::ProbeCheckResult;
 use tokio::sync::{Barrier, oneshot};
@@ -631,7 +631,7 @@ async fn idempotency_single_concurrency_replay_conflict_rollback_and_corrupt() {
             .expect("peer task");
         assert_eq!(replayed, Some((created_id, payload.clone())));
 
-        // 2. Digest mismatch -> Conflict.
+        // 2. Digest mismatch -> Mismatch.
         let mut tx_conflict = pool.begin().await.expect("begin conflict tx");
         let conflict_err = store
             .lock_and_replay(
@@ -644,8 +644,8 @@ async fn idempotency_single_concurrency_replay_conflict_rollback_and_corrupt() {
                 },
             )
             .await
-            .expect_err("different digest must conflict");
-        assert!(matches!(conflict_err, PgIdempotencyError::Conflict));
+            .expect_err("different digest must mismatch");
+        assert!(matches!(conflict_err, PgIdempotencyError::Mismatch));
         tx_conflict.rollback().await.expect("rollback conflict tx");
 
         // 3. Cross-scope isolation: scope_b and GLOBAL do not collide with scope_a.
@@ -739,14 +739,14 @@ async fn idempotency_single_concurrency_replay_conflict_rollback_and_corrupt() {
             .expect("load payloads");
         assert_eq!(loaded, vec![("tenant-alpha".to_owned(), payload)]);
 
-        // 6. Corrupt persisted row (nil UUID) fails closed as CorruptFact (Permanent).
+        // 6. Corrupt persisted row (nil UUID) fails closed as DataIntegrityError (Permanent).
         sqlx::query(&format!(
             "INSERT INTO {} (scope_kind, scope_key, idempotency_key, command_digest, resource_kind, resource_id, created_at) \
              VALUES ('TENANT', 'tenant-alpha', 'cmd-corrupt-nil', $1, 'ORDER', '00000000-0000-0000-0000-000000000000'::uuid, $2)",
             store.table()
         ))
         .bind(digest_1.as_slice())
-        .bind(svrkit_db_postgres::PgTimestamp::new(ts))
+        .bind(svrkit_postgres::PgTimestamp::new(ts))
         .execute(&pool)
         .await
         .expect("seed corrupt nil uuid row");
@@ -803,7 +803,7 @@ async fn idempotency_batch_unnest_and_opposite_order_concurrent_deadlock_freedom
         //    in deliberately unsorted caller order to verify ROWS FROM(pg_catalog.unnest(...)) & PK ordering.
         let mut tx = pool.begin().await.expect("begin batch insert");
         let batch_receipts = vec![
-            BatchIdempotencyReceipt {
+            NewIdempotencyReceipt {
                 request: IdempotencyRequest {
                     idempotency_key: "b-3",
                     command_digest: digests[2],
@@ -813,7 +813,7 @@ async fn idempotency_batch_unnest_and_opposite_order_concurrent_deadlock_freedom
                 created_at: ts,
                 receipt_payload: Some(serde_json::json!({"seq": 3})),
             },
-            BatchIdempotencyReceipt {
+            NewIdempotencyReceipt {
                 request: IdempotencyRequest {
                     idempotency_key: "b-1",
                     command_digest: digests[0],
@@ -823,7 +823,7 @@ async fn idempotency_batch_unnest_and_opposite_order_concurrent_deadlock_freedom
                 created_at: ts,
                 receipt_payload: Some(serde_json::json!({"seq": 1})),
             },
-            BatchIdempotencyReceipt {
+            NewIdempotencyReceipt {
                 request: IdempotencyRequest {
                     idempotency_key: "b-2",
                     command_digest: digests[1],
@@ -843,17 +843,17 @@ async fn idempotency_batch_unnest_and_opposite_order_concurrent_deadlock_freedom
         // 2. Mixed batch replay preserves exact caller ordering and distinguishes hit vs fresh.
         let mut tx_replay = pool.begin().await.expect("begin batch replay");
         let mixed = [
-            BatchIdempotencyRequest {
+            IdempotencyRequest {
                 idempotency_key: "b-3",
                 command_digest: digests[2],
                 resource_kind: "LINE",
             },
-            BatchIdempotencyRequest {
+            IdempotencyRequest {
                 idempotency_key: "b-fresh",
                 command_digest: [0x04; 32],
                 resource_kind: "LINE",
             },
-            BatchIdempotencyRequest {
+            IdempotencyRequest {
                 idempotency_key: "b-1",
                 command_digest: digests[0],
                 resource_kind: "LINE",
@@ -896,9 +896,9 @@ async fn idempotency_batch_unnest_and_opposite_order_concurrent_deadlock_freedom
                         .await
                         .expect("worker barrier timed out");
                     let mut tx = pool.begin().await.expect("worker begin");
-                    let reqs: Vec<BatchIdempotencyRequest<'_>> = worker_keys
+                    let reqs: Vec<IdempotencyRequest<'_>> = worker_keys
                         .iter()
-                        .map(|k| BatchIdempotencyRequest {
+                        .map(|k| IdempotencyRequest {
                             idempotency_key: k.as_str(),
                             command_digest: dig,
                             resource_kind: "ENTRY",
@@ -909,13 +909,13 @@ async fn idempotency_batch_unnest_and_opposite_order_concurrent_deadlock_freedom
                         .await
                         .expect("no deadlock on overlapping multi-chunk batch lock");
                     let mut inserted = 0usize;
-                    let to_insert: Vec<BatchIdempotencyReceipt<'_>> = reqs
+                    let to_insert: Vec<NewIdempotencyReceipt<'_>> = reqs
                         .iter()
                         .zip(res.iter())
                         .filter_map(|(req, hit)| {
                             if hit.is_none() {
                                 inserted += 1;
-                                Some(BatchIdempotencyReceipt {
+                                Some(NewIdempotencyReceipt {
                                     request: *req,
                                     resource_id: Uuid::new_v4(),
                                     created_at: ts,

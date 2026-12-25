@@ -9,17 +9,17 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use svrkit_core::{
-    ApplicationError, ClassifyRetry, IdempotencyKey, IdempotencyMismatchPolicy, IdempotencyScope,
+    ApplicationError, ClassifyRetry, ErrorExposure, ErrorKind, IdempotencyKey, IdempotencyScope,
     RetryClass, compute_payload_sha256,
 };
-use svrkit_db_sqlite::rusqlite::params;
-use svrkit_db_sqlite::{
-    IDEMPOTENCY_RECORDS_TABLE, IdempotentExecution, IdempotentResponse, Migration, SqliteConfig,
+use svrkit_runtime::{EpochClock, Lifecycle, ReadinessCode, ReadinessRegistry};
+use svrkit_sqlite::rusqlite::params;
+use svrkit_sqlite::{
+    IDEMPOTENCY_RECORDS_TABLE, IdempotencyReceipt, IdempotentExecution, Migration, SqliteConfig,
     SqliteError, SqliteIdempotencySpec, SqlitePool, SynchronousMode, execute_idempotent,
     execute_optional_idempotent, idempotency_record_exists, idempotency_records_migration,
     scope_key_from_scope,
 };
-use svrkit_runtime::{EpochClock, Lifecycle, ReadinessCode, ReadinessRegistry};
 
 struct TempDbDir {
     dir: PathBuf,
@@ -30,7 +30,7 @@ impl TempDbDir {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!("svrkit_db_sqlite_{prefix}_{pid}_{id}"));
+        let dir = std::env::temp_dir().join(format!("svrkit_sqlite_{prefix}_{pid}_{id}"));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         Self { dir }
@@ -350,7 +350,7 @@ fn file_mode_same_key_idempotency_race_applies_only_once() {
             let now_ms = p.clock().now_millis();
             p.write_tx::<IdempotentExecution<OrderResp>, ApplicationError, _>(|tx| {
                 let spec =
-                    SqliteIdempotencySpec::new(&scope_key, &key, "POST /v1/orders", &hash, now_ms);
+                    SqliteIdempotencySpec::new(&scope_key, &key, "create_order", &hash, now_ms);
                 execute_idempotent(tx, &spec, |tx| {
                     let seq = counter.fetch_add(1, Ordering::AcqRel) + 1;
                     let order_id = format!("ord-{seq}");
@@ -359,7 +359,10 @@ fn file_mode_same_key_idempotency_race_applies_only_once() {
                         params![order_id, sku, i64::from(qty)],
                     )
                     .map_err(SqliteError::from)?;
-                    Ok(IdempotentResponse::created(OrderResp { order_id, qty }))
+                    Ok(IdempotencyReceipt::with_code(
+                        201,
+                        OrderResp { order_id, qty },
+                    ))
                 })
             })
             .expect("idempotent race call succeeds")
@@ -377,15 +380,16 @@ fn file_mode_same_key_idempotency_race_applies_only_once() {
         "mutation closure must execute exactly once under same-key concurrency"
     );
 
-    let fresh_count = results.iter().filter(|r| !r.replayed).count();
-    let replay_count = results.iter().filter(|r| r.replayed).count();
+    let fresh_count = results.iter().filter(|r| r.is_executed()).count();
+    let replay_count = results.iter().filter(|r| r.is_replayed()).count();
     assert_eq!(fresh_count, 1);
     assert_eq!(replay_count, threads - 1);
 
     for res in &results {
-        assert_eq!(res.status_code, 201);
+        let receipt = res.receipt().expect("executed or replayed");
+        assert_eq!(receipt.code, 201);
         assert_eq!(
-            res.response,
+            receipt.payload,
             OrderResp {
                 order_id: "ord-1".to_owned(),
                 qty: 4,
@@ -418,7 +422,8 @@ fn file_mode_transaction_rollback_and_idempotency_rollback() {
             Err(ApplicationError::conflict("ABORTED", "business rule abort"))
         })
         .expect_err("must roll back");
-    assert_eq!(err.status_code(), 409);
+    assert_eq!(err.kind(), ErrorKind::Conflict);
+    assert!(!err.is_internal());
 
     let count: i64 = pool
         .read::<_, SqliteError, _>(|conn| {
@@ -427,7 +432,7 @@ fn file_mode_transaction_rollback_and_idempotency_rollback() {
         .expect("count");
     assert_eq!(count, 0);
 
-    // 2. Failing idempotent closure rolls back both business row AND receipt row.
+    // 2. Failing idempotent closure rolls back both business row AND receipt row (no leaked intermediate data).
     let key = IdempotencyKey::parse_printable_128("rollback-key").expect("key");
     let hash = compute_payload_sha256(&OrderReq {
         sku: "ball".to_owned(),
@@ -440,7 +445,7 @@ fn file_mode_transaction_rollback_and_idempotency_rollback() {
             let spec = SqliteIdempotencySpec::new(
                 "user:1",
                 &key,
-                "POST /v1/orders",
+                "create_order",
                 &hash,
                 1_700_000_000_000,
             );
@@ -454,7 +459,8 @@ fn file_mode_transaction_rollback_and_idempotency_rollback() {
             })
         })
         .expect_err("closure failure rolls back");
-    assert_eq!(err.status_code(), 422);
+    assert_eq!(err.kind(), ErrorKind::Validation);
+    assert!(!err.is_internal());
 
     let exists = pool
         .write_tx::<bool, SqliteError, _>(|tx| idempotency_record_exists(tx, "user:1", &key))
@@ -468,13 +474,57 @@ fn file_mode_transaction_rollback_and_idempotency_rollback() {
         .expect("count");
     assert_eq!(count, 0);
 
-    // Follow-up retry with the exact same key now succeeds fresh.
+    // 3. Receipt storage failure (e.g. out-of-range receipt code) after intermediate business write
+    //    rolls back both the intermediate business row and the receipt row.
+    let bad_code_err = pool
+        .write_tx::<IdempotentExecution<OrderResp>, SqliteError, _>(|tx| {
+            let spec = SqliteIdempotencySpec::new(
+                "user:1",
+                &key,
+                "create_order",
+                &hash,
+                1_700_000_000_250,
+            );
+            execute_idempotent(tx, &spec, |tx| {
+                tx.execute(
+                    "INSERT INTO orders (id, sku, qty) VALUES ('ord-bad-code', 'ball', 2)",
+                    [],
+                )?;
+                Ok(IdempotencyReceipt::with_code(
+                    999,
+                    OrderResp {
+                        order_id: "ord-bad-code".to_owned(),
+                        qty: 2,
+                    },
+                ))
+            })
+        })
+        .expect_err("invalid receipt code must fail and roll back");
+    assert!(matches!(
+        bad_code_err,
+        SqliteError::InvalidReceiptCode { code: 999 }
+    ));
+    assert_eq!(bad_code_err.retry_class(), RetryClass::Permanent);
+
+    let count_after_bad_code: i64 = pool
+        .read::<_, SqliteError, _>(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM orders", [], |r| r.get(0))?)
+        })
+        .expect("count after bad code");
+    assert_eq!(count_after_bad_code, 0);
+    assert!(
+        !pool
+            .write_tx::<bool, SqliteError, _>(|tx| idempotency_record_exists(tx, "user:1", &key))
+            .expect("check exists")
+    );
+
+    // 4. Follow-up retry with the exact same key now succeeds fresh.
     let ok = pool
         .write_tx::<IdempotentExecution<OrderResp>, ApplicationError, _>(|tx| {
             let spec = SqliteIdempotencySpec::new(
                 "user:1",
                 &key,
-                "POST /v1/orders",
+                "create_order",
                 &hash,
                 1_700_000_000_500,
             );
@@ -484,19 +534,22 @@ fn file_mode_transaction_rollback_and_idempotency_rollback() {
                     [],
                 )
                 .map_err(SqliteError::from)?;
-                Ok(IdempotentResponse::created(OrderResp {
-                    order_id: "ord-ok".to_owned(),
-                    qty: 2,
-                }))
+                Ok(IdempotencyReceipt::with_code(
+                    201,
+                    OrderResp {
+                        order_id: "ord-ok".to_owned(),
+                        qty: 2,
+                    },
+                ))
             })
         })
         .expect("retry succeeds fresh");
-    assert!(!ok.replayed);
-    assert_eq!(ok.status_code, 201);
+    assert!(ok.is_executed());
+    assert_eq!(ok.receipt().expect("receipt").code, 201);
 }
 
 #[test]
-fn file_mode_idempotency_legacy_replay_conflicts_and_corrupt_facts() {
+fn file_mode_idempotency_legacy_replay_mismatches_and_corrupt_facts() {
     let temp = TempDbDir::new("idem_replay_conflict");
     let pool = SqlitePool::open_file(temp.db_path("idem.db")).expect("open file pool");
     pool.migrate(APP_MIGRATIONS).expect("migrate");
@@ -533,7 +586,7 @@ fn file_mode_idempotency_legacy_replay_conflicts_and_corrupt_facts() {
     })
     .expect("seed legacy row");
 
-    // 1. Legacy replay preserves status_code 201 and does NOT execute closure.
+    // 1. Legacy replay preserves receipt code 201 verbatim and does NOT execute closure.
     let called = Arc::new(AtomicUsize::new(0));
     let called_c = Arc::clone(&called);
     let replay = pool
@@ -547,20 +600,27 @@ fn file_mode_idempotency_legacy_replay_conflicts_and_corrupt_facts() {
             );
             execute_idempotent(tx, &spec, |_tx| {
                 called_c.fetch_add(1, Ordering::AcqRel);
-                Ok(IdempotentResponse::ok(OrderResp {
+                Ok(IdempotencyReceipt::new(OrderResp {
                     order_id: "should-not-run".to_owned(),
                     qty: 0,
                 }))
             })
         })
         .expect("legacy replay succeeds");
-    assert!(replay.replayed);
-    assert_eq!(replay.status_code, 201);
-    assert_eq!(replay.response.order_id, "ord-legacy");
+    assert_eq!(
+        replay,
+        IdempotentExecution::Replayed(IdempotencyReceipt::with_code(
+            201,
+            OrderResp {
+                order_id: "ord-legacy".to_owned(),
+                qty: 3,
+            },
+        ))
+    );
     assert_eq!(called.load(Ordering::Acquire), 0);
 
-    // 2. Conflict under 422 Rejected422 (different request_hash).
-    let err_422 = pool
+    // 2. Mismatch on different request_digest returns protocol-agnostic Mismatch without running callback.
+    let mismatch_digest = pool
         .write_tx::<IdempotentExecution<OrderResp>, ApplicationError, _>(|tx| {
             let spec = SqliteIdempotencySpec::new(
                 "acct:legacy",
@@ -568,34 +628,50 @@ fn file_mode_idempotency_legacy_replay_conflicts_and_corrupt_facts() {
                 "POST /v1/orders",
                 &hash_b,
                 1_700_000_000_000,
-            )
-            .with_mismatch_policy(IdempotencyMismatchPolicy::Rejected422);
+            );
             execute_idempotent(tx, &spec, |_tx| {
-                unreachable!("must not execute on conflict")
+                unreachable!("must not execute on digest mismatch")
             })
         })
-        .expect_err("must reject 422");
-    assert_eq!(err_422.status_code(), 422);
-    assert_eq!(err_422.code(), "IDEMPOTENCY_KEY_REUSED");
+        .expect("mismatch returns typed outcome");
+    assert_eq!(mismatch_digest, IdempotentExecution::Mismatch);
+    assert!(mismatch_digest.is_mismatch());
+    assert!(mismatch_digest.receipt().is_none());
 
-    // 3. Conflict under 409 Conflict409 (different endpoint).
-    let err_409 = pool
+    // 3. Mismatch on different operation returns protocol-agnostic Mismatch without running callback,
+    //    and caller-initiated abort rolls back any pre-check intermediate write without leaking rows.
+    let mismatch_abort = pool
         .write_tx::<IdempotentExecution<OrderResp>, ApplicationError, _>(|tx| {
+            tx.execute(
+                "INSERT INTO orders (id, sku, qty) VALUES ('ord-pre-mismatch', 'racket', 9)",
+                [],
+            )
+            .map_err(SqliteError::from)?;
             let spec = SqliteIdempotencySpec::new(
                 "acct:legacy",
                 &key,
                 "POST /v1/other",
                 &hash_a,
                 1_700_000_000_000,
-            )
-            .with_mismatch_policy(IdempotencyMismatchPolicy::Conflict409);
-            execute_idempotent(tx, &spec, |_tx| {
-                unreachable!("must not execute on conflict")
-            })
+            );
+            match execute_idempotent::<OrderResp, ApplicationError, _>(tx, &spec, |_tx| {
+                unreachable!("must not execute on operation mismatch")
+            })? {
+                IdempotentExecution::Mismatch => Err(ApplicationError::conflict(
+                    "IDEMPOTENCY_KEY_REUSED",
+                    "Idempotency key already used for another operation",
+                )),
+                other => Ok(other),
+            }
         })
-        .expect_err("must reject 409");
-    assert_eq!(err_409.status_code(), 409);
-    assert_eq!(err_409.code(), "IDEMPOTENCY_KEY_REUSED");
+        .expect_err("caller aborts transaction on mismatch");
+    assert_eq!(mismatch_abort.kind(), ErrorKind::Conflict);
+    let leaked: i64 = pool
+        .read::<_, SqliteError, _>(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM orders", [], |r| r.get(0))?)
+        })
+        .expect("count orders");
+    assert_eq!(leaked, 0);
 
     // 4. Original receipt remains intact after mismatches.
     let replay_again = pool
@@ -610,10 +686,10 @@ fn file_mode_idempotency_legacy_replay_conflicts_and_corrupt_facts() {
             execute_idempotent(tx, &spec, |_tx| unreachable!("must replay"))
         })
         .expect("original replay still intact");
-    assert!(replay_again.replayed);
-    assert_eq!(replay_again.status_code, 201);
+    assert!(replay_again.is_replayed());
+    assert_eq!(replay_again.receipt().expect("receipt").code, 201);
 
-    // 5. Different scope_key with same idempotency_key is isolated and runs fresh.
+    // 5. Different scope_key with same idempotency_key is isolated and runs fresh, round-tripping code 202.
     let other_scope = pool
         .write_tx::<IdempotentExecution<OrderResp>, ApplicationError, _>(|tx| {
             let spec = SqliteIdempotencySpec::new(
@@ -624,7 +700,7 @@ fn file_mode_idempotency_legacy_replay_conflicts_and_corrupt_facts() {
                 1_700_000_000_000,
             );
             execute_idempotent(tx, &spec, |_tx| {
-                Ok(IdempotentResponse::new(
+                Ok(IdempotencyReceipt::with_code(
                     202,
                     OrderResp {
                         order_id: "ord-other-scope".to_owned(),
@@ -634,25 +710,25 @@ fn file_mode_idempotency_legacy_replay_conflicts_and_corrupt_facts() {
             })
         })
         .expect("other scope succeeds");
-    assert!(!other_scope.replayed);
-    assert_eq!(other_scope.status_code, 202);
+    assert!(other_scope.is_executed());
+    assert_eq!(other_scope.receipt().expect("receipt").code, 202);
 
     // 6. Optional idempotency with None executes without touching idempotency_records.
     let opt = pool
         .write_tx::<IdempotentExecution<OrderResp>, ApplicationError, _>(|tx| {
             execute_optional_idempotent(tx, None, |_tx| {
-                Ok(IdempotentResponse::ok(OrderResp {
+                Ok(IdempotencyReceipt::new(OrderResp {
                     order_id: "ord-opt".to_owned(),
                     qty: 1,
                 }))
             })
         })
         .expect("optional none executes");
-    assert!(!opt.replayed);
-    assert_eq!(opt.status_code, 200);
+    assert!(opt.is_executed());
+    assert_eq!(opt.receipt().expect("receipt").code, 200);
 
-    // 7. Corrupt persisted records -> CorruptFact (500, Permanent).
-    let corrupt_cases: [(&str, &str, &str, rusqlite_val); 4] = [
+    // 7. Corrupt persisted records -> DataIntegrityError (Internal, CorruptFact, Permanent).
+    let corrupt_cases: [(&str, &str, &str, rusqlite_val); 5] = [
         (
             "corrupt-json",
             "POST /v1/orders",
@@ -660,10 +736,16 @@ fn file_mode_idempotency_legacy_replay_conflicts_and_corrupt_facts() {
             rusqlite_val::Int(201),
         ),
         (
-            "corrupt-status",
+            "corrupt-status-high",
             "POST /v1/orders",
             r#"{"order_id":"x","qty":1}"#,
             rusqlite_val::Int(999),
+        ),
+        (
+            "corrupt-status-low",
+            "POST /v1/orders",
+            r#"{"order_id":"x","qty":1}"#,
+            rusqlite_val::Int(0),
         ),
         (
             "corrupt-blank-ep",
@@ -709,11 +791,18 @@ fn file_mode_idempotency_legacy_replay_conflicts_and_corrupt_facts() {
                     &hash_a,
                     1_700_000_000_000,
                 );
-                execute_idempotent(tx, &spec, |_tx| unreachable!("must fail with CorruptFact"))
+                execute_idempotent(tx, &spec, |_tx| {
+                    unreachable!("must fail with DataIntegrityError")
+                })
             })
-            .expect_err("corrupt row must return CorruptFact");
-        assert!(err.is_corrupt_fact(), "expected CorruptFact for {raw_key}");
-        assert_eq!(err.status_code(), 500);
+            .expect_err("corrupt row must return DataIntegrityError");
+        assert!(
+            err.is_corrupt_fact(),
+            "expected DataIntegrityError for {raw_key}"
+        );
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert!(err.is_internal());
+        assert_eq!(err.exposure(), ErrorExposure::CorruptFact);
         assert_eq!(err.retry_class(), RetryClass::Permanent);
     }
 }
@@ -772,7 +861,7 @@ fn file_mode_migrations_strict_order_atomicity_and_corrupt_history_detection() {
         .expect("check widgets");
     assert!(!widgets_exists, "v1 DDL must roll back when v2 fails");
 
-    // 2. Duplicate / out-of-order planned migrations rejected as CorruptFact.
+    // 2. Duplicate / out-of-order planned migrations rejected as DataIntegrityError.
     let dup = [
         Migration::new(1, "a", "CREATE TABLE a (id INTEGER PRIMARY KEY);"),
         Migration::new(1, "b", "CREATE TABLE b (id INTEGER PRIMARY KEY);"),
@@ -825,7 +914,7 @@ fn file_mode_migrations_strict_order_atomicity_and_corrupt_history_detection() {
     assert_eq!(applied[0].applied_at_ms, 1_700_123_456_789);
     assert_eq!(applied[0].checksum_sha256, m1.checksum_sha256());
 
-    // 4. Tampered SQL -> CorruptFact -> 500 Permanent ApplicationError.
+    // 4. Tampered SQL -> DataIntegrityError -> Internal CorruptFact Permanent ApplicationError.
     let m1_tampered = Migration::new(
         1,
         "v1_widgets",
@@ -837,16 +926,18 @@ fn file_mode_migrations_strict_order_atomicity_and_corrupt_history_detection() {
     assert!(tamper_err.is_corrupt_fact());
     let app_err: ApplicationError = tamper_err.into();
     assert!(app_err.is_corrupt_fact());
-    assert_eq!(app_err.status_code(), 500);
+    assert_eq!(app_err.kind(), ErrorKind::Internal);
+    assert!(app_err.is_internal());
+    assert_eq!(app_err.exposure(), ErrorExposure::CorruptFact);
     assert_eq!(app_err.retry_class(), RetryClass::Permanent);
 
-    // 5. Missing migration definition -> CorruptFact.
+    // 5. Missing migration definition -> DataIntegrityError.
     let missing_err = pool
         .migrate(&[m1, m2])
         .expect_err("missing v3 definition rejected");
     assert!(missing_err.is_corrupt_fact());
 
-    // 6. Renamed migration -> CorruptFact.
+    // 6. Renamed migration -> DataIntegrityError.
     let m2_renamed = Migration::new(2, "v2_renamed", m2.sql);
     let rename_err = pool
         .migrate(&[m1, m2_renamed, m3])
@@ -862,7 +953,7 @@ fn file_mode_migrations_strict_order_atomicity_and_corrupt_history_detection() {
     assert_eq!(rep_reopen.already_applied, 3);
     assert_eq!(rep_reopen.newly_applied, 0);
 
-    // 8. Deleted middle row in `_schema_migrations` (gap) -> CorruptFact.
+    // 8. Deleted middle row in `_schema_migrations` (gap) -> DataIntegrityError.
     reopened
         .write_tx::<_, SqliteError, _>(|tx| {
             tx.execute("DELETE FROM _schema_migrations WHERE version = 2", [])?;
@@ -918,7 +1009,7 @@ fn in_memory_single_connection_mode_supports_writes_reads_query_only_and_idempot
             let spec = SqliteIdempotencySpec::new(
                 "GLOBAL",
                 &key,
-                "POST /v1/orders",
+                "create_order",
                 &hash,
                 pool.clock().now_millis(),
             );
@@ -928,31 +1019,35 @@ fn in_memory_single_connection_mode_supports_writes_reads_query_only_and_idempot
                     [],
                 )
                 .map_err(SqliteError::from)?;
-                Ok(IdempotentResponse::created(OrderResp {
-                    order_id: "mem-1".to_owned(),
-                    qty: 5,
-                }))
+                Ok(IdempotencyReceipt::with_code(
+                    201,
+                    OrderResp {
+                        order_id: "mem-1".to_owned(),
+                        qty: 5,
+                    },
+                ))
             })
         })
         .expect("fresh in-memory idempotent write");
-    assert!(!first.replayed);
-    assert_eq!(first.status_code, 201);
+    assert!(first.is_executed());
+    assert_eq!(first.receipt().expect("receipt").code, 201);
 
     let replay = pool
         .write_tx::<IdempotentExecution<OrderResp>, ApplicationError, _>(|tx| {
             let spec = SqliteIdempotencySpec::new(
                 "GLOBAL",
                 &key,
-                "POST /v1/orders",
+                "create_order",
                 &hash,
                 pool.clock().now_millis(),
             );
             execute_idempotent(tx, &spec, |_tx| unreachable!("must replay"))
         })
         .expect("in-memory replay");
-    assert!(replay.replayed);
-    assert_eq!(replay.status_code, 201);
-    assert_eq!(replay.response.order_id, "mem-1");
+    assert!(replay.is_replayed());
+    let replay_receipt = replay.receipt().expect("receipt");
+    assert_eq!(replay_receipt.code, 201);
+    assert_eq!(replay_receipt.payload.order_id, "mem-1");
 
     let count: i64 = pool
         .read_tx::<_, SqliteError, _>(|tx| {

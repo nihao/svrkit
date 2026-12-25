@@ -412,7 +412,7 @@ impl SqlitePool {
 
     /// Runs strictly ordered, SHA-256-verified migrations inside a single `IMMEDIATE` transaction.
     ///
-    /// Returns [`SqliteError::CorruptFact`] if historical `_schema_migrations` entries were
+    /// Returns [`SqliteError::DataIntegrityError`] if historical `_schema_migrations` entries were
     /// tampered with, deleted, duplicated, or diverge from `migrations`.
     pub fn migrate(&self, migrations: &[Migration]) -> Result<MigrationReport, SqliteError> {
         let now_ms = self.inner.clock.now_millis();

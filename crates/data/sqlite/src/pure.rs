@@ -1,7 +1,7 @@
 //! Pure, zero-I/O migration planning, checksum calculation, and scope-key formatting.
 
 use svrkit_core::crypto::{constant_time_eq, sha256_hex};
-use svrkit_core::{CorruptFact, IdempotencyScope};
+use svrkit_core::{DataIntegrityError, IdempotencyScope};
 
 /// Static SQL migration definition executed in strict ascending `version` order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +63,7 @@ pub fn scope_key_from_scope(scope: &IdempotencyScope) -> String {
 /// Verifies `planned` migrations against already `applied` `_schema_migrations` rows and returns
 /// the strictly ordered slice of pending migrations to execute.
 ///
-/// Rejects as [`CorruptFact`]:
+/// Rejects as [`DataIntegrityError`]:
 /// - Non-positive versions, blank names/SQL, duplicate or out-of-order planned versions
 /// - Malformed, duplicate, or out-of-order rows in `_schema_migrations`
 /// - Missing migration definitions (`applied.len() > planned.len()`)
@@ -73,12 +73,12 @@ pub fn scope_key_from_scope(scope: &IdempotencyScope) -> String {
 pub fn plan_migrations<'a>(
     planned: &'a [Migration],
     applied: &[AppliedMigration],
-) -> Result<&'a [Migration], CorruptFact> {
+) -> Result<&'a [Migration], DataIntegrityError> {
     validate_planned_migrations(planned)?;
     validate_applied_history(applied)?;
 
     if applied.len() > planned.len() {
-        return Err(CorruptFact::new(
+        return Err(DataIntegrityError::new(
             "_schema_migrations",
             "history",
             format!(
@@ -91,7 +91,7 @@ pub fn plan_migrations<'a>(
 
     for (record, expected) in applied.iter().zip(planned.iter()) {
         if record.version != expected.version {
-            return Err(CorruptFact::new(
+            return Err(DataIntegrityError::new(
                 "_schema_migrations",
                 "version",
                 format!(
@@ -102,7 +102,7 @@ pub fn plan_migrations<'a>(
         }
 
         if record.name != expected.name {
-            return Err(CorruptFact::new(
+            return Err(DataIntegrityError::new(
                 "_schema_migrations",
                 "name",
                 format!(
@@ -117,7 +117,7 @@ pub fn plan_migrations<'a>(
             record.checksum_sha256.as_bytes(),
             expected_checksum.as_bytes(),
         ) {
-            return Err(CorruptFact::new(
+            return Err(DataIntegrityError::new(
                 "_schema_migrations",
                 "checksum_sha256",
                 format!(
@@ -131,25 +131,25 @@ pub fn plan_migrations<'a>(
     Ok(&planned[applied.len()..])
 }
 
-fn validate_planned_migrations(planned: &[Migration]) -> Result<(), CorruptFact> {
+fn validate_planned_migrations(planned: &[Migration]) -> Result<(), DataIntegrityError> {
     let mut prev_version: Option<i64> = None;
     for migration in planned {
         if migration.version <= 0 {
-            return Err(CorruptFact::new(
+            return Err(DataIntegrityError::new(
                 "_schema_migrations",
                 "version",
                 format!("migration version {} must be positive", migration.version),
             ));
         }
         if migration.name.trim().is_empty() {
-            return Err(CorruptFact::new(
+            return Err(DataIntegrityError::new(
                 "_schema_migrations",
                 "name",
                 format!("migration version {} has blank name", migration.version),
             ));
         }
         if migration.sql.trim().is_empty() {
-            return Err(CorruptFact::new(
+            return Err(DataIntegrityError::new(
                 "_schema_migrations",
                 "sql",
                 format!("migration version {} has blank SQL", migration.version),
@@ -158,7 +158,7 @@ fn validate_planned_migrations(planned: &[Migration]) -> Result<(), CorruptFact>
         if let Some(prev) = prev_version
             && migration.version <= prev
         {
-            return Err(CorruptFact::new(
+            return Err(DataIntegrityError::new(
                 "_schema_migrations",
                 "version",
                 format!(
@@ -172,25 +172,25 @@ fn validate_planned_migrations(planned: &[Migration]) -> Result<(), CorruptFact>
     Ok(())
 }
 
-fn validate_applied_history(applied: &[AppliedMigration]) -> Result<(), CorruptFact> {
+fn validate_applied_history(applied: &[AppliedMigration]) -> Result<(), DataIntegrityError> {
     let mut prev_version: Option<i64> = None;
     for row in applied {
         if row.version <= 0 {
-            return Err(CorruptFact::new(
+            return Err(DataIntegrityError::new(
                 "_schema_migrations",
                 "version",
                 format!("applied migration version {} must be positive", row.version),
             ));
         }
         if row.name.trim().is_empty() {
-            return Err(CorruptFact::new(
+            return Err(DataIntegrityError::new(
                 "_schema_migrations",
                 "name",
                 format!("applied migration version {} has blank name", row.version),
             ));
         }
         if !is_valid_sha256_hex(&row.checksum_sha256) {
-            return Err(CorruptFact::new(
+            return Err(DataIntegrityError::new(
                 "_schema_migrations",
                 "checksum_sha256",
                 format!(
@@ -202,7 +202,7 @@ fn validate_applied_history(applied: &[AppliedMigration]) -> Result<(), CorruptF
         if let Some(prev) = prev_version
             && row.version <= prev
         {
-            return Err(CorruptFact::new(
+            return Err(DataIntegrityError::new(
                 "_schema_migrations",
                 "version",
                 format!(
