@@ -76,11 +76,6 @@ impl<Tag: ?Sized> TypedId<Tag> {
         })
     }
 
-    /// Alias for [`TypedId::parse`] emphasizing leading/trailing whitespace trimming.
-    pub fn parse_trimmed(raw: &str) -> Result<Self, IdFormatError> {
-        Self::parse(raw)
-    }
-
     /// Constructs a [`TypedId`] from a trusted internal string without re-validating.
     ///
     /// Prefer [`TypedId::parse`] for any untrusted or boundary input.

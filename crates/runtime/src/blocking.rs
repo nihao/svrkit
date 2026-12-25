@@ -1,13 +1,13 @@
-//! Bounded CPU / blocking-work bulkhead ([`CpuPool`], [`run_cpu`], [`try_run_cpu`]).
+//! Bounded blocking-work executor ([`BlockingExecutor`]).
 //!
 //! # Cooperative cancellation & permit ownership
 //!
-//! Dropping a [`run_cpu`] / [`try_run_cpu`] future or exceeding its deadline does **not**
-//! forcibly kill the OS thread executing the blocking closure. Instead:
+//! Dropping a [`BlockingExecutor::run`] / [`BlockingExecutor::try_run`] future or exceeding its
+//! deadline does **not** forcibly kill the OS thread executing the blocking closure. Instead:
 //!
-//! 1. An internal [`crate::cancel::CancelOnDrop`] guard immediately flips the closure's [`CancelToken`],
-//!    causing [`CpuControl::checkpoint`] to return `Err(CancelledError)` so the closure can
-//!    exit promptly.
+//! 1. An internal [`crate::cancel::CancelOnDrop`] guard immediately flips the closure's
+//!    [`CancellationToken`], causing [`BlockingContext::checkpoint`] to return
+//!    `Err(CancelledError)` so the closure can exit promptly.
 //! 2. The [`OwnedSemaphorePermit`] is moved **into** the `spawn_blocking` closure and is only
 //!    released when that closure actually returns or unwinds from a panic—preventing permit
 //!    leakage or concurrency over-subscription while a slow blocking closure winds down.
@@ -19,21 +19,22 @@
 //! ```
 //! # #[tokio::main(flavor = "current_thread")]
 //! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! use svrkit_runtime::blocking::{CpuPool, run_cpu};
+//! use svrkit_runtime::BlockingExecutor;
 //!
-//! let pool = CpuPool::new(2);
-//! let sum = run_cpu(&pool, |ctrl| {
-//!     let mut acc = 0_u64;
-//!     for i in 0..100 {
-//!         ctrl.checkpoint()?;
-//!         acc += i;
-//!     }
-//!     Ok::<u64, svrkit_runtime::CancelledError>(acc)
-//! })
-//! .await??;
+//! let executor = BlockingExecutor::new(2);
+//! let sum = executor
+//!     .run(|ctx| {
+//!         let mut acc = 0_u64;
+//!         for i in 0..100 {
+//!             ctx.checkpoint()?;
+//!             acc += i;
+//!         }
+//!         Ok::<u64, svrkit_runtime::CancelledError>(acc)
+//!     })
+//!     .await??;
 //!
 //! assert_eq!(sum, 4950);
-//! assert_eq!(pool.available_permits(), 2);
+//! assert_eq!(executor.available_permits(), 2);
 //! # Ok(())
 //! # }
 //! ```
@@ -46,19 +47,19 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::time::Instant;
 
-use crate::cancel::{CancelToken, CancelledError};
+use crate::cancel::{CancellationToken, CancelledError};
 
-/// Configuration for [`CpuPool`].
+/// Configuration for [`BlockingExecutor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CpuPoolConfig {
+pub struct BlockingExecutorConfig {
     /// Maximum concurrent blocking closures allowed to execute simultaneously.
     pub max_concurrency: usize,
     /// Optional default timeout while waiting in the semaphore queue for a permit.
     pub default_acquire_timeout: Option<Duration>,
 }
 
-impl CpuPoolConfig {
-    /// Creates a [`CpuPoolConfig`] allowing `max_concurrency` simultaneous blocking tasks.
+impl BlockingExecutorConfig {
+    /// Creates a [`BlockingExecutorConfig`] allowing `max_concurrency` simultaneous blocking tasks.
     #[must_use]
     pub fn new(max_concurrency: usize) -> Self {
         Self {
@@ -67,7 +68,7 @@ impl CpuPoolConfig {
         }
     }
 
-    /// Sets the default queue wait timeout for [`CpuPool::run_cpu`].
+    /// Sets the default queue wait timeout for [`BlockingExecutor::run`].
     #[must_use]
     pub const fn with_acquire_timeout(mut self, timeout: Duration) -> Self {
         self.default_acquire_timeout = Some(timeout);
@@ -75,27 +76,28 @@ impl CpuPoolConfig {
     }
 }
 
-/// Per-invocation admission, cancellation, and deadline policy for [`CpuPool::run_cpu_with`].
+/// Per-invocation admission, cancellation, and deadline policy for [`BlockingExecutor::run_with`]
+/// and [`BlockingExecutor::try_run_with`].
 #[derive(Debug, Clone, Default)]
-pub struct CpuRunOptions {
+pub struct BlockingOptions {
     /// Optional caller-owned cancellation token observed both while queued and while running.
-    pub cancel: Option<CancelToken>,
-    /// Maximum time to wait for a permit in the queue (overrides pool default when set).
+    pub cancel: Option<CancellationToken>,
+    /// Maximum time to wait for a permit in the queue (overrides executor default when set).
     pub acquire_timeout: Option<Duration>,
     /// Optional end-to-end deadline covering queue wait plus blocking execution.
     pub deadline: Option<Duration>,
 }
 
-impl CpuRunOptions {
+impl BlockingOptions {
     /// Creates default options with no extra cancel token or deadline.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Binds a caller [`CancelToken`] to this invocation.
+    /// Binds a caller [`CancellationToken`] to this invocation.
     #[must_use]
-    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
         self.cancel = Some(cancel);
         self
     }
@@ -115,35 +117,36 @@ impl CpuRunOptions {
     }
 }
 
-/// Errors returned by [`CpuPool::run_cpu`], [`CpuPool::try_run_cpu`], and free helpers.
+/// Errors returned by [`BlockingExecutor::run`], [`BlockingExecutor::run_with`],
+/// [`BlockingExecutor::try_run`], and [`BlockingExecutor::try_run_with`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum CpuError {
-    #[error("CPU pool is saturated; no permits available")]
+pub enum BlockingError {
+    #[error("blocking executor is saturated; no permits available")]
     PoolBusy,
-    #[error("timed out after {timeout:?} waiting for CPU pool permit")]
+    #[error("timed out after {timeout:?} waiting for blocking executor permit")]
     AcquireTimeout { timeout: Duration },
-    #[error("CPU task exceeded deadline of {deadline:?}")]
+    #[error("blocking task exceeded deadline of {deadline:?}")]
     DeadlineExceeded { deadline: Duration },
-    #[error("CPU task cancelled")]
+    #[error("blocking task cancelled")]
     Cancelled,
-    #[error("CPU pool is closed")]
+    #[error("blocking executor is closed")]
     Closed,
-    #[error("CPU task panicked")]
+    #[error("blocking task panicked")]
     Panicked,
 }
 
 /// Cooperative cancellation and deadline handle passed into blocking closures.
 #[derive(Debug, Clone)]
-pub struct CpuControl {
-    cancel: CancelToken,
-    caller_cancel: Option<CancelToken>,
+pub struct BlockingContext {
+    cancel: CancellationToken,
+    caller_cancel: Option<CancellationToken>,
     deadline_at: Option<Instant>,
 }
 
-impl CpuControl {
-    /// Returns the per-task [`CancelToken`].
+impl BlockingContext {
+    /// Returns the per-task [`CancellationToken`].
     #[must_use]
-    pub const fn cancel_token(&self) -> &CancelToken {
+    pub const fn cancel_token(&self) -> &CancellationToken {
         &self.cancel
     }
 
@@ -156,7 +159,7 @@ impl CpuControl {
         if self
             .caller_cancel
             .as_ref()
-            .is_some_and(CancelToken::is_cancelled)
+            .is_some_and(CancellationToken::is_cancelled)
         {
             self.cancel.cancel();
             return true;
@@ -189,9 +192,9 @@ impl CpuControl {
     }
 }
 
-/// Point-in-time queue wait and concurrency statistics for [`CpuPool`].
+/// Point-in-time queue wait and concurrency statistics for [`BlockingExecutor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CpuPoolStats {
+pub struct BlockingExecutorStats {
     pub max_concurrency: usize,
     pub available_permits: usize,
     pub in_flight: usize,
@@ -207,7 +210,7 @@ pub struct CpuPoolStats {
     pub queue_wait_micros_max: u64,
 }
 
-impl CpuPoolStats {
+impl BlockingExecutorStats {
     /// Returns the mean permit queue wait time in microseconds (`0` when no samples exist).
     #[must_use]
     pub const fn avg_queue_wait_micros(&self) -> u64 {
@@ -222,7 +225,7 @@ impl CpuPoolStats {
 }
 
 #[derive(Default)]
-struct CpuMetrics {
+struct BlockingMetrics {
     in_flight: AtomicUsize,
     queued: AtomicUsize,
     admitted_total: AtomicU64,
@@ -236,7 +239,7 @@ struct CpuMetrics {
     queue_wait_micros_max: AtomicU64,
 }
 
-impl CpuMetrics {
+impl BlockingMetrics {
     fn record_queue_wait(&self, micros: u64) {
         self.queue_wait_samples.fetch_add(1, Ordering::Relaxed);
         self.queue_wait_micros_total
@@ -247,12 +250,12 @@ impl CpuMetrics {
 }
 
 struct AtomicCounterGuard {
-    counter: Arc<CpuMetrics>,
+    counter: Arc<BlockingMetrics>,
     is_in_flight: bool,
 }
 
 impl AtomicCounterGuard {
-    fn enter_queued(counter: Arc<CpuMetrics>) -> Self {
+    fn enter_queued(counter: Arc<BlockingMetrics>) -> Self {
         counter.queued.fetch_add(1, Ordering::AcqRel);
         Self {
             counter,
@@ -260,7 +263,7 @@ impl AtomicCounterGuard {
         }
     }
 
-    fn enter_in_flight(counter: Arc<CpuMetrics>) -> Self {
+    fn enter_in_flight(counter: Arc<BlockingMetrics>) -> Self {
         counter.in_flight.fetch_add(1, Ordering::AcqRel);
         Self {
             counter,
@@ -284,16 +287,16 @@ impl Drop for AtomicCounterGuard {
 
 /// Bounded bulkhead for offloading CPU-intensive or blocking closures onto Tokio's blocking pool.
 #[derive(Clone)]
-pub struct CpuPool {
+pub struct BlockingExecutor {
     permits: Arc<Semaphore>,
-    metrics: Arc<CpuMetrics>,
+    metrics: Arc<BlockingMetrics>,
     max_concurrency: usize,
     default_acquire_timeout: Option<Duration>,
 }
 
-impl fmt::Debug for CpuPool {
+impl fmt::Debug for BlockingExecutor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CpuPool")
+        f.debug_struct("BlockingExecutor")
             .field("max_concurrency", &self.max_concurrency)
             .field("available_permits", &self.permits.available_permits())
             .field("default_acquire_timeout", &self.default_acquire_timeout)
@@ -301,20 +304,20 @@ impl fmt::Debug for CpuPool {
     }
 }
 
-impl CpuPool {
-    /// Creates a [`CpuPool`] permitting up to `max_concurrency` concurrent blocking closures.
+impl BlockingExecutor {
+    /// Creates a [`BlockingExecutor`] permitting up to `max_concurrency` concurrent blocking closures.
     #[must_use]
     pub fn new(max_concurrency: usize) -> Self {
-        Self::with_config(CpuPoolConfig::new(max_concurrency))
+        Self::with_config(BlockingExecutorConfig::new(max_concurrency))
     }
 
-    /// Creates a [`CpuPool`] from an explicit [`CpuPoolConfig`].
+    /// Creates a [`BlockingExecutor`] from an explicit [`BlockingExecutorConfig`].
     #[must_use]
-    pub fn with_config(config: CpuPoolConfig) -> Self {
+    pub fn with_config(config: BlockingExecutorConfig) -> Self {
         let max_concurrency = config.max_concurrency.clamp(1, Semaphore::MAX_PERMITS);
         Self {
             permits: Arc::new(Semaphore::new(max_concurrency)),
-            metrics: Arc::new(CpuMetrics::default()),
+            metrics: Arc::new(BlockingMetrics::default()),
             max_concurrency,
             default_acquire_timeout: config.default_acquire_timeout,
         }
@@ -334,8 +337,8 @@ impl CpuPool {
 
     /// Captures a lock-free statistics snapshot including queue wait latencies.
     #[must_use]
-    pub fn stats(&self) -> CpuPoolStats {
-        CpuPoolStats {
+    pub fn stats(&self) -> BlockingExecutorStats {
+        BlockingExecutorStats {
             max_concurrency: self.max_concurrency,
             available_permits: self.permits.available_permits(),
             in_flight: self.metrics.in_flight.load(Ordering::Acquire),
@@ -352,33 +355,37 @@ impl CpuPool {
         }
     }
 
-    /// Closes the pool, rejecting new and queued admissions with [`CpuError::Closed`].
+    /// Closes the executor, rejecting new and queued admissions with [`BlockingError::Closed`].
     pub fn close(&self) {
         self.permits.close();
     }
 
-    /// Runs `work` on Tokio's blocking pool using the pool's default admission settings.
-    pub async fn run_cpu<F, T>(&self, work: F) -> Result<T, CpuError>
+    /// Runs `work` on Tokio's blocking pool using the executor's default admission settings.
+    pub async fn run<F, T>(&self, work: F) -> Result<T, BlockingError>
     where
-        F: FnOnce(&CpuControl) -> T + Send + 'static,
+        F: FnOnce(&BlockingContext) -> T + Send + 'static,
         T: Send + 'static,
     {
-        self.run_cpu_with(CpuRunOptions::default(), work).await
+        self.run_with(BlockingOptions::default(), work).await
     }
 
     /// Runs `work` on Tokio's blocking pool with explicit cancellation, queue timeout, and deadline.
-    pub async fn run_cpu_with<F, T>(&self, options: CpuRunOptions, work: F) -> Result<T, CpuError>
+    pub async fn run_with<F, T>(
+        &self,
+        options: BlockingOptions,
+        work: F,
+    ) -> Result<T, BlockingError>
     where
-        F: FnOnce(&CpuControl) -> T + Send + 'static,
+        F: FnOnce(&BlockingContext) -> T + Send + 'static,
         T: Send + 'static,
     {
         if options
             .cancel
             .as_ref()
-            .is_some_and(CancelToken::is_cancelled)
+            .is_some_and(CancellationToken::is_cancelled)
         {
             self.metrics.cancelled_total.fetch_add(1, Ordering::Relaxed);
-            return Err(CpuError::Cancelled);
+            return Err(BlockingError::Cancelled);
         }
 
         let now = Instant::now();
@@ -401,32 +408,32 @@ impl CpuPool {
 
     /// Attempts to run `work` immediately without waiting in the permit queue.
     ///
-    /// Returns [`CpuError::PoolBusy`] immediately if all permits are currently occupied.
-    pub async fn try_run_cpu<F, T>(&self, work: F) -> Result<T, CpuError>
+    /// Returns [`BlockingError::PoolBusy`] immediately if all permits are currently occupied.
+    pub async fn try_run<F, T>(&self, work: F) -> Result<T, BlockingError>
     where
-        F: FnOnce(&CpuControl) -> T + Send + 'static,
+        F: FnOnce(&BlockingContext) -> T + Send + 'static,
         T: Send + 'static,
     {
-        self.try_run_cpu_with(CpuRunOptions::default(), work).await
+        self.try_run_with(BlockingOptions::default(), work).await
     }
 
-    /// Non-blocking variant of [`Self::run_cpu_with`].
-    pub async fn try_run_cpu_with<F, T>(
+    /// Non-blocking admission variant of [`Self::run_with`].
+    pub async fn try_run_with<F, T>(
         &self,
-        options: CpuRunOptions,
+        options: BlockingOptions,
         work: F,
-    ) -> Result<T, CpuError>
+    ) -> Result<T, BlockingError>
     where
-        F: FnOnce(&CpuControl) -> T + Send + 'static,
+        F: FnOnce(&BlockingContext) -> T + Send + 'static,
         T: Send + 'static,
     {
         if options
             .cancel
             .as_ref()
-            .is_some_and(CancelToken::is_cancelled)
+            .is_some_and(CancellationToken::is_cancelled)
         {
             self.metrics.cancelled_total.fetch_add(1, Ordering::Relaxed);
-            return Err(CpuError::Cancelled);
+            return Err(BlockingError::Cancelled);
         }
 
         let permit = match Arc::clone(&self.permits).try_acquire_owned() {
@@ -438,9 +445,9 @@ impl CpuPool {
                 self.metrics
                     .rejected_full_total
                     .fetch_add(1, Ordering::Relaxed);
-                return Err(CpuError::PoolBusy);
+                return Err(BlockingError::PoolBusy);
             }
-            Err(TryAcquireError::Closed) => return Err(CpuError::Closed),
+            Err(TryAcquireError::Closed) => return Err(BlockingError::Closed),
         };
 
         let deadline_at = options.deadline.map(|d| Instant::now() + d);
@@ -454,14 +461,14 @@ impl CpuPool {
         acquire_timeout: Option<Duration>,
         deadline: Option<Duration>,
         deadline_at: Option<Instant>,
-        caller_cancel: Option<&CancelToken>,
-    ) -> Result<OwnedSemaphorePermit, CpuError> {
+        caller_cancel: Option<&CancellationToken>,
+    ) -> Result<OwnedSemaphorePermit, BlockingError> {
         match Arc::clone(&self.permits).try_acquire_owned() {
             Ok(permit) => {
                 self.metrics.record_queue_wait(0);
                 return Ok(permit);
             }
-            Err(TryAcquireError::Closed) => return Err(CpuError::Closed),
+            Err(TryAcquireError::Closed) => return Err(BlockingError::Closed),
             Err(TryAcquireError::NoPermits) => {}
         }
 
@@ -487,7 +494,7 @@ impl CpuPool {
                     biased;
                     () = cancel.cancelled() => {
                         self.metrics.cancelled_total.fetch_add(1, Ordering::Relaxed);
-                        return Err(CpuError::Cancelled);
+                        return Err(BlockingError::Cancelled);
                     }
                     res = tokio::time::timeout_at(limit, acquire_fut) => {
                         self.handle_timed_acquire(res, is_overall_deadline, acquire_timeout, deadline)?
@@ -503,12 +510,12 @@ impl CpuPool {
                     biased;
                     () = cancel.cancelled() => {
                         self.metrics.cancelled_total.fetch_add(1, Ordering::Relaxed);
-                        return Err(CpuError::Cancelled);
+                        return Err(BlockingError::Cancelled);
                     }
-                    res = acquire_fut => res.map_err(|_| CpuError::Closed)?,
+                    res = acquire_fut => res.map_err(|_| BlockingError::Closed)?,
                 }
             }
-            (None, None) => acquire_fut.await.map_err(|_| CpuError::Closed)?,
+            (None, None) => acquire_fut.await.map_err(|_| BlockingError::Closed)?,
         };
 
         let waited_micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -525,23 +532,23 @@ impl CpuPool {
         is_overall_deadline: bool,
         acquire_timeout: Option<Duration>,
         deadline: Option<Duration>,
-    ) -> Result<OwnedSemaphorePermit, CpuError> {
+    ) -> Result<OwnedSemaphorePermit, BlockingError> {
         match result {
             Ok(Ok(permit)) => Ok(permit),
-            Ok(Err(_)) => Err(CpuError::Closed),
+            Ok(Err(_)) => Err(BlockingError::Closed),
             Err(_) => {
                 if is_overall_deadline {
                     self.metrics
                         .deadline_exceeded_total
                         .fetch_add(1, Ordering::Relaxed);
-                    Err(CpuError::DeadlineExceeded {
+                    Err(BlockingError::DeadlineExceeded {
                         deadline: deadline.unwrap_or(Duration::ZERO),
                     })
                 } else {
                     self.metrics
                         .acquire_timeouts_total
                         .fetch_add(1, Ordering::Relaxed);
-                    Err(CpuError::AcquireTimeout {
+                    Err(BlockingError::AcquireTimeout {
                         timeout: acquire_timeout.unwrap_or(Duration::ZERO),
                     })
                 }
@@ -554,37 +561,37 @@ impl CpuPool {
         permit: OwnedSemaphorePermit,
         deadline: Option<Duration>,
         deadline_at: Option<Instant>,
-        caller_cancel: Option<CancelToken>,
+        caller_cancel: Option<CancellationToken>,
         work: F,
-    ) -> Result<T, CpuError>
+    ) -> Result<T, BlockingError>
     where
-        F: FnOnce(&CpuControl) -> T + Send + 'static,
+        F: FnOnce(&BlockingContext) -> T + Send + 'static,
         T: Send + 'static,
     {
         if caller_cancel
             .as_ref()
-            .is_some_and(CancelToken::is_cancelled)
+            .is_some_and(CancellationToken::is_cancelled)
         {
             self.metrics.cancelled_total.fetch_add(1, Ordering::Relaxed);
-            return Err(CpuError::Cancelled);
+            return Err(BlockingError::Cancelled);
         }
         if deadline_at.is_some_and(|dl| Instant::now() >= dl) {
             self.metrics
                 .deadline_exceeded_total
                 .fetch_add(1, Ordering::Relaxed);
-            return Err(CpuError::DeadlineExceeded {
+            return Err(BlockingError::DeadlineExceeded {
                 deadline: deadline.unwrap_or(Duration::ZERO),
             });
         }
 
         self.metrics.admitted_total.fetch_add(1, Ordering::Relaxed);
 
-        let work_cancel = CancelToken::new();
+        let work_cancel = CancellationToken::new();
         // Dropping this future for any reason (caller cancel, select loss, deadline)
         // immediately signals the blocking closure via `work_cancel`, while the permit
         // stays owned by the blocking closure until it actually returns or unwinds.
         let cancel_guard = work_cancel.drop_guard();
-        let control = CpuControl {
+        let control = BlockingContext {
             cancel: work_cancel,
             caller_cancel: caller_cancel.clone(),
             deadline_at,
@@ -604,18 +611,18 @@ impl CpuPool {
         });
 
         // Biased selection ensures elapsed deadlines and caller cancellation win cleanly even if
-        // the blocking closure observed `CpuControl::checkpoint()` and returned early.
+        // the blocking closure observed `BlockingContext::checkpoint()` and returned early.
         let join_result = match (deadline_at, caller_cancel) {
             (Some(dl), Some(cancel)) => {
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => {
                         self.metrics.cancelled_total.fetch_add(1, Ordering::Relaxed);
-                        return Err(CpuError::Cancelled);
+                        return Err(BlockingError::Cancelled);
                     }
                     () = tokio::time::sleep_until(dl) => {
                         self.metrics.deadline_exceeded_total.fetch_add(1, Ordering::Relaxed);
-                        return Err(CpuError::DeadlineExceeded {
+                        return Err(BlockingError::DeadlineExceeded {
                             deadline: deadline.unwrap_or(Duration::ZERO),
                         });
                     }
@@ -629,7 +636,7 @@ impl CpuPool {
                         self.metrics
                             .deadline_exceeded_total
                             .fetch_add(1, Ordering::Relaxed);
-                        return Err(CpuError::DeadlineExceeded {
+                        return Err(BlockingError::DeadlineExceeded {
                             deadline: deadline.unwrap_or(Duration::ZERO),
                         });
                     }
@@ -641,7 +648,7 @@ impl CpuPool {
                     biased;
                     () = cancel.cancelled() => {
                         self.metrics.cancelled_total.fetch_add(1, Ordering::Relaxed);
-                        return Err(CpuError::Cancelled);
+                        return Err(BlockingError::Cancelled);
                     }
                     joined = &mut join_handle => joined,
                 }
@@ -652,57 +659,13 @@ impl CpuPool {
         let _ = cancel_guard.disarm();
         match join_result {
             Ok(value) => Ok(value),
-            Err(join_err) if join_err.is_panic() => Err(CpuError::Panicked),
+            Err(join_err) if join_err.is_panic() => Err(BlockingError::Panicked),
             Err(_) => {
                 self.metrics.cancelled_total.fetch_add(1, Ordering::Relaxed);
-                Err(CpuError::Cancelled)
+                Err(BlockingError::Cancelled)
             }
         }
     }
-}
-
-/// Runs `work` on `pool` using default options.
-pub async fn run_cpu<F, T>(pool: &CpuPool, work: F) -> Result<T, CpuError>
-where
-    F: FnOnce(&CpuControl) -> T + Send + 'static,
-    T: Send + 'static,
-{
-    pool.run_cpu(work).await
-}
-
-/// Runs `work` on `pool` with explicit [`CpuRunOptions`].
-pub async fn run_cpu_with<F, T>(
-    pool: &CpuPool,
-    options: CpuRunOptions,
-    work: F,
-) -> Result<T, CpuError>
-where
-    F: FnOnce(&CpuControl) -> T + Send + 'static,
-    T: Send + 'static,
-{
-    pool.run_cpu_with(options, work).await
-}
-
-/// Non-blocking admission helper delegating to [`CpuPool::try_run_cpu`].
-pub async fn try_run_cpu<F, T>(pool: &CpuPool, work: F) -> Result<T, CpuError>
-where
-    F: FnOnce(&CpuControl) -> T + Send + 'static,
-    T: Send + 'static,
-{
-    pool.try_run_cpu(work).await
-}
-
-/// Non-blocking admission helper delegating to [`CpuPool::try_run_cpu_with`].
-pub async fn try_run_cpu_with<F, T>(
-    pool: &CpuPool,
-    options: CpuRunOptions,
-    work: F,
-) -> Result<T, CpuError>
-where
-    F: FnOnce(&CpuControl) -> T + Send + 'static,
-    T: Send + 'static,
-{
-    pool.try_run_cpu_with(options, work).await
 }
 
 #[cfg(test)]
@@ -716,17 +679,17 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn dropping_run_cpu_notifies_checkpoint_and_retains_permit_until_closure_exits() {
-        let pool = CpuPool::new(1);
+    async fn dropping_run_notifies_checkpoint_and_retains_permit_until_closure_exits() {
+        let executor = BlockingExecutor::new(1);
         let (started_tx, started_rx) = oneshot::channel::<()>();
         let (observed_cancel_tx, observed_cancel_rx) = oneshot::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (exited_tx, exited_rx) = oneshot::channel::<()>();
 
-        let fut = run_cpu(&pool, move |ctrl| {
+        let fut = executor.run(move |ctx| {
             let _ = started_tx.send(());
             // Spin-wait cooperatively on std::thread::yield_now until drop triggers checkpoint.
-            while ctrl.checkpoint().is_ok() {
+            while ctx.checkpoint().is_ok() {
                 std::thread::yield_now();
             }
             let _ = observed_cancel_tx.send(());
@@ -742,8 +705,8 @@ mod tests {
             res = started_rx => res.expect("closure started"),
         }
 
-        assert_eq!(pool.available_permits(), 0);
-        assert_eq!(pool.stats().in_flight, 1);
+        assert_eq!(executor.available_permits(), 0);
+        assert_eq!(executor.stats().in_flight, 1);
 
         // Drop the caller future: CancelOnDrop must flip checkpoint immediately,
         // yet the permit must remain held until the real blocking closure exits.
@@ -753,14 +716,14 @@ mod tests {
             .expect("blocking closure must observe checkpoint cancellation after drop");
 
         assert_eq!(
-            pool.available_permits(),
+            executor.available_permits(),
             0,
             "permit must not be released while blocking closure is still running"
         );
-        assert_eq!(pool.stats().in_flight, 1);
+        assert_eq!(executor.stats().in_flight, 1);
         assert_eq!(
-            try_run_cpu(&pool, |_| 42_usize).await,
-            Err(CpuError::PoolBusy),
+            executor.try_run(|_| 42_usize).await,
+            Err(BlockingError::PoolBusy),
             "must prevent concurrency over-subscription while dropped task winds down"
         );
 
@@ -768,28 +731,28 @@ mod tests {
         release_tx.send(()).expect("release blocking thread");
         exited_rx.await.expect("blocking closure exited");
 
-        // Waiting on `run_cpu` synchronizes on semaphore permit release without busy spinning.
-        assert_eq!(run_cpu(&pool, |_| 99_usize).await, Ok(99));
-        assert_eq!(pool.available_permits(), 1);
-        assert_eq!(pool.stats().in_flight, 0);
+        // Waiting on `run` synchronizes on semaphore permit release without busy spinning.
+        assert_eq!(executor.run(|_| 99_usize).await, Ok(99));
+        assert_eq!(executor.available_permits(), 1);
+        assert_eq!(executor.stats().in_flight, 0);
     }
 
     #[tokio::test]
     async fn caller_cancel_during_execution_signals_checkpoint_and_prevents_oversubscription() {
-        let pool = CpuPool::new(1);
-        let caller_cancel = CancelToken::new();
+        let executor = BlockingExecutor::new(1);
+        let caller_cancel = CancellationToken::new();
         let (started_tx, started_rx) = oneshot::channel::<()>();
         let (observed_tx, observed_rx) = oneshot::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (exited_tx, exited_rx) = oneshot::channel::<()>();
 
-        let pool_c = pool.clone();
+        let executor_c = executor.clone();
         let token_c = caller_cancel.clone();
         let task = tokio::spawn(async move {
-            pool_c
-                .run_cpu_with(CpuRunOptions::new().with_cancel(token_c), move |ctrl| {
+            executor_c
+                .run_with(BlockingOptions::new().with_cancel(token_c), move |ctx| {
                     let _ = started_tx.send(());
-                    while ctrl.checkpoint().is_ok() {
+                    while ctx.checkpoint().is_ok() {
                         std::thread::yield_now();
                     }
                     let _ = observed_tx.send(());
@@ -802,55 +765,59 @@ mod tests {
         started_rx.await.expect("closure started");
         caller_cancel.cancel();
 
-        assert_eq!(task.await.expect("join"), Err(CpuError::Cancelled));
+        assert_eq!(task.await.expect("join"), Err(BlockingError::Cancelled));
         observed_rx
             .await
             .expect("closure observed cancellation checkpoint");
 
         // Permit must remain held while the blocking closure is still winding down.
-        assert_eq!(pool.available_permits(), 0);
-        assert_eq!(try_run_cpu(&pool, |_| 1_u8).await, Err(CpuError::PoolBusy));
+        assert_eq!(executor.available_permits(), 0);
+        assert_eq!(
+            executor.try_run(|_| 1_u8).await,
+            Err(BlockingError::PoolBusy)
+        );
 
         release_tx.send(()).expect("release blocking closure");
         exited_rx.await.expect("blocking closure exited");
 
-        assert_eq!(run_cpu(&pool, |_| 2_u8).await, Ok(2));
-        assert_eq!(pool.available_permits(), 1);
-        assert_eq!(pool.stats().in_flight, 0);
-        assert_eq!(pool.stats().cancelled_total, 1);
+        assert_eq!(executor.run(|_| 2_u8).await, Ok(2));
+        assert_eq!(executor.available_permits(), 1);
+        assert_eq!(executor.stats().in_flight, 0);
+        assert_eq!(executor.stats().cancelled_total, 1);
     }
 
     #[tokio::test]
     async fn panic_in_blocking_closure_releases_permit_and_reports_panicked() {
-        let pool = CpuPool::new(1);
-        let err = run_cpu(&pool, |_ctrl| -> usize {
-            panic!("cpu worker panic");
-        })
-        .await
-        .expect_err("panic must surface as CpuError::Panicked");
+        let executor = BlockingExecutor::new(1);
+        let err = executor
+            .run(|_ctx| -> usize {
+                panic!("blocking worker panic");
+            })
+            .await
+            .expect_err("panic must surface as BlockingError::Panicked");
 
-        assert_eq!(err, CpuError::Panicked);
-        assert_eq!(pool.available_permits(), 1);
-        let stats = pool.stats();
+        assert_eq!(err, BlockingError::Panicked);
+        assert_eq!(executor.available_permits(), 1);
+        let stats = executor.stats();
         assert_eq!(stats.in_flight, 0);
         assert_eq!(stats.panicked_total, 1);
 
-        // Pool remains healthy and usable after panic unwind.
-        assert_eq!(run_cpu(&pool, |_| 7_u32).await, Ok(7));
+        // Executor remains healthy and usable after panic unwind.
+        assert_eq!(executor.run(|_| 7_u32).await, Ok(7));
     }
 
     #[tokio::test(start_paused = true)]
     async fn acquire_timeout_deadline_caller_cancel_and_queue_wait_stats() {
-        let pool = CpuPool::with_config(
-            CpuPoolConfig::new(1).with_acquire_timeout(Duration::from_millis(50)),
+        let executor = BlockingExecutor::with_config(
+            BlockingExecutorConfig::new(1).with_acquire_timeout(Duration::from_millis(50)),
         );
         let (started_tx, started_rx) = oneshot::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
 
-        let pool_holder = pool.clone();
+        let executor_holder = executor.clone();
         let holder = tokio::spawn(async move {
-            pool_holder
-                .run_cpu(move |_| {
+            executor_holder
+                .run(move |_| {
                     let _ = started_tx.send(());
                     let _ = release_rx.recv();
                     1_u8
@@ -860,9 +827,9 @@ mod tests {
         started_rx.await.expect("holder acquired permit");
 
         // 1. Default acquire_timeout fires after 50ms virtual time.
-        let pool_t = pool.clone();
-        let timeout_task = tokio::spawn(async move { run_cpu(&pool_t, |_| 2_u8).await });
-        while pool.stats().queued == 0 {
+        let executor_t = executor.clone();
+        let timeout_task = tokio::spawn(async move { executor_t.run(|_| 2_u8).await });
+        while executor.stats().queued == 0 {
             tokio::task::yield_now().await;
         }
         tokio::time::advance(Duration::from_millis(50)).await;
@@ -872,45 +839,45 @@ mod tests {
             .expect_err("must time out waiting for permit");
         assert_eq!(
             timeout_err,
-            CpuError::AcquireTimeout {
+            BlockingError::AcquireTimeout {
                 timeout: Duration::from_millis(50)
             }
         );
 
-        // 2. Caller CancelToken cancels a queued waiter cleanly.
-        let caller_cancel = CancelToken::new();
-        let pool_c = pool.clone();
+        // 2. Caller CancellationToken cancels a queued waiter cleanly.
+        let caller_cancel = CancellationToken::new();
+        let executor_c = executor.clone();
         let cc = caller_cancel.clone();
         let queued_task = tokio::spawn(async move {
-            pool_c
-                .run_cpu_with(
-                    CpuRunOptions::new()
+            executor_c
+                .run_with(
+                    BlockingOptions::new()
                         .with_cancel(cc)
                         .with_acquire_timeout(Duration::from_secs(10)),
                     |_| 3_u8,
                 )
                 .await
         });
-        while pool.stats().queued == 0 {
+        while executor.stats().queued == 0 {
             tokio::task::yield_now().await;
         }
         caller_cancel.cancel();
         assert_eq!(
             queued_task.await.expect("join"),
-            Err(CpuError::Cancelled),
+            Err(BlockingError::Cancelled),
             "queued task must exit on caller cancel"
         );
-        assert_eq!(pool.stats().queued, 0);
+        assert_eq!(executor.stats().queued, 0);
 
         // 3. Queued waiter succeeds once holder releases and records exact virtual queue wait.
-        // Use a dedicated pool with no acquire_timeout so start_paused auto-advance does not
+        // Use a dedicated executor with no acquire_timeout so start_paused auto-advance does not
         // race with the blocking OS thread releasing the permit.
-        let wait_pool = CpuPool::new(1);
+        let wait_executor = BlockingExecutor::new(1);
         let (h2_started_tx, h2_started_rx) = oneshot::channel::<()>();
         let (h2_release_tx, h2_release_rx) = std::sync::mpsc::channel::<()>();
-        let wp1 = wait_pool.clone();
+        let we1 = wait_executor.clone();
         let holder2 = tokio::spawn(async move {
-            wp1.run_cpu(move |_| {
+            we1.run(move |_| {
                 let _ = h2_started_tx.send(());
                 let _ = h2_release_rx.recv();
                 1_u8
@@ -919,9 +886,9 @@ mod tests {
         });
         h2_started_rx.await.expect("holder2 acquired permit");
 
-        let wp2 = wait_pool.clone();
-        let waiter = tokio::spawn(async move { wp2.run_cpu(|_| 4_u8).await });
-        while wait_pool.stats().queued == 0 {
+        let we2 = wait_executor.clone();
+        let waiter = tokio::spawn(async move { we2.run(|_| 4_u8).await });
+        while wait_executor.stats().queued == 0 {
             tokio::task::yield_now().await;
         }
         tokio::time::advance(Duration::from_millis(25)).await;
@@ -930,18 +897,18 @@ mod tests {
         assert_eq!(holder2.await.expect("holder2 join"), Ok(1));
         assert_eq!(waiter.await.expect("waiter join"), Ok(4));
 
-        let wait_stats = wait_pool.stats();
+        let wait_stats = wait_executor.stats();
         assert_eq!(wait_stats.in_flight, 0);
         assert_eq!(wait_stats.queued, 0);
         assert_eq!(wait_stats.queue_wait_samples, 2);
         assert_eq!(wait_stats.queue_wait_micros_max, 25_000);
         assert_eq!(wait_stats.avg_queue_wait_micros(), 12_500);
 
-        // Release first holder cleanly before testing execution deadline.
+        // Release first holder cleanly before checking stats.
         release_tx.send(()).expect("release holder");
         assert_eq!(holder.await.expect("holder join"), Ok(1));
 
-        let stats = pool.stats();
+        let stats = executor.stats();
         assert_eq!(stats.in_flight, 0);
         assert_eq!(stats.queued, 0);
         assert_eq!(stats.acquire_timeouts_total, 1);
@@ -950,17 +917,17 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn deadline_exceeded_cancels_blocking_checkpoint_and_reclaims_permit() {
-        let pool = CpuPool::new(1);
+        let executor = BlockingExecutor::new(1);
         let (dl_started_tx, dl_started_rx) = oneshot::channel::<()>();
         let (dl_cancelled_tx, dl_cancelled_rx) = oneshot::channel::<()>();
-        let pool_dl = pool.clone();
+        let executor_dl = executor.clone();
         let dl_task = tokio::spawn(async move {
-            pool_dl
-                .run_cpu_with(
-                    CpuRunOptions::new().with_deadline(Duration::from_millis(30)),
-                    move |ctrl| {
+            executor_dl
+                .run_with(
+                    BlockingOptions::new().with_deadline(Duration::from_millis(30)),
+                    move |ctx| {
                         let _ = dl_started_tx.send(());
-                        while ctrl.checkpoint().is_ok() {
+                        while ctx.checkpoint().is_ok() {
                             std::thread::yield_now();
                         }
                         let _ = dl_cancelled_tx.send(());
@@ -972,33 +939,33 @@ mod tests {
         tokio::time::advance(Duration::from_millis(30)).await;
         assert_eq!(
             dl_task.await.expect("dl join"),
-            Err(CpuError::DeadlineExceeded {
+            Err(BlockingError::DeadlineExceeded {
                 deadline: Duration::from_millis(30)
             })
         );
         dl_cancelled_rx
             .await
             .expect("deadline expiry must signal blocking checkpoint");
-        assert_eq!(run_cpu(&pool, |_| 1_u8).await, Ok(1));
-        assert_eq!(pool.available_permits(), 1);
-        assert_eq!(pool.stats().in_flight, 0);
-        assert_eq!(pool.stats().deadline_exceeded_total, 1);
+        assert_eq!(executor.run(|_| 1_u8).await, Ok(1));
+        assert_eq!(executor.available_permits(), 1);
+        assert_eq!(executor.stats().in_flight, 0);
+        assert_eq!(executor.stats().deadline_exceeded_total, 1);
     }
 
     #[tokio::test]
-    async fn concurrency_limit_and_close_are_enforced() {
-        let pool = CpuPool::new(2);
+    async fn concurrency_limit_try_run_with_and_close_are_enforced() {
+        let executor = BlockingExecutor::new(2);
         let barrier = Arc::new(StdBarrier::new(2));
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = Arc::new(Mutex::new(release_rx));
 
         let mut tasks = Vec::new();
         for _ in 0..2 {
-            let p = pool.clone();
+            let ex = executor.clone();
             let b = Arc::clone(&barrier);
             let rx = Arc::clone(&release_rx);
             tasks.push(tokio::spawn(async move {
-                p.run_cpu(move |_| {
+                ex.run(move |_| {
                     b.wait();
                     let _ = rx.lock().expect("lock").recv();
                 })
@@ -1006,10 +973,19 @@ mod tests {
             }));
         }
 
-        while pool.available_permits() > 0 {
+        while executor.available_permits() > 0 {
             tokio::task::yield_now().await;
         }
-        assert_eq!(try_run_cpu(&pool, |_| ()).await, Err(CpuError::PoolBusy));
+        assert_eq!(executor.try_run(|_| ()).await, Err(BlockingError::PoolBusy));
+
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        assert_eq!(
+            executor
+                .try_run_with(BlockingOptions::new().with_cancel(pre_cancelled), |_| ())
+                .await,
+            Err(BlockingError::Cancelled)
+        );
 
         // Release both blocking threads cleanly.
         release_tx.send(()).expect("release 1");
@@ -1017,11 +993,11 @@ mod tests {
         for task in tasks {
             task.await.expect("join").expect("ok");
         }
-        assert_eq!(pool.available_permits(), 2);
+        assert_eq!(executor.available_permits(), 2);
 
-        pool.close();
-        assert_eq!(run_cpu(&pool, |_| ()).await, Err(CpuError::Closed));
-        assert_eq!(try_run_cpu(&pool, |_| ()).await, Err(CpuError::Closed));
+        executor.close();
+        assert_eq!(executor.run(|_| ()).await, Err(BlockingError::Closed));
+        assert_eq!(executor.try_run(|_| ()).await, Err(BlockingError::Closed));
     }
 
     #[derive(Default)]
@@ -1117,17 +1093,18 @@ mod tests {
 
         let subscriber = RecordingSubscriber::default();
         let dispatch = tracing::Dispatch::new(subscriber.clone());
-        let pool = CpuPool::new(1);
+        let executor = BlockingExecutor::new(1);
         let caller_thread = std::thread::current().id();
 
         let blocking_thread = async {
-            let span = tracing::info_span!("cpu_parent_span");
-            pool.run_cpu(|_ctrl| {
-                tracing::info!("inside_blocking_closure");
-                std::thread::current().id()
-            })
-            .instrument(span)
-            .await
+            let span = tracing::info_span!("blocking_parent_span");
+            executor
+                .run(|_ctx| {
+                    tracing::info!("inside_blocking_closure");
+                    std::thread::current().id()
+                })
+                .instrument(span)
+                .await
         }
         .with_subscriber(dispatch)
         .await
@@ -1142,8 +1119,9 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|(tid, span, _)| *tid == blocking_thread && *span == Some("cpu_parent_span")),
-            "expected event on blocking thread inside propagated `cpu_parent_span`, got {events:?}"
+                .any(|(tid, span, _)| *tid == blocking_thread
+                    && *span == Some("blocking_parent_span")),
+            "expected event on blocking thread inside propagated `blocking_parent_span`, got {events:?}"
         );
     }
 }

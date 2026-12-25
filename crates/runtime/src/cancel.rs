@@ -1,10 +1,10 @@
 //! Cooperative cancellation primitives with a cheap atomic synchronous fast path
 //! and optional async wakeup support under the `tokio` feature.
 //!
-//! Cancellation in `svrkit-runtime` is **cooperative**: invoking [`CancelToken::cancel`]
+//! Cancellation in `svrkit-runtime` is **cooperative**: invoking [`CancellationToken::cancel`]
 //! (directly or via [`CancelOnDrop`]) flips an atomic flag and wakes async waiters,
-//! notifying work to exit cleanly at [`CancelToken::checkpoint`] or
-//! [`CancelToken::is_cancelled`] rather than forcibly terminating OS threads.
+//! notifying work to exit cleanly at [`CancellationToken::checkpoint`] or
+//! [`CancellationToken::is_cancelled`] rather than forcibly terminating OS threads.
 
 use std::fmt;
 use std::sync::Arc;
@@ -23,17 +23,17 @@ struct CancelState {
 
 /// Cheaply cloneable cooperative cancellation token shared across tasks and threads.
 ///
-/// Checking [`CancelToken::is_cancelled`] or [`CancelToken::checkpoint`] is a single
+/// Checking [`CancellationToken::is_cancelled`] or [`CancellationToken::checkpoint`] is a single
 /// atomic load with zero Tokio dependency. When the `tokio` feature is enabled,
-/// [`CancelToken::cancelled`] provides a lost-wakeup-free async waiter backed by
+/// [`CancellationToken::cancelled`] provides a lost-wakeup-free async waiter backed by
 /// [`tokio::sync::watch`].
 ///
 /// # Examples
 ///
 /// ```
-/// use svrkit_runtime::cancel::{CancelToken, CancelledError};
+/// use svrkit_runtime::cancel::{CancellationToken, CancelledError};
 ///
-/// let token = CancelToken::new();
+/// let token = CancellationToken::new();
 /// let worker_token = token.clone();
 ///
 /// {
@@ -46,25 +46,25 @@ struct CancelState {
 /// assert_eq!(worker_token.checkpoint(), Err(CancelledError));
 /// ```
 #[derive(Clone)]
-pub struct CancelToken {
+pub struct CancellationToken {
     state: Arc<CancelState>,
 }
 
-impl Default for CancelToken {
+impl Default for CancellationToken {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl fmt::Debug for CancelToken {
+impl fmt::Debug for CancellationToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CancelToken")
+        f.debug_struct("CancellationToken")
             .field("cancelled", &self.is_cancelled())
             .finish()
     }
 }
 
-impl CancelToken {
+impl CancellationToken {
     /// Creates a new non-cancelled token.
     #[must_use]
     pub fn new() -> Self {
@@ -96,7 +96,7 @@ impl CancelToken {
         }
     }
 
-    /// Returns `true` if [`CancelToken::cancel`] has been called.
+    /// Returns `true` if [`CancellationToken::cancel`] has been called.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.state.cancelled.load(Ordering::Acquire)
@@ -118,7 +118,7 @@ impl CancelToken {
         CancelOnDrop::new(self.clone())
     }
 
-    /// Resolves immediately if already cancelled, or awaits [`CancelToken::cancel`].
+    /// Resolves immediately if already cancelled, or awaits [`CancellationToken::cancel`].
     ///
     /// Uses the atomic fast path when already cancelled and subscribes to the
     /// underlying [`tokio::sync::watch`] state otherwise, avoiding lost wakeups even
@@ -133,17 +133,17 @@ impl CancelToken {
     }
 }
 
-/// RAII guard that triggers [`CancelToken::cancel`] when dropped unless disarmed.
+/// RAII guard that triggers [`CancellationToken::cancel`] when dropped unless disarmed.
 #[derive(Debug)]
 pub struct CancelOnDrop {
-    token: CancelToken,
+    token: CancellationToken,
     armed: bool,
 }
 
 impl CancelOnDrop {
     /// Creates an armed guard bound to `token`.
     #[must_use]
-    pub fn new(token: CancelToken) -> Self {
+    pub fn new(token: CancellationToken) -> Self {
         Self { token, armed: true }
     }
 
@@ -153,15 +153,15 @@ impl CancelOnDrop {
         self.armed
     }
 
-    /// Returns a reference to the guarded [`CancelToken`].
+    /// Returns a reference to the guarded [`CancellationToken`].
     #[must_use]
-    pub const fn token(&self) -> &CancelToken {
+    pub const fn token(&self) -> &CancellationToken {
         &self.token
     }
 
     /// Disarms the guard so dropping it will not cancel the token, returning the token.
     #[must_use]
-    pub fn disarm(mut self) -> CancelToken {
+    pub fn disarm(mut self) -> CancellationToken {
         self.armed = false;
         self.token.clone()
     }
@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn cancel_token_propagates_across_clones() {
-        let token = CancelToken::new();
+        let token = CancellationToken::new();
         let peer = token.clone();
 
         assert!(!token.is_cancelled());
@@ -198,7 +198,7 @@ mod tests {
 
     #[test]
     fn cancel_on_drop_cancels_unless_disarmed() {
-        let token = CancelToken::new();
+        let token = CancellationToken::new();
         {
             let guard = token.drop_guard();
             assert!(guard.is_armed());
@@ -220,11 +220,11 @@ mod tests {
     #[tokio::test]
     async fn cancelled_future_resolves_immediately_and_wakes_multiple_waiters_without_lost_wakeups()
     {
-        let already = CancelToken::new();
+        let already = CancellationToken::new();
         already.cancel();
         already.cancelled().await;
 
-        let token = CancelToken::new();
+        let token = CancellationToken::new();
         let ready = Arc::new(tokio::sync::Barrier::new(3));
 
         let t1 = token.clone();
@@ -258,7 +258,7 @@ mod tests {
     #[tokio::test]
     async fn cancelled_stress_race_never_loses_wakeup() {
         for _ in 0..128 {
-            let token = CancelToken::new();
+            let token = CancellationToken::new();
             let waiter_token = token.clone();
             let barrier = Arc::new(std::sync::Barrier::new(2));
             let thread_barrier = Arc::clone(&barrier);

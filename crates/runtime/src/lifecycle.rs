@@ -2,18 +2,18 @@
 
 use tokio::sync::watch;
 
-use crate::cancel::CancelToken;
+use crate::cancel::CancellationToken;
 
 /// Process-wide shutdown coordinator.
 #[derive(Default, Debug)]
 pub struct Lifecycle {
-    token: CancelToken,
+    token: CancellationToken,
 }
 
 /// Cloneable handle observed by servers, probes, and background tasks for graceful shutdown.
 #[derive(Clone, Debug)]
 pub struct ShutdownSignal {
-    token: CancelToken,
+    token: CancellationToken,
 }
 
 impl Lifecycle {
@@ -50,9 +50,9 @@ impl ShutdownSignal {
         self.token.is_cancelled()
     }
 
-    /// Returns a [`CancelToken`] linked to this shutdown signal.
+    /// Returns a [`CancellationToken`] linked to this shutdown signal.
     #[must_use]
-    pub fn cancel_token(&self) -> CancelToken {
+    pub fn cancel_token(&self) -> CancellationToken {
         self.token.clone()
     }
 

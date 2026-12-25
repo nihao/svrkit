@@ -1,5 +1,5 @@
-//! Pure, database-agnostic idempotency key/scope parsing, payload hashing, and replay/conflict/
-//! corruption evaluation.
+//! Pure, protocol- and database-agnostic idempotency key/scope validation, payload hashing,
+//! and replay/mismatch/corruption evaluation.
 
 use core::borrow::Borrow;
 use core::fmt;
@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 
 use crate::crypto::{constant_time_eq, sha256, sha256_hex};
-use crate::error::{ApplicationError, CorruptFact};
+use crate::error::{ApplicationError, DataIntegrityError};
 
 /// Maximum length for printable-ASCII optional idempotency keys (`128` bytes).
 pub const MAX_PRINTABLE_IDEMPOTENCY_KEY_LEN: usize = 128;
@@ -35,52 +35,28 @@ pub enum IdempotencyKeyCharset {
     AsciiSafe,
 }
 
-/// Policy controlling the HTTP semantic category returned when an idempotency key is reused
-/// with a different operation or request digest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
-pub enum IdempotencyMismatchPolicy {
-    /// Semantic domain rejection (`422 Unprocessable Entity`, `IDEMPOTENCY_KEY_REUSED`).
-    #[default]
-    Rejected422,
-    /// Conflict response (`409 Conflict`, `IDEMPOTENCY_KEY_REUSED`).
-    Conflict409,
-}
-
-impl IdempotencyMismatchPolicy {
-    /// Converts a mismatch under this policy into the corresponding [`ApplicationError`].
-    #[must_use]
-    pub fn to_application_error(self) -> ApplicationError {
-        match self {
-            Self::Rejected422 => ApplicationError::idempotency_reused(),
-            Self::Conflict409 => ApplicationError::idempotency_conflict(),
-        }
-    }
-}
-
-/// Value-typed idempotency policy supporting global defaults and per-operation overrides.
+/// Value-typed idempotency key validation policy supporting global defaults and per-operation
+/// overrides (`required`, `max_len`, and `charset`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IdempotencyPolicy {
     pub required: bool,
     pub max_len: usize,
     pub charset: IdempotencyKeyCharset,
-    pub mismatch: IdempotencyMismatchPolicy,
 }
 
 impl IdempotencyPolicy {
-    /// Optional key, up to `128` printable ASCII bytes, `422` on parameter mismatch.
+    /// Optional key, up to `128` printable ASCII bytes.
     pub const OPTIONAL_128_PRINTABLE: Self = Self {
         required: false,
         max_len: MAX_PRINTABLE_IDEMPOTENCY_KEY_LEN,
         charset: IdempotencyKeyCharset::PrintableAscii,
-        mismatch: IdempotencyMismatchPolicy::Rejected422,
     };
 
-    /// Required key, up to `160` `[A-Za-z0-9._:/-]` bytes, `409` on parameter mismatch.
+    /// Required key, up to `160` `[A-Za-z0-9._:/-]` bytes.
     pub const REQUIRED_160_SAFE: Self = Self {
         required: true,
         max_len: MAX_SAFE_IDEMPOTENCY_KEY_LEN,
         charset: IdempotencyKeyCharset::AsciiSafe,
-        mismatch: IdempotencyMismatchPolicy::Conflict409,
     };
 
     /// Overrides whether the idempotency key is required for a specific operation.
@@ -104,19 +80,12 @@ impl IdempotencyPolicy {
         self
     }
 
-    /// Overrides the conflict status policy (`422` vs `409`) for a specific operation.
-    #[must_use]
-    pub const fn with_mismatch(mut self, mismatch: IdempotencyMismatchPolicy) -> Self {
-        self.mismatch = mismatch;
-        self
-    }
-
     /// Parses a raw key string under this policy.
     pub fn parse_key(self, raw: &str) -> Result<IdempotencyKey, IdempotencyKeyError> {
         IdempotencyKey::parse(raw, self)
     }
 
-    /// Parses an optional raw key header under this policy.
+    /// Parses an optional raw key under this policy.
     pub fn parse_optional_key(
         self,
         raw: Option<&str>,
@@ -127,33 +96,6 @@ impl IdempotencyPolicy {
     /// Re-validates an already constructed [`IdempotencyKey`] against this operation's policy.
     pub fn validate_key(self, key: &IdempotencyKey) -> Result<(), IdempotencyKeyError> {
         validate_idempotency_key_str(key.as_str(), self)
-    }
-
-    /// Evaluates a stored idempotency record using this policy's mismatch rule (`422` vs `409`).
-    pub fn evaluate_replay<T: DeserializeOwned>(
-        self,
-        operation: &str,
-        request_digest: &str,
-        stored: Option<StoredIdempotencyRecord<'_>>,
-    ) -> Result<IdempotencyOutcome<T>, ApplicationError> {
-        evaluate_idempotency_replay(operation, request_digest, stored, self.mismatch)
-    }
-
-    /// Evaluates a stored 32-byte digest binding using this policy's mismatch rule (`422` vs `409`).
-    pub fn evaluate_digest_binding(
-        self,
-        operation: &str,
-        request_digest: &[u8; 32],
-        stored_operation: &str,
-        stored_digest: &[u8],
-    ) -> Result<(), ApplicationError> {
-        evaluate_digest_binding(
-            operation,
-            request_digest,
-            stored_operation,
-            stored_digest,
-            self.mismatch,
-        )
     }
 }
 
@@ -173,11 +115,10 @@ pub enum IdempotencyKeyError {
 impl From<IdempotencyKeyError> for ApplicationError {
     fn from(err: IdempotencyKeyError) -> Self {
         match err {
-            IdempotencyKeyError::Missing => Self::bad_request(
-                "IDEMPOTENCY_KEY_REQUIRED",
-                "Idempotency-Key header is required",
-            ),
-            other => Self::bad_request("INVALID_IDEMPOTENCY_KEY", "Invalid Idempotency-Key")
+            IdempotencyKeyError::Missing => {
+                Self::bad_request("IDEMPOTENCY_KEY_REQUIRED", "Idempotency key is required")
+            }
+            other => Self::bad_request("INVALID_IDEMPOTENCY_KEY", "Invalid idempotency key")
                 .with_detail(other.to_string()),
         }
     }
@@ -194,7 +135,7 @@ impl IdempotencyKey {
         Ok(Self(raw.to_owned()))
     }
 
-    /// Parses an optional raw key header according to `policy`, rejecting `None` when
+    /// Parses an optional raw key according to `policy`, rejecting `None` when
     /// `policy.required` is `true`.
     pub fn parse_optional(
         raw: Option<&str>,
@@ -304,7 +245,6 @@ impl<'de> Deserialize<'de> for IdempotencyKey {
                 required: true,
                 max_len: MAX_SAFE_IDEMPOTENCY_KEY_LEN,
                 charset: IdempotencyKeyCharset::PrintableAscii,
-                mismatch: IdempotencyMismatchPolicy::Rejected422,
             },
         )
         .map_err(serde::de::Error::custom)
@@ -414,33 +354,62 @@ impl<'de> Deserialize<'de> for IdempotencyScope {
     }
 }
 
-/// Result of evaluating a stored idempotency record.
+/// Pure, protocol-agnostic decision from evaluating a stored idempotency record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdempotencyOutcome<T> {
-    /// No prior record exists; caller should execute the mutation and persist the result.
-    Fresh,
-    /// Exact `(operation, request_digest)` match found; caller should replay the cached response.
-    Replay { status_code: u16, response: T },
-}
-
-/// Legacy `0.2` errors encountered when validating a previously stored idempotency record.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum StoredIdempotencyError {
-    #[error("idempotency key reused with different request parameters")]
+    /// No prior record exists; caller should execute the mutation and persist the receipt.
+    New,
+    /// Exact `(operation, request_digest)` match found; caller should replay the decoded receipt.
+    Replay(T),
+    /// Key was previously bound to a different operation or request digest.
     Mismatch,
-    #[error("corrupt stored idempotency status_code `{status}`")]
-    CorruptStatusCode { status: i64 },
-    #[error("corrupt stored idempotency response JSON: {reason}")]
-    CorruptPayload { reason: String },
 }
 
-/// Snapshot of a persisted idempotency record retaining its historical operation and request digest.
+impl<T> IdempotencyOutcome<T> {
+    #[must_use]
+    pub const fn is_new(&self) -> bool {
+        matches!(self, Self::New)
+    }
+
+    #[must_use]
+    pub const fn is_replay(&self) -> bool {
+        matches!(self, Self::Replay(_))
+    }
+
+    #[must_use]
+    pub const fn is_mismatch(&self) -> bool {
+        matches!(self, Self::Mismatch)
+    }
+}
+
+/// Pure, protocol-agnostic decision from validating a stored binary 32-byte digest binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DigestBindingOutcome {
+    /// Stored `(operation, request_digest)` matches the incoming request.
+    Matched,
+    /// Stored record binds the key to a different operation or request digest.
+    Mismatch,
+}
+
+impl DigestBindingOutcome {
+    #[must_use]
+    pub const fn is_matched(self) -> bool {
+        matches!(self, Self::Matched)
+    }
+
+    #[must_use]
+    pub const fn is_mismatch(self) -> bool {
+        matches!(self, Self::Mismatch)
+    }
+}
+
+/// Snapshot of a persisted idempotency record retaining its historical operation, request digest,
+/// and opaque serialized receipt payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoredIdempotencyRecord<'a> {
     pub operation: &'a str,
     pub request_digest: &'a str,
-    pub status_code: i64,
-    pub response_json: &'a str,
+    pub payload_json: &'a str,
 }
 
 /// Computes a deterministic SHA-256 hex digest over the JSON serialization of `payload`.
@@ -457,53 +426,21 @@ pub fn compute_payload_sha256_bytes<P: Serialize>(
     Ok(sha256(&bytes))
 }
 
-/// Legacy `0.2` evaluator for a stored idempotency row against `(endpoint, request_hash)`.
+/// Evaluates an optional stored idempotency record against the incoming `(operation, request_digest)`.
 ///
-/// - Rejects endpoint or hash mismatch with [`StoredIdempotencyError::Mismatch`].
-/// - Rejects HTTP status codes outside `100..=599` with [`StoredIdempotencyError::CorruptStatusCode`].
-/// - Rejects invalid JSON with [`StoredIdempotencyError::CorruptPayload`].
-/// - Otherwise returns [`IdempotencyOutcome::Replay`].
-pub fn evaluate_stored_idempotency<T: DeserializeOwned>(
-    endpoint: &str,
-    request_hash: &str,
-    stored_endpoint: &str,
-    stored_hash: &str,
-    status_i64: i64,
-    response_json: &str,
-) -> Result<IdempotencyOutcome<T>, StoredIdempotencyError> {
-    if stored_endpoint != endpoint
-        || !constant_time_eq(stored_hash.as_bytes(), request_hash.as_bytes())
-    {
-        return Err(StoredIdempotencyError::Mismatch);
-    }
-
-    let status_code = u16::try_from(status_i64)
-        .ok()
-        .filter(|&code| (100..=599).contains(&code))
-        .ok_or(StoredIdempotencyError::CorruptStatusCode { status: status_i64 })?;
-
-    let response: T = serde_json::from_str(response_json).map_err(|err| {
-        StoredIdempotencyError::CorruptPayload {
-            reason: err.to_string(),
-        }
-    })?;
-
-    Ok(IdempotencyOutcome::Replay {
-        status_code,
-        response,
-    })
-}
-
-/// Evaluates an optional stored idempotency record against the incoming `(operation, request_digest)`
-/// under `mismatch_policy` (`422` vs `409`), converting corrupt stored rows into [`CorruptFact`].
+/// - Missing record -> `Ok(IdempotencyOutcome::New)`.
+/// - Blank stored `operation`, `request_digest`, or `payload_json` -> `Err(DataIntegrityError)`.
+/// - Different `operation` or `request_digest` -> `Ok(IdempotencyOutcome::Mismatch)`.
+/// - Matching record with invalid JSON payload -> `Err(DataIntegrityError)`.
+/// - Matching record with valid JSON payload -> `Ok(IdempotencyOutcome::Replay(receipt))`.
 ///
 /// # Examples
 ///
 /// ```
 /// use serde::{Deserialize, Serialize};
 /// use svrkit_core::{
-///     IdempotencyMismatchPolicy, IdempotencyOutcome, StoredIdempotencyRecord,
-///     compute_payload_sha256, evaluate_idempotency_replay,
+///     IdempotencyOutcome, StoredIdempotencyRecord, compute_payload_sha256,
+///     evaluate_idempotency_replay,
 /// };
 ///
 /// #[derive(Serialize)]
@@ -513,113 +450,89 @@ pub fn evaluate_stored_idempotency<T: DeserializeOwned>(
 ///
 /// let digest = compute_payload_sha256(&Cmd { qty: 2 }).expect("hash");
 /// let record = StoredIdempotencyRecord {
-///     operation: "POST /orders",
+///     operation: "create_order",
 ///     request_digest: &digest,
-///     status_code: 201,
-///     response_json: r#"{"id":"ord-1"}"#,
+///     payload_json: r#"{"id":"ord-1"}"#,
 /// };
-/// let out: IdempotencyOutcome<Receipt> = evaluate_idempotency_replay(
-///     "POST /orders",
-///     &digest,
-///     Some(record),
-///     IdempotencyMismatchPolicy::Rejected422,
-/// ).expect("replay");
-/// assert_eq!(
-///     out,
-///     IdempotencyOutcome::Replay {
-///         status_code: 201,
-///         response: Receipt { id: "ord-1".into() },
-///     }
-/// );
+/// let out: IdempotencyOutcome<Receipt> =
+///     evaluate_idempotency_replay("create_order", &digest, Some(record)).expect("valid record");
+/// assert_eq!(out, IdempotencyOutcome::Replay(Receipt { id: "ord-1".into() }));
 /// ```
 pub fn evaluate_idempotency_replay<T: DeserializeOwned>(
     operation: &str,
     request_digest: &str,
     stored: Option<StoredIdempotencyRecord<'_>>,
-    mismatch_policy: IdempotencyMismatchPolicy,
-) -> Result<IdempotencyOutcome<T>, ApplicationError> {
+) -> Result<IdempotencyOutcome<T>, DataIntegrityError> {
     let Some(record) = stored else {
-        return Ok(IdempotencyOutcome::Fresh);
+        return Ok(IdempotencyOutcome::New);
     };
 
     if record.operation.trim().is_empty() {
-        return Err(CorruptFact::new(
+        return Err(DataIntegrityError::new(
             "idempotency_records",
             "operation",
             "stored operation is blank",
-        )
-        .into());
+        ));
     }
     if record.request_digest.trim().is_empty() {
-        return Err(CorruptFact::new(
+        return Err(DataIntegrityError::new(
             "idempotency_records",
             "request_digest",
             "stored request digest is blank",
-        )
-        .into());
+        ));
+    }
+    if record.payload_json.trim().is_empty() {
+        return Err(DataIntegrityError::new(
+            "idempotency_records",
+            "payload_json",
+            "stored payload is blank",
+        ));
     }
 
     if record.operation != operation
         || !constant_time_eq(record.request_digest.as_bytes(), request_digest.as_bytes())
     {
-        return Err(mismatch_policy.to_application_error());
+        return Ok(IdempotencyOutcome::Mismatch);
     }
 
-    let status_code = u16::try_from(record.status_code)
-        .ok()
-        .filter(|&code| (100..=599).contains(&code))
-        .ok_or_else(|| {
-            CorruptFact::new(
-                "idempotency_records",
-                "status_code",
-                format!("invalid HTTP status_code `{}`", record.status_code),
-            )
-        })?;
+    let receipt: T = serde_json::from_str(record.payload_json)
+        .map_err(|err| DataIntegrityError::decode("idempotency_records", "payload_json", err))?;
 
-    let response: T = serde_json::from_str(record.response_json)
-        .map_err(|err| CorruptFact::decode("idempotency_records", "response_json", err))?;
-
-    Ok(IdempotencyOutcome::Replay {
-        status_code,
-        response,
-    })
+    Ok(IdempotencyOutcome::Replay(receipt))
 }
 
 /// Validates a binary 32-byte digest + operation binding (for resource-ID / receipt stores).
 ///
-/// - Corrupt stored operation (blank) or non-32-byte digest returns [`CorruptFact`] (`500`).
-/// - Mismatched operation or digest returns `mismatch_policy.to_application_error()` (`422` or `409`).
-/// - Exact match returns `Ok(())`.
+/// - Corrupt stored operation (blank) or non-32-byte digest -> `Err(DataIntegrityError)`.
+/// - Mismatched operation or digest -> `Ok(DigestBindingOutcome::Mismatch)`.
+/// - Exact match -> `Ok(DigestBindingOutcome::Matched)`.
 pub fn evaluate_digest_binding(
     operation: &str,
     request_digest: &[u8; 32],
     stored_operation: &str,
     stored_digest: &[u8],
-    mismatch_policy: IdempotencyMismatchPolicy,
-) -> Result<(), ApplicationError> {
+) -> Result<DigestBindingOutcome, DataIntegrityError> {
     if stored_operation.trim().is_empty() {
-        return Err(CorruptFact::new(
+        return Err(DataIntegrityError::new(
             "idempotency_receipts",
             "operation",
             "stored operation is blank",
-        )
-        .into());
+        ));
     }
     if stored_digest.len() != 32 {
-        return Err(CorruptFact::new(
+        return Err(DataIntegrityError::new(
             "idempotency_receipts",
             "request_digest",
             format!(
                 "stored digest must be 32 bytes, got {}",
                 stored_digest.len()
             ),
-        )
-        .into());
+        ));
     }
     if stored_operation != operation || !constant_time_eq(stored_digest, request_digest) {
-        return Err(mismatch_policy.to_application_error());
+        return Ok(DigestBindingOutcome::Mismatch);
     }
-    Ok(())
+    Ok(DigestBindingOutcome::Matched)
 }
 
 #[cfg(test)]
@@ -627,6 +540,7 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     use crate::error::ErrorKind;
+    use crate::retry::{ClassifyRetry as _, RetryClass};
 
     use super::*;
 
@@ -665,87 +579,6 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_stored_idempotency_preserves_02_behavior() {
-        let payload = Resp {
-            order_id: "ord-42".into(),
-        };
-        let json = serde_json::to_string(&payload).unwrap();
-
-        let replay: IdempotencyOutcome<Resp> = evaluate_stored_idempotency(
-            "POST /orders",
-            "hash-a",
-            "POST /orders",
-            "hash-a",
-            201,
-            &json,
-        )
-        .unwrap();
-        assert_eq!(
-            replay,
-            IdempotencyOutcome::Replay {
-                status_code: 201,
-                response: payload,
-            }
-        );
-
-        assert_eq!(
-            evaluate_stored_idempotency::<Resp>(
-                "POST /orders",
-                "hash-a",
-                "POST /orders",
-                "hash-b",
-                201,
-                &json,
-            ),
-            Err(StoredIdempotencyError::Mismatch)
-        );
-        assert_eq!(
-            evaluate_stored_idempotency::<Resp>(
-                "POST /orders",
-                "hash-a",
-                "POST /other",
-                "hash-a",
-                201,
-                &json,
-            ),
-            Err(StoredIdempotencyError::Mismatch)
-        );
-        assert_eq!(
-            evaluate_stored_idempotency::<Resp>(
-                "POST /orders",
-                "hash-a",
-                "POST /orders",
-                "hash-a",
-                999,
-                &json,
-            ),
-            Err(StoredIdempotencyError::CorruptStatusCode { status: 999 })
-        );
-        assert_eq!(
-            evaluate_stored_idempotency::<Resp>(
-                "POST /orders",
-                "hash-a",
-                "POST /orders",
-                "hash-a",
-                99,
-                &json,
-            ),
-            Err(StoredIdempotencyError::CorruptStatusCode { status: 99 })
-        );
-        assert!(matches!(
-            evaluate_stored_idempotency::<Resp>(
-                "POST /orders",
-                "hash-a",
-                "POST /orders",
-                "hash-a",
-                200,
-                "{not-json",
-            ),
-            Err(StoredIdempotencyError::CorruptPayload { .. })
-        ));
-    }
-
-    #[test]
     fn idempotency_key_policies_table_driven_validation() {
         let opt_128 = IdempotencyPolicy::OPTIONAL_128_PRINTABLE;
         let req_160 = IdempotencyPolicy::REQUIRED_160_SAFE;
@@ -756,9 +589,9 @@ mod tests {
         assert_eq!(missing, IdempotencyKeyError::Missing);
         let missing_err = ApplicationError::from(missing);
         assert_eq!(missing_err.kind(), ErrorKind::BadRequest);
-        assert_eq!(missing_err.status_code(), 400);
+        assert!(!missing_err.is_internal());
         assert_eq!(missing_err.code(), "IDEMPOTENCY_KEY_REQUIRED");
-        assert_eq!(missing_err.title(), "Idempotency-Key header is required");
+        assert_eq!(missing_err.title(), "Idempotency key is required");
 
         for invalid in [
             IdempotencyKeyError::Empty,
@@ -767,7 +600,7 @@ mod tests {
         ] {
             let err = ApplicationError::from(invalid);
             assert_eq!(err.kind(), ErrorKind::BadRequest);
-            assert_eq!(err.status_code(), 400);
+            assert!(!err.is_internal());
             assert_eq!(err.code(), "INVALID_IDEMPOTENCY_KEY");
         }
 
@@ -822,7 +655,7 @@ mod tests {
         let op_policy = req_160
             .with_required(false)
             .with_max_len(32)
-            .with_mismatch(IdempotencyMismatchPolicy::Rejected422);
+            .with_charset(IdempotencyKeyCharset::AsciiSafe);
         assert_eq!(op_policy.parse_optional_key(None), Ok(None));
         assert_eq!(
             op_policy.parse_optional_key(Some("")),
@@ -918,65 +751,38 @@ mod tests {
     fn evaluate_idempotency_replay_and_digest_binding_table_driven() {
         let valid_json = r#"{"order_id":"ord-7"}"#;
         let rec = StoredIdempotencyRecord {
-            operation: "POST /orders",
+            operation: "create_order",
             request_digest: "digest-a",
-            status_code: 201,
-            response_json: valid_json,
+            payload_json: valid_json,
         };
 
-        // 1. Fresh
-        assert_eq!(
-            evaluate_idempotency_replay::<Resp>(
-                "POST /orders",
-                "digest-a",
-                None,
-                IdempotencyMismatchPolicy::Rejected422,
-            )
-            .unwrap(),
-            IdempotencyOutcome::Fresh
-        );
+        // 1. New
+        let fresh = evaluate_idempotency_replay::<Resp>("create_order", "digest-a", None).unwrap();
+        assert_eq!(fresh, IdempotencyOutcome::New);
+        assert!(fresh.is_new());
 
         // 2. Exact Replay
+        let replay =
+            evaluate_idempotency_replay::<Resp>("create_order", "digest-a", Some(rec)).unwrap();
         assert_eq!(
-            evaluate_idempotency_replay::<Resp>(
-                "POST /orders",
-                "digest-a",
-                Some(rec),
-                IdempotencyMismatchPolicy::Rejected422,
-            )
-            .unwrap(),
-            IdempotencyOutcome::Replay {
-                status_code: 201,
-                response: Resp {
-                    order_id: "ord-7".into(),
-                },
-            }
+            replay,
+            IdempotencyOutcome::Replay(Resp {
+                order_id: "ord-7".into(),
+            })
         );
+        assert!(replay.is_replay());
 
-        // 3. Mismatch -> 422 or 409
-        let err_422 = evaluate_idempotency_replay::<Resp>(
-            "POST /orders",
-            "digest-b",
-            Some(rec),
-            IdempotencyMismatchPolicy::Rejected422,
-        )
-        .unwrap_err();
-        assert_eq!(err_422.kind(), ErrorKind::Validation);
-        assert_eq!(err_422.status_code(), 422);
-        assert_eq!(err_422.code(), "IDEMPOTENCY_KEY_REUSED");
+        // 3. Mismatch (digest or operation) returns pure Mismatch without turning into HTTP status.
+        let diff_digest =
+            evaluate_idempotency_replay::<Resp>("create_order", "digest-b", Some(rec)).unwrap();
+        assert_eq!(diff_digest, IdempotencyOutcome::Mismatch);
+        assert!(diff_digest.is_mismatch());
 
-        let err_409 = evaluate_idempotency_replay::<Resp>(
-            "POST /other",
-            "digest-a",
-            Some(rec),
-            IdempotencyMismatchPolicy::Conflict409,
-        )
-        .unwrap_err();
-        assert_eq!(err_409.kind(), ErrorKind::Conflict);
-        assert_eq!(err_409.status_code(), 409);
-        assert_eq!(err_409.code(), "IDEMPOTENCY_KEY_REUSED");
+        let diff_op =
+            evaluate_idempotency_replay::<Resp>("other_operation", "digest-a", Some(rec)).unwrap();
+        assert_eq!(diff_op, IdempotencyOutcome::Mismatch);
 
-        // 4. Corrupt stored rows -> CorruptFact (500)
+        // 4. Corrupt stored rows short-circuit to Err(DataIntegrityError) (Permanent retry class).
         for bad_rec in [
             StoredIdempotencyRecord {
                 operation: "  ",
@@ -987,94 +793,77 @@ mod tests {
                 ..rec
             },
             StoredIdempotencyRecord {
-                status_code: 99,
+                payload_json: "   ",
                 ..rec
             },
             StoredIdempotencyRecord {
-                status_code: 600,
-                ..rec
-            },
-            StoredIdempotencyRecord {
-                response_json: "{corrupt",
+                payload_json: "{corrupt",
                 ..rec
             },
         ] {
-            let err = evaluate_idempotency_replay::<Resp>(
-                "POST /orders",
-                "digest-a",
-                Some(bad_rec),
-                IdempotencyMismatchPolicy::Rejected422,
-            )
-            .unwrap_err();
-            assert_eq!(err.status_code(), 500);
-            assert!(err.is_corrupt_fact());
+            let err =
+                evaluate_idempotency_replay::<Resp>("create_order", "digest-a", Some(bad_rec))
+                    .unwrap_err();
+            assert_eq!(err.entity, "idempotency_records");
+            assert_eq!(err.retry_class(), RetryClass::Permanent);
+            let app = ApplicationError::from(err);
+            assert!(app.is_corrupt_fact());
+            assert!(app.is_internal());
         }
 
-        // 5. Historical request digest is retained across mismatch and subsequent valid replay.
-        let policy_422 = IdempotencyPolicy::OPTIONAL_128_PRINTABLE;
-        let policy_409 = IdempotencyPolicy::REQUIRED_160_SAFE;
-        assert_eq!(
-            policy_422
-                .evaluate_replay::<Resp>("POST /orders", "digest-other", Some(rec))
-                .unwrap_err()
-                .status_code(),
-            422
+        // Corrupt metadata short-circuits even when incoming operation/digest would differ.
+        assert!(
+            evaluate_idempotency_replay::<Resp>(
+                "other_op",
+                "other_digest",
+                Some(StoredIdempotencyRecord {
+                    operation: "",
+                    ..rec
+                }),
+            )
+            .is_err()
         );
+
+        // 5. Historical request digest is retained across mismatch and subsequent valid replay.
         assert_eq!(
-            policy_409
-                .evaluate_replay::<Resp>("POST /orders", "digest-other", Some(rec))
-                .unwrap_err()
-                .status_code(),
-            409
+            evaluate_idempotency_replay::<Resp>("create_order", "digest-other", Some(rec)).unwrap(),
+            IdempotencyOutcome::Mismatch
         );
         assert_eq!(rec.request_digest, "digest-a");
         assert_eq!(
-            policy_422
-                .evaluate_replay::<Resp>("POST /orders", "digest-a", Some(rec))
-                .unwrap(),
-            IdempotencyOutcome::Replay {
-                status_code: 201,
-                response: Resp {
-                    order_id: "ord-7".into(),
-                },
-            }
+            evaluate_idempotency_replay::<Resp>("create_order", "digest-a", Some(rec)).unwrap(),
+            IdempotencyOutcome::Replay(Resp {
+                order_id: "ord-7".into(),
+            })
         );
 
         // 6. Binary 32-byte digest binding evaluation.
         let dig_a = [0xAA_u8; 32];
         let dig_b = [0xBB_u8; 32];
+        assert_eq!(
+            evaluate_digest_binding("CREATE_ORDER", &dig_a, "CREATE_ORDER", &dig_a).unwrap(),
+            DigestBindingOutcome::Matched
+        );
         assert!(
-            policy_409
-                .evaluate_digest_binding("CREATE_ORDER", &dig_a, "CREATE_ORDER", &dig_a)
-                .is_ok()
+            evaluate_digest_binding("CREATE_ORDER", &dig_a, "CREATE_ORDER", &dig_a)
+                .unwrap()
+                .is_matched()
         );
         assert_eq!(
-            policy_409
-                .evaluate_digest_binding("CREATE_ORDER", &dig_a, "CREATE_ORDER", &dig_b)
-                .unwrap_err()
-                .status_code(),
-            409
+            evaluate_digest_binding("CREATE_ORDER", &dig_a, "CREATE_ORDER", &dig_b).unwrap(),
+            DigestBindingOutcome::Mismatch
         );
-        assert_eq!(
-            policy_422
-                .evaluate_digest_binding("CREATE_ORDER", &dig_a, "OTHER_OP", &dig_a)
-                .unwrap_err()
-                .status_code(),
-            422
+        assert!(
+            evaluate_digest_binding("CREATE_ORDER", &dig_a, "OTHER_OP", &dig_a)
+                .unwrap()
+                .is_mismatch()
         );
         for bad_digest in [&[][..], &[0xAA; 31][..], &[0xAA; 33][..]] {
-            assert!(
-                policy_409
-                    .evaluate_digest_binding("CREATE_ORDER", &dig_a, "CREATE_ORDER", bad_digest)
-                    .unwrap_err()
-                    .is_corrupt_fact()
-            );
+            let err = evaluate_digest_binding("CREATE_ORDER", &dig_a, "CREATE_ORDER", bad_digest)
+                .unwrap_err();
+            assert_eq!(err.entity, "idempotency_receipts");
+            assert_eq!(err.retry_class(), RetryClass::Permanent);
         }
-        assert!(
-            policy_409
-                .evaluate_digest_binding("CREATE_ORDER", &dig_a, "  ", &dig_a)
-                .unwrap_err()
-                .is_corrupt_fact()
-        );
+        assert!(evaluate_digest_binding("CREATE_ORDER", &dig_a, "  ", &dig_a).is_err());
     }
 }

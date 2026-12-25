@@ -48,15 +48,30 @@ pub struct PeriodicTask {
     cancel_in_flight_on_shutdown: bool,
 }
 
+/// Upper bound applied to periodic intervals and initial delays so `Instant + Duration`
+/// never overflows Tokio's timer wheel.
+const MAX_PERIODIC_DURATION: Duration = Duration::from_secs(60 * 60 * 24 * 365 * 30);
+
+const fn min_duration(a: Duration, b: Duration) -> Duration {
+    if a.as_secs() < b.as_secs()
+        || (a.as_secs() == b.as_secs() && a.subsec_nanos() <= b.subsec_nanos())
+    {
+        a
+    } else {
+        b
+    }
+}
+
 impl PeriodicTask {
     /// Creates a [`PeriodicTask`] running every `interval`.
     ///
-    /// A zero `interval` is clamped to `1ns` so the underlying Tokio timer never panics.
+    /// A zero `interval` is clamped to `1ns`, and excessively large durations are clamped to
+    /// 30 years so the underlying Tokio timer never panics.
     #[must_use]
     pub fn new(name: impl Into<String>, interval: Duration) -> Self {
         Self {
             name: name.into(),
-            interval: interval.max(Duration::from_nanos(1)),
+            interval: interval.clamp(Duration::from_nanos(1), MAX_PERIODIC_DURATION),
             initial_delay: Duration::ZERO,
             run_immediately: true,
             stop_on_error: true,
@@ -67,14 +82,15 @@ impl PeriodicTask {
     /// Delays the first tick by an explicit `delay`.
     #[must_use]
     pub const fn with_initial_delay(mut self, delay: Duration) -> Self {
-        self.initial_delay = delay;
+        self.initial_delay = min_duration(delay, MAX_PERIODIC_DURATION);
         self
     }
 
     /// Applies a deterministic initial jitter in `[0, max_jitter]` derived from `seed` and task name.
     #[must_use]
     pub fn with_initial_jitter(mut self, max_jitter: Duration, seed: u64) -> Self {
-        self.initial_delay = deterministic_jitter(&self.name, max_jitter, seed);
+        self.initial_delay =
+            deterministic_jitter(&self.name, max_jitter.min(MAX_PERIODIC_DURATION), seed);
         self
     }
 
@@ -147,8 +163,10 @@ impl PeriodicTask {
             self.initial_delay
         } else {
             self.initial_delay.saturating_add(self.interval)
-        };
-        let mut ticker = interval_at(started_at + first_offset, self.interval);
+        }
+        .min(MAX_PERIODIC_DURATION);
+        let first_tick = started_at.checked_add(first_offset).unwrap_or(started_at);
+        let mut ticker = interval_at(first_tick, self.interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
@@ -176,6 +194,10 @@ impl PeriodicTask {
                     };
 
                     if let Err(err) = outcome {
+                        if self.cancel_in_flight_on_shutdown && shutdown.is_shutting_down() {
+                            tracing::debug!(task = %self.name, "periodic task error ignored during shutdown");
+                            return Ok(());
+                        }
                         if self.stop_on_error {
                             tracing::error!(task = %self.name, "periodic task tick failed; stopping");
                             return Err(err);
@@ -337,36 +359,6 @@ impl Drop for OneShotExitGuard {
 }
 
 impl<E: Send + 'static> TaskSupervisor<E> {
-    /// Spawns a fallible background task under legacy supervision where any exit triggers
-    /// [`TaskSupervisor::early_exit`].
-    pub fn spawn<F>(&mut self, future: F)
-    where
-        F: Future<Output = Result<(), E>> + Send + 'static,
-    {
-        let tx = Arc::clone(&self.exited_tx);
-        self.tasks.spawn(async move {
-            struct ExitNotifier(Arc<watch::Sender<bool>>);
-            impl Drop for ExitNotifier {
-                fn drop(&mut self) {
-                    let _ = self.0.send(true);
-                }
-            }
-            let _guard = ExitNotifier(tx);
-            future.await
-        });
-    }
-
-    /// Spawns an infallible background task under legacy supervision.
-    pub fn spawn_infallible<F>(&mut self, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        self.spawn(async move {
-            future.await;
-            Ok(())
-        });
-    }
-
     /// Spawns a critical long-lived task.
     ///
     /// Any panic, error return, or premature `Ok(())` exit while not shutting down logs
@@ -545,13 +537,15 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn legacy_spawn_notifies_early_exit_and_propagates_errors() {
+    async fn spawn_critical_notifies_early_exit_and_propagates_errors() {
+        let lifecycle = Arc::new(Lifecycle::default());
         let mut supervisor = TaskSupervisor::<String>::new();
+        supervisor.attach_lifecycle(Arc::clone(&lifecycle));
         assert!(supervisor.is_empty());
 
         let early = supervisor.early_exit();
         let (release_tx, release_rx) = oneshot::channel::<()>();
-        supervisor.spawn(async move {
+        supervisor.spawn_critical("failing-worker", async move {
             let _ = release_rx.await;
             Err("worker crashed".to_owned())
         });
@@ -559,6 +553,10 @@ mod tests {
 
         let _ = release_tx.send(());
         early.await;
+        assert!(
+            lifecycle.is_shutting_down(),
+            "error in critical task must escalate to lifecycle immediately"
+        );
 
         let err = supervisor.join_all().await.expect_err("task failed");
         assert!(matches!(err, TaskSupervisionError::Task(ref msg) if msg == "worker crashed"));
@@ -911,5 +909,31 @@ mod tests {
             .await
             .expect_err("periodic error must propagate");
         assert!(matches!(err, TaskSupervisionError::Task(ref m) if m == "upstream failed"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_task_clamps_zero_and_extreme_durations_without_panicking() {
+        let lifecycle = Arc::new(Lifecycle::default());
+        let mut supervisor = TaskSupervisor::<String>::with_lifecycle(Arc::clone(&lifecycle));
+
+        let zero_task = PeriodicTask::new("zero-interval", Duration::ZERO)
+            .with_run_immediately(false)
+            .with_cancel_in_flight_on_shutdown(true);
+        assert_eq!(zero_task.interval(), Duration::from_nanos(1));
+
+        let huge_task = PeriodicTask::new("huge-interval", Duration::MAX)
+            .with_initial_delay(Duration::MAX)
+            .with_run_immediately(false)
+            .with_cancel_in_flight_on_shutdown(true);
+        assert_eq!(huge_task.interval(), MAX_PERIODIC_DURATION);
+        assert_eq!(huge_task.initial_delay(), MAX_PERIODIC_DURATION);
+
+        supervisor.spawn_periodic(huge_task, lifecycle.signal(), || async { Ok(()) });
+        tokio::task::yield_now().await;
+        lifecycle.begin_shutdown();
+        supervisor
+            .join_all()
+            .await
+            .expect("extreme periodic task exits cleanly on shutdown");
     }
 }

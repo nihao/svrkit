@@ -1,5 +1,5 @@
-//! Dual-track pagination pure kernel: keyset/cursor pages (`Page<T, C>`), non-zero overflow-safe
-//! `PageLimit`, 1-based offset grid pages (`GridPage<T>`), and bounded RFC 4648 Base64URL JSON
+//! Dual-track pagination pure kernel: keyset/cursor pages (`CursorPage<T, C>`), non-zero overflow-safe
+//! `PageLimit`, 1-based offset grid pages (`NumberedPage<T>`), and bounded RFC 4648 Base64URL JSON
 //! cursor codecs.
 
 use core::num::NonZeroU32;
@@ -25,12 +25,12 @@ pub const DEFAULT_MAX_CURSOR_BYTES: usize = 1024;
 /// Keyset/cursor page returned by read queries (Dual-Track Mode A).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Page<T, C> {
+pub struct CursorPage<T, C> {
     pub items: Vec<T>,
     pub next_cursor: Option<C>,
 }
 
-impl<T, C> Page<T, C> {
+impl<T, C> CursorPage<T, C> {
     /// Returns an empty page with `next_cursor: None`.
     #[must_use]
     pub const fn empty() -> Self {
@@ -50,7 +50,7 @@ impl<T, C> Page<T, C> {
 /// 1-based numbered grid page with total count and overflow-safe total pages (Dual-Track Mode B).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GridPage<T> {
+pub struct NumberedPage<T> {
     pub items: Vec<T>,
     pub page: u64,
     pub page_size: u64,
@@ -58,8 +58,8 @@ pub struct GridPage<T> {
     pub total_pages: u64,
 }
 
-impl<T> GridPage<T> {
-    /// Constructs a [`GridPage`], clamping `page` and `page_size` to at least `1` and computing
+impl<T> NumberedPage<T> {
+    /// Constructs a [`NumberedPage`], clamping `page` and `page_size` to at least `1` and computing
     /// `total_pages` without overflow even when `total_count == u64::MAX`.
     #[must_use]
     pub const fn new(items: Vec<T>, page: u64, page_size: u64, total_count: u64) -> Self {
@@ -113,7 +113,7 @@ impl From<PageLimitError> for ApplicationError {
 /// # Examples
 ///
 /// ```
-/// use svrkit_core::{Page, PageLimit};
+/// use svrkit_core::{CursorPage, PageLimit};
 ///
 /// let limit = PageLimit::new(2).expect("valid limit");
 /// assert_eq!(limit.fetch_limit(), 3);
@@ -121,7 +121,7 @@ impl From<PageLimitError> for ApplicationError {
 /// let page = limit.paginate(vec![10, 20, 30], |last| format!("id:{last}"));
 /// assert_eq!(
 ///     page,
-///     Page {
+///     CursorPage {
 ///         items: vec![10, 20],
 ///         next_cursor: Some("id:20".to_owned()),
 ///     }
@@ -201,7 +201,11 @@ impl PageLimit {
     /// Truncates lookahead `rows` to `self.get()` and derives `next_cursor` from the last retained
     /// element when `rows.len() > self.get()`.
     #[must_use]
-    pub fn paginate<T, C>(self, mut rows: Vec<T>, cursor_of: impl FnOnce(&T) -> C) -> Page<T, C> {
+    pub fn paginate<T, C>(
+        self,
+        mut rows: Vec<T>,
+        cursor_of: impl FnOnce(&T) -> C,
+    ) -> CursorPage<T, C> {
         let has_more = rows.len() > self.get();
         if has_more {
             rows.truncate(self.get());
@@ -211,7 +215,7 @@ impl PageLimit {
         } else {
             None
         };
-        Page {
+        CursorPage {
             items: rows,
             next_cursor,
         }
@@ -222,7 +226,7 @@ impl PageLimit {
         self,
         mut rows: Vec<T>,
         cursor_of: impl FnOnce(&T) -> Result<C, E>,
-    ) -> Result<Page<T, C>, E> {
+    ) -> Result<CursorPage<T, C>, E> {
         let has_more = rows.len() > self.get();
         if has_more {
             rows.truncate(self.get());
@@ -232,7 +236,7 @@ impl PageLimit {
         } else {
             None
         };
-        Ok(Page {
+        Ok(CursorPage {
             items: rows,
             next_cursor,
         })
@@ -436,34 +440,34 @@ mod tests {
         let limit = PageLimit::new(2).unwrap();
         assert_eq!(
             limit.paginate(Vec::<u32>::new(), |x| *x),
-            Page::<u32, u32>::empty()
+            CursorPage::<u32, u32>::empty()
         );
         assert_eq!(
             limit.paginate(vec![10, 20], |x| *x),
-            Page::new(vec![10, 20], None)
+            CursorPage::new(vec![10, 20], None)
         );
         assert_eq!(
             limit.paginate(vec![10, 20, 30], |x| *x),
-            Page::new(vec![10, 20], Some(20))
+            CursorPage::new(vec![10, 20], Some(20))
         );
 
-        let gp = GridPage::new(vec![1, 2], 0, 0, 5);
+        let gp = NumberedPage::new(vec![1, 2], 0, 0, 5);
         assert_eq!((gp.page, gp.page_size, gp.total_pages), (1, 1, 5));
 
-        let gp_empty = GridPage::<u8>::new(vec![], 1, 50, 0);
+        let gp_empty = NumberedPage::<u8>::new(vec![], 1, 50, 0);
         assert_eq!(gp_empty.total_pages, 0);
 
-        let gp_max = GridPage::<u8>::new(vec![], 1, 1, u64::MAX);
+        let gp_max = NumberedPage::<u8>::new(vec![], 1, 1, u64::MAX);
         assert_eq!(gp_max.total_pages, u64::MAX);
-        let gp_max2 = GridPage::<u8>::new(vec![], 1, u64::MAX, u64::MAX);
+        let gp_max2 = NumberedPage::<u8>::new(vec![], 1, u64::MAX, u64::MAX);
         assert_eq!(gp_max2.total_pages, 1);
 
-        assert_eq!(GridPage::<u8>::checked_offset(0, 10), None);
-        assert_eq!(GridPage::<u8>::checked_offset(1, 0), None);
-        assert_eq!(GridPage::<u8>::checked_offset(3, 25), Some(50));
-        assert_eq!(GridPage::<u8>::checked_offset(u64::MAX, 2), None);
-        assert_eq!(GridPage::<u8>::checked_offset_i64(3, 25), Some(50));
-        assert_eq!(GridPage::<u8>::checked_offset_i64(u64::MAX, 1), None);
+        assert_eq!(NumberedPage::<u8>::checked_offset(0, 10), None);
+        assert_eq!(NumberedPage::<u8>::checked_offset(1, 0), None);
+        assert_eq!(NumberedPage::<u8>::checked_offset(3, 25), Some(50));
+        assert_eq!(NumberedPage::<u8>::checked_offset(u64::MAX, 2), None);
+        assert_eq!(NumberedPage::<u8>::checked_offset_i64(3, 25), Some(50));
+        assert_eq!(NumberedPage::<u8>::checked_offset_i64(u64::MAX, 1), None);
 
         // try_paginate propagates bounded cursor encoding errors cleanly.
         let ok_page = limit
@@ -529,16 +533,16 @@ mod tests {
             Err(CursorError::TooLong { len: 128, max: 64 })
         );
         assert_eq!(
-            ApplicationError::from(CursorError::Empty).status_code(),
-            400
+            ApplicationError::from(CursorError::Empty).kind(),
+            crate::error::ErrorKind::BadRequest
         );
         assert_eq!(
-            ApplicationError::from(CursorError::EncodeFailed).status_code(),
-            500
+            ApplicationError::from(CursorError::EncodeFailed).kind(),
+            crate::error::ErrorKind::Internal
         );
         assert_eq!(
-            ApplicationError::from(PageLimit::new(0).unwrap_err()).status_code(),
-            400
+            ApplicationError::from(PageLimit::new(0).unwrap_err()).kind(),
+            crate::error::ErrorKind::BadRequest
         );
     }
 }
