@@ -3,32 +3,16 @@ name = "svrkit-http"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Composable Axum HTTP middleware, headers, CORS, observation, and admission primitives for svrkit"
-
-[features]
-default = []
-auth = ["dep:svrkit-auth"]
+description = "Zero-Tokio, framework-agnostic synchronous HTTP protocol semantics for svrkit"
 
 [dependencies]
-axum.workspace = true
-bytes.workspace = true
-http-body = "1"
-http-body-util.workspace = true
 percent-encoding.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-svrkit-auth = { workspace = true, optional = true }
 svrkit-core.workspace = true
-svrkit-runtime = { workspace = true, features = ["tokio"] }
 thiserror.workspace = true
-tokio.workspace = true
-tower.workspace = true
-tower-http.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
-tower = { workspace = true, features = ["util"] }
-tracing-core = "0.1"
+serde_json.workspace = true
 
 [lints]
 workspace = true

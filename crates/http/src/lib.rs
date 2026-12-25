@@ -1,18 +1,38 @@
 #![forbid(unsafe_code)]
-//! Composable Axum 0.8 HTTP primitives organized by request lifecycle (`protocol`, `request`,
-//! `response`, `middleware`, `routing`, `security`) while retaining all `0.2.0` module paths
-//! (`admission`, `cors`, `headers`, `module`, `observation`, `problem`, `stack`).
+//! Zero-Tokio, framework-agnostic synchronous HTTP protocol semantics for `svrkit`:
+//! - Fail-closed RFC 9457 Problem Details projection and HTTP status code mapping ([`problem`])
+//! - HTTP `409`/`422` idempotency mismatch policy mapping ([`idempotency`])
+//! - Pure browser origin parsing, TLS policy validation, safe HTTP methods, Origin allowlists,
+//!   and RFC 6265bis `__Host-` cookie formatting ([`origin`])
+//! - RFC 9110 §8.8.3 / §13.1 entity-tag parsing, formatting, and conditional request evaluation
+//!   ([`etag`])
+//! - RFC 5987 / RFC 6266 safe `Content-Disposition: attachment` formatting ([`disposition`])
 
-pub mod admission;
-pub mod cors;
-pub mod headers;
-pub mod middleware;
-pub mod module;
-pub mod observation;
+pub mod disposition;
+pub mod etag;
+pub mod idempotency;
+pub mod origin;
 pub mod problem;
-pub mod protocol;
-pub mod request;
-pub mod response;
-pub mod routing;
-pub mod security;
-pub mod stack;
+
+pub use disposition::format_content_disposition_attachment;
+pub use etag::{
+    ConditionalMethod, EntityTag, EntityTagCondition, EtagError, IfMatchOutcome,
+    IfMatchVersionError, IfNoneMatchOutcome, InitialVersion, MAX_ETAG_HEADER_BYTES,
+    MAX_ETAG_LIST_EMPTY_ITEMS, MAX_ETAG_LIST_ITEMS, PreconditionError, evaluate_if_match,
+    evaluate_if_none_match, evaluate_if_none_match_for_get, format_sha256_etag,
+    format_version_etag, format_weak_etag, parse_entity_tag_condition, parse_if_match_version,
+    parse_if_match_version_headers, require_if_match,
+};
+pub use idempotency::IdempotencyMismatchPolicy;
+pub use origin::{
+    HOST_COOKIE_PREFIX, HostCookieAttributes, HostCookieError, MAX_HOST_COOKIE_NAME_LEN,
+    OriginCheckError, OriginTlsPolicy, OriginValidationError, SameSite, WebOrigin,
+    build_clear_host_cookie_header, build_host_cookie_header, evaluate_origin_allowlist,
+    is_safe_http_method, parse_allowed_origins, validate_allowed_origins,
+    validate_host_cookie_name,
+};
+pub use problem::{
+    ProblemAlias, ProblemDetails, ProblemInvalidParam, ProblemLegacyMirror, ProblemPolicy,
+    ProblemRenderOptions, TraceIds, kind_status_code, render_problem, render_problem_with_options,
+    resolve_status_code, status_code,
+};

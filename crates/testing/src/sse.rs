@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-pub use svrkit_http::response::SseFrame;
+pub use svrkit_axum::response::SseFrame;
 
 /// A parsed SSE stream item: either a dispatched [`SseFrame`] or a `: comment` line (such as a
 /// keep-alive heartbeat).

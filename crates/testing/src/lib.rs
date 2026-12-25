@@ -12,7 +12,7 @@
 //! use axum::http::StatusCode;
 //! use axum::routing::get;
 //! use serde_json::{Value, json};
-//! use svrkit_http::observation::ObservedContext;
+//! use svrkit_axum::observation::ObservedContext;
 //! use svrkit_runtime::clock::EpochClock;
 //! use svrkit_testing::TestContext;
 //!
@@ -22,7 +22,7 @@
 //! }
 //!
 //! let ctx = TestContext::new(1_760_000_000_000);
-//! let host = ctx.build_app(|ctx, app| {
+//! let client = ctx.build_app(|ctx, app| {
 //!     let state = AppState {
 //!         clock: ctx.clock().clone(),
 //!     };
@@ -38,14 +38,14 @@
 //!     (state, app)
 //! });
 //!
-//! let r1 = host.get("/time").send().await;
+//! let r1 = client.get("/time").send().await;
 //! r1.assert_status(StatusCode::OK);
 //! let v1: Value = r1.json().expect("json");
 //! assert_eq!(v1["app_ms"], 1_760_000_000_000_i64);
 //! assert_eq!(v1["observed_ms"], 1_760_000_000_000_i64);
 //!
 //! ctx.advance_clock(Duration::from_secs(30));
-//! let r2 = host.get("/time").send().await;
+//! let r2 = client.get("/time").send().await;
 //! let v2: Value = r2.json().expect("json");
 //! assert_eq!(v2["app_ms"], 1_760_000_030_000_i64);
 //! assert_eq!(v2["observed_ms"], 1_760_000_030_000_i64);
@@ -53,19 +53,19 @@
 //! # });
 //! ```
 
+pub mod client;
 pub mod context;
 pub mod cookies;
 pub mod csrf;
-pub mod host;
 pub mod response;
 pub mod sse;
 
+pub use client::{
+    TestClient, TestRequestBuilder, send_request, send_request_bounded, send_streaming_request,
+};
 pub use context::TestContext;
 pub use cookies::{CookieJar, StoredCookie};
 pub use csrf::TestCsrfConfig;
-pub use host::{
-    TestHost, TestRequestBuilder, send_request, send_request_bounded, send_streaming_request,
-};
 pub use response::{
     DEFAULT_MAX_RESPONSE_BYTES, TestAssertionError, TestResponse, TestResponseError,
     TestStreamError, TestStreamResponse,
@@ -87,81 +87,90 @@ mod tests {
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
     use svrkit_auth::{ExpiringClaims, SignedTokenCodec, SignedTokenError};
-    use svrkit_core::{ApplicationError, ProblemPolicy};
-    use svrkit_http::headers::{HEADER_IDEMPOTENCY_KEY, cookie_value, extract_optional_bearer_str};
-    use svrkit_http::module::AppBuilder;
-    use svrkit_http::observation::{ObservationConfig, ObservedContext};
-    use svrkit_http::protocol::{HostCookieAttributes, format_version_etag};
-    use svrkit_http::request::IfMatchVersion;
-    use svrkit_http::response::{
+    use svrkit_axum::headers::{HEADER_IDEMPOTENCY_KEY, cookie_value, extract_optional_bearer_str};
+    use svrkit_axum::health::{HealthRoutes, health_router, liveness_router};
+    use svrkit_axum::observation::{ObservationConfig, ObservedContext};
+    use svrkit_axum::request::IfMatchVersion;
+    use svrkit_axum::response::{
         ApiError, ManualSseClock, ReplyWithEtag, SequencedSseHub, SseClock, SseConfig, SseFrame,
         conditional_immutable_response, spawn_sequenced_sse_response, spawn_sse_response,
     };
-    use svrkit_http::security::{
+    use svrkit_axum::routing::RouterBuilder;
+    use svrkit_axum::security::{
         DEFAULT_CSRF_HEADER, clear_host_cookie_header, set_host_cookie_header,
     };
-    use svrkit_http::stack::HttpStack;
+    use svrkit_axum::stack::HttpDefaults;
+    use svrkit_core::ApplicationError;
+    use svrkit_http::{HostCookieAttributes, ProblemPolicy, format_version_etag};
     use svrkit_runtime::clock::EpochClock;
 
     use super::*;
 
     #[tokio::test]
-    async fn test_host_and_send_request_drive_router_in_process() {
-        let ctx = TestHost::context();
-        ctx.readiness
-            .refresh_once(|| async { Ok::<(), &'static str>(()) })
-            .await
-            .expect("probe ok");
-        let readiness = ctx.readiness.handle();
+    async fn test_context_readiness_health_router_and_send_request_drive_router_in_process() {
+        let ctx = TestContext::new(1_760_000_000_000);
+        ctx.readiness()
+            .register_critical("primary-db", Duration::from_secs(2), || async {
+                Ok::<(), &'static str>(())
+            })
+            .expect("register probe");
+        let report = ctx.readiness().refresh_all().await;
+        assert!(report.public.ready);
 
-        let app = Router::new().route(
-            "/healthz",
-            get(move || {
-                let r = readiness.clone();
-                async move {
-                    if r.is_ready() {
-                        (StatusCode::OK, "ready")
-                    } else {
-                        (StatusCode::SERVICE_UNAVAILABLE, "not-ready")
-                    }
-                }
-            }),
-        );
+        let app = health_router("test-svc", "0.3.0", ctx.readiness().clone());
 
-        let (status, _headers, body) = send_request(
+        let (status, headers, body) = send_request(
             app.clone(),
             Request::builder()
-                .uri("/healthz")
+                .uri("/health/ready")
                 .body(Body::empty())
                 .expect("valid request"),
         )
         .await
         .expect("send_request ok");
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(&body[..], b"ready");
+        assert_eq!(
+            headers.get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store"))
+        );
+        let ready_json: Value = serde_json::from_slice(&body).expect("ready json");
+        assert_eq!(ready_json["status"], "ready");
+        assert_eq!(ready_json["code"], "SERVICE_READY");
+        assert_eq!(ready_json["service"], "test-svc");
+        assert_eq!(ready_json["version"], "0.3.0");
+        assert_eq!(ready_json["degraded"], false);
 
-        ctx.lifecycle.begin_shutdown();
-        let (status2, _headers2, body2) = send_request(
+        ctx.begin_shutdown();
+        assert!(ctx.shutdown().is_shutting_down());
+        let (status2, headers2, body2) = send_request(
             app,
             Request::builder()
-                .uri("/healthz")
+                .uri("/health/ready")
                 .body(Body::empty())
                 .expect("valid request"),
         )
         .await
         .expect("send_request ok");
         assert_eq!(status2, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(&body2[..], b"not-ready");
+        assert_eq!(
+            headers2.get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store"))
+        );
+        let problem_json: Value = serde_json::from_slice(&body2).expect("problem json");
+        assert_eq!(problem_json["status"], 503);
+        assert_eq!(problem_json["code"], "SERVICE_NOT_READY");
+        assert_eq!(problem_json["title"], "Service not ready");
+        assert!(problem_json.get("detail").is_none());
     }
 
     #[tokio::test]
-    async fn rich_test_host_supports_clock_builders_and_json_responses() {
+    async fn rich_test_client_supports_clock_builders_and_json_responses() {
         #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
         struct EchoPayload {
             msg: String,
         }
 
-        let app = AppBuilder::new()
+        let app = RouterBuilder::new()
             .route(
                 "/echo",
                 post(
@@ -184,21 +193,30 @@ mod tests {
                     },
                 ),
             )
-            .with_liveness_route("/livez")
+            .merge_stateless(liveness_router("echo-svc", "0.3.0"))
             .with_observation(ObservationConfig::new())
             .build();
 
-        let host = TestHost::with_clock(app, 1_760_000_000_000);
-        assert_eq!(host.clock().now_millis(), 1_760_000_000_000);
-        host.advance_clock(Duration::from_secs(5));
-        assert_eq!(host.clock().now_millis(), 1_760_000_005_000);
+        let client = TestClient::with_clock(app, 1_760_000_000_000);
+        assert_eq!(client.clock().now_millis(), 1_760_000_000_000);
+        client.advance_clock(Duration::from_secs(5));
+        assert_eq!(client.clock().now_millis(), 1_760_000_005_000);
 
-        let live = host.get("/livez").correlation_id("corr-live").send().await;
+        let live = client
+            .get("/health/live")
+            .correlation_id("corr-live")
+            .send()
+            .await;
         assert_eq!(live.status(), StatusCode::OK);
         assert_eq!(live.correlation_id(), Some("corr-live"));
-        assert!(live.text().expect("utf8").contains("ok"));
+        assert_eq!(live.header_str("cache-control"), Some("no-store"));
+        let live_json: Value = live.json().expect("live json");
+        assert_eq!(live_json["status"], "live");
+        assert_eq!(live_json["code"], "SERVICE_LIVE");
+        assert_eq!(live_json["service"], "echo-svc");
+        assert_eq!(live_json["version"], "0.3.0");
 
-        let echoed = host
+        let echoed = client
             .post_json("/echo", &EchoPayload { msg: "hi".into() })
             .expect("serialize")
             .bearer("tok-42")
@@ -217,7 +235,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_context_synchronizes_business_clock_observation_started_at_and_auth_expiry_without_double_observation()
+    async fn test_context_synchronizes_business_clock_observation_readiness_staleness_and_auth_expiry_without_double_observation()
      {
         #[derive(Debug, Clone, Serialize, Deserialize)]
         struct AccessClaims {
@@ -248,16 +266,27 @@ mod tests {
             })
             .expect("encode");
 
-        let ctx = TestContext::new(initial_ms);
-        let host = ctx.build_app(|ctx, app| {
+        let ctx = TestContext::new(initial_ms)
+            .with_readiness_intervals(Duration::from_secs(5), Duration::from_secs(15));
+        ctx.readiness()
+            .register_critical("auth-db", Duration::from_secs(1), || async {
+                Ok::<(), &'static str>(())
+            })
+            .expect("register auth-db");
+
+        let client = ctx.build_app(|ctx, app| {
             let state = AuthAppState {
                 clock: ctx.clock().clone(),
                 codec: codec.clone(),
             };
             let app = app
                 .with_problem_policy(ProblemPolicy::new("urn:test:problem:"))
-                .with_stack(HttpStack::default().with_trace(true))
-                .with_readiness_route("/readyz", ctx.host().readiness.clone())
+                .with_defaults(HttpDefaults::default().with_trace(true))
+                .module(HealthRoutes::new(
+                    "auth-api",
+                    "1.0.0",
+                    ctx.readiness().clone(),
+                ))
                 .route(
                     "/protected",
                     get(
@@ -302,7 +331,7 @@ mod tests {
         });
 
         // Initial request at t=0: token valid (exp = t + 60s), business and observation clocks agree.
-        let r1 = host
+        let r1 = client
             .get("/protected")
             .bearer(&token)
             .correlation_id("corr-t0")
@@ -319,11 +348,11 @@ mod tests {
         let m1 = ctx.metrics_snapshot();
         assert_eq!(m1.requests_total, 1);
         assert_eq!(m1.status_2xx, 1);
-        assert_eq!(host.metrics_snapshot(), Some(m1));
+        assert_eq!(client.metrics_snapshot(), Some(m1));
 
         // Advance clock by 59s -> still valid (59 < 60).
         ctx.advance_clock(Duration::from_secs(59));
-        let r2 = host.get("/protected").bearer(&token).send().await;
+        let r2 = client.get("/protected").bearer(&token).send().await;
         r2.assert_status(StatusCode::OK);
         let j2: Value = r2.json().expect("json");
         assert_eq!(j2["business_ms"], initial_ms + 59_000);
@@ -332,7 +361,7 @@ mod tests {
         // Advance 1 more second (total 60s == exp) -> token expires immediately and observation
         // started_at_ms advances in lockstep!
         ctx.advance_clock(Duration::from_secs(1));
-        let r3 = host
+        let r3 = client
             .get("/protected")
             .bearer(&token)
             .correlation_id("corr-expired")
@@ -342,27 +371,38 @@ mod tests {
         assert_eq!(problem.problem_type, "urn:test:problem:token_expired");
         assert_eq!(problem.correlation_id, "corr-expired");
 
-        // HostContext readiness is also live and shared!
-        host.get("/readyz")
-            .send()
-            .await
-            .assert_status(StatusCode::SERVICE_UNAVAILABLE);
-        ctx.host()
-            .readiness
-            .refresh_once(|| async { Ok::<(), &'static str>(()) })
-            .await
-            .expect("refresh");
-        host.get("/readyz")
-            .send()
-            .await
-            .assert_status(StatusCode::OK);
+        // Shared ReadinessRegistry uses the exact same controllable clock & shutdown!
+        let r_pending = client.get("/health/ready").send().await;
+        let pending_prob =
+            r_pending.assert_problem(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_NOT_READY");
+        assert_eq!(
+            pending_prob.problem_type,
+            "urn:test:problem:service_not_ready"
+        );
+        assert_eq!(r_pending.header_str("cache-control"), Some("no-store"));
 
-        // Total 5 requests -> exactly 5 counted, proving single observation layer.
+        let _ = ctx.readiness().refresh_all().await;
+        let r_ready = client.get("/health/ready").send().await;
+        r_ready.assert_status(StatusCode::OK);
+        let ready_json: Value = r_ready.json().expect("ready json");
+        assert_eq!(ready_json["status"], "ready");
+        assert_eq!(ready_json["code"], "SERVICE_READY");
+        assert_eq!(ready_json["degraded"], false);
+
+        // Advancing the single TestContext clock past max_age (15s) makes readiness stale!
+        ctx.advance_clock(Duration::from_secs(16));
+        client
+            .get("/health/ready")
+            .send()
+            .await
+            .assert_problem(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_NOT_READY");
+
+        // Total 6 requests -> exactly 6 counted, proving single observation layer.
         let m_final = ctx.metrics_snapshot();
-        assert_eq!(m_final.requests_total, 5);
+        assert_eq!(m_final.requests_total, 6);
         assert_eq!(m_final.status_2xx, 3);
         assert_eq!(m_final.status_4xx, 1);
-        assert_eq!(m_final.status_5xx, 1);
+        assert_eq!(m_final.status_5xx, 2);
     }
 
     #[tokio::test]
@@ -371,7 +411,7 @@ mod tests {
         let reads_for_route = Arc::clone(&reads);
 
         let ctx = TestContext::new(1_760_000_000_000);
-        let host = ctx.build_stateless_app(|_ctx, app| {
+        let client = ctx.build_stateless_app(|_ctx, app| {
             app.route(
                 "/items",
                 get(|| async { ReplyWithEtag::ok_version(json!({"list": true}), 1) })
@@ -463,14 +503,14 @@ mod tests {
         });
 
         // GET + ETag
-        let g = host.get("/items").request_id("req-get-1").send().await;
+        let g = client.get("/items").request_id("req-get-1").send().await;
         g.assert_status(StatusCode::OK);
         assert_eq!(g.etag(), Some("\"v1\""));
         assert_eq!(g.request_id(), Some("req-get-1"));
         assert!(!g.is_idempotency_replayed());
 
         // POST JSON + Idempotency-Replayed
-        let p_fresh = host
+        let p_fresh = client
             .post_json("/items", &json!({"name": "alpha"}))
             .expect("json")
             .idempotency_key("idem-new")
@@ -480,7 +520,7 @@ mod tests {
         assert_eq!(p_fresh.etag(), Some("\"v2\""));
         assert!(!p_fresh.is_idempotency_replayed());
 
-        let p_replay = host
+        let p_replay = client
             .post_json("/items", &json!({"name": "alpha"}))
             .expect("json")
             .idempotency_key("idem-replay")
@@ -490,7 +530,7 @@ mod tests {
         assert!(p_replay.is_idempotency_replayed());
 
         // PUT JSON + If-Match version
-        let put_ok = host
+        let put_ok = client
             .put_json("/items", &json!({"name": "beta"}))
             .expect("json")
             .if_match_version(2)
@@ -500,7 +540,7 @@ mod tests {
         assert_eq!(put_ok.etag(), Some("\"v3\""));
 
         // PATCH JSON + missing If-Match -> 428 Problem
-        let patch_missing = host
+        let patch_missing = client
             .patch_json("/items", &json!({"name": "gamma"}))
             .expect("json")
             .send()
@@ -508,7 +548,7 @@ mod tests {
         patch_missing.assert_problem(StatusCode::PRECONDITION_REQUIRED, "PRECONDITION_REQUIRED");
 
         // PATCH JSON + If-Match version
-        let patch_ok = host
+        let patch_ok = client
             .patch_json("/items", &json!({"name": "gamma"}))
             .expect("json")
             .if_match_version(3)
@@ -518,26 +558,27 @@ mod tests {
         assert_eq!(patch_ok.etag(), Some("\"v4\""));
 
         // DELETE & OPTIONS
-        host.delete("/items")
+        client
+            .delete("/items")
             .send()
             .await
             .assert_status(StatusCode::NO_CONTENT);
-        let opt = host.options("/items").send().await;
+        let opt = client.options("/items").send().await;
         opt.assert_status(StatusCode::NO_CONTENT);
         assert!(opt.header_str("allow").expect("allow").contains("PATCH"));
 
         // HEAD & GET with If-None-Match (304 skips read)
-        let h = host.head("/blob").send().await;
+        let h = client.head("/blob").send().await;
         h.assert_status(StatusCode::OK);
         assert_eq!(h.etag(), Some("\"v7\""));
         assert!(h.bytes().is_empty());
         assert_eq!(reads.load(Ordering::SeqCst), 0);
 
-        let r304 = host.get("/blob").if_none_match("W/\"v7\"").send().await;
+        let r304 = client.get("/blob").if_none_match("W/\"v7\"").send().await;
         r304.assert_status(StatusCode::NOT_MODIFIED);
         assert_eq!(reads.load(Ordering::SeqCst), 0);
 
-        let r200 = host.get("/blob").if_none_match("\"v6\"").send().await;
+        let r200 = client.get("/blob").if_none_match("\"v6\"").send().await;
         r200.assert_status(StatusCode::OK);
         assert_eq!(r200.text().expect("utf8"), "hello");
         assert_eq!(reads.load(Ordering::SeqCst), 1);
@@ -546,7 +587,7 @@ mod tests {
     #[tokio::test]
     async fn cookie_jar_persists_paths_expires_with_clock_and_clears_same_origin_cookies() {
         let ctx = TestContext::new(1_760_000_000_000).with_cookies();
-        let host = ctx.build_stateless_app(|_ctx, app| {
+        let client = ctx.build_stateless_app(|_ctx, app| {
             app.route(
                 "/login",
                 post(|| async {
@@ -592,17 +633,18 @@ mod tests {
             )
         });
 
-        host.post("/login")
+        client
+            .post("/login")
             .send()
             .await
             .assert_status(StatusCode::OK);
 
-        let jar = host.cookie_jar().expect("jar attached");
+        let jar = client.cookie_jar().expect("jar attached");
         assert_eq!(jar.get("__Host-sid").as_deref(), Some("sess_abc=1"));
         assert_eq!(jar.get("scoped").as_deref(), Some("api-only"));
 
         // `/api/me` receives both cookies plus an explicit `.cookie(...)` override.
-        let api_me: Value = host
+        let api_me: Value = client
             .get("/api/me")
             .cookie("extra", "v9")
             .send()
@@ -615,7 +657,7 @@ mod tests {
         assert_eq!(api_me["extra"], "v9");
 
         // `/other` does NOT receive `Path=/api` cookie, only `Path=/` `__Host-sid`.
-        let other: Value = host
+        let other: Value = client
             .get("/other")
             .send()
             .await
@@ -626,7 +668,7 @@ mod tests {
         assert!(other["scoped"].is_null());
 
         // `.without_cookie_jar()` sends anonymous request without mutating jar.
-        let anon: Value = host
+        let anon: Value = client
             .get("/api/me")
             .without_cookie_jar()
             .send()
@@ -638,17 +680,18 @@ mod tests {
         // Advance clock by 61s -> `scoped` (Max-Age=60) expires while `__Host-sid` (Max-Age=120)
         // remains active!
         ctx.advance_clock(Duration::from_secs(61));
-        let after_61s: Value = host.get("/api/me").send().await.json().expect("json");
+        let after_61s: Value = client.get("/api/me").send().await.json().expect("json");
         assert_eq!(after_61s["sid"], "sess_abc=1");
         assert!(after_61s["scoped"].is_null());
 
         // Logout clears `__Host-sid` via `Max-Age=0`.
-        host.post("/logout")
+        client
+            .post("/logout")
             .send()
             .await
             .assert_status(StatusCode::NO_CONTENT);
         assert_eq!(jar.get("__Host-sid"), None);
-        let after_logout: Value = host.get("/api/me").send().await.json().expect("json");
+        let after_logout: Value = client.get("/api/me").send().await.json().expect("json");
         assert!(after_logout["sid"].is_null());
     }
 
@@ -657,7 +700,7 @@ mod tests {
         let ctx = TestContext::new(1_760_000_000_000);
 
         // 1. Default explicit header mode (`with_csrf` sets `x-csrf-token`).
-        let host = ctx.build_stateless_app(|_ctx, app| {
+        let client = ctx.build_stateless_app(|_ctx, app| {
             app.route(
                 "/submit",
                 post(|headers: HeaderMap| async move {
@@ -678,14 +721,16 @@ mod tests {
             )
         });
 
-        host.post("/submit")
+        client
+            .post("/submit")
             .cookie("csrf_tok", "tok-123")
             .with_csrf("tok-123")
             .send()
             .await
             .assert_status(StatusCode::OK);
 
-        host.post("/submit")
+        client
+            .post("/submit")
             .cookie("csrf_tok", "tok-123")
             .with_csrf("wrong")
             .send()
@@ -693,7 +738,7 @@ mod tests {
             .assert_problem(StatusCode::FORBIDDEN, "CSRF_MISMATCH");
 
         // 2. Custom policy strategy with custom header name, auto-attached cookie, and error path.
-        let custom_host = host.with_csrf_config(
+        let custom_client = client.with_csrf_config(
             TestCsrfConfig::custom(|c| {
                 if c.is_empty() {
                     Err("empty cookie binding".to_owned())
@@ -706,7 +751,7 @@ mod tests {
             .with_origin("https://app.example.com"),
         );
 
-        let err = custom_host
+        let err = custom_client
             .post("/submit")
             .with_csrf("")
             .try_send()
@@ -718,8 +763,8 @@ mod tests {
     #[cfg(feature = "auth")]
     #[tokio::test]
     async fn csrf_auth_policy_strategy_and_cookie_jar_pass_csrf_origin_guard_end_to_end() {
-        use svrkit_http::protocol::OriginTlsPolicy;
-        use svrkit_http::security::{CsrfOriginGuardConfig, CsrfPolicy, with_csrf_origin_guard};
+        use svrkit_axum::security::{CsrfOriginGuardConfig, CsrfPolicy, with_csrf_origin_guard};
+        use svrkit_http::OriginTlsPolicy;
 
         const SESSION_COOKIE_VAL: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -740,7 +785,7 @@ mod tests {
                     .with_origin("https://app.example.com"),
             );
 
-        let host = ctx.build_router(|_ctx, obs| {
+        let client = ctx.build_router(|_ctx, obs| {
             let guarded = with_csrf_origin_guard(
                 Router::new().route("/mutate", post(|| async { (StatusCode::OK, "mutated") })),
                 guard_cfg,
@@ -759,7 +804,7 @@ mod tests {
                     resp
                 }),
             );
-            AppBuilder::new()
+            RouterBuilder::new()
                 .merge(login)
                 .merge(guarded)
                 .with_observation(obs)
@@ -767,27 +812,31 @@ mod tests {
         });
 
         // Login stores `__Host-session` in CookieJar.
-        host.post("/login")
+        client
+            .post("/login")
             .send()
             .await
             .assert_status(StatusCode::OK);
 
         // Using `with_csrf_from_jar` automatically derives CSRF header + Origin and passes guard!
-        host.post("/mutate")
+        client
+            .post("/mutate")
             .with_csrf_from_jar("__Host-session")
             .send()
             .await
             .assert_status(StatusCode::OK);
 
         // Direct `with_csrf(SESSION_COOKIE_VAL)` also passes guard.
-        host.post("/mutate")
+        client
+            .post("/mutate")
             .with_csrf(SESSION_COOKIE_VAL)
             .send()
             .await
             .assert_status(StatusCode::OK);
 
         // Wrong Origin rejected with 403 ORIGIN_NOT_ALLOWED.
-        host.post("/mutate")
+        client
+            .post("/mutate")
             .with_csrf(SESSION_COOKIE_VAL)
             .origin("https://evil.example.com")
             .send()
@@ -795,7 +844,8 @@ mod tests {
             .assert_problem(StatusCode::FORBIDDEN, "ORIGIN_NOT_ALLOWED");
 
         // Tampered explicit CSRF header rejected with 403 CSRF_INVALID.
-        host.post("/mutate")
+        client
+            .post("/mutate")
             .cookie("__Host-session", SESSION_COOKIE_VAL)
             .origin("https://app.example.com")
             .with_csrf_header(DEFAULT_CSRF_HEADER, "tampered-token")
@@ -804,7 +854,7 @@ mod tests {
             .assert_problem(StatusCode::FORBIDDEN, "CSRF_INVALID");
 
         // Invalid session cookie binding fails cleanly in `try_send` and `with_csrf_policy`.
-        let bad_err = host
+        let bad_err = client
             .post("/mutate")
             .with_csrf("too-short")
             .try_send()
@@ -812,7 +862,8 @@ mod tests {
             .expect_err("invalid binding");
         assert!(matches!(bad_err, TestResponseError::Csrf(_)));
         assert!(
-            host.post("/mutate")
+            client
+                .post("/mutate")
                 .with_csrf_policy(&policy, "too-short")
                 .is_err()
         );
@@ -826,7 +877,7 @@ mod tests {
         let sse_clock_for_route = sse_clock.clone();
 
         let ctx = TestContext::new(1_760_000_000_000);
-        let host = ctx.build_stateless_app(|_ctx, app| {
+        let client = ctx.build_stateless_app(|_ctx, app| {
             app.route(
                 "/sse/finite",
                 get(|| async {
@@ -870,7 +921,7 @@ mod tests {
         });
 
         // 1. Collected finite SSE response parses multi-line `data:`, `id`, `event`, `retry`.
-        let finite = host.get("/sse/finite").send().await;
+        let finite = client.get("/sse/finite").send().await;
         finite.assert_status(StatusCode::OK);
         let frames = finite.sse_frames().expect("parse sse");
         assert_eq!(
@@ -884,8 +935,8 @@ mod tests {
         );
 
         // 2. Active infinite SSE stream: read 1 frame without waiting for EOF, observe heartbeat
-        //    comment, hit timeout when idle, and actively Drop to trigger producer CancelToken!
-        let mut stream = host.get("/sse/live").send_stream().await;
+        //    comment, hit timeout when idle, and actively Drop to trigger producer CancellationToken!
+        let mut stream = client.get("/sse/live").send_stream().await;
         stream.assert_status(StatusCode::OK);
 
         let first = stream
@@ -919,7 +970,7 @@ mod tests {
             .expect_err("must time out on idle active stream");
         assert!(matches!(timeout_err, TestStreamError::Timeout { .. }));
 
-        // Drop active stream early -> server producer `CancelToken` fires promptly!
+        // Drop active stream early -> server producer `CancellationToken` fires promptly!
         drop(stream);
         tokio::time::timeout(Duration::from_secs(1), cancelled_rx)
             .await
@@ -928,11 +979,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sequenced_sse_hub_disconnect_and_last_event_id_replay_via_test_host() {
+    async fn sequenced_sse_hub_disconnect_and_last_event_id_replay_via_test_client() {
         let hub = SequencedSseHub::new(8);
         let hub_for_route = hub.clone();
 
-        let host = TestContext::new(1_760_000_000_000).build_stateless_app(|_ctx, app| {
+        let client = TestContext::new(1_760_000_000_000).build_stateless_app(|_ctx, app| {
             app.route(
                 "/events",
                 get(move |headers: HeaderMap| {
@@ -950,7 +1001,7 @@ mod tests {
             )
         });
 
-        let mut s1 = host.get("/events").send_stream().await;
+        let mut s1 = client.get("/events").send_stream().await;
         assert_eq!(hub.publish(Some("msg"), "first"), 1);
         let f1 = s1
             .next_sse_frame(Duration::from_secs(1))
@@ -965,7 +1016,7 @@ mod tests {
         assert_eq!(hub.publish(Some("msg"), "third"), 3);
 
         // Reconnect with `.last_event_id(1)` and read 2 replayed frames.
-        let mut s2 = host.get("/events").last_event_id(1).send_stream().await;
+        let mut s2 = client.get("/events").last_event_id(1).send_stream().await;
         let replayed = s2
             .read_sse_frames(SseReadLimits::new(2, 4096, Duration::from_secs(1)))
             .await
@@ -988,7 +1039,7 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_response_and_stream_byte_limits_and_assertion_error_paths() {
-        let host = TestContext::new(1_760_000_000_000)
+        let client = TestContext::new(1_760_000_000_000)
             .with_max_response_bytes(32)
             .build_stateless_app(|_ctx, app| {
                 app.route("/large", get(|| async { "x".repeat(128) }))
@@ -1016,7 +1067,7 @@ mod tests {
             });
 
         // Bounded response overflow returns `BodyTooLarge` instead of unbounded allocation.
-        let overflow = host
+        let overflow = client
             .get("/large")
             .try_send()
             .await
@@ -1027,7 +1078,7 @@ mod tests {
         ));
 
         // Per-request override permits reading when explicitly raised.
-        let ok_large = host
+        let ok_large = client
             .get("/large")
             .max_response_bytes(256)
             .try_send()
@@ -1036,7 +1087,7 @@ mod tests {
         assert_eq!(ok_large.bytes().len(), 128);
 
         // Stream byte limit rejects oversized chunks cleanly.
-        let mut stream = host
+        let mut stream = client
             .get("/large")
             .max_response_bytes(16)
             .send_stream()
@@ -1051,7 +1102,7 @@ mod tests {
         ));
 
         // `check_status` & `check_problem` produce informative errors on every failure mode.
-        let plain = host.get("/plain").send().await;
+        let plain = client.get("/plain").send().await;
         assert!(matches!(
             plain.check_status(StatusCode::OK),
             Err(TestAssertionError::StatusMismatch {
@@ -1065,13 +1116,13 @@ mod tests {
             Err(TestAssertionError::InvalidContentType { .. })
         ));
 
-        let bad_json = host.get("/bad-problem-json").send().await;
+        let bad_json = client.get("/bad-problem-json").send().await;
         assert!(matches!(
             bad_json.check_problem(StatusCode::BAD_REQUEST, "ANY"),
             Err(TestAssertionError::InvalidProblemJson { .. })
         ));
 
-        let prob = host.get("/problem").max_response_bytes(1024).send().await;
+        let prob = client.get("/problem").max_response_bytes(1024).send().await;
         let doc = prob.assert_problem(StatusCode::CONFLICT, "STATE_CONFLICT");
         assert_eq!(doc.code, "STATE_CONFLICT");
         assert!(matches!(
@@ -1080,14 +1131,14 @@ mod tests {
         ));
 
         // Invalid UTF-8 SSE body reports `SseParseError::InvalidUtf8`.
-        let bad_utf8 = host.get("/bad-utf8").send().await;
+        let bad_utf8 = client.get("/bad-utf8").send().await;
         assert!(matches!(
             bad_utf8.sse_frames(),
             Err(SseParseError::InvalidUtf8(_))
         ));
 
         // `read_sse_frames` enforces `SseReadLimits::max_bytes` on incremental reads.
-        let sse_host = TestContext::new(1_760_000_000_000).build_stateless_app(|_ctx, app| {
+        let sse_client = TestContext::new(1_760_000_000_000).build_stateless_app(|_ctx, app| {
             app.route(
                 "/big-sse",
                 get(|| async {
@@ -1097,7 +1148,7 @@ mod tests {
                 }),
             )
         });
-        let mut big_stream = sse_host.get("/big-sse").send_stream().await;
+        let mut big_stream = sse_client.get("/big-sse").send_stream().await;
         let sse_limit_err = big_stream
             .read_sse_frames(SseReadLimits::new(1, 32, Duration::from_secs(1)))
             .await
@@ -1147,16 +1198,18 @@ mod tests {
     #[tokio::test]
     async fn test_context_build_app_async_and_cookie_jar_host_expires_rules() {
         let ctx = TestContext::new(1_760_000_000_000);
-        let host = ctx
+        let client = ctx
             .build_app_async(|ctx, app| async move {
-                ctx.host()
-                    .readiness
-                    .refresh_once(|| async { Ok::<(), &'static str>(()) })
-                    .await
-                    .expect("ready");
+                ctx.readiness()
+                    .register_critical("async-dep", Duration::from_secs(1), || async {
+                        Ok::<(), &'static str>(())
+                    })
+                    .expect("register async-dep");
+                let report = ctx.readiness().refresh_all().await;
+                assert!(report.public.ready);
                 let clock = ctx.clock().clone();
                 let app = app
-                    .with_readiness_route("/ready", ctx.host().readiness.clone())
+                    .merge_stateless(health_router("async-svc", "0.3.0", ctx.readiness().clone()))
                     .route(
                         "/ts",
                         get(move || async move { clock.now_millis().to_string() }),
@@ -1165,12 +1218,14 @@ mod tests {
             })
             .await;
 
-        host.get("/ready")
-            .send()
-            .await
-            .assert_status(StatusCode::OK);
+        let ready = client.get("/health/ready").send().await;
+        ready.assert_status(StatusCode::OK);
+        let ready_json: Value = ready.json().expect("ready json");
+        assert_eq!(ready_json["code"], "SERVICE_READY");
+        assert_eq!(ready_json["service"], "async-svc");
+
         assert!(ctx.set_clock_millis(1_760_000_123_000));
-        let ts = host.get("/ts").send().await;
+        let ts = client.get("/ts").send().await;
         assert_eq!(ts.text().expect("utf8"), "1760000123000");
 
         // CookieJar host matching, `__Host-` invariants, and RFC 9110 `Expires` clearing.
@@ -1210,9 +1265,9 @@ mod tests {
     }
 
     #[tokio::test]
-    #[should_panic(expected = "expected ProblemDocument code")]
+    #[should_panic(expected = "expected ProblemDetails code")]
     async fn assert_problem_panics_with_helpful_message_on_code_mismatch() {
-        let host = TestContext::new(1_760_000_000_000).build_stateless_app(|_ctx, app| {
+        let client = TestContext::new(1_760_000_000_000).build_stateless_app(|_ctx, app| {
             app.route(
                 "/err",
                 get(|| async {
@@ -1220,7 +1275,7 @@ mod tests {
                 }),
             )
         });
-        let resp = host.get("/err").send().await;
+        let resp = client.get("/err").send().await;
         let _ = resp.assert_problem(StatusCode::NOT_FOUND, "WRONG_CODE");
     }
 }

@@ -1,33 +1,41 @@
-//! Pre-allocated [`TestContext`] sharing a single advanceable [`EpochClock`], [`HostContext`],
-//! and [`HttpMetricsCollector`] across application state, [`ObservationConfig`], and [`TestHost`].
+//! Pre-allocated [`TestContext`] sharing a single advanceable [`EpochClock`], [`Lifecycle`],
+//! [`ShutdownSignal`], [`ReadinessRegistry`], and [`HttpMetricsCollector`] across application
+//! state, [`ObservationConfig`], and [`TestClient`].
 
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use svrkit_host::HostContext;
-use svrkit_http::middleware::{HttpMetricsCollector, HttpMetricsSnapshot};
-use svrkit_http::observation::{ObservationConfig, ObservationHook};
-use svrkit_http::routing::AppBuilder;
+use svrkit_axum::middleware::{HttpMetricsCollector, HttpMetricsSnapshot};
+use svrkit_axum::observation::{ObservationConfig, ObservationHook};
+use svrkit_axum::routing::RouterBuilder;
 use svrkit_runtime::clock::EpochClock;
+use svrkit_runtime::{
+    DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, Lifecycle, ReadinessRegistry,
+    ShutdownSignal,
+};
 
+use crate::client::TestClient;
 use crate::cookies::CookieJar;
 use crate::csrf::TestCsrfConfig;
-use crate::host::TestHost;
 use crate::response::DEFAULT_MAX_RESPONSE_BYTES;
 
-/// Pre-application test context allocating a single shared [`EpochClock`], [`HostContext`], and
-/// [`HttpMetricsCollector`] **before** `AppState` and [`ObservationConfig`] are constructed.
+/// Pre-application test context allocating a single shared [`EpochClock`], [`Lifecycle`],
+/// [`ShutdownSignal`], [`ReadinessRegistry`], and [`HttpMetricsCollector`] **before** `AppState`
+/// and [`ObservationConfig`] are constructed.
 ///
 /// Calling [`TestContext::advance_clock`] advances the exact same clock seen by business handlers,
-/// `ObservationConfig` (`ObservedContext::started_at_ms`), cookie `Max-Age` expiration, and
-/// token/session expiry checks. Using [`TestContext::app_builder`] / [`TestContext::build_app`]
-/// wires [`ObservationConfig`] exactly once to prevent double observation layers.
+/// `ObservationConfig` (`ObservedContext::started_at_ms`), [`ReadinessRegistry`] staleness checks,
+/// cookie `Max-Age` expiration, and token/session expiry checks. Using
+/// [`TestContext::app_builder`] / [`TestContext::build_app`] wires [`ObservationConfig`] exactly
+/// once to prevent double observation layers.
 #[derive(Debug)]
 pub struct TestContext {
     clock: EpochClock,
-    host: HostContext,
+    lifecycle: Arc<Lifecycle>,
+    shutdown: ShutdownSignal,
+    readiness: ReadinessRegistry,
     metrics: Arc<HttpMetricsCollector>,
     max_response_bytes: usize,
     csrf: Option<TestCsrfConfig>,
@@ -49,11 +57,23 @@ impl TestContext {
     }
 
     /// Creates a [`TestContext`] backed by an explicit [`EpochClock`].
+    ///
+    /// The pre-allocated [`ReadinessRegistry`] uses the same `clock` and [`ShutdownSignal`].
     #[must_use]
     pub fn with_clock(clock: EpochClock) -> Self {
+        let lifecycle = Arc::new(Lifecycle::default());
+        let shutdown = lifecycle.signal();
+        let readiness = ReadinessRegistry::with_clock(
+            shutdown.clone(),
+            clock.clone(),
+            DEFAULT_READINESS_REFRESH_INTERVAL,
+            DEFAULT_READINESS_MAX_AGE,
+        );
         Self {
             clock,
-            host: HostContext::new(),
+            lifecycle,
+            shutdown,
+            readiness,
             metrics: Arc::new(HttpMetricsCollector::new()),
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             csrf: None,
@@ -61,39 +81,45 @@ impl TestContext {
         }
     }
 
-    /// Replaces the pre-allocated [`HostContext`] with custom readiness intervals.
+    /// Replaces the pre-allocated [`ReadinessRegistry`] with custom readiness intervals while
+    /// preserving the shared [`EpochClock`] and [`ShutdownSignal`].
     #[must_use]
     pub fn with_readiness_intervals(
         mut self,
         refresh_interval: Duration,
         max_age: Duration,
     ) -> Self {
-        self.host = HostContext::with_readiness_intervals(refresh_interval, max_age);
+        self.readiness = ReadinessRegistry::with_clock(
+            self.shutdown.clone(),
+            self.clock.clone(),
+            refresh_interval,
+            max_age,
+        );
         self
     }
 
-    /// Overrides the maximum response body byte limit inherited by built [`TestHost`]s.
+    /// Overrides the maximum response body byte limit inherited by built [`TestClient`]s.
     #[must_use]
     pub const fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
         self.max_response_bytes = max_bytes;
         self
     }
 
-    /// Configures a default [`TestCsrfConfig`] inherited by built [`TestHost`]s.
+    /// Configures a default [`TestCsrfConfig`] inherited by built [`TestClient`]s.
     #[must_use]
     pub fn with_csrf_config(mut self, csrf: TestCsrfConfig) -> Self {
         self.csrf = Some(csrf);
         self
     }
 
-    /// Configures a shared [`CookieJar`] inherited by built [`TestHost`]s.
+    /// Configures a shared [`CookieJar`] inherited by built [`TestClient`]s.
     #[must_use]
     pub fn with_cookie_jar(mut self, jar: CookieJar) -> Self {
         self.cookies = Some(jar);
         self
     }
 
-    /// Enables an empty same-origin [`CookieJar`] inherited by built [`TestHost`]s.
+    /// Enables an empty same-origin [`CookieJar`] inherited by built [`TestClient`]s.
     #[must_use]
     pub fn with_cookies(self) -> Self {
         self.with_cookie_jar(CookieJar::new())
@@ -129,10 +155,28 @@ impl TestContext {
         self.clock.set_micros(millis.saturating_mul(1_000))
     }
 
-    /// Returns a reference to the pre-allocated [`HostContext`].
+    /// Returns the shared [`Lifecycle`] coordinator.
     #[must_use]
-    pub const fn host(&self) -> &HostContext {
-        &self.host
+    pub const fn lifecycle(&self) -> &Arc<Lifecycle> {
+        &self.lifecycle
+    }
+
+    /// Returns the shared [`ShutdownSignal`] linked to [`Self::lifecycle`].
+    #[must_use]
+    pub const fn shutdown(&self) -> &ShutdownSignal {
+        &self.shutdown
+    }
+
+    /// Transitions [`Self::lifecycle`] into shutdown, immediately marking [`Self::readiness`]
+    /// unready and waking any tasks awaiting [`Self::shutdown`].
+    pub fn begin_shutdown(&self) {
+        self.lifecycle.begin_shutdown();
+    }
+
+    /// Returns the shared [`ReadinessRegistry`] backed by [`Self::clock`] and [`Self::shutdown`].
+    #[must_use]
+    pub const fn readiness(&self) -> &ReadinessRegistry {
+        &self.readiness
     }
 
     /// Returns a reference to the shared [`HttpMetricsCollector`].
@@ -162,75 +206,75 @@ impl TestContext {
             .with_hook(Arc::clone(&self.metrics) as Arc<dyn ObservationHook>)
     }
 
-    /// Creates a fresh [`AppBuilder<S>`] pre-configured with [`TestContext::observation_config`],
+    /// Creates a fresh [`RouterBuilder<S>`] pre-configured with [`TestContext::observation_config`],
     /// guaranteeing a single observation layer.
     #[must_use]
-    pub fn app_builder<S>(&self) -> AppBuilder<S>
+    pub fn app_builder<S>(&self) -> RouterBuilder<S>
     where
         S: Clone + Send + Sync + 'static,
     {
-        AppBuilder::new().with_observation(self.observation_config())
+        RouterBuilder::new().with_observation(self.observation_config())
     }
 
     /// Builds a stateful application using `build(&ctx, app_builder) -> (state, app_builder)` and
-    /// wraps the resulting [`Router`] into a [`TestHost`] sharing this context's clock, metrics,
+    /// wraps the resulting [`Router`] into a [`TestClient`] sharing this context's clock, metrics,
     /// response byte limit, and optional CSRF/cookie configuration.
     ///
     /// Because `app_builder` is already pre-wired with [`TestContext::observation_config`] and
-    /// [`TestHost`] never adds a second observation layer, each request is observed exactly once.
+    /// [`TestClient`] never adds a second observation layer, each request is observed exactly once.
     #[must_use]
-    pub fn build_app<S, F>(&self, build: F) -> TestHost
+    pub fn build_app<S, F>(&self, build: F) -> TestClient
     where
         S: Clone + Send + Sync + 'static,
-        F: FnOnce(&Self, AppBuilder<S>) -> (S, AppBuilder<S>),
+        F: FnOnce(&Self, RouterBuilder<S>) -> (S, RouterBuilder<S>),
     {
         let (state, app) = build(self, self.app_builder());
         let router = app.build_with_state(state);
-        self.host_for_router(router)
+        self.client_for_router(router)
     }
 
     /// Async variant of [`TestContext::build_app`] for applications whose `AppState` requires
     /// async setup (such as priming readiness probes or initializing pools).
-    pub async fn build_app_async<'a, S, F, Fut>(&'a self, build: F) -> TestHost
+    pub async fn build_app_async<'a, S, F, Fut>(&'a self, build: F) -> TestClient
     where
         S: Clone + Send + Sync + 'static,
-        F: FnOnce(&'a Self, AppBuilder<S>) -> Fut,
-        Fut: Future<Output = (S, AppBuilder<S>)> + 'a,
+        F: FnOnce(&'a Self, RouterBuilder<S>) -> Fut,
+        Fut: Future<Output = (S, RouterBuilder<S>)> + 'a,
     {
         let (state, app) = build(self, self.app_builder()).await;
         let router = app.build_with_state(state);
-        self.host_for_router(router)
+        self.client_for_router(router)
     }
 
-    /// Builds a stateless [`AppBuilder<()>`] application wired with this context's shared
+    /// Builds a stateless [`RouterBuilder<()>`] application wired with this context's shared
     /// [`ObservationConfig`].
     #[must_use]
-    pub fn build_stateless_app<F>(&self, build: F) -> TestHost
+    pub fn build_stateless_app<F>(&self, build: F) -> TestClient
     where
-        F: FnOnce(&Self, AppBuilder<()>) -> AppBuilder<()>,
+        F: FnOnce(&Self, RouterBuilder<()>) -> RouterBuilder<()>,
     {
         let app = build(self, self.app_builder());
         let router = app.build();
-        self.host_for_router(router)
+        self.client_for_router(router)
     }
 
     /// Builds a raw [`Router`] receiving `(&self, observation_config)` and wraps it into a
-    /// [`TestHost`] without adding any extra observation middleware.
+    /// [`TestClient`] without adding any extra observation middleware.
     #[must_use]
-    pub fn build_router<F>(&self, build: F) -> TestHost
+    pub fn build_router<F>(&self, build: F) -> TestClient
     where
         F: FnOnce(&Self, ObservationConfig) -> Router,
     {
         let router = build(self, self.observation_config());
-        self.host_for_router(router)
+        self.client_for_router(router)
     }
 
-    /// Wraps an already-built [`Router`] into a [`TestHost`] sharing this context's clock,
+    /// Wraps an already-built [`Router`] into a [`TestClient`] sharing this context's clock,
     /// metrics collector, response byte limit, and optional CSRF/cookie configuration without
     /// adding a duplicate observation layer.
     #[must_use]
-    pub fn host_for_router(&self, router: Router) -> TestHost {
-        TestHost::from_context_parts(
+    pub fn client_for_router(&self, router: Router) -> TestClient {
+        TestClient::from_context_parts(
             router,
             self.clock.clone(),
             Arc::clone(&self.metrics),

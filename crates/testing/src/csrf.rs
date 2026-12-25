@@ -4,9 +4,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use axum::http::HeaderName;
-use svrkit_http::security::DEFAULT_CSRF_HEADER;
+use svrkit_axum::security::DEFAULT_CSRF_HEADER;
 #[cfg(feature = "auth")]
-use svrkit_http::security::{CsrfPolicy, derive_csrf_token};
+use svrkit_axum::security::{CsrfPolicy, derive_csrf_token};
 
 type CustomDeriver = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
@@ -14,14 +14,14 @@ type CustomDeriver = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 enum CsrfDeriveMode {
     /// Sends the passed token/cookie directly in the configured CSRF header.
     ExplicitHeader,
-    /// Derives the CSRF header value from a session cookie via `svrkit-http`'s `auth` policy.
+    /// Derives the CSRF header value from a session cookie via `svrkit-axum`'s `auth` policy.
     #[cfg(feature = "auth")]
     Policy(CsrfPolicy),
     /// Custom pure derivation callback usable even without the optional `auth` feature.
     Custom(CustomDeriver),
 }
 
-/// Test-harness CSRF strategy attached to a [`crate::TestHost`] or [`crate::TestContext`].
+/// Test-harness CSRF strategy attached to a [`crate::TestClient`] or [`crate::TestContext`].
 ///
 /// Controls how [`crate::TestRequestBuilder::with_csrf`] populates the CSRF request header
 /// (and optionally the bound session cookie and `Origin` header).
@@ -69,7 +69,7 @@ impl TestCsrfConfig {
         }
     }
 
-    /// Strategy using `svrkit-http`'s optional `auth` [`CsrfPolicy`] to derive the
+    /// Strategy using `svrkit-axum`'s optional `auth` [`CsrfPolicy`] to derive the
     /// Double-Submit CSRF header from the session cookie value passed to `with_csrf(cookie)`.
     #[cfg(feature = "auth")]
     #[must_use]

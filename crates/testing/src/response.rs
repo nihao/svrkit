@@ -7,18 +7,18 @@ use axum::http::{HeaderMap, StatusCode, header};
 use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt as _;
 use serde::de::DeserializeOwned;
-use svrkit_core::ProblemDocument;
-use svrkit_http::headers::{
+use svrkit_axum::headers::{
     HEADER_CORRELATION_ID, HEADER_REQUEST_ID, PROBLEM_JSON_CONTENT_TYPE, content_type,
 };
-use svrkit_http::response::conditional::HEADER_IDEMPOTENCY_REPLAYED;
+use svrkit_axum::response::conditional::HEADER_IDEMPOTENCY_REPLAYED;
+use svrkit_http::ProblemDetails;
 
 use crate::sse::{
     SseFrame, SseIncrementalParser, SseItem, SseParseError, SseReadLimits, parse_sse_frames,
     parse_sse_items,
 };
 
-/// Default maximum response body byte bound enforced by [`crate::TestHost`] and
+/// Default maximum response body byte bound enforced by [`crate::TestClient`] and
 /// [`crate::send_request`] (`8 MiB`), preventing unbounded memory collection.
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -59,20 +59,20 @@ pub enum TestAssertionError {
         status: StatusCode,
         body_preview: String,
     },
-    #[error("failed to deserialize RFC 9457 ProblemDocument: {source} (body={body_preview:?})")]
+    #[error("failed to deserialize RFC 9457 ProblemDetails: {source} (body={body_preview:?})")]
     InvalidProblemJson {
         #[source]
         source: serde_json::Error,
         body_preview: String,
     },
-    #[error("expected ProblemDocument status {expected}, got {actual} (code={code:?})")]
+    #[error("expected ProblemDetails status {expected}, got {actual} (code={code:?})")]
     ProblemStatusMismatch {
         expected: u16,
         actual: u16,
         code: String,
     },
     #[error(
-        "expected ProblemDocument code {expected:?}, got {actual:?} (status={status}, title={title:?})"
+        "expected ProblemDetails code {expected:?}, got {actual:?} (status={status}, title={title:?})"
     )]
     ProblemCodeMismatch {
         expected: String,
@@ -121,7 +121,7 @@ fn body_preview(bytes: &[u8]) -> String {
     preview
 }
 
-/// Collected in-process HTTP response returned by [`crate::TestHost::send`] and
+/// Collected in-process HTTP response returned by [`crate::TestClient::send`] and
 /// [`crate::TestRequestBuilder::send`].
 #[derive(Debug, Clone)]
 pub struct TestResponse {
@@ -224,8 +224,8 @@ impl TestResponse {
     }
 
     /// Validates `Content-Type: application/problem+json` and deserializes the response body into
-    /// a [`ProblemDocument`].
-    pub fn problem(&self) -> Result<ProblemDocument, TestAssertionError> {
+    /// a [`ProblemDetails`].
+    pub fn problem(&self) -> Result<ProblemDetails, TestAssertionError> {
         let actual_ct = content_type(&self.headers);
         if !actual_ct.is_some_and(|ct| ct.eq_ignore_ascii_case(PROBLEM_JSON_CONTENT_TYPE)) {
             return Err(TestAssertionError::InvalidContentType {
@@ -235,7 +235,7 @@ impl TestResponse {
                 body_preview: body_preview(&self.body),
             });
         }
-        serde_json::from_slice::<ProblemDocument>(&self.body).map_err(|source| {
+        serde_json::from_slice::<ProblemDetails>(&self.body).map_err(|source| {
             TestAssertionError::InvalidProblemJson {
                 source,
                 body_preview: body_preview(&self.body),
@@ -244,13 +244,13 @@ impl TestResponse {
     }
 
     /// Checks that the response has HTTP `expected_status`, `Content-Type:
-    /// application/problem+json`, matching `ProblemDocument.status`, and `ProblemDocument.code ==
+    /// application/problem+json`, matching `ProblemDetails.status`, and `ProblemDetails.code ==
     /// expected_code`.
     pub fn check_problem(
         &self,
         expected_status: StatusCode,
         expected_code: &str,
-    ) -> Result<ProblemDocument, TestAssertionError> {
+    ) -> Result<ProblemDetails, TestAssertionError> {
         self.check_status(expected_status)?;
         let doc = self.problem()?;
         if doc.status != expected_status.as_u16() {
@@ -272,13 +272,13 @@ impl TestResponse {
     }
 
     /// Asserts that the response is an RFC 9457 Problem Details JSON response matching
-    /// `expected_status` and `expected_code`, returning the parsed [`ProblemDocument`].
+    /// `expected_status` and `expected_code`, returning the parsed [`ProblemDetails`].
     #[track_caller]
     pub fn assert_problem(
         &self,
         expected_status: StatusCode,
         expected_code: &str,
-    ) -> ProblemDocument {
+    ) -> ProblemDetails {
         match self.check_problem(expected_status, expected_code) {
             Ok(doc) => doc,
             Err(err) => panic!("{err}"),
@@ -299,7 +299,7 @@ impl TestResponse {
 }
 
 /// Incremental, bounded in-process streaming HTTP response returned by
-/// [`crate::TestHost::send_stream`] and [`crate::TestRequestBuilder::send_stream`].
+/// [`crate::TestClient::send_stream`] and [`crate::TestRequestBuilder::send_stream`].
 ///
 /// Unlike [`TestResponse`], this handle does not buffer the response until EOF; callers can read
 /// bounded chunks or SSE frames with explicit frame, byte, and timeout limits and drop the handle
