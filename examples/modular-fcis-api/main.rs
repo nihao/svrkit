@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 //! Modular FCIS (`3+1` vertical slice) API example combining:
-//! - `model.rs`: pure `decide_*` rules and strong typed IDs
-//! - `commands.rs`: atomic SQLite idempotency + `If-Match` optimistic locking
+//! - `model.rs`: pure `decide_*` rules and strong typed IDs (zero SQL/HTTP coupling)
+//! - `commands.rs`: atomic SQLite `IdempotencyReceipt`/`IdempotentExecution` + handler-boundary
+//!   `IdempotencyMismatchPolicy` (`422`/`409`) + `If-Match` optimistic locking
 //! - `queries.rs`: read-only views and bounded keyset cursor pagination
 
 mod commands;
@@ -12,13 +13,17 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use axum::routing::{get, patch, post};
-use svrkit::db_sqlite::{Migration, SqlitePool, idempotency_records_migration};
+use svrkit::core::IdempotencyPolicy;
+use svrkit::http::IdempotencyMismatchPolicy;
 use svrkit::prelude::*;
+use svrkit::runtime::EpochClock;
+use svrkit::sqlite::{Migration, SqlitePool, idempotency_records_migration};
 
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
     pub clock: EpochClock,
+    pub idempotency_mismatch_policy: IdempotencyMismatchPolicy,
 }
 
 fn migrations() -> Vec<Migration> {
@@ -39,7 +44,7 @@ fn migrations() -> Vec<Migration> {
     ]
 }
 
-fn build_app(state: AppState, observation: ObservationConfig) -> axum::Router {
+fn configure_app(app: RouterBuilder<AppState>) -> RouterBuilder<AppState> {
     let items_group = RouteGroup::new("/v1")
         .with_max_body_bytes(Some(64 * 1024))
         .with_idempotency_policy(IdempotencyPolicy::OPTIONAL_128_PRINTABLE)
@@ -50,12 +55,12 @@ fn build_app(state: AppState, observation: ObservationConfig) -> axum::Router {
         .route("/items/{id}", get(queries::get_item))
         .route("/items/{id}", patch(commands::rename_item));
 
-    AppBuilder::new()
-        .group(items_group)
+    app.group(items_group)
         .with_problem_policy(ProblemPolicy::new("urn:example:problem:"))
-        .with_stack(HttpStack::default())
-        .with_observation(observation)
-        .build_with_state(state)
+}
+
+fn build_app(state: AppState) -> axum::Router {
+    configure_app(RouterBuilder::new()).build_with_state(state)
 }
 
 #[tokio::main]
@@ -67,46 +72,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState {
         pool,
         clock: EpochClock::system(),
+        idempotency_mismatch_policy: IdempotencyMismatchPolicy::Rejected422,
     };
 
-    ServerHost::new(bind)
+    Server::new(bind)
         .with_drain_timeout(Duration::from_secs(5))
-        .run_build(move |_ctx| async move {
-            let router = build_app(state, ObservationConfig::new());
-            Ok(HostBuild::new(router, TaskSupervisor::<String>::new()))
-        })
+        .serve(build_app(state))
         .await?;
 
     Ok(())
 }
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(all(test, feature = "testing"))]
 mod tests {
     use axum::http::StatusCode;
     use serde_json::json;
+    use svrkit::sqlite::SqliteError;
+    use svrkit::testing::{TestClient, TestContext};
 
     use crate::model::Item;
     use crate::queries::ListItemsResponse;
 
     use super::*;
 
-    fn setup_host() -> (TestContext, TestHost) {
+    fn setup_host(
+        mismatch_policy: IdempotencyMismatchPolicy,
+    ) -> (TestContext, TestClient, SqlitePool) {
         let ctx = TestContext::new(1_760_000_000_000);
         let pool = SqlitePool::open_in_memory().expect("in-memory sqlite");
         pool.migrate(&migrations()).expect("migrate");
+        pool.write_tx::<_, SqliteError, _>(|tx| {
+            tx.execute_batch(
+                "CREATE TABLE test_insert_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL);
+                 CREATE TRIGGER trg_items_insert_audit AFTER INSERT ON items
+                 BEGIN
+                     INSERT INTO test_insert_audit (item_id) VALUES (NEW.id);
+                 END;",
+            )?;
+            Ok(())
+        })
+        .expect("install audit trigger");
+
         let state = AppState {
-            pool,
+            pool: pool.clone(),
             clock: ctx.clock().clone(),
+            idempotency_mismatch_policy: mismatch_policy,
         };
-        let host = ctx.build_router(|_ctx, obs| build_app(state, obs));
-        (ctx, host)
+        let client = ctx.build_app(|_ctx, app| (state, configure_app(app)));
+        (ctx, client, pool)
+    }
+
+    fn count_rows(pool: &SqlitePool, table: &str) -> i64 {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        pool.read::<_, SqliteError, _>(|conn| {
+            conn.query_row(&sql, [], |row| row.get(0))
+                .map_err(SqliteError::from)
+        })
+        .expect("count rows")
     }
 
     #[tokio::test]
-    async fn idempotent_create_replays_identical_requests_and_rejects_payload_mismatch() {
-        let (_ctx, host) = setup_host();
+    async fn idempotent_create_replays_identical_requests_and_rejects_payload_mismatch_422() {
+        let (_ctx, client, pool) = setup_host(IdempotencyMismatchPolicy::Rejected422);
 
-        let created = host
+        let created = client
             .post_json("/v1/items", &json!({ "id": "ord-1", "title": "First" }))
             .expect("json")
             .idempotency_key("idem-ord-1")
@@ -114,11 +143,14 @@ mod tests {
             .await;
         created.assert_status(StatusCode::CREATED);
         assert_eq!(created.etag(), Some("\"v1\""));
+        assert_eq!(created.header_str("location"), Some("/v1/items/ord-1"));
         assert!(!created.is_idempotency_replayed());
         let first_item: Item = created.json().expect("item json");
+        assert_eq!(count_rows(&pool, "items"), 1);
+        assert_eq!(count_rows(&pool, "test_insert_audit"), 1);
 
-        // Exact retry replays original 201 + body with Idempotency-Replayed: true.
-        let replayed = host
+        // Exact retry replays original 201 + body with Idempotency-Replayed: true and 0 extra writes.
+        let replayed = client
             .post_json("/v1/items", &json!({ "id": "ord-1", "title": "First" }))
             .expect("json")
             .idempotency_key("idem-ord-1")
@@ -128,28 +160,98 @@ mod tests {
         assert!(replayed.is_idempotency_replayed());
         let replay_item: Item = replayed.json().expect("replay json");
         assert_eq!(replay_item, first_item);
+        assert_eq!(count_rows(&pool, "test_insert_audit"), 1);
 
-        // Reusing the same idempotency key with a different payload fails closed (422).
-        host.post_json("/v1/items", &json!({ "id": "ord-1", "title": "Tampered" }))
+        // Same key with tampered title fails closed (422) without executing side effects.
+        client
+            .post_json("/v1/items", &json!({ "id": "ord-1", "title": "Tampered" }))
             .expect("json")
             .idempotency_key("idem-ord-1")
             .send()
             .await
             .assert_problem(StatusCode::UNPROCESSABLE_ENTITY, "IDEMPOTENCY_KEY_REUSED");
+
+        // Same key with a distinct resource ID also fails closed (422) and never inserts `ord-2`.
+        client
+            .post_json("/v1/items", &json!({ "id": "ord-2", "title": "Second" }))
+            .expect("json")
+            .idempotency_key("idem-ord-1")
+            .send()
+            .await
+            .assert_problem(StatusCode::UNPROCESSABLE_ENTITY, "IDEMPOTENCY_KEY_REUSED");
+        assert_eq!(count_rows(&pool, "items"), 1);
+        assert_eq!(count_rows(&pool, "idempotency_records"), 1);
+        assert_eq!(count_rows(&pool, "test_insert_audit"), 1);
+
+        client
+            .get("/v1/items/ord-2")
+            .send()
+            .await
+            .assert_problem(StatusCode::NOT_FOUND, "ITEM_NOT_FOUND");
+
+        // Original persisted item and stored idempotency receipt remain intact.
+        let fetched: Item = client
+            .get("/v1/items/ord-1")
+            .send()
+            .await
+            .assert_status(StatusCode::OK)
+            .json()
+            .expect("persisted item");
+        assert_eq!(fetched, first_item);
+    }
+
+    #[tokio::test]
+    async fn idempotency_mismatch_policy_maps_same_key_different_params_to_409_conflict() {
+        let (_ctx, client, pool) = setup_host(IdempotencyMismatchPolicy::Conflict409);
+
+        let created = client
+            .post_json("/v1/items", &json!({ "id": "ord-10", "title": "Alpha" }))
+            .expect("json")
+            .idempotency_key("idem-409")
+            .send()
+            .await;
+        created.assert_status(StatusCode::CREATED);
+        let original: Item = created.json().expect("original item");
+        assert_eq!(count_rows(&pool, "test_insert_audit"), 1);
+
+        // Same key with different parameters returns 409 Conflict and triggers zero side effects.
+        client
+            .post_json("/v1/items", &json!({ "id": "ord-11", "title": "Beta" }))
+            .expect("json")
+            .idempotency_key("idem-409")
+            .send()
+            .await
+            .assert_problem(StatusCode::CONFLICT, "IDEMPOTENCY_KEY_REUSED");
+        assert_eq!(count_rows(&pool, "items"), 1);
+        assert_eq!(count_rows(&pool, "test_insert_audit"), 1);
+
+        // Original request still replays cleanly after the rejected mismatch.
+        let replayed = client
+            .post_json("/v1/items", &json!({ "id": "ord-10", "title": "Alpha" }))
+            .expect("json")
+            .idempotency_key("idem-409")
+            .send()
+            .await;
+        replayed.assert_status(StatusCode::CREATED);
+        assert!(replayed.is_idempotency_replayed());
+        assert_eq!(replayed.json::<Item>().expect("replayed item"), original);
+        assert_eq!(count_rows(&pool, "test_insert_audit"), 1);
     }
 
     #[tokio::test]
     async fn if_match_optimistic_lock_rejects_missing_stale_and_concurrent_writes() {
-        let (ctx, host) = setup_host();
+        let (ctx, client, _pool) = setup_host(IdempotencyMismatchPolicy::Rejected422);
 
-        host.post_json("/v1/items", &json!({ "id": "doc-1", "title": "v1" }))
+        client
+            .post_json("/v1/items", &json!({ "id": "doc-1", "title": "v1" }))
             .expect("json")
             .send()
             .await
             .assert_status(StatusCode::CREATED);
 
         // Missing If-Match -> 428 Precondition Required.
-        host.patch_json("/v1/items/doc-1", &json!({ "title": "no-header" }))
+        client
+            .patch_json("/v1/items/doc-1", &json!({ "title": "no-header" }))
             .expect("json")
             .send()
             .await
@@ -157,12 +259,12 @@ mod tests {
 
         // Concurrent writers racing on version 1: exactly one succeeds (200) and one gets 412.
         ctx.advance_clock(Duration::from_secs(1));
-        let req_a = host
+        let req_a = client
             .patch_json("/v1/items/doc-1", &json!({ "title": "writer-a" }))
             .expect("json")
             .if_match_version(1)
             .send();
-        let req_b = host
+        let req_b = client
             .patch_json("/v1/items/doc-1", &json!({ "title": "writer-b" }))
             .expect("json")
             .if_match_version(1)
@@ -177,15 +279,16 @@ mod tests {
         );
 
         // Stale version 1 after version 2 committed -> 412 VERSION_CONFLICT.
-        host.patch_json("/v1/items/doc-1", &json!({ "title": "stale" }))
+        client
+            .patch_json("/v1/items/doc-1", &json!({ "title": "stale" }))
             .expect("json")
             .if_match_version(1)
             .send()
             .await
             .assert_problem(StatusCode::PRECONDITION_FAILED, "VERSION_CONFLICT");
 
-        // Matching version 2 succeeds -> ETag "v3".
-        let v3 = host
+        // Matching version 2 succeeds -> ETag "v3" and persists to SQLite.
+        let v3 = client
             .patch_json("/v1/items/doc-1", &json!({ "title": "final" }))
             .expect("json")
             .if_match_version(2)
@@ -193,22 +296,30 @@ mod tests {
             .await;
         v3.assert_status(StatusCode::OK);
         assert_eq!(v3.etag(), Some("\"v3\""));
+
+        let persisted = client.get("/v1/items/doc-1").send().await;
+        persisted.assert_status(StatusCode::OK);
+        assert_eq!(persisted.etag(), Some("\"v3\""));
+        let item: Item = persisted.json().expect("persisted item");
+        assert_eq!(item.title, "final");
+        assert_eq!(item.version, 3);
     }
 
     #[tokio::test]
     async fn cursor_pagination_traverses_all_items_deterministically() {
-        let (ctx, host) = setup_host();
+        let (ctx, client, _pool) = setup_host(IdempotencyMismatchPolicy::Rejected422);
 
         for idx in 1..=5 {
             ctx.advance_clock(Duration::from_millis(10));
-            host.post_json(
-                "/v1/items",
-                &json!({ "id": format!("item-{idx}"), "title": format!("Title {idx}") }),
-            )
-            .expect("json")
-            .send()
-            .await
-            .assert_status(StatusCode::CREATED);
+            client
+                .post_json(
+                    "/v1/items",
+                    &json!({ "id": format!("item-{idx}"), "title": format!("Title {idx}") }),
+                )
+                .expect("json")
+                .send()
+                .await
+                .assert_status(StatusCode::CREATED);
         }
 
         let mut collected = Vec::new();
@@ -218,7 +329,7 @@ mod tests {
                 Some(tok) => format!("/v1/items?limit=2&cursor={tok}"),
                 None => "/v1/items?limit=2".to_owned(),
             };
-            let page: ListItemsResponse = host
+            let page: ListItemsResponse = client
                 .get(&uri)
                 .send()
                 .await

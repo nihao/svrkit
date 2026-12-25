@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 //! Streaming SSE + bounded CPU bulkhead example demonstrating:
 //! - Bounded backpressure SSE via `spawn_sse_response` + `SseConfig`
-//! - Cooperative CPU offloading via `CpuPool` + `run_cpu_with` + `CpuControl::checkpoint`
+//! - Cooperative CPU offloading via `BlockingExecutor::run_with` + `BlockingContext::checkpoint`
 //! - Client-disconnect cancellation propagation with zero leaked tasks or permits
-//! - `ServerHost::with_before_drain` closing active SSE streams cleanly during shutdown
+//! - `Server::with_before_drain` closing active SSE streams cleanly during shutdown
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -15,15 +15,16 @@ use axum::response::Response;
 use axum::routing::get;
 use serde::Deserialize;
 use serde_json::json;
-use svrkit::http::request::Query;
-use svrkit::http::response::{SseBackpressure, SseClock};
+use svrkit::axum::request::Query;
+use svrkit::axum::response::{SseBackpressure, SseClock, SseConfig, SseFrame, spawn_sse_response};
 use svrkit::prelude::*;
+use svrkit::runtime::{BlockingContext, BlockingExecutor, BlockingOptions, CancelledError};
 use tokio::sync::Notify;
 
 #[derive(Clone)]
 struct StreamState {
-    cpu_pool: CpuPool,
-    shutdown_cancel: CancelToken,
+    cpu_pool: BlockingExecutor,
+    shutdown_cancel: CancellationToken,
     sse_clock: SseClock,
     heartbeat: Duration,
     active_jobs: Arc<AtomicUsize>,
@@ -58,7 +59,7 @@ struct ComputeQuery {
     steps: Option<usize>,
 }
 
-fn compute_step_checksum(ctrl: &CpuControl, step: usize) -> Result<u64, CancelledError> {
+fn compute_step_checksum(ctrl: &BlockingContext, step: usize) -> Result<u64, CancelledError> {
     let mut acc = (step as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     for round in 0..256_u64 {
         ctrl.checkpoint()?;
@@ -85,7 +86,7 @@ async fn stream_compute(
             Arc::clone(&state.job_exited),
         );
 
-        let job_cancel = CancelToken::new();
+        let job_cancel = CancellationToken::new();
         let bridge_cancel = job_cancel.clone();
         let shutdown = state.shutdown_cancel.clone();
         let conn = conn_cancel.clone();
@@ -100,11 +101,11 @@ async fn stream_compute(
             if job_cancel.is_cancelled() {
                 break;
             }
-            let opts = CpuRunOptions::new().with_cancel(job_cancel.clone());
-            let computed = run_cpu_with(&state.cpu_pool, opts, move |ctrl| {
-                compute_step_checksum(ctrl, step)
-            })
-            .await;
+            let opts = BlockingOptions::new().with_cancel(job_cancel.clone());
+            let computed = state
+                .cpu_pool
+                .run_with(opts, move |ctrl| compute_step_checksum(ctrl, step))
+                .await;
 
             let checksum = match computed {
                 Ok(Ok(val)) => val,
@@ -131,24 +132,24 @@ async fn stream_compute(
     })
 }
 
-fn build_app(state: StreamState, observation: ObservationConfig) -> axum::Router {
+fn configure_app(app: RouterBuilder<StreamState>) -> RouterBuilder<StreamState> {
     let sse_group = RouteGroup::new("/v1/stream")
         .with_request_timeout(None)
         .route("/compute", get(stream_compute));
 
-    AppBuilder::new()
-        .group(sse_group)
-        .with_stack(HttpStack::default())
-        .with_observation(observation)
-        .build_with_state(state)
+    app.group(sse_group)
+}
+
+fn build_app(state: StreamState) -> axum::Router {
+    configure_app(RouterBuilder::new()).build_with_state(state)
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind: SocketAddr = "127.0.0.1:8082".parse()?;
-    let shutdown_cancel = CancelToken::new();
+    let shutdown_cancel = CancellationToken::new();
     let state = StreamState {
-        cpu_pool: CpuPool::new(4),
+        cpu_pool: BlockingExecutor::new(4),
         shutdown_cancel: shutdown_cancel.clone(),
         sse_clock: SseClock::Tokio,
         heartbeat: Duration::from_secs(15),
@@ -157,41 +158,115 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         step_gate: None,
     };
 
-    ServerHost::new(bind)
+    Server::new(bind)
         .with_drain_timeout(Duration::from_secs(5))
-        .run_build(move |_ctx| async move {
-            let cancel_for_drain = shutdown_cancel.clone();
-            let router = build_app(state, ObservationConfig::new());
-            Ok(
-                HostBuild::new(router, TaskSupervisor::<String>::new()).with_before_drain(
-                    move || async move {
-                        cancel_for_drain.cancel();
-                    },
-                ),
-            )
+        .with_before_drain(move || async move {
+            shutdown_cancel.cancel();
         })
+        .serve(build_app(state))
         .await?;
 
     Ok(())
 }
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(test)]
 mod tests {
-    use axum::http::StatusCode;
-    use serde_json::Value;
-    use svrkit::http::response::ManualSseClock;
-    use svrkit::testing::{SseItem, SseReadLimits};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
 
     #[tokio::test]
+    async fn before_drain_hook_cancels_active_sse_stream_for_clean_shutdown() {
+        let cpu_pool = BlockingExecutor::new(2);
+        let shutdown_cancel = CancellationToken::new();
+        let active_jobs = Arc::new(AtomicUsize::new(0));
+        let job_exited = Arc::new(Notify::new());
+        let step_gate = Arc::new(Notify::new());
+
+        let state = StreamState {
+            cpu_pool: cpu_pool.clone(),
+            shutdown_cancel: shutdown_cancel.clone(),
+            sse_clock: SseClock::Tokio,
+            heartbeat: Duration::from_secs(30),
+            active_jobs: Arc::clone(&active_jobs),
+            job_exited: Arc::clone(&job_exited),
+            step_gate: Some(Arc::clone(&step_gate)),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            Server::new(addr)
+                .with_drain_timeout(Duration::from_secs(2))
+                .with_before_drain(move || async move {
+                    shutdown_cancel.cancel();
+                })
+                .serve_with_shutdown(
+                    listener,
+                    async move {
+                        let _ = stop_rx.await;
+                    },
+                    move |_ctx| async move {
+                        Ok::<_, String>(ServerParts::from_router(build_app(state)))
+                    },
+                )
+                .await
+        });
+
+        let mut conn = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        conn.write_all(
+            b"GET /v1/stream/compute?steps=8 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("write request");
+
+        // Read until the first SSE frame arrives so the stream is active and gated on `step_gate`.
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 512];
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !String::from_utf8_lossy(&buf).contains("id: 1") {
+                let n = conn.read(&mut chunk).await.expect("read chunk");
+                assert!(n > 0, "stream closed before first frame");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        })
+        .await
+        .expect("receive first SSE frame");
+        assert_eq!(active_jobs.load(Ordering::Acquire), 1);
+
+        // Trigger server shutdown: `before_drain` cancels `shutdown_cancel`, closing the stream cleanly.
+        let _ = stop_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while conn.read(&mut chunk).await.expect("read until eof") > 0 {}
+        })
+        .await
+        .expect("active SSE stream must close promptly on shutdown");
+
+        server
+            .await
+            .expect("join server")
+            .expect("graceful drain without timeout");
+        assert_eq!(active_jobs.load(Ordering::Acquire), 0);
+        assert_eq!(cpu_pool.available_permits(), 2);
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
     async fn finite_sse_stream_computes_chunks_and_releases_all_permits() {
-        let cpu_pool = CpuPool::new(2);
+        use axum::http::StatusCode;
+        use serde_json::Value;
+        use svrkit::testing::TestContext;
+
+        let cpu_pool = BlockingExecutor::new(2);
         let active_jobs = Arc::new(AtomicUsize::new(0));
         let job_exited = Arc::new(Notify::new());
         let state = StreamState {
             cpu_pool: cpu_pool.clone(),
-            shutdown_cancel: CancelToken::new(),
+            shutdown_cancel: CancellationToken::new(),
             sse_clock: SseClock::Tokio,
             heartbeat: Duration::from_secs(30),
             active_jobs: Arc::clone(&active_jobs),
@@ -200,9 +275,9 @@ mod tests {
         };
 
         let ctx = TestContext::new(1_760_000_000_000);
-        let host = ctx.build_router(|_ctx, obs| build_app(state, obs));
+        let client = ctx.build_app(|_ctx, app| (state, configure_app(app)));
 
-        let resp = host.get("/v1/stream/compute?steps=3").send().await;
+        let resp = client.get("/v1/stream/compute?steps=3").send().await;
         resp.assert_status(StatusCode::OK);
         let frames = resp.sse_frames().expect("parse sse frames");
         assert_eq!(frames.len(), 3);
@@ -222,9 +297,14 @@ mod tests {
         assert_eq!(cpu_pool.available_permits(), 2);
     }
 
+    #[cfg(feature = "testing")]
     #[tokio::test]
     async fn client_disconnect_cancels_producer_and_leaks_zero_tasks_or_permits() {
-        let cpu_pool = CpuPool::new(2);
+        use axum::http::StatusCode;
+        use svrkit::axum::response::ManualSseClock;
+        use svrkit::testing::{SseItem, SseReadLimits, TestContext};
+
+        let cpu_pool = BlockingExecutor::new(2);
         let active_jobs = Arc::new(AtomicUsize::new(0));
         let job_exited = Arc::new(Notify::new());
         let step_gate = Arc::new(Notify::new());
@@ -232,7 +312,7 @@ mod tests {
 
         let state = StreamState {
             cpu_pool: cpu_pool.clone(),
-            shutdown_cancel: CancelToken::new(),
+            shutdown_cancel: CancellationToken::new(),
             sse_clock: SseClock::Manual(manual_clock.clone()),
             heartbeat: Duration::from_secs(5),
             active_jobs: Arc::clone(&active_jobs),
@@ -241,9 +321,9 @@ mod tests {
         };
 
         let ctx = TestContext::new(1_760_000_000_000);
-        let host = ctx.build_router(|_ctx, obs| build_app(state, obs));
+        let client = ctx.build_app(|_ctx, app| (state, configure_app(app)));
 
-        let mut stream = host.get("/v1/stream/compute?steps=8").send_stream().await;
+        let mut stream = client.get("/v1/stream/compute?steps=8").send_stream().await;
         stream.assert_status(StatusCode::OK);
 
         // Read first frame synchronously without waiting for EOF.

@@ -1,16 +1,21 @@
 //! Thin imperative command shell: atomic SQLite idempotency + `If-Match` optimistic locking.
 //!
 //! All database work executes synchronously inside `SqlitePool::write_tx_async` so write locks
-//! are never held across `.await` points.
+//! are never held across `.await` points. SQLite returns protocol-agnostic `IdempotentExecution`
+//! outcomes, and the HTTP handler boundary projects `Mismatch` via `IdempotencyMismatchPolicy`.
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use svrkit::db_sqlite::rusqlite::{OptionalExtension as _, Transaction, params};
-use svrkit::db_sqlite::{
-    IdempotentResponse, SqliteError, SqliteIdempotencySpec, execute_idempotent,
-};
-use svrkit::http::request::Path;
+use svrkit::axum::request::{IfMatchVersion, OptionalIdempotencyKey, ParsedJson, Path};
+use svrkit::axum::response::ReplyWithEtag;
+use svrkit::core::{DataIntegrityError, compute_payload_sha256};
+use svrkit::http::format_version_etag;
 use svrkit::prelude::*;
+use svrkit::sqlite::rusqlite::{OptionalExtension as _, Transaction, params};
+use svrkit::sqlite::{
+    IdempotencyReceipt, IdempotentExecution, SqliteError, SqliteIdempotencySpec,
+    execute_optional_idempotent,
+};
 
 use crate::AppState;
 use crate::model::{
@@ -19,7 +24,7 @@ use crate::model::{
 };
 
 const IDEMPOTENCY_SCOPE: &str = "GLOBAL";
-const CREATE_ENDPOINT: &str = "POST /v1/items";
+const CREATE_OPERATION: &str = "POST /v1/items";
 
 fn load_item_in_tx(tx: &Transaction<'_>, id: &ItemId) -> Result<Option<Item>, ApplicationError> {
     let row = tx
@@ -42,10 +47,10 @@ fn load_item_in_tx(tx: &Transaction<'_>, id: &ItemId) -> Result<Option<Item>, Ap
     let Some((raw_id, title, raw_version, created_at_ms, updated_at_ms)) = row else {
         return Ok(None);
     };
-    let parsed_id =
-        ItemId::parse(&raw_id).map_err(|err| CorruptFact::new("items", "id", err.to_string()))?;
+    let parsed_id = ItemId::parse(&raw_id)
+        .map_err(|err| DataIntegrityError::new("items", "id", err.to_string()))?;
     let version = u64::try_from(raw_version)
-        .map_err(|_| CorruptFact::new("items", "version", "negative version"))?;
+        .map_err(|_| DataIntegrityError::new("items", "version", "negative version"))?;
 
     Ok(Some(Item {
         id: parsed_id,
@@ -81,41 +86,49 @@ pub async fn create_item(
     parsed: ParsedJson<CreateItemRequest, CreateItemCommand>,
 ) -> Result<ReplyWithEtag<Item>, ApiError> {
     let cmd = parsed.into_inner();
-    let digest = svrkit::compute_payload_sha256(&cmd)
+    let digest = compute_payload_sha256(&cmd)
         .map_err(|err| ApiError::new(ApplicationError::internal_with_source(err)))?;
     let now_ms = state.clock.now_millis();
 
-    let (item, status, replayed) = state
+    let execution = state
         .pool
         .write_tx_async(move |tx| {
-            if let Some(key) = idem_key {
-                let spec = SqliteIdempotencySpec::new(
+            let spec = idem_key.as_ref().map(|key| {
+                SqliteIdempotencySpec::new(
                     IDEMPOTENCY_SCOPE,
-                    &key,
-                    CREATE_ENDPOINT,
+                    key,
+                    CREATE_OPERATION,
                     &digest,
                     now_ms,
-                );
-                let exec = execute_idempotent(tx, &spec, |tx| {
-                    let existing = load_item_in_tx(tx, &cmd.id)?;
-                    let created = decide_create(&cmd, existing.as_ref(), now_ms)?;
-                    insert_item_in_tx(tx, &created)?;
-                    Ok(IdempotentResponse::created(created))
-                })?;
-                let status = StatusCode::from_u16(exec.status_code).unwrap_or(StatusCode::CREATED);
-                Ok::<_, ApplicationError>((exec.response, status, exec.replayed))
-            } else {
+                )
+            });
+            execute_optional_idempotent(tx, spec.as_ref(), |tx| {
                 let existing = load_item_in_tx(tx, &cmd.id)?;
                 let created = decide_create(&cmd, existing.as_ref(), now_ms)?;
                 insert_item_in_tx(tx, &created)?;
-                Ok((created, StatusCode::CREATED, false))
-            }
+                Ok::<_, ApplicationError>(IdempotencyReceipt::with_code(
+                    StatusCode::CREATED.as_u16(),
+                    created,
+                ))
+            })
         })
         .await
         .map_err(ApiError::new)?;
 
+    let (receipt, replayed) = match execution {
+        IdempotentExecution::Executed(receipt) => (receipt, false),
+        IdempotentExecution::Replayed(receipt) => (receipt, true),
+        IdempotentExecution::Mismatch => {
+            return Err(ApiError::new(
+                state.idempotency_mismatch_policy.to_application_error(),
+            ));
+        }
+    };
+
+    let status = StatusCode::from_u16(receipt.code).unwrap_or(StatusCode::CREATED);
+    let item = receipt.payload;
     let location = format!("/v1/items/{}", item.id);
-    let etag = svrkit::http::protocol::format_version_etag(item.version);
+    let etag = format_version_etag(item.version);
     Ok(ReplyWithEtag::new(status, item, etag)
         .with_location(location)
         .with_idempotency_replayed(replayed))
@@ -176,4 +189,109 @@ pub async fn rename_item(
 
     let version = updated.version;
     Ok(ReplyWithEtag::ok_version(updated, version))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use svrkit::http::{IdempotencyMismatchPolicy, status_code};
+    use svrkit::sqlite::{SqlitePool, execute_idempotent};
+
+    use crate::migrations;
+
+    use super::*;
+
+    #[test]
+    fn sqlite_idempotency_runs_side_effect_once_across_replay_and_mismatch() {
+        let pool = SqlitePool::open_in_memory().expect("in-memory sqlite");
+        pool.migrate(&migrations()).expect("migrate");
+
+        let key = IdempotencyKey::parse_printable_128("idem-tx-1").expect("valid key");
+        let cmd_a = CreateItemCommand {
+            id: ItemId::parse("ord-1").expect("id"),
+            title: "Original".to_owned(),
+        };
+        let cmd_b = CreateItemCommand {
+            id: ItemId::parse("ord-2").expect("id"),
+            title: "Different".to_owned(),
+        };
+        let digest_a = compute_payload_sha256(&cmd_a).expect("digest a");
+        let digest_b = compute_payload_sha256(&cmd_b).expect("digest b");
+
+        let side_effects = AtomicUsize::new(0);
+
+        let first = pool
+            .write_tx::<_, ApplicationError, _>(|tx| {
+                let spec = SqliteIdempotencySpec::new(
+                    IDEMPOTENCY_SCOPE,
+                    &key,
+                    CREATE_OPERATION,
+                    &digest_a,
+                    1_000,
+                );
+                execute_idempotent(tx, &spec, |tx| {
+                    side_effects.fetch_add(1, Ordering::AcqRel);
+                    let existing = load_item_in_tx(tx, &cmd_a.id)?;
+                    let created = decide_create(&cmd_a, existing.as_ref(), 1_000)?;
+                    insert_item_in_tx(tx, &created)?;
+                    Ok(IdempotencyReceipt::with_code(201, created))
+                })
+            })
+            .expect("first execution");
+        assert!(first.is_executed());
+        assert_eq!(side_effects.load(Ordering::Acquire), 1);
+
+        let replayed = pool
+            .write_tx::<_, ApplicationError, _>(|tx| {
+                let spec = SqliteIdempotencySpec::new(
+                    IDEMPOTENCY_SCOPE,
+                    &key,
+                    CREATE_OPERATION,
+                    &digest_a,
+                    2_000,
+                );
+                execute_idempotent(tx, &spec, |tx| {
+                    side_effects.fetch_add(1, Ordering::AcqRel);
+                    let existing = load_item_in_tx(tx, &cmd_a.id)?;
+                    let created = decide_create(&cmd_a, existing.as_ref(), 2_000)?;
+                    insert_item_in_tx(tx, &created)?;
+                    Ok(IdempotencyReceipt::with_code(201, created))
+                })
+            })
+            .expect("replay execution");
+        assert!(replayed.is_replayed());
+        assert_eq!(replayed.receipt(), first.receipt());
+        assert_eq!(side_effects.load(Ordering::Acquire), 1);
+
+        let mismatch = pool
+            .write_tx::<_, ApplicationError, _>(|tx| {
+                let spec = SqliteIdempotencySpec::new(
+                    IDEMPOTENCY_SCOPE,
+                    &key,
+                    CREATE_OPERATION,
+                    &digest_b,
+                    3_000,
+                );
+                execute_idempotent(tx, &spec, |tx| {
+                    side_effects.fetch_add(1, Ordering::AcqRel);
+                    let existing = load_item_in_tx(tx, &cmd_b.id)?;
+                    let created = decide_create(&cmd_b, existing.as_ref(), 3_000)?;
+                    insert_item_in_tx(tx, &created)?;
+                    Ok(IdempotencyReceipt::with_code(201, created))
+                })
+            })
+            .expect("mismatch outcome");
+        assert_eq!(mismatch, IdempotentExecution::Mismatch);
+        assert_eq!(side_effects.load(Ordering::Acquire), 1);
+
+        assert_eq!(
+            status_code(&IdempotencyMismatchPolicy::Rejected422.to_application_error()),
+            422
+        );
+        assert_eq!(
+            status_code(&IdempotencyMismatchPolicy::Conflict409.to_application_error()),
+            409
+        );
+    }
 }

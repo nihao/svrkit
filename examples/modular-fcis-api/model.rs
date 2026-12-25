@@ -1,9 +1,10 @@
 //! Pure domain model and deterministic `decide_*` rules for the modular FCIS example.
 //!
-//! Zero I/O, zero SQLite/Axum runtime calls: every invariant is expressed as pure types and
+//! Zero I/O, zero SQLite/Axum/HTTP runtime calls: every invariant is expressed as pure types and
 //! functions operating on loaded facts + explicit timestamps.
 
 use serde::{Deserialize, Serialize};
+use svrkit::core::{ValidationErrors, define_id_type};
 use svrkit::prelude::*;
 
 define_id_type!(
@@ -89,7 +90,7 @@ pub struct ItemCursor {
     pub id: String,
 }
 
-/// Pure decision for creating an item: rejects duplicate IDs with `409 ITEM_ALREADY_EXISTS`.
+/// Pure decision for creating an item: rejects duplicate IDs with `ITEM_ALREADY_EXISTS` conflict.
 pub fn decide_create(
     cmd: &CreateItemCommand,
     existing: Option<&Item>,
@@ -110,8 +111,8 @@ pub fn decide_create(
     })
 }
 
-/// Pure decision for optimistic-locked rename: checks existence (`404`) and `If-Match` version
-/// (`412 PRECONDITION_FAILED`) before producing the next versioned state.
+/// Pure decision for optimistic-locked rename: checks existence (`NotFound`) and expected version
+/// (`PreconditionFailed`) before producing the next versioned state.
 pub fn decide_rename(
     existing: Option<&Item>,
     expected_version: u64,
@@ -145,6 +146,8 @@ pub fn decide_rename(
 
 #[cfg(test)]
 mod tests {
+    use svrkit::core::ErrorKind;
+
     use super::*;
 
     #[test]
@@ -154,7 +157,7 @@ mod tests {
             title: "".into(),
         })
         .expect_err("invalid fields");
-        assert_eq!(bad.status_code(), 422);
+        assert_eq!(bad.kind(), ErrorKind::Validation);
         assert_eq!(bad.invalid_parameters().len(), 2);
 
         let cmd = CreateItemCommand::try_from(CreateItemRequest {
@@ -167,14 +170,14 @@ mod tests {
         assert_eq!(created.title, "Initial");
 
         let dup = decide_create(&cmd, Some(&created), 2_000).expect_err("duplicate");
-        assert_eq!(dup.status_code(), 409);
+        assert_eq!(dup.kind(), ErrorKind::Conflict);
 
         let rename = RenameItemCommand::try_from(RenameItemRequest {
             title: "Updated".into(),
         })
         .expect("valid rename");
         let stale = decide_rename(Some(&created), 99, &rename, 3_000).expect_err("stale");
-        assert_eq!(stale.status_code(), 412);
+        assert_eq!(stale.kind(), ErrorKind::PreconditionFailed);
 
         let updated = decide_rename(Some(&created), 1, &rename, 3_000).expect("renamed");
         assert_eq!(updated.version, 2);

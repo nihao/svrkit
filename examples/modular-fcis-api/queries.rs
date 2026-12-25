@@ -3,11 +3,15 @@
 use axum::Json;
 use axum::extract::State;
 use serde::{Deserialize, Serialize};
-use svrkit::db_sqlite::SqliteError;
-use svrkit::db_sqlite::rusqlite::{OptionalExtension as _, params};
-use svrkit::http::request::{Path, Query};
+use svrkit::axum::request::{Path, Query};
+use svrkit::axum::response::ReplyWithEtag;
+use svrkit::core::{
+    DEFAULT_MAX_CURSOR_BYTES, DataIntegrityError, PageLimit, decode_optional_bounded_json_cursor,
+    encode_json_cursor,
+};
 use svrkit::prelude::*;
-use svrkit::{decode_optional_bounded_json_cursor, encode_json_cursor};
+use svrkit::sqlite::SqliteError;
+use svrkit::sqlite::rusqlite::{OptionalExtension as _, params};
 
 use crate::AppState;
 use crate::model::{Item, ItemCursor, ItemId};
@@ -60,9 +64,9 @@ pub async fn get_item(
                 return Ok::<_, ApplicationError>(None);
             };
             let parsed_id = ItemId::parse(&id)
-                .map_err(|err| CorruptFact::new("items", "id", err.to_string()))?;
+                .map_err(|err| DataIntegrityError::new("items", "id", err.to_string()))?;
             let version = u64::try_from(raw_version)
-                .map_err(|_| CorruptFact::new("items", "version", "negative version"))?;
+                .map_err(|_| DataIntegrityError::new("items", "version", "negative version"))?;
             Ok(Some(Item {
                 id: parsed_id,
                 title,
@@ -95,16 +99,14 @@ pub async fn list_items(
                 .with_detail(err.to_string()),
         )
     })?;
-    let after: Option<ItemCursor> = decode_optional_bounded_json_cursor(
-        params.cursor.as_deref(),
-        svrkit::core::DEFAULT_MAX_CURSOR_BYTES,
-    )
-    .map_err(|err| {
-        ApiError::new(
-            ApplicationError::bad_request("INVALID_CURSOR", "Invalid pagination cursor")
-                .with_detail(err.to_string()),
-        )
-    })?;
+    let after: Option<ItemCursor> =
+        decode_optional_bounded_json_cursor(params.cursor.as_deref(), DEFAULT_MAX_CURSOR_BYTES)
+            .map_err(|err| {
+                ApiError::new(
+                    ApplicationError::bad_request("INVALID_CURSOR", "Invalid pagination cursor")
+                        .with_detail(err.to_string()),
+                )
+            })?;
     let fetch_limit = i64::try_from(limit.fetch_limit()).unwrap_or(51);
 
     let rows = state
@@ -142,9 +144,9 @@ pub async fn list_items(
                 let (id, title, raw_version, created_at_ms, updated_at_ms) =
                     row.map_err(|err| ApplicationError::from(SqliteError::from(err)))?;
                 let parsed_id = ItemId::parse(&id)
-                    .map_err(|err| CorruptFact::new("items", "id", err.to_string()))?;
+                    .map_err(|err| DataIntegrityError::new("items", "id", err.to_string()))?;
                 let version = u64::try_from(raw_version)
-                    .map_err(|_| CorruptFact::new("items", "version", "negative version"))?;
+                    .map_err(|_| DataIntegrityError::new("items", "version", "negative version"))?;
                 out.push(Item {
                     id: parsed_id,
                     title,

@@ -1,6 +1,73 @@
 # `svrkit` 研发实施计划与交付验收记录
 
-- **当前状态**：`WP-0A` / `WP-0B` ~ `WP-7` 已完成仓库内代码、文档、示例与契约测试交付，并通过主会话独立验收（**2026-12-24**）。
+> **【版本与归档说明】**
+> 本文第 0 节记录 **`0.3.0`（Breaking Version）** 的架构边界与 **2026-12-25** 本仓验证结果；`0.3.0` 为破坏性版本，不保留 `0.2` 旧模块路径、类型名或 Feature 别名。
+> 第 1 节至第 4 节完整保留 **`0.2` 阶段（2026-12-24 验收）** 的研发实施计划、工作包交付明细与历史验收记录，仅供追溯参考。现行 `0.3` 使用与架构规范请以 [README.md](../README.md) 与 [docs/architecture.md](architecture.md) 为准。
+
+---
+
+## 0. `0.3.0` 架构边界与本仓验证记录
+
+### 0.1 `0.3.0` 架构边界
+
+- **协议层、框架集成与运行宿主三分**：`svrkit-http`（`http`）为零 Tokio / 零 Axum 纯同步 HTTP 协议层；Axum 0.8 集成归 `svrkit-axum`（`axum`，提供 `RouterBuilder::new`/`bare`、`HttpDefaults`、`RouteGroup` 与 `health_router`）；运行宿主收敛为 `svrkit-server`（`server`，`default = ["server"]`，提供 `Server::serve`/`run`、绑定 listener 后接收请求前自动首刷与周期调度、双阶段停机），且不反向依赖 `svrkit-axum`。
+- **测试与宿主、鉴权解耦**：`svrkit-testing`（`testing`）不依赖 `svrkit-server`，默认不启用 `auth`（仅在显式 `auth` 特性下联动 `svrkit-axum/auth`），提供共享可控时钟的 `TestContext`（含 `TestContext::readiness()`）与 `TestClient`。
+- **协议纯洁性与持久化隔离**：`svrkit-core` 移除 HTTP 状态码、Problem Details、`IdempotencyMismatchPolicy` 与 `SQLSTATE`；HTTP 错误与 `409`/`422` 幂等冲突投影归 `svrkit-http` / `svrkit-axum`；`svrkit-sqlite`（`sqlite`）与 `svrkit-postgres`（`postgres`，含 `sqlstate`）只负责持久化契约并机械禁止引入 HTTP 策略。
+- **工作区分组目录（16 个子包）**：子包按职责归入 `crates/foundation/{core,auth,config,runtime}`、`crates/web/{http,axum,server,openapi,testing,http-client}`、`crates/data/{postgres,sqlite,object-store}` 与 `crates/platform/{iam,llm,mcp-gateway}`（分组目录下不设 `Cargo.toml`，根保留门面 `svrkit` 与 `xtask`）。
+- **纯 IAM 决策与 OIDC 传输边界**：新增零 Tokio 纯决策包 `svrkit-iam`（`default = []`，可选 `access`/`identity`/`password`），根包提供 5 个非默认 Feature（`iam-access`、`iam-identity`、`iam = ["iam-access", "iam-identity"]` 不含 `iam-password`/`iam-oidc`、`iam-password`、`iam-oidc`）；`iam-oidc` 仅通过 `svrkit::http_client::oidc::OidcHttpClient` 实现 `oauth2` 5 `AsyncHttpClient` 供上游 `openidconnect` 使用，**绝非 IdP**。`mcp-gateway` 明确认证/审计后端故障 `500`/`503` Fail-Closed 脱敏且 `SecurityAuditSink` 仅用于观测（强一致持久化审计不归 sink）。
+- **适配器拆包、选型纪律与 Feature 净化**：拆分为 `svrkit-http-client`（`http-client`/`http-client-router`/`oidc`）与 `svrkit-llm`（`llm`）、`svrkit-object-store`（`s3-presign`/`object-store`）、`svrkit-mcp-gateway`（`mcp-gateway`），新增 `openapi-axum` 装配期审计路由；`telemetry` 与 `rustls-ring` 彻底分离；禁用 10 个 `0.2` 旧 Feature 别名；根 [src/prelude.rs](../src/prelude.rs) 受 `<= 15` 符号预算机械门禁约束。依赖策略遵循成熟库优先（`uuid`/`secrecy`/`zeroize`/`tokio-util`/`jiff`/`argon2`/`oauth2`）与模块/Feature 优先，保留 S3 SigV4 与有界限流以满足零 Tokio/可控时钟/RFC 9457 契约，暂不引入 Cedar（`tproject` 规范已明确退役）与 Apalis（SQLx `0.9` 与当前 PG `0.8` + `rusqlite` 不兼容）。
+
+### 0.2 `0.3.0` 历史基线验收记录（2026-12-25，IAM / OIDC 增量合入前）
+
+- **关联现行 `0.3` 文档**：[README.md](../README.md)｜[架构设计规范](architecture.md)｜[DOP / FCIS 工程指南](dop-fcis-guide.md)｜[`sport` 迁移指南](migration/sport.md)｜[`tproject` 迁移指南](migration/tproject.md)
+- **验收范围与时效界定**：下表数据仅记录 **2026-12-25 主会话在合入 `svrkit-iam` 与 `svrkit-http-client/oidc` 之前** 的 15 子包基线验收结果，**不代表当前 16 子包增量状态下的最终测试计数**，也不代表外部业务仓已完成真实迁移或现网端到端验收；该次运行未配置专用一次性 PostgreSQL 实例，真实 PG 集成测试为 `skipped`，**不视为真实 PostgreSQL 数据库已验收**。
+- **当前增量复验说明**：本工作区已合入 `crates/platform/iam`、`svrkit-http-client/oidc`、`tests/iam_contracts.rs` 以及扩展后的根/子包隔离与矩阵检查（见 [xtask/src/dag.rs](../xtask/src/dag.rs)、[xtask/src/matrix.rs](../xtask/src/matrix.rs)），请使用下方第 `0.3` 节命令执行实时全量复验，本文不预填未验收的静态总数。
+
+| 检查项（历史基线，IAM/OIDC 合入前） | 执行命令 / 条件 | 结果 | 历史统计说明 |
+| :--- | :--- | :--- | :--- |
+| **一键架构与全矩阵门禁** | `cargo run --frozen -p xtask -- verify` | **exit 0** | 架构 DAG、纯核/边界 AST、依赖隔离、`fmt`、`clippy -D warnings`、全特性 `--lib` check 均通过 |
+| **工作区全特性测试** | `workspace --all-features`（`libs`/`bins`/`tests`） | **355 passed / 5 ignored** | 历史 15 子包基线数；5 个 ignored 为真实 PG 集成测试（`SVRKIT_TEST_PG_URL unset`，显式 `skipped`） |
+| **文档测试（doctests）** | `--doc --workspace --all-features` | **24 passed** | 含 `README.md` 示例校验 |
+| **示例内置测试** | 3 个可编译示例 | **12 passed** | `minimal` **3**、`modular-fcis-api` **6**、`streaming-sse` **3** |
+| **独立复跑契约套件** | `integration` / `compatibility`（`--all-features`） | **14 / 26 passed** | `compatibility` 为 `sport=11`、`tproject=15`；均属上述 `workspace` 子集，**非新增数量，不与 355 重复合计** |
+| **独立 Feature 矩阵** | `xtask verify` 逐项先 `check --lib` 后 `test` | **全绿** | 历史基线根 Feature 矩阵 **31 组** + 子包矩阵 **14 组**（增量后已随元数据动态扩展） |
+| **Rustdoc 零警告检查** | `RUSTDOCFLAGS='-D warnings' cargo doc --frozen --no-deps --workspace --all-features` | **exit 0** | 全工作区公开文档与链接零警告 |
+| **文本卫生检查** | `git diff --check` | **exit 0** | 无尾部空白或冲突标记 |
+
+### 0.3 可复验标准命令
+
+```bash
+# 1. 0.3 一键架构不变量与全矩阵门禁（含 iam_contracts 与全部 IAM/OIDC 隔离规则）
+cargo run --frozen -p xtask -- verify
+
+# 2. 全工作区 rustdoc 零警告与 README doctests（含仅 server,testing 组合）
+RUSTDOCFLAGS='-D warnings' cargo doc --frozen --no-deps --workspace --all-features
+cargo test --frozen -p svrkit --doc --all-features
+cargo test --frozen -p svrkit --doc --no-default-features --features server,testing
+
+# 3. IAM 契约与 OIDC 传输专项测试
+cargo test --frozen -p svrkit --test iam_contracts --all-features
+cargo test --frozen -p svrkit-iam --no-default-features --features access,identity,password
+cargo test --frozen -p svrkit-http-client --no-default-features --features oidc
+
+# 4. 单独复核零 Tokio / 默认特性 / IAM / OIDC / 测试隔离（排除 dev-dependencies）
+cargo tree -p svrkit --no-default-features -e normal
+cargo tree -p svrkit --no-default-features --features http -e normal
+cargo tree -p svrkit --no-default-features --features iam -e normal
+cargo tree -p svrkit --no-default-features --features iam-oidc -e normal
+cargo tree -p svrkit -e normal
+cargo tree -p svrkit --no-default-features --features testing -e normal
+
+# 5. 条件真实 PostgreSQL 集成测试（必须仅指向专用一次性测试库，严禁共享/生产库）
+SVRKIT_TEST_PG_URL="postgres://postgres:postgres@127.0.0.1:5432/svrkit_disposable_test" \
+  cargo test --frozen -p svrkit-postgres --test postgres -- --ignored
+```
+
+---
+
+## 以下为 `0.2` 历史交付与验收归档（2026-12-24）
+
+- **历史状态（`0.2`）**：`WP-0A` / `WP-0B` ~ `WP-7` 已完成仓库内代码、文档、示例与契约测试交付，并通过主会话独立验收（**2026-12-24**）。
 - **架构原则**：**小型稳定纯核 + 每组件独立纯决策 + 可选适配器 + 应用组合根**（DOP / FCIS 与 `3+1` 切片为推荐落地实践，不强造空心样板）。
 - **角色分工**：
   - **Composer 2.5**：只读探索（源码、符号与契约基线盘点，不修改文件）。

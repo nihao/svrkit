@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Minimal `svrkit` service demonstrating config-first TOML loading, `/health/live` &
-//! `/health/ready` probes, a single application route, and graceful `ServerHost` shutdown.
+//! `/health/ready` probes via `StartupContext::readiness`, automatic `Server` probe refresh &
+//! supervision, and graceful shutdown.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -9,6 +10,7 @@ use axum::Json;
 use axum::routing::get;
 use serde::Deserialize;
 use serde_json::json;
+use svrkit::config::TomlConfigLoader;
 use svrkit::prelude::*;
 
 const EMBEDDED_CONFIG: &str = r#"
@@ -58,35 +60,37 @@ fn config_loader() -> TomlConfigLoader<'static> {
         .with_env_override_var("MINIMAL_CONFIG")
 }
 
-fn build_router(
+fn configure_router(
+    app: RouterBuilder<()>,
     cfg: &AppConfig,
     readiness: ReadinessRegistry,
-    observation: ObservationConfig,
-) -> axum::Router {
+) -> RouterBuilder<()> {
     let greeting = cfg.service.greeting.clone();
     let env_name = cfg.runtime.env.as_str();
 
-    AppBuilder::new()
-        .merge_stateless(health_router(
-            cfg.service.name.clone(),
-            env!("CARGO_PKG_VERSION"),
-            readiness,
-        ))
-        .route(
-            "/v1/hello",
-            get(move || {
-                let greeting = greeting.clone();
-                async move {
-                    Json(json!({
-                        "message": greeting,
-                        "env": env_name,
-                    }))
-                }
-            }),
-        )
-        .with_stack(HttpStack::default())
-        .with_observation(observation)
-        .build()
+    app.merge_stateless(health_router(
+        cfg.service.name.clone(),
+        env!("CARGO_PKG_VERSION"),
+        readiness,
+    ))
+    .route(
+        "/v1/hello",
+        get(move || {
+            let greeting = greeting.clone();
+            async move {
+                Json(json!({
+                    "message": greeting,
+                    "env": env_name,
+                }))
+            }
+        }),
+    )
+}
+
+fn build_router(cfg: &AppConfig, readiness: ReadinessRegistry) -> axum::Router {
+    // `RouterBuilder::new()` automatically applies default `HttpDefaults`
+    // (1 MiB body limit, 15s header timeout, baseline security headers, tracing, 404/405 Problems).
+    configure_router(RouterBuilder::new(), cfg, readiness).build()
 }
 
 fn register_default_probes(readiness: &ReadinessRegistry) -> Result<(), String> {
@@ -103,18 +107,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind: SocketAddr = cfg.http.bind_addr.parse()?;
     let drain_timeout = Duration::from_secs(cfg.http.drain_timeout_secs);
 
-    ServerHost::new(bind)
+    // `Server::run` provides a single `ctx.readiness`, automatically performs the initial
+    // probe refresh, schedules periodic refreshes, and drains gracefully on shutdown.
+    Server::new(bind)
         .with_drain_timeout(drain_timeout)
-        .run_build(move |ctx| async move {
-            let readiness = ReadinessRegistry::new(ctx.shutdown.clone());
-            register_default_probes(&readiness)?;
-            let _ = readiness.refresh_all().await;
-
-            let mut supervisor = TaskSupervisor::<String>::new();
-            readiness.spawn_refresh(&mut supervisor);
-
-            let router = build_router(&cfg, readiness, ObservationConfig::new());
-            Ok(HostBuild::new(router, supervisor))
+        .run(move |ctx| async move {
+            register_default_probes(&ctx.readiness)?;
+            let router = build_router(&cfg, ctx.readiness);
+            Ok::<_, String>(ServerParts::from_router(router))
         })
         .await?;
 
@@ -124,6 +124,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+
+    use svrkit::runtime::ReadinessCode;
 
     use super::*;
 
@@ -151,59 +153,63 @@ mod tests {
             .expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (reg_tx, reg_rx) = tokio::sync::oneshot::channel::<ReadinessRegistry>();
 
         let server = tokio::spawn(async move {
-            ServerHost::new(addr)
+            Server::new(addr)
                 .with_drain_timeout(Duration::from_secs(2))
-                .serve_build_with_shutdown(
+                .serve_with_shutdown(
                     listener,
                     async move {
                         let _ = stop_rx.await;
                     },
                     move |ctx| async move {
-                        let readiness = ReadinessRegistry::new(ctx.shutdown.clone());
-                        register_default_probes(&readiness)?;
-                        let _ = readiness.refresh_all().await;
-
-                        let mut supervisor = TaskSupervisor::<String>::new();
-                        readiness.spawn_refresh(&mut supervisor);
-
-                        let router = build_router(&cfg, readiness, ObservationConfig::new());
-                        Ok(HostBuild::new(router, supervisor))
+                        register_default_probes(&ctx.readiness)?;
+                        let _ = reg_tx.send(ctx.readiness.clone());
+                        let router = build_router(&cfg, ctx.readiness);
+                        Ok::<_, String>(ServerParts::from_router(router))
                     },
                 )
                 .await
         });
+
+        let readiness = reg_rx.await.expect("receive startup readiness");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !readiness.is_ready() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("server auto-refreshes registered probes on startup");
 
         let _ = stop_tx.send(());
         server
             .await
             .expect("join server task")
             .expect("clean shutdown");
+
+        assert!(!readiness.is_ready());
+        assert_eq!(readiness.snapshot().code, ReadinessCode::ShuttingDown);
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(feature = "testing")]
     #[tokio::test]
     async fn health_and_hello_routes_follow_readiness_lifecycle() {
         use axum::http::StatusCode;
         use serde_json::Value;
+        use svrkit::runtime::DEFAULT_READINESS_MAX_AGE;
+        use svrkit::testing::TestContext;
 
         let cfg: AppConfig = config_loader()
             .load_with_map(&HashMap::from([("GREETING", "hi-test")]))
             .expect("load config");
         let ctx = TestContext::new(1_760_000_000_000);
-        let readiness = ReadinessRegistry::with_clock(
-            ctx.host().shutdown.clone(),
-            ctx.clock().clone(),
-            std::time::Duration::from_secs(5),
-            std::time::Duration::from_secs(30),
-        );
-        register_default_probes(&readiness).expect("register probe");
+        register_default_probes(ctx.readiness()).expect("register probe");
 
-        let readiness_for_build = readiness.clone();
-        let host = ctx.build_router(|_ctx, obs| build_router(&cfg, readiness_for_build, obs));
+        let client = ctx
+            .build_stateless_app(|ctx, app| configure_router(app, &cfg, ctx.readiness().clone()));
 
-        let live: Value = host
+        let live: Value = client
             .get("/health/live")
             .send()
             .await
@@ -212,13 +218,15 @@ mod tests {
             .expect("json");
         assert_eq!(live["code"], "SERVICE_LIVE");
 
-        host.get("/health/ready")
+        // In tests, probe refresh is controlled explicitly via `ctx.readiness().refresh_all()`.
+        client
+            .get("/health/ready")
             .send()
             .await
             .assert_problem(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_NOT_READY");
 
-        let _ = readiness.refresh_all().await;
-        let ready: Value = host
+        let _ = ctx.readiness().refresh_all().await;
+        let ready: Value = client
             .get("/health/ready")
             .send()
             .await
@@ -227,7 +235,7 @@ mod tests {
             .expect("json");
         assert_eq!(ready["code"], "SERVICE_READY");
 
-        let hello: Value = host
+        let hello: Value = client
             .get("/v1/hello")
             .send()
             .await
@@ -236,5 +244,29 @@ mod tests {
             .expect("json");
         assert_eq!(hello["message"], "hi-test");
         assert_eq!(hello["env"], "development");
+
+        // Unified clock: advancing past readiness max_age turns readiness stale.
+        ctx.advance_clock(DEFAULT_READINESS_MAX_AGE + Duration::from_secs(1));
+        client
+            .get("/health/ready")
+            .send()
+            .await
+            .assert_problem(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_NOT_READY");
+
+        let _ = ctx.readiness().refresh_all().await;
+        client
+            .get("/health/ready")
+            .send()
+            .await
+            .assert_status(StatusCode::OK);
+
+        // Unified shutdown: beginning shutdown immediately marks readiness unready.
+        ctx.begin_shutdown();
+        assert!(ctx.shutdown().is_shutting_down());
+        client
+            .get("/health/ready")
+            .send()
+            .await
+            .assert_problem(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_NOT_READY");
     }
 }
