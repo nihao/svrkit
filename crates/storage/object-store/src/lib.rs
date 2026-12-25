@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 //! Synchronous AWS Signature Version 4 (`AWS4-HMAC-SHA256`) presigning and request header
-//! signing, validated [`ObjectKey`] and content-addressed SHA-256 key primitives, bounded HTTP
-//! byte-range parsing, and optional (`backend` feature) async `ObjectStorage` implementations
-//! (`LocalFsStorage` and `S3Storage`) for `svrkit`.
+//! signing, validated [`ObjectKey`] / [`ObjectPrefix`] and content-addressed SHA-256 key
+//! primitives, bounded HTTP byte-range & S3 `ListObjectsV2` XML parsing, and optional (`backend`
+//! feature) pluggable async `ObjectStorage` providers (`providers::local_fs`, `providers::s3`) for
+//! `svrkit`.
 //!
 //! By default (`default = []`), this crate has zero Tokio or I/O dependencies and exposes only
 //! deterministic, explicit-timestamp object-store and S3 SigV4 signing primitives. Enable the
-//! `backend` feature to pull in the async `ObjectStorage` trait, `LocalFsStorage`,
-//! `S3Storage`, and `svrkit-runtime` readiness integration.
+//! `backend` feature to pull in the async `ObjectStorage` trait, pluggable storage providers,
+//! and `svrkit-runtime` readiness integration.
 //!
 //! # Example (zero-Tokio SigV4 signing & content-addressed keys)
 //!
@@ -45,17 +46,18 @@
 mod pure;
 
 #[cfg(feature = "backend")]
-mod local_fs;
-#[cfg(feature = "backend")]
-mod s3;
+pub mod providers;
 #[cfg(feature = "backend")]
 mod storage;
 
-// Object keys, SHA-256 digests, and HTTP byte-range primitives.
+// Object keys, prefixes, SHA-256 digests, pagination & XML parsers, and HTTP byte-range primitives.
 pub use pure::{
-    ByteRange, ContentRange, MAX_OBJECT_KEY_LEN, MAX_OBJECT_KEY_SEGMENT_LEN, MAX_SAFE_SEGMENT_LEN,
-    ObjectKey, RangeError, Sha256Digest, content_addressed_key, content_addressed_key_for_digest,
-    parse_content_range, validate_safe_path_segment,
+    ByteRange, ContentRange, DEFAULT_LIST_MAX_KEYS, DEFAULT_MAX_LIST_RESPONSE_BYTES,
+    ListObjectsOptions, ListObjectsPage, ListedObject, MAX_CONTINUATION_TOKEN_LEN,
+    MAX_LIST_KEYS_PER_PAGE, MAX_OBJECT_KEY_LEN, MAX_OBJECT_KEY_SEGMENT_LEN, MAX_SAFE_SEGMENT_LEN,
+    ObjectKey, ObjectPrefix, RangeError, S3ListXmlError, Sha256Digest, content_addressed_key,
+    content_addressed_key_for_digest, extract_s3_xml_error_code, parse_content_range,
+    parse_s3_list_objects_v2_xml, validate_safe_path_segment,
 };
 
 // Zero-Tokio AWS SigV4 (S3 / R2) presigning and header signing primitives.
@@ -77,8 +79,10 @@ pub use storage::{
 
 // Local filesystem backend (`backend` feature).
 #[cfg(feature = "backend")]
-pub use local_fs::{CleanupReport, LocalFsConfig, LocalFsStorage};
+pub use providers::local_fs::{CleanupReport, LocalFsConfig, LocalFsStorage};
 
 // S3-compatible HTTP/HTTPS backend (`backend` feature).
 #[cfg(feature = "backend")]
-pub use s3::{DEFAULT_S3_CONNECT_TIMEOUT, DEFAULT_S3_REQUEST_TIMEOUT, S3Storage, S3StorageConfig};
+pub use providers::s3::{
+    DEFAULT_S3_CONNECT_TIMEOUT, DEFAULT_S3_REQUEST_TIMEOUT, S3Storage, S3StorageConfig,
+};

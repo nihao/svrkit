@@ -1553,6 +1553,7 @@ mod tests {
             "crates/security/iam/src/password.rs",
             "crates/ai/llm/src/protocol/openai.rs",
             "crates/ai/llm/src/protocol/gemini.rs",
+            "crates/storage/object-store/src/pure/list.rs",
             "crates/ai/mcp-gateway/src/gateway.rs",
         ] {
             assert!(rels.contains(Path::new(expected)), "missing `{expected}`");

@@ -189,6 +189,76 @@ impl AsRef<str> for ObjectKey {
     }
 }
 
+/// Validated, traversal-safe relative prefix used for [`crate::ObjectStorage::list_prefix`].
+///
+/// Guarantees:
+/// - Empty (`""`, listing from bucket/root) or `1..=1024` ASCII bytes.
+/// - No leading `/` and no empty (`//`) segments; an optional trailing `/` is permitted to
+///   restrict listing to a logical directory prefix.
+/// - Every non-empty `/`-separated segment is `1..=255` ASCII bytes, starts with `[A-Za-z0-9_-]`
+///   (forbidding `.`, `..`, and dot-prefixed hidden/temp files), and contains only
+///   `[A-Za-z0-9._-]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObjectPrefix(String);
+
+impl ObjectPrefix {
+    /// Returns an empty prefix matching all objects under the storage root/bucket.
+    #[must_use]
+    pub const fn root() -> Self {
+        Self(String::new())
+    }
+
+    /// Parses and validates a relative object listing prefix.
+    pub fn parse(raw: &str) -> Result<Self, PresignError> {
+        if raw.is_empty() {
+            return Ok(Self::root());
+        }
+        if raw.len() > MAX_OBJECT_KEY_LEN {
+            return Err(PresignError::BadRequest(format!(
+                "object prefix must be at most {MAX_OBJECT_KEY_LEN} ASCII bytes"
+            )));
+        }
+        if raw.starts_with('/') {
+            return Err(PresignError::BadRequest(
+                "object prefix must not start with '/'".into(),
+            ));
+        }
+        let body = raw.strip_suffix('/').unwrap_or(raw);
+        if body.is_empty() {
+            return Err(PresignError::BadRequest(
+                "object prefix must not be '/'".into(),
+            ));
+        }
+        // Validate every non-empty segment using the same strict rules as ObjectKey.
+        let _ = ObjectKey::parse(body)?;
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Returns `true` when this prefix matches the root/bucket (empty string).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Returns the validated prefix string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ObjectPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for ObjectPrefix {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Validates an object-key path segment against `[A-Za-z0-9_-]{1,64}` to prevent path traversal
 /// (`..`, `/`, `\`, whitespace, or control characters).
 pub fn validate_safe_path_segment(field: &str, value: &str) -> Result<(), PresignError> {

@@ -11,7 +11,8 @@ use svrkit_runtime::readiness::{ProbeSpec, ReadinessRegistrationError, Readiness
 use tokio::sync::Semaphore;
 
 use crate::pure::{
-    ByteRange, ObjectKey, PresignError, RangeError, Sha256Digest, content_addressed_key_for_digest,
+    ByteRange, ListObjectsOptions, ListObjectsPage, ObjectKey, PresignError, RangeError,
+    Sha256Digest, content_addressed_key_for_digest,
 };
 
 /// Default maximum full-object payload size (`64 MiB`).
@@ -143,6 +144,8 @@ pub enum StorageError {
         expected: Sha256Digest,
         actual: Sha256Digest,
     },
+    #[error("invalid continuation cursor: {0}")]
+    InvalidCursor(&'static str),
     #[error("path security violation: {0}")]
     PathSecurity(&'static str),
     #[error("operation cancelled")]
@@ -197,6 +200,12 @@ pub trait ObjectStorage: Send + Sync {
     /// Deletes the object at `key` idempotently (deleting a non-existent key returns `Ok(())`).
     fn delete<'a>(&'a self, key: &'a ObjectKey) -> BoxStorageFuture<'a, ()>;
 
+    /// Lists objects matching `options.prefix` in lexicographic key order with cursor pagination.
+    fn list_prefix<'a>(
+        &'a self,
+        options: &'a ListObjectsOptions,
+    ) -> BoxStorageFuture<'a, ListObjectsPage>;
+
     /// Performs a bounded readiness check suitable for [`ReadinessRegistry`].
     fn check_readiness<'a>(&'a self) -> BoxStorageFuture<'a, ()>;
 }
@@ -247,6 +256,12 @@ pub trait AsyncObjectStorage: Send + Sync {
         key: &'a ObjectKey,
     ) -> impl Future<Output = Result<(), StorageError>> + Send + 'a;
 
+    /// Lists objects matching `options.prefix` in lexicographic key order with cursor pagination.
+    fn list_prefix<'a>(
+        &'a self,
+        options: &'a ListObjectsOptions,
+    ) -> impl Future<Output = Result<ListObjectsPage, StorageError>> + Send + 'a;
+
     /// Performs a bounded readiness check suitable for [`ReadinessRegistry`].
     fn check_readiness<'a>(&'a self) -> impl Future<Output = Result<(), StorageError>> + Send + 'a;
 }
@@ -283,6 +298,13 @@ impl<T: AsyncObjectStorage> ObjectStorage for T {
 
     fn delete<'a>(&'a self, key: &'a ObjectKey) -> BoxStorageFuture<'a, ()> {
         Box::pin(AsyncObjectStorage::delete(self, key))
+    }
+
+    fn list_prefix<'a>(
+        &'a self,
+        options: &'a ListObjectsOptions,
+    ) -> BoxStorageFuture<'a, ListObjectsPage> {
+        Box::pin(AsyncObjectStorage::list_prefix(self, options))
     }
 
     fn check_readiness<'a>(&'a self) -> BoxStorageFuture<'a, ()> {

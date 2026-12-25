@@ -7,6 +7,7 @@
 //! and delegate cryptography to `svrkit_core::crypto` (audited `sha2`, `hmac`, `subtle`).
 
 mod key;
+mod list;
 mod range;
 mod sigv4;
 
@@ -22,8 +23,14 @@ pub enum PresignError {
 }
 
 pub use key::{
-    MAX_OBJECT_KEY_LEN, MAX_OBJECT_KEY_SEGMENT_LEN, MAX_SAFE_SEGMENT_LEN, ObjectKey, Sha256Digest,
-    content_addressed_key, content_addressed_key_for_digest, validate_safe_path_segment,
+    MAX_OBJECT_KEY_LEN, MAX_OBJECT_KEY_SEGMENT_LEN, MAX_SAFE_SEGMENT_LEN, ObjectKey, ObjectPrefix,
+    Sha256Digest, content_addressed_key, content_addressed_key_for_digest,
+    validate_safe_path_segment,
+};
+pub use list::{
+    DEFAULT_LIST_MAX_KEYS, DEFAULT_MAX_LIST_RESPONSE_BYTES, ListObjectsOptions, ListObjectsPage,
+    ListedObject, MAX_CONTINUATION_TOKEN_LEN, MAX_LIST_KEYS_PER_PAGE, S3ListXmlError,
+    extract_s3_xml_error_code, parse_s3_list_objects_v2_xml,
 };
 pub use range::{ByteRange, ContentRange, RangeError, parse_content_range};
 #[cfg(feature = "backend")]

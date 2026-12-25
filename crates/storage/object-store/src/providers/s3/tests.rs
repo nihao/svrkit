@@ -1,0 +1,761 @@
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use percent_encoding::percent_decode_str;
+use svrkit_runtime::lifecycle::Lifecycle;
+use svrkit_runtime::readiness::{ProbeSpec, ReadinessRegistry};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use crate::pure::RangeError;
+use crate::storage::{get_content_addressed, put_content_addressed, register_storage_readiness};
+
+use super::*;
+
+const MOCK_AK: &str = "AKIA_MOCK_KEY_12345";
+const MOCK_SK: &str = "SUPER_SECRET_MOCK_S3_KEY_987654321";
+const MOCK_REGION: &str = "us-east-1";
+const MOCK_BUCKET: &str = "test-bucket";
+
+#[derive(Clone, Default)]
+enum RangeFault {
+    #[default]
+    None,
+    Return200FullBody,
+    WrongContentRange,
+    TruncatedBody,
+    ExtraBytesBody,
+}
+
+type MockObjectMap = HashMap<String, (Vec<u8>, Option<String>)>;
+
+#[derive(Default)]
+struct MockS3State {
+    objects: Mutex<MockObjectMap>,
+    force_redirect: AtomicBool,
+    unhealthy_bucket: AtomicBool,
+    corrupt_get: AtomicBool,
+    force_500_with_sensitive_body: AtomicBool,
+    range_fault: Mutex<RangeFault>,
+    get_delay_ms: AtomicUsize,
+    active_gets: AtomicUsize,
+    max_concurrent_gets_observed: AtomicUsize,
+    requests_seen: AtomicUsize,
+}
+
+struct MockS3Server {
+    endpoint: String,
+    state: Arc<MockS3State>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for MockS3Server {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+async fn spawn_mock_s3() -> MockS3Server {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback mock");
+    let addr = listener.local_addr().expect("local addr");
+    let state = Arc::new(MockS3State::default());
+    let state_srv = Arc::clone(&state);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let state = Arc::clone(&state_srv);
+            tokio::spawn(async move {
+                handle_http_connection(&mut stream, &state).await;
+            });
+        }
+    });
+
+    MockS3Server {
+        endpoint: format!("http://{addr}"),
+        state,
+        handle,
+    }
+}
+
+fn parse_query_params(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let dk = percent_decode_str(k).decode_utf8_lossy().into_owned();
+        let dv = percent_decode_str(v).decode_utf8_lossy().into_owned();
+        map.insert(dk, dv);
+    }
+    map
+}
+
+async fn handle_http_connection(stream: &mut tokio::net::TcpStream, state: &MockS3State) {
+    let mut buf = Vec::new();
+    let mut tmp = [0_u8; 4096];
+    let header_end;
+    loop {
+        let Ok(n) = stream.read(&mut tmp).await else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+
+    let header_text = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("/");
+    let (path, raw_query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+
+    let content_len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_len {
+        let Ok(n) = stream.read(&mut tmp).await else {
+            return;
+        };
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_len);
+
+    state.requests_seen.fetch_add(1, Ordering::Relaxed);
+
+    let auth_ok = headers
+        .get("authorization")
+        .is_some_and(|a| a.starts_with("AWS4-HMAC-SHA256 Credential=") && a.contains("Signature="));
+    let date_ok = headers.contains_key("x-amz-date");
+    let body_sha = Sha256Digest::of_bytes(&body).to_hex();
+    let sha_ok = headers
+        .get("x-amz-content-sha256")
+        .is_some_and(|h| h == &body_sha);
+    if !(auth_ok && date_ok && sha_ok) {
+        let xml = "<Error><Code>SignatureDoesNotMatch</Code></Error>";
+        let resp = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+            xml.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        return;
+    }
+
+    if state.force_redirect.load(Ordering::Acquire) {
+        let resp = "HTTP/1.1 302 Found\r\nLocation: https://evil.example.com/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(resp.as_bytes()).await;
+        return;
+    }
+
+    let bucket_prefix = format!("/{MOCK_BUCKET}");
+    if path == bucket_prefix || path == format!("{bucket_prefix}/") {
+        if method == "HEAD" {
+            if state.unhealthy_bucket.load(Ordering::Acquire) {
+                let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else {
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+            return;
+        }
+        if method == "GET" {
+            let params = parse_query_params(raw_query);
+            if params.get("list-type").map(String::as_str) == Some("2") {
+                let prefix = params.get("prefix").map(String::as_str).unwrap_or("");
+                let cursor = params.get("continuation-token").map(String::as_str);
+                let max_keys: usize = params
+                    .get("max-keys")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1000);
+
+                let mut matched: Vec<(String, usize)> = state
+                    .objects
+                    .lock()
+                    .expect("lock")
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(prefix))
+                    .filter(|(k, _)| cursor.is_none_or(|c| k.as_str() > c))
+                    .map(|(k, (v, _))| (k.clone(), v.len()))
+                    .collect();
+                matched.sort_by(|a, b| a.0.cmp(&b.0));
+
+                let is_truncated = matched.len() > max_keys;
+                if is_truncated {
+                    matched.truncate(max_keys);
+                }
+                let next_token = if is_truncated {
+                    matched.last().map(|(k, _)| k.clone())
+                } else {
+                    None
+                };
+
+                let mut xml = String::from(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#,
+                );
+                xml.push_str(&format!("<IsTruncated>{is_truncated}</IsTruncated>"));
+                if let Some(tok) = next_token {
+                    xml.push_str(&format!(
+                        "<NextContinuationToken>{tok}</NextContinuationToken>"
+                    ));
+                }
+                for (k, size) in matched {
+                    xml.push_str(&format!(
+                        "<Contents><Key>{k}</Key><LastModified>2026-01-15T12:00:00.000Z</LastModified><ETag>&quot;mock-etag&quot;</ETag><Size>{size}</Size></Contents>"
+                    ));
+                }
+                xml.push_str("</ListBucketResult>");
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                    xml.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                return;
+            }
+        }
+    }
+
+    if state.force_500_with_sensitive_body.load(Ordering::Acquire) {
+        let xml = "<Error><Code>InternalError</Code><Message>https://internal.secret/?token=leak_me_123</Message></Error>";
+        let resp = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+            xml.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        return;
+    }
+
+    let Some(key) = path.strip_prefix(&format!("/{MOCK_BUCKET}/")) else {
+        let xml = "<Error><Code>NoSuchBucket</Code></Error>";
+        let resp = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+            xml.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        return;
+    };
+
+    match method {
+        "PUT" => {
+            let ct = headers.get("content-type").cloned();
+            let etag = format!("\"{body_sha}\"");
+            state
+                .objects
+                .lock()
+                .expect("lock")
+                .insert(key.to_owned(), (body, ct));
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+        "HEAD" => {
+            let found = state.objects.lock().expect("lock").get(key).cloned();
+            match found {
+                Some((data, ct)) => {
+                    let ct_hdr = ct.map_or_else(String::new, |c| format!("Content-Type: {c}\r\n"));
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{ct_hdr}ETag: \"mock-etag\"\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+                None => {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            }
+        }
+        "GET" => {
+            let active = state.active_gets.fetch_add(1, Ordering::AcqRel) + 1;
+            state
+                .max_concurrent_gets_observed
+                .fetch_max(active, Ordering::AcqRel);
+            let delay = state.get_delay_ms.load(Ordering::Acquire);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+            }
+
+            let found = state.objects.lock().expect("lock").get(key).cloned();
+            match found {
+                None => {
+                    let xml = "<Error><Code>NoSuchKey</Code></Error>";
+                    let resp = format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                        xml.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+                Some((mut data, ct)) => {
+                    if let Some(range_hdr) = headers.get("range") {
+                        let fault = state.range_fault.lock().expect("lock").clone();
+                        match fault {
+                            RangeFault::Return200FullBody => {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    data.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.write_all(&data).await;
+                            }
+                            RangeFault::WrongContentRange => {
+                                let slice = &data[..data.len().min(2)];
+                                let head = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    data.len(),
+                                    slice.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.write_all(slice).await;
+                            }
+                            RangeFault::TruncatedBody => {
+                                let head = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/{}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+                                    data.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.write_all(&data[2..4]).await;
+                            }
+                            RangeFault::ExtraBytesBody => {
+                                let head = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/{}\r\nContent-Length: 6\r\nConnection: close\r\n\r\n",
+                                    data.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.write_all(&data[2..8]).await;
+                            }
+                            RangeFault::None => {
+                                let span = range_hdr.strip_prefix("bytes=").unwrap_or("");
+                                let (s_str, e_str) = span.split_once('-').unwrap_or(("0", "0"));
+                                let start: usize = s_str.parse().unwrap_or(0);
+                                let end: usize = e_str.parse().unwrap_or(0);
+                                if data.is_empty() || start >= data.len() {
+                                    let resp = format!(
+                                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        data.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                } else {
+                                    let clamped_end = end.min(data.len() - 1);
+                                    let slice = &data[start..=clamped_end];
+                                    let head = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{clamped_end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        data.len(),
+                                        slice.len()
+                                    );
+                                    let _ = stream.write_all(head.as_bytes()).await;
+                                    let _ = stream.write_all(slice).await;
+                                }
+                            }
+                        }
+                    } else {
+                        if state.corrupt_get.load(Ordering::Acquire) && !data.is_empty() {
+                            data[0] ^= 0xff;
+                        }
+                        let ct_hdr =
+                            ct.map_or_else(String::new, |c| format!("Content-Type: {c}\r\n"));
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{ct_hdr}ETag: \"mock-etag\"\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(&data).await;
+                    }
+                }
+            }
+            state.active_gets.fetch_sub(1, Ordering::AcqRel);
+        }
+        "DELETE" => {
+            state.objects.lock().expect("lock").remove(key);
+            let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+        _ => {
+            let resp =
+                "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    }
+}
+
+fn build_test_s3(endpoint: &str) -> S3Storage {
+    S3Storage::new(
+        S3StorageConfig::new(endpoint, MOCK_BUCKET, MOCK_REGION, MOCK_AK, MOCK_SK)
+            .with_addressing_style(S3AddressingStyle::PathStyle)
+            .with_no_proxy(true)
+            .with_clock(EpochClock::fixed_secs(1_700_000_000)),
+    )
+    .expect("build S3Storage without global rustls CryptoProvider")
+}
+
+#[test]
+fn s3_config_uses_secret_string_accepts_str_string_secret_and_redacts_debug() {
+    let cfg = S3StorageConfig::new(
+        "https://s3.example.com",
+        MOCK_BUCKET,
+        MOCK_REGION,
+        SecretString::from(MOCK_AK),
+        MOCK_SK.to_owned(),
+    )
+    .with_session_token("TEMP_SESSION_TOKEN_SECRET")
+    .with_addressing_style(S3AddressingStyle::PathStyle)
+    .with_no_proxy(true)
+    .with_clock(EpochClock::fixed_secs(1_700_000_000));
+
+    assert_eq!(cfg.access_key_id.expose_secret(), MOCK_AK);
+    assert_eq!(cfg.secret_access_key.expose_secret(), MOCK_SK);
+    assert_eq!(
+        cfg.session_token.as_ref().map(SecretString::expose_secret),
+        Some("TEMP_SESSION_TOKEN_SECRET")
+    );
+
+    let cfg_dbg = format!("{cfg:?}");
+    assert!(!cfg_dbg.contains(MOCK_AK));
+    assert!(!cfg_dbg.contains(MOCK_SK));
+    assert!(!cfg_dbg.contains("TEMP_SESSION_TOKEN_SECRET"));
+
+    let storage = S3Storage::new(cfg).expect("build S3Storage");
+    let storage_dbg = format!("{storage:?}");
+    assert!(!storage_dbg.contains(MOCK_AK));
+    assert!(!storage_dbg.contains(MOCK_SK));
+    assert!(!storage_dbg.contains("TEMP_SESSION_TOKEN_SECRET"));
+
+    let key = ObjectKey::parse("docs/hello.txt").unwrap();
+    let presigned = storage
+        .presign_url(SigV4Method::Get, &key, 300, None)
+        .expect("presign");
+    assert!(presigned.expose_url().contains("X-Amz-Security-Token="));
+    assert!(presigned.expose_url().contains("X-Amz-Signature="));
+}
+
+#[tokio::test]
+async fn s3_e2e_put_get_head_delete_list_prefix_and_redaction() {
+    let server = spawn_mock_s3().await;
+    let storage = build_test_s3(&server.endpoint);
+
+    let dbg = format!("{storage:?}");
+    assert!(!dbg.contains(MOCK_SK));
+    assert!(!dbg.contains(MOCK_AK));
+
+    let payload = Bytes::from_static(b"s3-content-addressed-payload-bytes");
+    let (key, meta) = put_content_addressed(
+        &storage,
+        "objects",
+        payload.clone(),
+        Some("application/octet-stream".into()),
+    )
+    .await
+    .expect("put_content_addressed");
+    assert_eq!(meta.size, payload.len() as u64);
+
+    let head = storage.head(&key).await.expect("head");
+    assert_eq!(head.size, payload.len() as u64);
+    assert_eq!(
+        head.content_type.as_deref(),
+        Some("application/octet-stream")
+    );
+
+    let got = get_content_addressed(&storage, &key)
+        .await
+        .expect("get_content_addressed");
+    assert_eq!(got.bytes, payload);
+
+    // Seed extra objects and verify ListObjectsV2 prefix filtering + pagination + last_modified.
+    for (k, v) in [
+        ("gc/01/a.bin", b"1".as_slice()),
+        ("gc/01/b.bin", b"22".as_slice()),
+        ("gc/02/c.bin", b"333".as_slice()),
+    ] {
+        storage
+            .put(
+                &ObjectKey::parse(k).unwrap(),
+                Bytes::copy_from_slice(v),
+                PutOptions::new(),
+            )
+            .await
+            .expect("seed");
+    }
+
+    let page1 = storage
+        .list_prefix(
+            &ListObjectsOptions::new()
+                .try_with_prefix("gc/")
+                .unwrap()
+                .with_max_keys(2),
+        )
+        .await
+        .expect("s3 list page 1");
+    assert!(page1.is_truncated);
+    assert_eq!(page1.objects.len(), 2);
+    assert_eq!(page1.objects[0].key.as_str(), "gc/01/a.bin");
+    assert_eq!(page1.objects[0].size, 1);
+    assert!(page1.objects[0].last_modified.is_some());
+    assert_eq!(page1.objects[1].key.as_str(), "gc/01/b.bin");
+    let token = page1.next_continuation_token.clone().expect("next token");
+
+    let page2 = storage
+        .list_prefix(
+            &ListObjectsOptions::new()
+                .try_with_prefix("gc/")
+                .unwrap()
+                .with_max_keys(2)
+                .with_continuation_token(token),
+        )
+        .await
+        .expect("s3 list page 2");
+    assert!(!page2.is_truncated);
+    assert!(page2.next_continuation_token.is_none());
+    assert_eq!(page2.objects.len(), 1);
+    assert_eq!(page2.objects[0].key.as_str(), "gc/02/c.bin");
+    assert_eq!(page2.objects[0].size, 3);
+
+    server.state.corrupt_get.store(true, Ordering::Release);
+    let corrupt_err = get_content_addressed(&storage, &key)
+        .await
+        .expect_err("corrupted body must fail sha256 verification");
+    assert!(matches!(corrupt_err, StorageError::DigestMismatch { .. }));
+    server.state.corrupt_get.store(false, Ordering::Release);
+
+    let before = server.state.requests_seen.load(Ordering::Relaxed);
+    let bad_put = storage
+        .put(
+            &key,
+            Bytes::from_static(b"mismatch"),
+            PutOptions::new().with_expected_sha256(Sha256Digest::of_bytes(b"other")),
+        )
+        .await
+        .expect_err("put digest mismatch must fail locally");
+    assert!(matches!(bad_put, StorageError::DigestMismatch { .. }));
+    assert_eq!(server.state.requests_seen.load(Ordering::Relaxed), before);
+
+    storage.delete(&key).await.expect("delete");
+    assert!(matches!(
+        storage.get(&key, None).await,
+        Err(StorageError::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn s3_strict_range_validation_and_negative_server_responses() {
+    let server = spawn_mock_s3().await;
+    let storage = S3Storage::new(
+        S3StorageConfig::new(&server.endpoint, MOCK_BUCKET, MOCK_REGION, MOCK_AK, MOCK_SK)
+            .with_addressing_style(S3AddressingStyle::PathStyle)
+            .with_no_proxy(true)
+            .with_max_object_bytes(16)
+            .with_max_range_bytes(6),
+    )
+    .expect("init s3");
+
+    let key = ObjectKey::parse("range/data.bin").unwrap();
+    storage
+        .put(&key, Bytes::from_static(b"0123456789"), PutOptions::new())
+        .await
+        .expect("put");
+
+    let ok = storage
+        .get_range(&key, ByteRange::new(2, 5).unwrap())
+        .await
+        .expect("valid range");
+    assert_eq!(ok.bytes, Bytes::from_static(b"2345"));
+    assert_eq!(ok.total_len, 10);
+
+    assert!(matches!(
+        storage.get_range(&key, ByteRange::new(0, 6).unwrap()).await,
+        Err(StorageError::InvalidRange(
+            RangeError::ExceedsMaxBytes { .. }
+        ))
+    ));
+
+    assert!(matches!(
+        storage
+            .get_range(&key, ByteRange::new(10, 12).unwrap())
+            .await,
+        Err(StorageError::RangeOutOfBounds {
+            start: 10,
+            end_inclusive: 12,
+            object_len: Some(10)
+        })
+    ));
+
+    assert!(matches!(
+        storage
+            .get_range(&key, ByteRange::new(8, 11).unwrap())
+            .await,
+        Err(StorageError::RangeOutOfBounds {
+            start: 8,
+            end_inclusive: 11,
+            object_len: Some(10)
+        })
+    ));
+
+    *server.state.range_fault.lock().unwrap() = RangeFault::Return200FullBody;
+    assert!(matches!(
+        storage.get_range(&key, ByteRange::new(2, 5).unwrap()).await,
+        Err(StorageError::InvalidServerResponse(_))
+    ));
+
+    *server.state.range_fault.lock().unwrap() = RangeFault::WrongContentRange;
+    assert!(matches!(
+        storage.get_range(&key, ByteRange::new(2, 5).unwrap()).await,
+        Err(StorageError::InvalidServerResponse(_))
+    ));
+
+    *server.state.range_fault.lock().unwrap() = RangeFault::TruncatedBody;
+    assert!(matches!(
+        storage.get_range(&key, ByteRange::new(2, 5).unwrap()).await,
+        Err(StorageError::InvalidServerResponse(_))
+    ));
+
+    *server.state.range_fault.lock().unwrap() = RangeFault::ExtraBytesBody;
+    assert!(matches!(
+        storage.get_range(&key, ByteRange::new(2, 5).unwrap()).await,
+        Err(StorageError::InvalidServerResponse(_))
+    ));
+
+    let big = Bytes::from(vec![b'x'; 17]);
+    assert!(matches!(
+        storage.put(&key, big, PutOptions::new()).await,
+        Err(StorageError::ObjectTooLarge { max_bytes: 16 })
+    ));
+    server
+        .state
+        .objects
+        .lock()
+        .unwrap()
+        .insert(key.as_str().to_owned(), (vec![b'y'; 32], None));
+    assert!(matches!(
+        storage.get(&key, None).await,
+        Err(StorageError::ObjectTooLarge { max_bytes: 16 })
+    ));
+
+    server
+        .state
+        .force_500_with_sensitive_body
+        .store(true, Ordering::Release);
+    let err_500 = storage.get(&key, None).await.expect_err("500 error");
+    assert!(matches!(
+        &err_500,
+        StorageError::HttpStatus {
+            status: 500,
+            code: Some(c)
+        } if c == "InternalError"
+    ));
+    let err_text = format!("{err_500} | {err_500:?}");
+    assert!(!err_text.contains("internal.secret"));
+    assert!(!err_text.contains("leak_me_123"));
+    server
+        .state
+        .force_500_with_sensitive_body
+        .store(false, Ordering::Release);
+
+    for method in [
+        SigV4Method::Get,
+        SigV4Method::Put,
+        SigV4Method::Head,
+        SigV4Method::Delete,
+    ] {
+        let ct = matches!(method, SigV4Method::Put).then_some("application/octet-stream");
+        let url = storage.presign_url(method, &key, 300, ct).expect("presign");
+        assert!(url.expose_url().contains("X-Amz-Signature="));
+        assert!(!format!("{url:?}").contains("X-Amz-Signature="));
+        assert!(!format!("{url}").contains(MOCK_AK));
+    }
+}
+
+#[tokio::test]
+async fn s3_rejects_redirects_enforces_concurrency_and_integrates_readiness() {
+    let server = spawn_mock_s3().await;
+    let storage = Arc::new(
+        S3Storage::new(
+            S3StorageConfig::new(&server.endpoint, MOCK_BUCKET, MOCK_REGION, MOCK_AK, MOCK_SK)
+                .with_addressing_style(S3AddressingStyle::PathStyle)
+                .with_no_proxy(true)
+                .with_concurrency(StorageConcurrency::new(1, 1)),
+        )
+        .expect("init s3"),
+    );
+
+    let key = ObjectKey::parse("item/one.bin").unwrap();
+    storage
+        .put(&key, Bytes::from_static(b"hello"), PutOptions::new())
+        .await
+        .expect("put");
+
+    server.state.force_redirect.store(true, Ordering::Release);
+    let redir_err = storage
+        .get(&key, None)
+        .await
+        .expect_err("redirect must be rejected");
+    assert!(matches!(
+        redir_err,
+        StorageError::UnexpectedRedirect { status: 302 }
+    ));
+    let err_msg = format!("{redir_err} | {redir_err:?}");
+    assert!(!err_msg.contains("evil.example.com"));
+    assert!(!err_msg.contains(MOCK_SK));
+    server.state.force_redirect.store(false, Ordering::Release);
+
+    server.state.get_delay_ms.store(40, Ordering::Release);
+    let s1 = Arc::clone(&storage);
+    let s2 = Arc::clone(&storage);
+    let k1 = key.clone();
+    let k2 = key.clone();
+    let (r1, r2) = tokio::join!(s1.get(&k1, None), s2.get(&k2, None));
+    r1.expect("get 1");
+    r2.expect("get 2");
+    assert_eq!(
+        server
+            .state
+            .max_concurrent_gets_observed
+            .load(Ordering::Acquire),
+        1
+    );
+    server.state.get_delay_ms.store(0, Ordering::Release);
+
+    let lifecycle = Arc::new(Lifecycle::default());
+    let registry = ReadinessRegistry::with_clock(
+        lifecycle.signal(),
+        EpochClock::fixed_secs(1_700_000_000),
+        Duration::from_secs(5),
+        Duration::from_secs(15),
+    );
+    register_storage_readiness(
+        &registry,
+        ProbeSpec::critical("s3-storage", Duration::from_secs(2)),
+        Arc::clone(&storage),
+    )
+    .expect("register s3 readiness");
+
+    let report_ok = registry.refresh_all().await;
+    assert!(report_ok.public.ready);
+
+    server.state.unhealthy_bucket.store(true, Ordering::Release);
+    let report_bad = registry.refresh_all().await;
+    assert!(!report_bad.public.ready);
+    assert_eq!(report_bad.public.reason, Some("dependency check failed"));
+}
