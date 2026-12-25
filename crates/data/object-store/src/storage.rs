@@ -201,6 +201,20 @@ pub trait ObjectStorage: Send + Sync {
     fn check_readiness<'a>(&'a self) -> BoxStorageFuture<'a, ()>;
 }
 
+/// Payload byte threshold above which SHA-256 hashing is offloaded off Tokio async worker threads.
+pub(crate) const ASYNC_HASH_OFFLOAD_THRESHOLD: usize = 64 * 1024;
+
+/// Computes SHA-256 of `data`, offloading large payloads (`> 64 KiB`) to Tokio's blocking pool
+/// so async executor threads never stall on multi-megabyte digest computation.
+pub(crate) async fn compute_sha256_offloaded(data: Bytes) -> Result<Sha256Digest, StorageError> {
+    if data.len() <= ASYNC_HASH_OFFLOAD_THRESHOLD {
+        return Ok(Sha256Digest::of_bytes(&data));
+    }
+    tokio::task::spawn_blocking(move || Sha256Digest::of_bytes(&data))
+        .await
+        .map_err(|_| StorageError::Cancelled)
+}
+
 /// Computes `data`'s SHA-256 digest, builds a sharded content-addressed [`ObjectKey`] under
 /// `prefix`, and stores `data` with verified SHA-256 enforcement.
 pub async fn put_content_addressed<S: ObjectStorage + ?Sized>(
@@ -209,7 +223,7 @@ pub async fn put_content_addressed<S: ObjectStorage + ?Sized>(
     data: Bytes,
     content_type: Option<String>,
 ) -> Result<(ObjectKey, ObjectMeta), StorageError> {
-    let digest = Sha256Digest::of_bytes(&data);
+    let digest = compute_sha256_offloaded(data.clone()).await?;
     let key = content_addressed_key_for_digest(prefix, &digest)?;
     let mut options = PutOptions::new().with_expected_sha256(digest);
     if let Some(ct) = content_type {

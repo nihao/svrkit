@@ -32,9 +32,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
+use svrkit_runtime::blocking::{BlockingContext, BlockingExecutor};
 use svrkit_runtime::cancel::CancellationToken;
 use svrkit_runtime::clock::EpochClock;
-use tokio::sync::Semaphore;
 
 use crate::pure::{ByteRange, ObjectKey, Sha256Digest};
 use crate::storage::{
@@ -134,8 +134,9 @@ pub struct LocalFsStorage {
     root_dir: Arc<PathBuf>,
     max_object_bytes: usize,
     max_range_bytes: usize,
-    read_semaphore: Arc<Semaphore>,
-    write_semaphore: Arc<Semaphore>,
+    read_executor: BlockingExecutor,
+    write_executor: BlockingExecutor,
+    readiness_executor: BlockingExecutor,
     clock: EpochClock,
     #[cfg(test)]
     test_write_hook: Option<BlockingHook>,
@@ -197,8 +198,9 @@ impl LocalFsStorage {
             root_dir: Arc::new(canonical_root),
             max_object_bytes: config.max_object_bytes,
             max_range_bytes: config.max_range_bytes,
-            read_semaphore: Arc::new(Semaphore::new(concurrency.max_concurrent_reads)),
-            write_semaphore: Arc::new(Semaphore::new(concurrency.max_concurrent_writes)),
+            read_executor: BlockingExecutor::new(concurrency.max_concurrent_reads),
+            write_executor: BlockingExecutor::new(concurrency.max_concurrent_writes),
+            readiness_executor: BlockingExecutor::new(1),
             clock: config.clock,
             #[cfg(test)]
             test_write_hook: None,
@@ -214,13 +216,13 @@ impl LocalFsStorage {
     /// Returns currently available read semaphore permits.
     #[must_use]
     pub fn available_read_permits(&self) -> usize {
-        self.read_semaphore.available_permits()
+        self.read_executor.available_permits()
     }
 
     /// Returns currently available write semaphore permits.
     #[must_use]
     pub fn available_write_permits(&self) -> usize {
-        self.write_semaphore.available_permits()
+        self.write_executor.available_permits()
     }
 
     /// Walks `root_dir` without following symlinks and deletes `.svrkit-tmp-*.tmp` staging files
@@ -229,26 +231,24 @@ impl LocalFsStorage {
         &self,
         max_age: Duration,
     ) -> Result<CleanupReport, StorageError> {
-        let permit = Arc::clone(&self.write_semaphore)
-            .acquire_owned()
-            .await
-            .map_err(|_| StorageError::Cancelled)?;
-
-        let cancel = CancellationToken::new();
-        let guard = cancel.drop_guard();
         let root = Arc::clone(&self.root_dir);
         let now_secs = self.clock.now_secs();
-
-        let result = tokio::task::spawn_blocking(move || {
-            let _held_permit = permit;
-            cleanup_stale_temp_files_blocking(&root, now_secs, max_age, &cancel)
+        run_blocking_op(&self.write_executor, move |ctx| {
+            cleanup_stale_temp_files_blocking(&root, now_secs, max_age, ctx.cancel_token())
         })
         .await
-        .map_err(|_| StorageError::Cancelled)?;
-
-        let _ = guard.disarm();
-        result
     }
+}
+
+async fn run_blocking_op<F, T>(executor: &BlockingExecutor, work: F) -> Result<T, StorageError>
+where
+    F: FnOnce(&BlockingContext) -> Result<T, StorageError> + Send + 'static,
+    T: Send + 'static,
+{
+    executor
+        .run(work)
+        .await
+        .map_err(|_| StorageError::Cancelled)?
 }
 
 impl ObjectStorage for LocalFsStorage {
@@ -265,23 +265,6 @@ impl ObjectStorage for LocalFsStorage {
                 });
             }
 
-            let actual_sha256 = Sha256Digest::of_bytes(&data);
-            if let Some(expected) = options.expected_sha256
-                && actual_sha256 != expected
-            {
-                return Err(StorageError::DigestMismatch {
-                    expected,
-                    actual: actual_sha256,
-                });
-            }
-
-            let permit = Arc::clone(&self.write_semaphore)
-                .acquire_owned()
-                .await
-                .map_err(|_| StorageError::Cancelled)?;
-
-            let cancel = CancellationToken::new();
-            let guard = cancel.drop_guard();
             let root = Arc::clone(&self.root_dir);
             let key_owned = key.clone();
             let now_secs = self.clock.now_secs();
@@ -290,8 +273,7 @@ impl ObjectStorage for LocalFsStorage {
             #[cfg(test)]
             let write_hook = self.test_write_hook.clone();
 
-            let result = tokio::task::spawn_blocking(move || {
-                let _held_permit = permit;
+            run_blocking_op(&self.write_executor, move |ctx| {
                 put_blocking(PutBlockingInput {
                     root: &root,
                     key: &key_owned,
@@ -299,16 +281,12 @@ impl ObjectStorage for LocalFsStorage {
                     expected_sha256,
                     content_type,
                     now_secs,
-                    cancel: &cancel,
+                    cancel: ctx.cancel_token(),
                     #[cfg(test)]
                     write_hook: write_hook.as_ref(),
                 })
             })
             .await
-            .map_err(|_| StorageError::Cancelled)?;
-
-            let _ = guard.disarm();
-            result
         })
     }
 
@@ -318,26 +296,20 @@ impl ObjectStorage for LocalFsStorage {
         expected_sha256: Option<Sha256Digest>,
     ) -> BoxStorageFuture<'a, ObjectData> {
         Box::pin(async move {
-            let permit = Arc::clone(&self.read_semaphore)
-                .acquire_owned()
-                .await
-                .map_err(|_| StorageError::Cancelled)?;
-
-            let cancel = CancellationToken::new();
-            let guard = cancel.drop_guard();
             let root = Arc::clone(&self.root_dir);
             let key_owned = key.clone();
             let max_bytes = self.max_object_bytes;
 
-            let result = tokio::task::spawn_blocking(move || {
-                let _held_permit = permit;
-                get_blocking(&root, &key_owned, expected_sha256, max_bytes, &cancel)
+            run_blocking_op(&self.read_executor, move |ctx| {
+                get_blocking(
+                    &root,
+                    &key_owned,
+                    expected_sha256,
+                    max_bytes,
+                    ctx.cancel_token(),
+                )
             })
             .await
-            .map_err(|_| StorageError::Cancelled)?;
-
-            let _ = guard.disarm();
-            result
         })
     }
 
@@ -350,97 +322,50 @@ impl ObjectStorage for LocalFsStorage {
             let _ = range
                 .validate_max_bytes(u64::try_from(self.max_range_bytes).unwrap_or(u64::MAX))?;
 
-            let permit = Arc::clone(&self.read_semaphore)
-                .acquire_owned()
-                .await
-                .map_err(|_| StorageError::Cancelled)?;
-
-            let cancel = CancellationToken::new();
-            let guard = cancel.drop_guard();
             let root = Arc::clone(&self.root_dir);
             let key_owned = key.clone();
 
-            let result = tokio::task::spawn_blocking(move || {
-                let _held_permit = permit;
-                get_range_blocking(&root, &key_owned, range, &cancel)
+            run_blocking_op(&self.read_executor, move |ctx| {
+                get_range_blocking(&root, &key_owned, range, ctx.cancel_token())
             })
             .await
-            .map_err(|_| StorageError::Cancelled)?;
-
-            let _ = guard.disarm();
-            result
         })
     }
 
     fn head<'a>(&'a self, key: &'a ObjectKey) -> BoxStorageFuture<'a, ObjectMeta> {
         Box::pin(async move {
-            let permit = Arc::clone(&self.read_semaphore)
-                .acquire_owned()
-                .await
-                .map_err(|_| StorageError::Cancelled)?;
-
-            let cancel = CancellationToken::new();
-            let guard = cancel.drop_guard();
             let root = Arc::clone(&self.root_dir);
             let key_owned = key.clone();
 
-            let result = tokio::task::spawn_blocking(move || {
-                let _held_permit = permit;
-                head_blocking(&root, &key_owned, &cancel)
+            run_blocking_op(&self.read_executor, move |ctx| {
+                head_blocking(&root, &key_owned, ctx.cancel_token())
             })
             .await
-            .map_err(|_| StorageError::Cancelled)?;
-
-            let _ = guard.disarm();
-            result
         })
     }
 
     fn delete<'a>(&'a self, key: &'a ObjectKey) -> BoxStorageFuture<'a, ()> {
         Box::pin(async move {
-            let permit = Arc::clone(&self.write_semaphore)
-                .acquire_owned()
-                .await
-                .map_err(|_| StorageError::Cancelled)?;
-
-            let cancel = CancellationToken::new();
-            let guard = cancel.drop_guard();
             let root = Arc::clone(&self.root_dir);
             let key_owned = key.clone();
 
-            let result = tokio::task::spawn_blocking(move || {
-                let _held_permit = permit;
-                delete_blocking(&root, &key_owned, &cancel)
+            run_blocking_op(&self.write_executor, move |ctx| {
+                delete_blocking(&root, &key_owned, ctx.cancel_token())
             })
             .await
-            .map_err(|_| StorageError::Cancelled)?;
-
-            let _ = guard.disarm();
-            result
         })
     }
 
     fn check_readiness<'a>(&'a self) -> BoxStorageFuture<'a, ()> {
         Box::pin(async move {
-            let permit = Arc::clone(&self.write_semaphore)
-                .acquire_owned()
-                .await
-                .map_err(|_| StorageError::Cancelled)?;
-
-            let cancel = CancellationToken::new();
-            let guard = cancel.drop_guard();
             let root = Arc::clone(&self.root_dir);
             let now_secs = self.clock.now_secs();
 
-            let result = tokio::task::spawn_blocking(move || {
-                let _held_permit = permit;
-                check_readiness_blocking(&root, now_secs, &cancel)
+            // Isolated from `write_executor` so bursts of large uploads never starve `/health/ready`.
+            run_blocking_op(&self.readiness_executor, move |ctx| {
+                check_readiness_blocking(&root, now_secs, ctx.cancel_token())
             })
             .await
-            .map_err(|_| StorageError::Cancelled)?;
-
-            let _ = guard.disarm();
-            result
         })
     }
 }
@@ -644,6 +569,17 @@ fn put_blocking(input: PutBlockingInput<'_>) -> Result<ObjectMeta, StorageError>
         write_hook,
     } = input;
     check_cancel(cancel)?;
+    // Verify expected SHA-256 once inside the blocking pool before creating any temp file on disk.
+    let actual_sha256 = Sha256Digest::of_bytes(data);
+    if let Some(expected) = expected_sha256
+        && actual_sha256 != expected
+    {
+        return Err(StorageError::DigestMismatch {
+            expected,
+            actual: actual_sha256,
+        });
+    }
+
     let segs: Vec<&str> = key.segments().collect();
     let Some((&leaf, parents)) = segs.split_last() else {
         return Err(StorageError::PathSecurity("empty object key"));
@@ -679,16 +615,6 @@ fn put_blocking(input: PutBlockingInput<'_>) -> Result<ObjectMeta, StorageError>
     }
 
     check_cancel(cancel)?;
-    let actual_sha256 = Sha256Digest::of_bytes(data);
-    if let Some(expected) = expected_sha256
-        && actual_sha256 != expected
-    {
-        return Err(StorageError::DigestMismatch {
-            expected,
-            actual: actual_sha256,
-        });
-    }
-
     file.sync_all()
         .map_err(|e| StorageError::Io(format!("sync temp file: {}", e.kind())))?;
     drop(file);
@@ -1357,6 +1283,48 @@ mod tests {
 
         let report = registry.refresh_all().await;
         assert!(report.public.ready);
+    }
+
+    #[tokio::test]
+    async fn local_fs_readiness_probe_is_isolated_from_saturated_write_executor() {
+        let tmp = TestTempDir::new("readiness-isolated");
+        let enter_barrier = Arc::new(StdBarrier::new(2));
+        let release_barrier = Arc::new(StdBarrier::new(2));
+
+        let b_enter = Arc::clone(&enter_barrier);
+        let b_release = Arc::clone(&release_barrier);
+        let mut storage = LocalFsStorage::new(
+            LocalFsConfig::new(tmp.path()).with_concurrency(StorageConcurrency::new(1, 1)),
+        )
+        .expect("init");
+        storage.test_write_hook = Some(Arc::new(move || {
+            b_enter.wait();
+            b_release.wait();
+        }));
+
+        let key = ObjectKey::parse("busy/payload.bin").unwrap();
+        let writer = storage.clone();
+        let write_task = tokio::spawn(async move {
+            writer
+                .put(&key, Bytes::from(vec![b'a'; 128 * 1024]), PutOptions::new())
+                .await
+        });
+
+        tokio::task::spawn_blocking(move || enter_barrier.wait())
+            .await
+            .expect("join enter barrier");
+        assert_eq!(storage.available_write_permits(), 0);
+
+        // Even with write_executor completely saturated, readiness probe must succeed promptly.
+        tokio::time::timeout(Duration::from_secs(2), storage.check_readiness())
+            .await
+            .expect("readiness probe must not stall on saturated write executor")
+            .expect("readiness ok");
+
+        tokio::task::spawn_blocking(move || release_barrier.wait())
+            .await
+            .expect("join release barrier");
+        write_task.await.expect("join writer").expect("write ok");
     }
 
     #[tokio::test]

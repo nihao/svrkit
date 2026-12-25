@@ -31,6 +31,7 @@ use crate::pure::{
 use crate::storage::{
     BoxStorageFuture, DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, ObjectData, ObjectMeta,
     ObjectStorage, PutOptions, RangeRead, StorageConcurrency, StorageError,
+    compute_sha256_offloaded,
 };
 
 /// Default TCP/TLS connect timeout for S3 requests (`5s`).
@@ -177,11 +178,73 @@ impl S3StorageConfig {
     }
 }
 
+/// Internal zeroizing credential string kept inside [`S3Storage`] so credentials are overwritten
+/// on drop without altering the public [`S3StorageConfig`] struct layout.
+struct ZeroizedCredential(Vec<u8>);
+
+impl ZeroizedCredential {
+    fn from_string(value: String) -> Self {
+        Self(value.into_bytes())
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or("")
+    }
+}
+
+impl Drop for ZeroizedCredential {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&self.0);
+    }
+}
+
+struct S3StorageInnerConfig {
+    endpoint_base_url: String,
+    bucket: String,
+    region: String,
+    access_key_id: ZeroizedCredential,
+    secret_access_key: ZeroizedCredential,
+    session_token: Option<ZeroizedCredential>,
+    addressing_style: S3AddressingStyle,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    max_object_bytes: usize,
+    max_range_bytes: usize,
+    concurrency: StorageConcurrency,
+    no_proxy: bool,
+    clock: EpochClock,
+}
+
+impl fmt::Debug for S3StorageInnerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe_endpoint = redact_endpoint_for_debug(&self.endpoint_base_url);
+        f.debug_struct("S3StorageConfig")
+            .field("endpoint_base_url", &safe_endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("access_key_id", &"[REDACTED]")
+            .field("secret_access_key", &"[REDACTED]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("addressing_style", &self.addressing_style)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("request_timeout", &self.request_timeout)
+            .field("max_object_bytes", &self.max_object_bytes)
+            .field("max_range_bytes", &self.max_range_bytes)
+            .field("concurrency", &self.concurrency)
+            .field("no_proxy", &self.no_proxy)
+            .finish()
+    }
+}
+
 /// Async S3-compatible [`ObjectStorage`] backend.
 #[derive(Clone)]
 pub struct S3Storage {
     client: reqwest::Client,
-    config: Arc<S3StorageConfig>,
+    config: Arc<S3StorageInnerConfig>,
     read_semaphore: Arc<Semaphore>,
     write_semaphore: Arc<Semaphore>,
 }
@@ -259,9 +322,26 @@ impl S3Storage {
         let read_semaphore = Arc::new(Semaphore::new(config.concurrency.max_concurrent_reads));
         let write_semaphore = Arc::new(Semaphore::new(config.concurrency.max_concurrent_writes));
 
+        let inner_config = S3StorageInnerConfig {
+            endpoint_base_url: config.endpoint_base_url,
+            bucket: config.bucket,
+            region: config.region,
+            access_key_id: ZeroizedCredential::from_string(config.access_key_id),
+            secret_access_key: ZeroizedCredential::from_string(config.secret_access_key),
+            session_token: config.session_token.map(ZeroizedCredential::from_string),
+            addressing_style: config.addressing_style,
+            connect_timeout: config.connect_timeout,
+            request_timeout: config.request_timeout,
+            max_object_bytes: config.max_object_bytes,
+            max_range_bytes: config.max_range_bytes,
+            concurrency: config.concurrency,
+            no_proxy: config.no_proxy,
+            clock: config.clock,
+        };
+
         Ok(Self {
             client,
-            config: Arc::new(config),
+            config: Arc::new(inner_config),
             read_semaphore,
             write_semaphore,
         })
@@ -294,9 +374,13 @@ impl S3Storage {
             bucket: &self.config.bucket,
             object_key: key.as_str(),
             region: &self.config.region,
-            access_key_id: &self.config.access_key_id,
-            secret_access_key: &self.config.secret_access_key,
-            session_token: self.config.session_token.as_deref(),
+            access_key_id: self.config.access_key_id.as_str(),
+            secret_access_key: self.config.secret_access_key.as_str(),
+            session_token: self
+                .config
+                .session_token
+                .as_ref()
+                .map(ZeroizedCredential::as_str),
             addressing_style: self.config.addressing_style,
             content_type,
             extra_headers: &[],
@@ -320,9 +404,13 @@ impl S3Storage {
             bucket: &self.config.bucket,
             target,
             region: &self.config.region,
-            access_key_id: &self.config.access_key_id,
-            secret_access_key: &self.config.secret_access_key,
-            session_token: self.config.session_token.as_deref(),
+            access_key_id: self.config.access_key_id.as_str(),
+            secret_access_key: self.config.secret_access_key.as_str(),
+            session_token: self
+                .config
+                .session_token
+                .as_ref()
+                .map(ZeroizedCredential::as_str),
             addressing_style: self.config.addressing_style,
             query_params: &[],
             extra_headers,
@@ -374,7 +462,7 @@ impl ObjectStorage for S3Storage {
                 });
             }
 
-            let actual_sha256 = Sha256Digest::of_bytes(&data);
+            let actual_sha256 = compute_sha256_offloaded(data.clone()).await?;
             if let Some(expected) = options.expected_sha256
                 && actual_sha256 != expected
             {
@@ -464,7 +552,7 @@ impl ObjectStorage for S3Storage {
             let etag = extract_header_str(resp.headers(), "etag");
             let body = read_bounded_body(resp, self.config.max_object_bytes, &self.config).await?;
 
-            let actual_sha256 = Sha256Digest::of_bytes(&body);
+            let actual_sha256 = compute_sha256_offloaded(body.clone()).await?;
             if let Some(expected) = expected_sha256
                 && actual_sha256 != expected
             {
@@ -726,11 +814,14 @@ fn extract_header_str(headers: &HeaderMap, name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn redact_secrets(mut text: String, config: &S3StorageConfig) -> String {
+fn redact_secrets(mut text: String, config: &S3StorageInnerConfig) -> String {
     for secret in [
         config.secret_access_key.as_str(),
         config.access_key_id.as_str(),
-        config.session_token.as_deref().unwrap_or(""),
+        config
+            .session_token
+            .as_ref()
+            .map_or("", ZeroizedCredential::as_str),
     ] {
         if !secret.is_empty() {
             text = text.replace(secret, "[REDACTED]");
@@ -739,7 +830,7 @@ fn redact_secrets(mut text: String, config: &S3StorageConfig) -> String {
     text
 }
 
-fn map_transport_error(err: reqwest::Error, config: &S3StorageConfig) -> StorageError {
+fn map_transport_error(err: reqwest::Error, config: &S3StorageInnerConfig) -> StorageError {
     if err.is_timeout() {
         return StorageError::Timeout {
             timeout: config.request_timeout,
@@ -752,7 +843,7 @@ fn map_transport_error(err: reqwest::Error, config: &S3StorageConfig) -> Storage
 async fn read_bounded_body(
     mut resp: reqwest::Response,
     max_bytes: usize,
-    config: &S3StorageConfig,
+    config: &S3StorageInnerConfig,
 ) -> Result<Bytes, StorageError> {
     if let Some(len) = resp.content_length()
         && len > u64::try_from(max_bytes).unwrap_or(u64::MAX)
@@ -780,7 +871,10 @@ async fn read_bounded_body(
     Ok(Bytes::from(buf))
 }
 
-async fn map_error_status(mut resp: reqwest::Response, config: &S3StorageConfig) -> StorageError {
+async fn map_error_status(
+    mut resp: reqwest::Response,
+    config: &S3StorageInnerConfig,
+) -> StorageError {
     let status = resp.status().as_u16();
     let mut snippet = Vec::new();
     while let Ok(Some(chunk)) = resp.chunk().await {
