@@ -18,7 +18,7 @@ pub struct CancelledError;
 struct CancelState {
     cancelled: AtomicBool,
     #[cfg(feature = "tokio")]
-    watch_tx: tokio::sync::watch::Sender<bool>,
+    async_token: tokio_util::sync::CancellationToken,
 }
 
 /// Cheaply cloneable cooperative cancellation token shared across tasks and threads.
@@ -26,7 +26,7 @@ struct CancelState {
 /// Checking [`CancellationToken::is_cancelled`] or [`CancellationToken::checkpoint`] is a single
 /// atomic load with zero Tokio dependency. When the `tokio` feature is enabled,
 /// [`CancellationToken::cancelled`] provides a lost-wakeup-free async waiter backed by
-/// [`tokio::sync::watch`].
+/// `tokio_util::sync::CancellationToken`.
 ///
 /// # Examples
 ///
@@ -68,14 +68,11 @@ impl CancellationToken {
     /// Creates a new non-cancelled token.
     #[must_use]
     pub fn new() -> Self {
-        #[cfg(feature = "tokio")]
-        let (watch_tx, _watch_rx) = tokio::sync::watch::channel(false);
-
         Self {
             state: Arc::new(CancelState {
                 cancelled: AtomicBool::new(false),
                 #[cfg(feature = "tokio")]
-                watch_tx,
+                async_token: tokio_util::sync::CancellationToken::new(),
             }),
         }
     }
@@ -84,16 +81,7 @@ impl CancellationToken {
     pub fn cancel(&self) {
         self.state.cancelled.store(true, Ordering::Release);
         #[cfg(feature = "tokio")]
-        if !*self.state.watch_tx.borrow() {
-            self.state.watch_tx.send_if_modified(|cancelled| {
-                if *cancelled {
-                    false
-                } else {
-                    *cancelled = true;
-                    true
-                }
-            });
-        }
+        self.state.async_token.cancel();
     }
 
     /// Returns `true` if [`CancellationToken::cancel`] has been called.
@@ -120,16 +108,15 @@ impl CancellationToken {
 
     /// Resolves immediately if already cancelled, or awaits [`CancellationToken::cancel`].
     ///
-    /// Uses the atomic fast path when already cancelled and subscribes to the
-    /// underlying [`tokio::sync::watch`] state otherwise, avoiding lost wakeups even
+    /// Uses the atomic fast path when already cancelled and awaits the underlying
+    /// `tokio_util::sync::CancellationToken` otherwise, avoiding lost wakeups even
     /// when `cancel()` races with waiter registration across OS threads.
     #[cfg(feature = "tokio")]
     pub async fn cancelled(&self) {
         if self.is_cancelled() {
             return;
         }
-        let mut rx = self.state.watch_tx.subscribe();
-        let _ = rx.wait_for(|&cancelled| cancelled).await;
+        self.state.async_token.cancelled().await;
     }
 }
 
@@ -277,5 +264,36 @@ mod tests {
             waiter.await.expect("waiter must not hang");
             handle.join().expect("canceller thread joins cleanly");
         }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn cancelled_is_cancel_safe_and_repeated_cancel_is_idempotent() {
+        let token = CancellationToken::new();
+        {
+            let pending = token.cancelled();
+            tokio::pin!(pending);
+            tokio::select! {
+                () = &mut pending => panic!("token is not yet cancelled"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        assert!(!token.is_cancelled());
+
+        let waiter_token = token.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_token.cancelled().await;
+            assert!(waiter_token.is_cancelled());
+            assert_eq!(waiter_token.checkpoint(), Err(CancelledError));
+        });
+
+        tokio::task::yield_now().await;
+        token.cancel();
+        token.cancel();
+
+        waiter
+            .await
+            .expect("waiter wakes after prior dropped waiter");
+        token.cancelled().await;
     }
 }

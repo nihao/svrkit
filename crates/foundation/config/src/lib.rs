@@ -10,7 +10,10 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
+use secrecy::zeroize::Zeroize;
+use secrecy::{ExposeSecret as _, SecretBox};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 #[cfg(feature = "toml")]
 pub use loader::{
@@ -23,25 +26,38 @@ pub use template::{
 
 use template::parse_ascii_identifier_len;
 
-/// Wrapper for sensitive values that redacts its contents in [`fmt::Debug`].
+/// Wrapper for sensitive values backed by `secrecy::SecretBox` that redacts its contents in
+/// [`fmt::Debug`] and zeroizes memory on drop.
 ///
 /// Implements [`serde::Deserialize`] so secret fields can be hydrated directly from interpolated
 /// configuration files, while intentionally omitting `serde::Serialize` so secrets cannot be
 /// accidentally serialized into HTTP responses or structured telemetry.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Secret<T>(T);
+///
+/// ```compile_fail
+/// use svrkit_config::SecretString;
+///
+/// fn assert_serialize<T: serde::Serialize>() {}
+/// assert_serialize::<SecretString>();
+/// ```
+pub struct Secret<T: Zeroize>(SecretBox<T>);
 
-impl<T> Secret<T> {
-    /// Wraps a sensitive value.
+impl<T: Zeroize> Secret<T> {
+    /// Wraps a sensitive value in a zeroizing `secrecy::SecretBox`.
     #[must_use]
-    pub const fn new(value: T) -> Self {
-        Self(value)
+    pub fn new(value: T) -> Self {
+        Self(SecretBox::new(Box::new(value)))
     }
 
     /// Exposes a reference to the wrapped value.
     #[must_use]
-    pub const fn expose(&self) -> &T {
-        &self.0
+    pub fn expose(&self) -> &T {
+        self.0.expose_secret()
+    }
+}
+
+impl<T: Zeroize + Clone> Clone for Secret<T> {
+    fn clone(&self) -> Self {
+        Self(SecretBox::init_with(|| self.0.expose_secret().clone()))
     }
 }
 
@@ -49,7 +65,7 @@ impl Secret<String> {
     /// Constructs a redacted [`SecretString`] from any string-like value.
     #[must_use]
     pub fn from_str_value(value: impl Into<String>) -> Self {
-        Self(value.into())
+        Self::new(value.into())
     }
 
     /// Trims surrounding whitespace and returns `None` when empty or `Some(SecretString)`
@@ -57,25 +73,28 @@ impl Secret<String> {
     #[must_use]
     pub fn optional(raw: impl AsRef<str>) -> Option<Self> {
         let trimmed = raw.as_ref().trim();
-        (!trimmed.is_empty()).then(|| Self(trimmed.to_owned()))
+        (!trimmed.is_empty()).then(|| Self::new(trimmed.to_owned()))
     }
 
     /// Exposes the secret string slice.
     #[must_use]
     pub fn expose_secret(&self) -> &str {
-        &self.0
+        self.expose().as_str()
     }
 }
 
-impl<T> fmt::Debug for Secret<T> {
+impl<T: Zeroize> fmt::Debug for Secret<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("\"[REDACTED]\"")
     }
 }
 
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Secret<T> {
+impl<'de, T> Deserialize<'de> for Secret<T>
+where
+    T: Zeroize + Clone + DeserializeOwned,
+{
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        T::deserialize(deserializer).map(Self)
+        SecretBox::<T>::deserialize(deserializer).map(Self)
     }
 }
 
@@ -92,8 +111,18 @@ pub fn deserialize_optional_secret<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    let maybe_raw = Option::<String>::deserialize(deserializer)?;
-    Ok(maybe_raw.and_then(SecretString::optional))
+    let Some(secret) = Option::<SecretString>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let raw = secret.expose_secret();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() == raw.len() {
+        return Ok(Some(secret));
+    }
+    Ok(Some(SecretString::from_str_value(trimmed)))
 }
 
 /// Closed runtime deployment environment boundary (`development`, `test`, `production`).
@@ -561,18 +590,69 @@ mod tests {
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains("super-secret-token-123"));
         assert!(!debug.contains("sk-opt-99"));
+        assert_eq!(format!("{:?}", populated.api_key), "\"[REDACTED]\"");
         assert_eq!(populated.api_key.expose_secret(), "super-secret-token-123");
         assert_eq!(
             populated.optional_key.as_ref().unwrap().expose_secret(),
             "sk-opt-99"
         );
 
+        let cloned = populated.api_key.clone();
+        assert_eq!(cloned.expose_secret(), "super-secret-token-123");
+        assert_eq!(format!("{cloned:?}"), "\"[REDACTED]\"");
+
+        let exact_opt: Cfg =
+            serde_json::from_str(r#"{"api_key":"k1","optional_key":"sk-exact"}"#).unwrap();
+        assert_eq!(
+            exact_opt.optional_key.as_ref().unwrap().expose_secret(),
+            "sk-exact"
+        );
+
         let blank_opt: Cfg =
             serde_json::from_str(r#"{"api_key":"k1","optional_key":"   "}"#).unwrap();
         assert!(blank_opt.optional_key.is_none());
 
+        let null_opt: Cfg =
+            serde_json::from_str(r#"{"api_key":"k1","optional_key":null}"#).unwrap();
+        assert!(null_opt.optional_key.is_none());
+
         let missing_opt: Cfg = serde_json::from_str(r#"{"api_key":"k1"}"#).unwrap();
         assert!(missing_opt.optional_key.is_none());
+    }
+
+    #[test]
+    fn generic_secret_zeroizes_on_drop_clones_and_deserializes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TrackingSecret {
+            bytes: Vec<u8>,
+            zeroized: Arc<AtomicBool>,
+        }
+
+        impl Zeroize for TrackingSecret {
+            fn zeroize(&mut self) {
+                self.bytes.zeroize();
+                self.zeroized.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let zeroized = Arc::new(AtomicBool::new(false));
+        {
+            let secret = Secret::new(TrackingSecret {
+                bytes: b"top-secret-bytes".to_vec(),
+                zeroized: Arc::clone(&zeroized),
+            });
+            assert_eq!(format!("{secret:?}"), "\"[REDACTED]\"");
+            assert_eq!(secret.expose().bytes, b"top-secret-bytes");
+            assert!(!zeroized.load(Ordering::SeqCst));
+        }
+        assert!(zeroized.load(Ordering::SeqCst));
+
+        let deserialized: Secret<Vec<u8>> = serde_json::from_str("[1, 2, 3]").unwrap();
+        assert_eq!(format!("{deserialized:?}"), "\"[REDACTED]\"");
+        assert_eq!(deserialized.expose().as_slice(), &[1, 2, 3]);
+        assert_eq!(deserialized.clone().expose().as_slice(), &[1, 2, 3]);
     }
 
     #[test]

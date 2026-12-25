@@ -11,6 +11,7 @@ use std::fmt;
 
 use svrkit_core::crypto::{base64url_encode, constant_time_eq, hmac_sha256, sha256};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 /// Character length of an unpadded Base64URL-encoded 256-bit (32-byte) token or digest.
 pub const BASE64URL_256BIT_LEN: usize = 43;
@@ -61,13 +62,13 @@ pub enum CsrfError {
 #[derive(Clone, PartialEq, Eq)]
 enum CsrfScheme {
     Sha256Domain,
-    HmacSha256 { secret: Vec<u8> },
+    HmacSha256 { secret: Zeroizing<Vec<u8>> },
 }
 
 /// Data policy defining how session-bound CSRF tokens are derived and verified.
 ///
 /// The secret (when using [`CsrfPolicy::hmac_sha256`]) is redacted from [`fmt::Debug`] output
-/// and overwritten with zeroes on drop.
+/// and zeroized on drop.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CsrfPolicy {
     domain: String,
@@ -99,8 +100,8 @@ impl CsrfPolicy {
         domain: impl Into<String>,
         secret: impl Into<Vec<u8>>,
     ) -> Result<Self, CsrfConfigError> {
+        let secret = Zeroizing::new(secret.into());
         let domain = validate_domain(domain.into())?;
-        let secret = secret.into();
         if secret.is_empty() {
             return Err(CsrfConfigError::EmptySecret);
         }
@@ -153,14 +154,6 @@ impl fmt::Debug for CsrfPolicy {
                 .field("secret", &"<redacted>"),
         };
         s.finish()
-    }
-}
-
-impl Drop for CsrfPolicy {
-    fn drop(&mut self) {
-        if let CsrfScheme::HmacSha256 { secret } = &mut self.scheme {
-            secret.fill(0);
-        }
     }
 }
 

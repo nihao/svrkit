@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use svrkit_core::crypto::{base64url_decode, base64url_encode, constant_time_eq, hmac_sha256};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::csrf::BASE64URL_256BIT_LEN;
 
@@ -87,11 +88,11 @@ pub enum SignedTokenError {
 
 /// Configurable-prefix HMAC-SHA256 codec for stateless signed JSON tokens.
 ///
-/// The signing secret is redacted from [`fmt::Debug`] output and overwritten with zeroes on drop.
+/// The signing secret is redacted from [`fmt::Debug`] output and zeroized on drop.
 #[derive(Clone)]
 pub struct SignedTokenCodec {
     prefix: String,
-    secret: Vec<u8>,
+    secret: Zeroizing<Vec<u8>>,
     max_payload_bytes: usize,
 }
 
@@ -103,8 +104,8 @@ impl SignedTokenCodec {
         prefix: impl Into<String>,
         secret: impl Into<Vec<u8>>,
     ) -> Result<Self, SignedTokenConfigError> {
+        let secret = Zeroizing::new(secret.into());
         let prefix = validate_prefix(prefix.into())?;
-        let secret = secret.into();
         if secret.is_empty() {
             return Err(SignedTokenConfigError::EmptySecret);
         }
@@ -268,12 +269,6 @@ impl fmt::Debug for SignedTokenCodec {
             .field("max_payload_bytes", &self.max_payload_bytes)
             .field("secret", &"<redacted>")
             .finish()
-    }
-}
-
-impl Drop for SignedTokenCodec {
-    fn drop(&mut self) {
-        self.secret.fill(0);
     }
 }
 
