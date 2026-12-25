@@ -55,6 +55,7 @@ svrkit-http-client = { path = "crates/web/http-client", version = "0.3.0" }
 svrkit-iam = { path = "crates/security/iam", version = "0.3.0", default-features = false }
 svrkit-llm = { path = "crates/ai/llm", version = "0.3.0" }
 svrkit-mcp-gateway = { path = "crates/ai/mcp-gateway", version = "0.3.0" }
+svrkit-notify = { path = "crates/web/notify", version = "0.3.0", default-features = false }
 svrkit-object-store = { path = "crates/storage/object-store", version = "0.3.0" }
 svrkit-openapi = { path = "crates/web/openapi", version = "0.3.0" }
 svrkit-postgres = { path = "crates/storage/postgres", version = "0.3.0" }
@@ -111,6 +112,9 @@ openapi-scalar = ["openapi-axum", "svrkit-openapi/scalar"]
 sqlite = ["dep:svrkit-sqlite"]
 postgres = ["dep:svrkit-postgres"]
 mcp-gateway = ["axum", "dep:svrkit-mcp-gateway"]
+notify = ["dep:svrkit-notify"]
+notify-http = ["notify", "http-client", "svrkit-notify/http"]
+workflow = ["dep:svrkit-workflow", "svrkit-sqlite?/workflow", "svrkit-postgres?/workflow"]
 dotenv = ["svrkit-config/dotenv"]
 toml = ["svrkit-config/toml"]
 testing = ["axum", "dep:svrkit-testing"]
@@ -127,12 +131,14 @@ svrkit-http-client = { workspace = true, optional = true }
 svrkit-iam = { workspace = true, optional = true }
 svrkit-llm = { workspace = true, optional = true }
 svrkit-mcp-gateway = { workspace = true, optional = true }
+svrkit-notify = { workspace = true, optional = true }
 svrkit-object-store = { workspace = true, optional = true }
 svrkit-openapi = { workspace = true, optional = true }
 svrkit-postgres = { workspace = true, optional = true }
 svrkit-server = { workspace = true, optional = true }
 svrkit-sqlite = { workspace = true, optional = true }
 svrkit-testing = { workspace = true, optional = true }
+svrkit-workflow = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum.workspace = true

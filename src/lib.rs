@@ -23,9 +23,11 @@
 //!     sharing one controllable clock, readiness registry, and metrics collector.
 //! - **Optional adapters**: `auth`, `iam` (composes `iam-access` + `iam-identity`; opt-in
 //!   `iam-password` for Argon2id and `iam-oidc` for bounded `oauth2` v5 `AsyncHttpClient` transport
-//!   at `http_client::oidc`), `http_client`, `llm`, `object_store` (available from `s3-presign`;
-//!   add `object-store` for async storage backends), `openapi`, `sqlite`, `postgres`, and
-//!   `mcp_gateway`.
+//!   at `http_client::oidc`), `http_client`, `notify` (zero-Tokio multi-channel core; enable
+//!   `notify-http` for Webhook/IM/HTTP-Email providers), `workflow` (zero-Tokio FSM & approval
+//!   engine with weak-dep `sqlite`/`postgres` persistence), `llm`, `object_store` (available from
+//!   `s3-presign`; add `object-store` for async storage backends), `openapi`, `sqlite`, `postgres`,
+//!   and `mcp_gateway`.
 //! - **Selective prelude**: import [`prelude`] for the 15 highest-frequency names matching active
 //!   features without glob-exporting third-party crates.
 #![cfg_attr(
@@ -57,6 +59,8 @@ pub use svrkit_iam as iam;
 pub use svrkit_llm as llm;
 #[cfg(feature = "mcp-gateway")]
 pub use svrkit_mcp_gateway as mcp_gateway;
+#[cfg(feature = "notify")]
+pub use svrkit_notify as notify;
 #[cfg(feature = "s3-presign")]
 pub use svrkit_object_store as object_store;
 #[cfg(feature = "openapi")]
@@ -69,3 +73,5 @@ pub use svrkit_server as server;
 pub use svrkit_sqlite as sqlite;
 #[cfg(feature = "testing")]
 pub use svrkit_testing as testing;
+#[cfg(feature = "workflow")]
+pub use svrkit_workflow as workflow;

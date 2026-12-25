@@ -92,6 +92,8 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
             "svrkit-sqlite",
             "svrkit-postgres",
             "svrkit-mcp-gateway",
+            "svrkit-notify",
+            "svrkit-workflow",
         ],
     ),
     ("xtask", &[]),
@@ -228,6 +230,18 @@ const FORBIDDEN_DEFAULT_FACADE_TARGETS: &[&str] = &[
     "svrkit-postgres?/iam-identity",
     "svrkit-postgres?/iam-access",
     "svrkit-http-client/oidc",
+    "notify",
+    "notify-http",
+    "dep:svrkit-notify",
+    "svrkit-notify",
+    "svrkit-notify/http",
+    "workflow",
+    "dep:svrkit-workflow",
+    "svrkit-workflow",
+    "svrkit-sqlite/workflow",
+    "svrkit-sqlite?/workflow",
+    "svrkit-postgres/workflow",
+    "svrkit-postgres?/workflow",
 ];
 
 const ROOT_IAM_EXACT_FEATURES: &[(&str, &[&str])] = &[
