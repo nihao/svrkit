@@ -463,6 +463,18 @@ async fn least_privilege_runtime_role_and_migration_inventory_readiness() {
             let probe = database_readiness_probe(role_pool.clone(), readiness_cfg.clone());
             assert_eq!(probe().await, ProbeCheckResult::Healthy);
 
+            // Direct ReadinessRegistry integration via `register_database_readiness_probe`.
+            let lifecycle = std::sync::Arc::new(svrkit_runtime::Lifecycle::default());
+            let registry = svrkit_runtime::ReadinessRegistry::new(lifecycle.signal());
+            svrkit_postgres::register_database_readiness_probe(
+                &registry,
+                svrkit_runtime::ProbeSpec::critical("primary-pg", Duration::from_secs(2)),
+                role_pool.clone(),
+                readiness_cfg.clone(),
+            )
+            .expect("register postgres readiness probe");
+            assert!(registry.refresh_all().await.public.ready);
+
             // 3. Migration checksum drift fails readiness with SchemaMismatch.
             let mut wrong_expected = expected.clone();
             wrong_expected[1].checksum = vec![0xFF];
@@ -1470,6 +1482,38 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
             assert_eq!(disabled.account.auth_version, 2);
             disable_tx.commit().await.expect("commit disable tx");
 
+            // Inserting a session while account is Disabled MUST be rejected inside tx!
+            let a_disabled = hash_opaque_token("raw-access-while-disabled");
+            let mut disabled_sess_tx = pool.begin().await.expect("begin disabled session tx");
+            let disabled_insert_err = store
+                .insert_session(
+                    &mut disabled_sess_tx,
+                    &NewPgSession {
+                        session_id: "sess-pg-disabled",
+                        principal_id: &pid,
+                        binding,
+                        auth_version: 2,
+                        access_token_hash: &a_disabled,
+                        refresh_token_hash: None,
+                        issued_at: EpochMs(10_200),
+                        access_expires_at: EpochMs(40_000),
+                        refresh_expires_at: None,
+                        absolute_expires_at: None,
+                    },
+                )
+                .await
+                .expect_err("disabled account must not be issued a new session");
+            assert!(matches!(
+                disabled_insert_err,
+                PgIamError::Account(AccountError::AccountInactive {
+                    status: AccountStatus::Disabled
+                })
+            ));
+            disabled_sess_tx
+                .rollback()
+                .await
+                .expect("rollback disabled session tx");
+
             assert!(matches!(
                 store
                     .verify_access_token_hash(
@@ -1502,6 +1546,38 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
             reactivate_tx.commit().await.expect("commit reactivate tx");
 
             let a_v2 = hash_opaque_token("raw-access-auth-v2");
+            // Stale auth_version (1 != current 2) must be rejected by insert_session.
+            let mut stale_sess_tx = pool.begin().await.expect("begin stale auth_version tx");
+            let stale_insert_err = store
+                .insert_session(
+                    &mut stale_sess_tx,
+                    &NewPgSession {
+                        session_id: "sess-pg-stale-v1",
+                        principal_id: &pid,
+                        binding,
+                        auth_version: 1,
+                        access_token_hash: &a_v2,
+                        refresh_token_hash: None,
+                        issued_at: EpochMs(11_500),
+                        access_expires_at: EpochMs(40_000),
+                        refresh_expires_at: None,
+                        absolute_expires_at: None,
+                    },
+                )
+                .await
+                .expect_err("stale auth_version must fail insert_session");
+            assert!(matches!(
+                stale_insert_err,
+                PgIamError::Account(AccountError::AuthVersionMismatch {
+                    expected: 2,
+                    presented: 1
+                })
+            ));
+            stale_sess_tx
+                .rollback()
+                .await
+                .expect("rollback stale auth_version tx");
+
             let mut s3_tx = pool.begin().await.expect("begin v2 session");
             store
                 .insert_session(
@@ -1522,6 +1598,136 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                 .await
                 .expect("insert v2 session");
             s3_tx.commit().await.expect("commit v2 session");
+
+            // Concurrent disable vs refresh-rotation serialization & deadlock freedom:
+            // Create a dedicated account with two sessions, hold account FOR UPDATE while a
+            // concurrent refresh rotation attempts to lock accounts FOR SHARE -> sessions FOR UPDATE.
+            let race_pid = PrincipalId::parse("acct-pg-race").expect("valid race id");
+            let race_a1 = hash_opaque_token("race-access-1");
+            let race_r1 = hash_opaque_token("race-refresh-1");
+            let race_a2 = hash_opaque_token("race-access-2");
+            let race_r2 = hash_opaque_token("race-refresh-2");
+            let race_a_other = hash_opaque_token("race-access-other");
+            let mut race_seed = pool.begin().await.expect("begin race seed");
+            store
+                .create_account(
+                    &mut race_seed,
+                    race_pid.clone(),
+                    PrincipalKind::User,
+                    EpochMs(11_000),
+                )
+                .await
+                .expect("create race account");
+            store
+                .insert_session(
+                    &mut race_seed,
+                    &NewPgSession {
+                        session_id: "sess-race-b",
+                        principal_id: &race_pid,
+                        binding,
+                        auth_version: 1,
+                        access_token_hash: &race_a1,
+                        refresh_token_hash: Some(&race_r1),
+                        issued_at: EpochMs(11_100),
+                        access_expires_at: EpochMs(50_000),
+                        refresh_expires_at: Some(EpochMs(90_000)),
+                        absolute_expires_at: Some(EpochMs(120_000)),
+                    },
+                )
+                .await
+                .expect("insert race session b");
+            store
+                .insert_session(
+                    &mut race_seed,
+                    &NewPgSession {
+                        session_id: "sess-race-a",
+                        principal_id: &race_pid,
+                        binding,
+                        auth_version: 1,
+                        access_token_hash: &race_a_other,
+                        refresh_token_hash: None,
+                        issued_at: EpochMs(11_100),
+                        access_expires_at: EpochMs(50_000),
+                        refresh_expires_at: None,
+                        absolute_expires_at: None,
+                    },
+                )
+                .await
+                .expect("insert race session a");
+            race_seed.commit().await.expect("commit race seed");
+
+            let (disabler_locked_tx, disabler_locked_rx) = oneshot::channel::<()>();
+            let (allow_disable_commit_tx, allow_disable_commit_rx) = oneshot::channel::<()>();
+            let disabler_pool = pool.clone();
+            let disabler_store = store.clone();
+            let disabler_pid = race_pid.clone();
+            let disabler = tokio::spawn(async move {
+                let mut tx = disabler_pool.begin().await.expect("disabler begin");
+                let res = disabler_store
+                    .update_account_status(
+                        &mut tx,
+                        &disabler_pid,
+                        1,
+                        AccountStatus::Disabled,
+                        EpochMs(11_500),
+                    )
+                    .await
+                    .expect("disable race account");
+                assert!(res.invalidate_sessions);
+                let _ = disabler_locked_tx.send(());
+                let _ = timeout(STEP_TIMEOUT, allow_disable_commit_rx)
+                    .await
+                    .expect("disabler wait");
+                tx.commit().await.expect("disabler commit");
+            });
+
+            timeout(STEP_TIMEOUT, disabler_locked_rx)
+                .await
+                .expect("wait disabler lock")
+                .expect("disabler locked");
+
+            let rotator_pool = pool.clone();
+            let rotator_store = store.clone();
+            let r1_c = race_r1.clone();
+            let a2_c = race_a2.clone();
+            let r2_c = race_r2.clone();
+            let rotator = tokio::spawn(async move {
+                let mut tx = rotator_pool.begin().await.expect("rotator begin");
+                let outcome = rotator_store
+                    .rotate_refresh_token_hash(
+                        &mut tx,
+                        &r1_c,
+                        &a2_c,
+                        &r2_c,
+                        binding,
+                        policy,
+                        EpochMs(11_600),
+                    )
+                    .await;
+                let _ = tx.rollback().await;
+                outcome
+            });
+
+            // Release disabler so rotator wakes up under canonical `accounts -> sessions` lock order
+            // and observes the committed Disabled/Revoked state without issuing a new token.
+            let _ = allow_disable_commit_tx.send(());
+            timeout(STEP_TIMEOUT, disabler)
+                .await
+                .expect("disabler join")
+                .expect("disabler task");
+            let rotator_res = timeout(STEP_TIMEOUT, rotator)
+                .await
+                .expect("rotator join")
+                .expect("rotator task");
+            assert!(
+                matches!(
+                    rotator_res,
+                    Err(PgIamError::Session(
+                        SessionRejectReason::Revoked | SessionRejectReason::SubjectDisabled
+                    ))
+                ),
+                "concurrent rotation against disabled account must be rejected, got {rotator_res:?}"
+            );
 
             let mut inv_tx = pool.begin().await.expect("begin invalidate tx");
             let invalidated = store

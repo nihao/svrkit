@@ -54,8 +54,8 @@ CREATE TABLE IF NOT EXISTS iam_accounts (
     principal_id TEXT PRIMARY KEY,
     principal_kind TEXT NOT NULL,
     status TEXT NOT NULL,
-    version INTEGER NOT NULL,
-    auth_version INTEGER NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    auth_version INTEGER NOT NULL CHECK (auth_version >= 1),
     revocation_watermark_ms INTEGER,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
@@ -76,7 +76,7 @@ CREATE TABLE IF NOT EXISTS iam_sessions (
     issuer TEXT NOT NULL,
     application TEXT NOT NULL,
     environment TEXT NOT NULL,
-    auth_version INTEGER NOT NULL,
+    auth_version INTEGER NOT NULL CHECK (auth_version >= 1),
     access_token_hash TEXT NOT NULL UNIQUE,
     current_refresh_hash TEXT UNIQUE,
     previous_refresh_hash TEXT,
@@ -84,7 +84,7 @@ CREATE TABLE IF NOT EXISTS iam_sessions (
     access_expires_at_ms INTEGER NOT NULL,
     refresh_expires_at_ms INTEGER,
     absolute_expires_at_ms INTEGER,
-    revoked INTEGER NOT NULL DEFAULT 0,
+    revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
     revoked_at_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_iam_sessions_principal_revoked
@@ -528,7 +528,7 @@ pub fn verify_access_token_hash(
             "SELECT \
                 s.session_id, s.principal_id, s.issuer, s.application, s.environment, \
                 s.auth_version, s.issued_at_ms, s.access_expires_at_ms, \
-                s.absolute_expires_at_ms, s.revoked, \
+                s.absolute_expires_at_ms, s.revoked, s.revoked_at_ms, \
                 a.principal_id, a.principal_kind, a.status, a.version, a.auth_version, \
                 a.revocation_watermark_ms, a.created_at_ms, a.updated_at_ms \
              FROM iam_sessions s \
@@ -569,10 +569,15 @@ pub fn verify_access_token_hash(
         .get(8)
         .map_err(|err| corrupt_column(IAM_SESSIONS_TABLE, "absolute_expires_at_ms", err))?;
     let session_revoked = decode_bool_flag(row, 9, IAM_SESSIONS_TABLE, "revoked")?;
+    let session_revoked_at_ms: Option<i64> = row
+        .get(10)
+        .map_err(|err| corrupt_column(IAM_SESSIONS_TABLE, "revoked_at_ms", err))?;
 
-    let account = decode_joined_account_row(row, 10, &session_principal_id)?;
+    let account = decode_joined_account_row(row, 11, &session_principal_id)?;
 
-    let effective_revoked = session_revoked || session_auth_version != account.auth_version;
+    let effective_revoked = session_revoked
+        || session_revoked_at_ms.is_some()
+        || session_auth_version != account.auth_version;
     let access_record = AccessSessionRecord {
         session_id,
         subject_id: account.principal_id.as_str().to_owned(),

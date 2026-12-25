@@ -742,13 +742,15 @@ fn corrupt_database_rows_fail_closed_with_data_integrity_error() {
             if fact.entity == IAM_ACCOUNTS_TABLE && fact.field == "principal_kind"
     ));
 
-    // 3. Negative version & auth_version.
+    // 3. Negative version & auth_version (bypassing CHECK constraints to simulate legacy/corrupt DB).
     pool.write_tx::<_, SqliteError, _>(|tx| {
+        tx.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
         tx.execute(
             "UPDATE iam_accounts SET principal_kind = 'user', version = -3 \
              WHERE principal_id = ?1",
             params![acct_id.as_str()],
         )?;
+        tx.execute_batch("PRAGMA ignore_check_constraints = OFF;")?;
         Ok(())
     })
     .expect("corrupt version");
@@ -762,11 +764,13 @@ fn corrupt_database_rows_fail_closed_with_data_integrity_error() {
     ));
 
     pool.write_tx::<_, SqliteError, _>(|tx| {
+        tx.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
         tx.execute(
             "UPDATE iam_accounts SET version = 1, auth_version = -1 \
              WHERE principal_id = ?1",
             params![acct_id.as_str()],
         )?;
+        tx.execute_batch("PRAGMA ignore_check_constraints = OFF;")?;
         Ok(())
     })
     .expect("corrupt auth_version");
@@ -781,6 +785,7 @@ fn corrupt_database_rows_fail_closed_with_data_integrity_error() {
 
     // 4. Corrupt revoked flag in iam_sessions.
     pool.write_tx::<_, SqliteError, _>(|tx| {
+        tx.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
         tx.execute(
             "UPDATE iam_accounts SET auth_version = 1 WHERE principal_id = ?1",
             params![acct_id.as_str()],
@@ -789,6 +794,7 @@ fn corrupt_database_rows_fail_closed_with_data_integrity_error() {
             "UPDATE iam_sessions SET revoked = 2 WHERE session_id = 'sess-corrupt-1'",
             [],
         )?;
+        tx.execute_batch("PRAGMA ignore_check_constraints = OFF;")?;
         Ok(())
     })
     .expect("corrupt revoked flag");
@@ -1253,5 +1259,78 @@ fn wal_file_end_to_end_iam_persistence_and_replay_revocation_durability() {
     assert!(matches!(
         err_r2,
         SqliteIamError::Session(SessionRejectReason::Revoked)
+    ));
+}
+
+#[test]
+fn sqlite_iam_enforces_ddl_check_constraints_and_revoked_at_ms_fail_closed() {
+    let pool = setup_in_memory_pool();
+    let acct_id = PrincipalId::parse("acct-check-1").expect("valid id");
+    let binding = prod_binding();
+    let access_hash = hash_opaque_token("raw-check-access");
+
+    pool.write_tx::<_, SqliteIamError, _>(|tx| {
+        create_account(tx, acct_id.clone(), PrincipalKind::User, EpochMs(1_000))?;
+        insert_session(
+            tx,
+            &NewSqliteSession {
+                session_id: "sess-check-1",
+                principal_id: &acct_id,
+                binding,
+                auth_version: 1,
+                access_token_hash: &access_hash,
+                refresh_token_hash: None,
+                issued_at: EpochMs(1_000),
+                access_expires_at: EpochMs(50_000),
+                refresh_expires_at: None,
+                absolute_expires_at: None,
+            },
+        )?;
+        // CHECK constraints reject zero version, zero auth_version, and invalid revoked flag.
+        assert!(
+            tx.execute(
+                "UPDATE iam_accounts SET version = 0 WHERE principal_id = ?1",
+                [acct_id.as_str()],
+            )
+            .is_err()
+        );
+        assert!(
+            tx.execute(
+                "UPDATE iam_sessions SET auth_version = 0 WHERE session_id = 'sess-check-1'",
+                [],
+            )
+            .is_err()
+        );
+        assert!(
+            tx.execute(
+                "UPDATE iam_sessions SET revoked = 2 WHERE session_id = 'sess-check-1'",
+                [],
+            )
+            .is_err()
+        );
+        // Setting revoked_at_ms while revoked = 0 must still fail closed as Revoked on verify.
+        tx.execute(
+            "UPDATE iam_sessions SET revoked_at_ms = 2000 WHERE session_id = 'sess-check-1'",
+            [],
+        )
+        .map_err(SqliteError::from)?;
+        Ok(())
+    })
+    .expect("setup check constraints test");
+
+    let err = pool
+        .read::<_, SqliteIamError, _>(|conn| {
+            verify_access_token_hash(
+                conn,
+                &access_hash,
+                binding,
+                PrincipalSource::OpaqueSession,
+                EpochMs(3_000),
+            )
+        })
+        .expect_err("revoked_at_ms alone must reject as Revoked");
+    assert!(matches!(
+        err,
+        SqliteIamError::Identity(IdentityRejectReason::Session(SessionRejectReason::Revoked))
     ));
 }

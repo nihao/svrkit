@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Executor as _, PgPool, Postgres, Transaction};
-use svrkit_runtime::ProbeCheckResult;
+use svrkit_runtime::{ProbeCheckResult, ProbeSpec, ReadinessRegistrationError, ReadinessRegistry};
 
 use crate::error::PgError;
 use crate::migrations::verify_migration_inventory;
@@ -318,10 +318,11 @@ pub async fn check_database_readiness(
 }
 
 /// Converts a PostgreSQL readiness check into a sanitized [`ProbeCheckResult`] compatible with
-/// `svrkit_runtime::ReadinessRegistry`.
+/// `svrkit_runtime::ReadinessState::record_result`.
 ///
 /// Emits only static diagnostic category strings so connection URLs, hostnames, or raw SQL errors
-/// never leak through readiness snapshots.
+/// never leak through readiness snapshots. To register directly on a [`ReadinessRegistry`], use
+/// [`register_database_readiness_probe`].
 pub fn database_readiness_probe(
     pool: PgPool,
     config: ReadinessCheckConfig,
@@ -330,23 +331,43 @@ pub fn database_readiness_probe(
         let pool = pool.clone();
         let config = config.clone();
         Box::pin(async move {
-            match check_database_readiness(&pool, &config).await {
+            match check_database_readiness_sanitized(&pool, &config).await {
                 Ok(()) => ProbeCheckResult::Healthy,
-                Err(PgError::SearchPathNotPinned) => {
-                    ProbeCheckResult::Failed("postgres_search_path_not_pinned".to_owned())
-                }
-                Err(PgError::UnsafeRuntimeRole { .. }) => {
-                    ProbeCheckResult::Failed("postgres_runtime_role_invalid".to_owned())
-                }
-                Err(PgError::SchemaMismatch(_)) => {
-                    ProbeCheckResult::Failed("postgres_schema_mismatch".to_owned())
-                }
-                Err(PgError::Corrupt(_)) => {
-                    ProbeCheckResult::Failed("postgres_corrupt_fact".to_owned())
-                }
-                Err(_) => ProbeCheckResult::Failed("postgres_unavailable".to_owned()),
+                Err(code) => ProbeCheckResult::Failed(code.to_owned()),
             }
         })
+    }
+}
+
+/// Registers a sanitized PostgreSQL readiness probe directly on `registry` using `spec`.
+///
+/// Emits only static diagnostic category strings (`postgres_search_path_not_pinned`,
+/// `postgres_runtime_role_invalid`, `postgres_schema_mismatch`, `postgres_corrupt_fact`, or
+/// `postgres_unavailable`) so connection URLs, hostnames, or raw SQL errors never leak.
+pub fn register_database_readiness_probe(
+    registry: &ReadinessRegistry,
+    spec: ProbeSpec,
+    pool: PgPool,
+    config: ReadinessCheckConfig,
+) -> Result<(), ReadinessRegistrationError> {
+    registry.register_probe(spec, move || {
+        let pool = pool.clone();
+        let config = config.clone();
+        async move { check_database_readiness_sanitized(&pool, &config).await }
+    })
+}
+
+async fn check_database_readiness_sanitized(
+    pool: &PgPool,
+    config: &ReadinessCheckConfig,
+) -> Result<(), &'static str> {
+    match check_database_readiness(pool, config).await {
+        Ok(()) => Ok(()),
+        Err(PgError::SearchPathNotPinned) => Err("postgres_search_path_not_pinned"),
+        Err(PgError::UnsafeRuntimeRole { .. }) => Err("postgres_runtime_role_invalid"),
+        Err(PgError::SchemaMismatch(_)) => Err("postgres_schema_mismatch"),
+        Err(PgError::Corrupt(_)) => Err("postgres_corrupt_fact"),
+        Err(_) => Err("postgres_unavailable"),
     }
 }
 

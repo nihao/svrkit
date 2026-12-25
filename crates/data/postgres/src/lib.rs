@@ -36,6 +36,7 @@ pub use pool::{
     DEFAULT_POOL_MAX_LIFETIME, PgPoolConfig, ReadinessCheckConfig, begin_read_snapshot,
     check_connection_clean, check_database_readiness, connect_pool, connect_pool_with_options,
     connect_pool_with_role_check, database_readiness_probe, hardened_pool_options, ping_pool,
+    register_database_readiness_probe,
 };
 pub use pure::{
     AppliedMigration, CanonicalLockKey, DEFAULT_IDEMPOTENCY_BATCH_CHUNK_SIZE,
@@ -51,9 +52,9 @@ pub use pure::{
     is_valid_storage_idempotency_key, validate_pg_identifier, validate_role_name,
 };
 pub use retry::{
-    TxRetryError, classify_pg_error_chain, classify_pg_error_chain_in_phase, classify_sqlx_error,
-    classify_sqlx_error_in_phase, retry_idempotent_tx, retry_read_only_tx, retry_transaction,
-    retry_transaction_with,
+    BoxTxFuture, TxRetryError, classify_pg_error_chain, classify_pg_error_chain_in_phase,
+    classify_sqlx_error, classify_sqlx_error_in_phase, retry_idempotent_tx, retry_read_only_tx,
+    retry_transaction, retry_transaction_with,
 };
 pub use roles::{
     RoleVerificationReport, RuntimeRolePolicy, assert_runtime_role, verify_runtime_role,

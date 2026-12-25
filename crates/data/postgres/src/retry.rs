@@ -256,6 +256,10 @@ impl<E: Error + Send + Sync + 'static> ClassifyRetry for TxRetryError<E> {
     }
 }
 
+/// Boxed `Send` future alias returned by transaction closures passed to [`retry_transaction`].
+pub type BoxTxFuture<'tx, T, E> =
+    std::pin::Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'tx>>;
+
 /// Executes a full PostgreSQL transaction with fail-closed retry semantics.
 ///
 /// - Only retries when `replayability` is [`TxReplayability::ReadOnly`] or
@@ -274,9 +278,7 @@ pub async fn retry_transaction<T, E, Op>(
 ) -> Result<T, TxRetryError<E>>
 where
     E: Error + Send + Sync + 'static,
-    Op: for<'tx> FnMut(
-        &'tx mut Transaction<'static, Postgres>,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'tx>>,
+    Op: for<'tx> FnMut(&'tx mut Transaction<'static, Postgres>) -> BoxTxFuture<'tx, T, E>,
 {
     retry_transaction_with(
         pool,
@@ -297,9 +299,7 @@ pub async fn retry_read_only_tx<T, E, Op>(
 ) -> Result<T, TxRetryError<E>>
 where
     E: Error + Send + Sync + 'static,
-    Op: for<'tx> FnMut(
-        &'tx mut Transaction<'static, Postgres>,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'tx>>,
+    Op: for<'tx> FnMut(&'tx mut Transaction<'static, Postgres>) -> BoxTxFuture<'tx, T, E>,
 {
     retry_transaction(pool, TxReplayability::ReadOnly, policy, op).await
 }
@@ -312,9 +312,7 @@ pub async fn retry_idempotent_tx<T, E, Op>(
 ) -> Result<T, TxRetryError<E>>
 where
     E: Error + Send + Sync + 'static,
-    Op: for<'tx> FnMut(
-        &'tx mut Transaction<'static, Postgres>,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'tx>>,
+    Op: for<'tx> FnMut(&'tx mut Transaction<'static, Postgres>) -> BoxTxFuture<'tx, T, E>,
 {
     retry_transaction(pool, TxReplayability::Idempotent, policy, op).await
 }
@@ -329,17 +327,64 @@ pub async fn retry_transaction_with<T, E, Classify, Op>(
     replayability: TxReplayability,
     policy: TxRetryPolicy,
     cancel: Option<CancellationToken>,
+    classify_op: Classify,
+    op: Op,
+) -> Result<T, TxRetryError<E>>
+where
+    E: Error + Send + Sync + 'static,
+    Classify: FnMut(&E) -> RetryClass,
+    Op: for<'tx> FnMut(&'tx mut Transaction<'static, Postgres>) -> BoxTxFuture<'tx, T, E>,
+{
+    let begin_sql = policy.isolation.begin_sql(replayability);
+    let mut backend = PgPoolAttemptBackend { pool, begin_sql };
+    drive_tx_retry(&mut backend, replayability, policy, cancel, classify_op, op).await
+}
+
+/// Internal transaction attempt driver shared by [`retry_transaction_with`] and deterministic
+/// offline contract tests so both exercise the exact same state machine.
+trait TxAttemptBackend {
+    type Tx: Send;
+
+    fn begin(&mut self) -> impl Future<Output = Result<Self::Tx, sqlx::Error>> + Send;
+    fn commit(&mut self, tx: Self::Tx) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
+    fn rollback(&mut self, tx: Self::Tx) -> impl Future<Output = ()> + Send;
+}
+
+struct PgPoolAttemptBackend<'a> {
+    pool: &'a PgPool,
+    begin_sql: &'static str,
+}
+
+impl TxAttemptBackend for PgPoolAttemptBackend<'_> {
+    type Tx = Transaction<'static, Postgres>;
+
+    fn begin(&mut self) -> impl Future<Output = Result<Self::Tx, sqlx::Error>> + Send {
+        self.pool.begin_with(self.begin_sql)
+    }
+
+    fn commit(&mut self, tx: Self::Tx) -> impl Future<Output = Result<(), sqlx::Error>> + Send {
+        tx.commit()
+    }
+
+    async fn rollback(&mut self, tx: Self::Tx) {
+        let _ = tx.rollback().await;
+    }
+}
+
+async fn drive_tx_retry<T, E, B, Classify, Op>(
+    backend: &mut B,
+    replayability: TxReplayability,
+    policy: TxRetryPolicy,
+    cancel: Option<CancellationToken>,
     mut classify_op: Classify,
     mut op: Op,
 ) -> Result<T, TxRetryError<E>>
 where
     E: Error + Send + Sync + 'static,
+    B: TxAttemptBackend,
     Classify: FnMut(&E) -> RetryClass,
-    Op: for<'tx> FnMut(
-        &'tx mut Transaction<'static, Postgres>,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'tx>>,
+    Op: for<'tx> FnMut(&'tx mut B::Tx) -> BoxTxFuture<'tx, T, E>,
 {
-    let begin_sql = policy.isolation.begin_sql(replayability);
     let mut attempt: u32 = 0;
 
     loop {
@@ -348,7 +393,7 @@ where
         }
         attempt = attempt.saturating_add(1);
 
-        let mut tx = match pool.begin_with(begin_sql).await {
+        let mut tx = match backend.begin().await {
             Ok(tx) => tx,
             Err(err) => {
                 let class = classify_sqlx_error_in_phase(&err, CommitPhase::BeforeCommit);
@@ -376,7 +421,7 @@ where
 
         let outcome = op(&mut tx).await;
         match outcome {
-            Ok(value) => match tx.commit().await {
+            Ok(value) => match backend.commit(tx).await {
                 Ok(()) => return Ok(value),
                 Err(commit_err) => {
                     let class =
@@ -412,7 +457,7 @@ where
                 }
             },
             Err(err) => {
-                let _ = tx.rollback().await;
+                backend.rollback(tx).await;
                 let class = if contains_corrupt_fact(&err) {
                     RetryClass::Permanent
                 } else {
@@ -680,104 +725,71 @@ mod tests {
         );
     }
 
-    /// Pure deterministic driver verifying all retry state transitions without a live DB.
+    /// Deterministic transaction attempt backend exercising the exact production `drive_tx_retry`
+    /// state machine (including explicit rollback verification and custom classifier override).
     #[derive(Debug)]
-    enum MockStep {
+    enum ScriptedStep {
         BeginErr(sqlx::Error),
         OpErr(PgIdempotencyError),
         CommitErr(sqlx::Error),
         CommitOk(u64),
     }
 
-    async fn run_mock_tx_retry(
-        replayability: TxReplayability,
-        policy: TxRetryPolicy,
-        cancel: Option<CancellationToken>,
-        mut steps: std::collections::VecDeque<MockStep>,
-    ) -> Result<(u64, u32), TxRetryError<PgIdempotencyError>> {
-        let mut attempt = 0_u32;
-        loop {
-            if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
-                return Err(TxRetryError::Cancelled { attempts: attempt });
-            }
-            attempt = attempt.saturating_add(1);
-            let step = steps.pop_front().expect("mock step");
-            match step {
-                MockStep::BeginErr(err) => {
-                    let class = classify_sqlx_error_in_phase(&err, CommitPhase::BeforeCommit);
-                    match decide_tx_retry(
-                        replayability,
-                        attempt,
-                        policy,
-                        CommitPhase::BeforeCommit,
-                        class,
-                    ) {
-                        TxRetryDecision::Retry { backoff } => {
-                            sleep_or_cancel(backoff, cancel.as_ref(), attempt).await?;
-                        }
-                        TxRetryDecision::Stop { class } => {
-                            return Err(TxRetryError::Begin {
-                                attempts: attempt,
-                                class,
-                                source: PgSqlxError(err),
-                            });
-                        }
-                    }
-                }
-                MockStep::OpErr(err) => {
-                    let class = classify_pg_error_chain_in_phase(&err, CommitPhase::BeforeCommit);
-                    match decide_tx_retry(
-                        replayability,
-                        attempt,
-                        policy,
-                        CommitPhase::BeforeCommit,
-                        class,
-                    ) {
-                        TxRetryDecision::Retry { backoff } => {
-                            sleep_or_cancel(backoff, cancel.as_ref(), attempt).await?;
-                        }
-                        TxRetryDecision::Stop { class } => {
-                            return Err(TxRetryError::Operation {
-                                attempts: attempt,
-                                class,
-                                source: err,
-                            });
-                        }
-                    }
-                }
-                MockStep::CommitErr(err) => {
-                    let class = classify_sqlx_error_in_phase(&err, CommitPhase::DuringCommit);
-                    if class == RetryClass::UnknownOutcome {
-                        return Err(TxRetryError::UnknownCommitOutcome {
-                            attempts: attempt,
-                            source: UnknownOutcomeError::with_source(
-                                "uncertain commit",
-                                PgSqlxError(err),
-                            ),
-                        });
-                    }
-                    match decide_tx_retry(
-                        replayability,
-                        attempt,
-                        policy,
-                        CommitPhase::DuringCommit,
-                        class,
-                    ) {
-                        TxRetryDecision::Retry { backoff } => {
-                            sleep_or_cancel(backoff, cancel.as_ref(), attempt).await?;
-                        }
-                        TxRetryDecision::Stop { class } => {
-                            return Err(TxRetryError::Commit {
-                                attempts: attempt,
-                                class,
-                                source: PgSqlxError(err),
-                            });
-                        }
-                    }
-                }
-                MockStep::CommitOk(val) => return Ok((val, attempt)),
+    struct ScriptedAttemptBackend {
+        steps: std::collections::VecDeque<ScriptedStep>,
+        attempts: u32,
+        rollbacks: u32,
+    }
+
+    impl ScriptedAttemptBackend {
+        fn new(steps: impl Into<std::collections::VecDeque<ScriptedStep>>) -> Self {
+            Self {
+                steps: steps.into(),
+                attempts: 0,
+                rollbacks: 0,
             }
         }
+    }
+
+    impl TxAttemptBackend for ScriptedAttemptBackend {
+        type Tx = Option<ScriptedStep>;
+
+        async fn begin(&mut self) -> Result<Self::Tx, sqlx::Error> {
+            self.attempts += 1;
+            match self.steps.pop_front().expect("scripted step") {
+                ScriptedStep::BeginErr(err) => Err(err),
+                other => Ok(Some(other)),
+            }
+        }
+
+        async fn commit(&mut self, tx: Self::Tx) -> Result<(), sqlx::Error> {
+            match tx.expect("commit step") {
+                ScriptedStep::CommitOk(_) => Ok(()),
+                ScriptedStep::CommitErr(err) => Err(err),
+                _ => unreachable!("unexpected commit step"),
+            }
+        }
+
+        async fn rollback(&mut self, _tx: Self::Tx) {
+            self.rollbacks += 1;
+        }
+    }
+
+    fn scripted_op(tx: &mut Option<ScriptedStep>) -> BoxTxFuture<'_, u64, PgIdempotencyError> {
+        Box::pin(async move {
+            match tx.take().expect("tx step") {
+                ScriptedStep::OpErr(err) => Err(err),
+                ScriptedStep::CommitOk(val) => {
+                    *tx = Some(ScriptedStep::CommitOk(val));
+                    Ok(val)
+                }
+                ScriptedStep::CommitErr(err) => {
+                    *tx = Some(ScriptedStep::CommitErr(err));
+                    Ok(0)
+                }
+                ScriptedStep::BeginErr(_) => unreachable!("handled in begin"),
+            }
+        })
     }
 
     #[tokio::test]
@@ -786,32 +798,38 @@ mod tests {
             .with_max_attempts(3)
             .with_backoff(Duration::from_millis(1), Duration::from_millis(2));
 
-        // 1. Transient begin (PoolTimedOut), op (40001), and commit (40001) retry and succeed.
+        // 1. Transient begin (PoolTimedOut), op (40001 -> explicit rollback), and commit (40001) retry and succeed.
         let fast_4 = fast.with_max_attempts(4);
-        let (val, attempts) = run_mock_tx_retry(
+        let mut backend = ScriptedAttemptBackend::new([
+            ScriptedStep::BeginErr(sqlx::Error::PoolTimedOut),
+            ScriptedStep::OpErr(PgIdempotencyError::Database(sqlx_db_err("40001"))),
+            ScriptedStep::CommitErr(sqlx_db_err("40001")),
+            ScriptedStep::CommitOk(99),
+        ]);
+        let val = drive_tx_retry(
+            &mut backend,
             TxReplayability::Idempotent,
             fast_4,
             None,
-            std::collections::VecDeque::from([
-                MockStep::BeginErr(sqlx::Error::PoolTimedOut),
-                MockStep::OpErr(PgIdempotencyError::Database(sqlx_db_err("40001"))),
-                MockStep::CommitErr(sqlx_db_err("40001")),
-                MockStep::CommitOk(99),
-            ]),
+            |err| classify_pg_error_chain_in_phase(err, CommitPhase::BeforeCommit),
+            scripted_op,
         )
         .await
         .unwrap();
-        assert_eq!((val, attempts), (99, 4));
+        assert_eq!((val, backend.attempts, backend.rollbacks), (99, 4, 1));
 
         // 2. Commit disconnect (08006 / EOF) -> UnknownCommitOutcome, stops immediately on attempt 1!
-        let err_unknown = run_mock_tx_retry(
+        let mut backend = ScriptedAttemptBackend::new([
+            ScriptedStep::CommitErr(sqlx_db_err("08006")),
+            ScriptedStep::CommitOk(1),
+        ]);
+        let err_unknown = drive_tx_retry(
+            &mut backend,
             TxReplayability::Idempotent,
             fast,
             None,
-            std::collections::VecDeque::from([
-                MockStep::CommitErr(sqlx_db_err("08006")),
-                MockStep::CommitOk(1),
-            ]),
+            |err| classify_pg_error_chain_in_phase(err, CommitPhase::BeforeCommit),
+            scripted_op,
         )
         .await
         .unwrap_err();
@@ -821,17 +839,20 @@ mod tests {
         ));
         assert_eq!(err_unknown.retry_class(), RetryClass::UnknownOutcome);
 
-        // 3. DataIntegrityError -> Permanent, stops immediately on attempt 1!
-        let err_corrupt = run_mock_tx_retry(
+        // 3. DataIntegrityError -> Permanent even if custom classifier wrongly claims Transient!
+        let mut backend = ScriptedAttemptBackend::new([
+            ScriptedStep::OpErr(PgIdempotencyError::Corrupt(DataIntegrityError::new(
+                "receipts", "digest", "bad",
+            ))),
+            ScriptedStep::CommitOk(1),
+        ]);
+        let err_corrupt = drive_tx_retry(
+            &mut backend,
             TxReplayability::Idempotent,
             fast,
             None,
-            std::collections::VecDeque::from([
-                MockStep::OpErr(PgIdempotencyError::Corrupt(DataIntegrityError::new(
-                    "receipts", "digest", "bad",
-                ))),
-                MockStep::CommitOk(1),
-            ]),
+            |_| RetryClass::Transient,
+            scripted_op,
         )
         .await
         .unwrap_err();
@@ -843,30 +864,38 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(backend.rollbacks, 1);
         assert_eq!(err_corrupt.retry_class(), RetryClass::Permanent);
 
         // 4. NonReplayable NEVER retries even on transient 40001.
-        let err_non_replay = run_mock_tx_retry(
+        let mut backend = ScriptedAttemptBackend::new([
+            ScriptedStep::OpErr(PgIdempotencyError::Database(sqlx_db_err("40001"))),
+            ScriptedStep::CommitOk(1),
+        ]);
+        let err_non_replay = drive_tx_retry(
+            &mut backend,
             TxReplayability::NonReplayable,
             fast,
             None,
-            std::collections::VecDeque::from([
-                MockStep::OpErr(PgIdempotencyError::Database(sqlx_db_err("40001"))),
-                MockStep::CommitOk(1),
-            ]),
+            |err| classify_pg_error_chain_in_phase(err, CommitPhase::BeforeCommit),
+            scripted_op,
         )
         .await
         .unwrap_err();
         assert_eq!(err_non_replay.attempts(), 1);
+        assert_eq!(backend.rollbacks, 1);
 
         // 5. Cancelled token aborts before starting attempt.
         let token = CancellationToken::new();
         token.cancel();
-        let err_cancel = run_mock_tx_retry(
+        let mut backend = ScriptedAttemptBackend::new([ScriptedStep::CommitOk(1)]);
+        let err_cancel = drive_tx_retry(
+            &mut backend,
             TxReplayability::ReadOnly,
             fast,
             Some(token),
-            std::collections::VecDeque::from([MockStep::CommitOk(1)]),
+            |err| classify_pg_error_chain_in_phase(err, CommitPhase::BeforeCommit),
+            scripted_op,
         )
         .await
         .unwrap_err();
@@ -874,5 +903,6 @@ mod tests {
             err_cancel,
             TxRetryError::Cancelled { attempts: 0 }
         ));
+        assert_eq!(backend.attempts, 0);
     }
 }
