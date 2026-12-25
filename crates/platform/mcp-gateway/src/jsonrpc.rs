@@ -1,30 +1,39 @@
 //! Pure, fail-closed mapping from [`svrkit_core::ApplicationError`] to real [`rmcp::ErrorData`].
 //!
-//! All `5xx` errors and any error carrying a [`svrkit_core::CorruptFact`] anywhere in its source
-//! chain are unconditionally redacted to JSON-RPC `-32603` (`Internal error`) with `data: None`,
-//! ensuring zero internal diagnostics (SQL, hostnames, table/field names, hints, details, or
-//! source chains) cross the MCP JSON-RPC boundary.
+//! All redaction and JSON-RPC error code decisions are driven directly by
+//! [`ApplicationError::exposure`] and [`ApplicationError::kind`]:
+//! - [`ErrorExposure::RedactedInternal`], [`ErrorExposure::ServiceNotReady`], and
+//!   [`ErrorExposure::CorruptFact`] unconditionally short-circuit to fail-closed redaction
+//!   (default: JSON-RPC `-32603` `"Internal error"` with `data: None`), ensuring zero internal
+//!   diagnostics (SQL, hostnames, table/field names, readiness details, hints, or source chains)
+//!   cross the MCP JSON-RPC boundary.
+//! - [`ErrorKind::UnsupportedOperation`] maps directly to [`ErrorCode::METHOD_NOT_FOUND`]
+//!   (`-32601`) without inferring RPC codes from HTTP status codes.
+//! - For [`ErrorExposure::Public`] errors, the wire-contract `data.status` field is projected
+//!   strictly at final output time via [`svrkit_http::status_code`].
 
 use std::borrow::Cow;
 
 pub use rmcp::ErrorData;
 pub use rmcp::model::ErrorCode;
 use serde_json::{Map, Value};
-use svrkit_core::{ApplicationError, ErrorKind};
+use svrkit_core::{ApplicationError, ErrorExposure, ErrorKind};
 
-use crate::pure::McpErrorPolicy;
+use crate::policy::McpErrorPolicy;
 
-/// Static JSON-RPC error message emitted for all redacted `5xx` and `CorruptFact` errors.
+/// Static JSON-RPC error message emitted for all redacted internal, `ServiceNotReady`, and
+/// [`svrkit_core::DataIntegrityError`] errors.
 pub const DEFAULT_INTERNAL_JSONRPC_MESSAGE: &str = "Internal error";
 
 /// Purely maps an [`ApplicationError`] into a real [`rmcp::ErrorData`] using standard `rmcp`
 /// defaults ([`McpErrorPolicy::default`]).
 ///
 /// # Security guarantees
-/// - Any [`ApplicationError::is_corrupt_fact`] or [`ApplicationError::is_server_error`] (`status >= 500`)
-///   short-circuits to `ErrorData::internal_error("Internal error", None)` with **no** `code`,
-///   `title`, `detail`, `hint`, `invalidParams`, `status`, or `.source()` fields exposed.
-/// - Safe `4xx` errors never expose `.diagnostic_source()`.
+/// - Any non-public [`ApplicationError::exposure`] ([`ErrorExposure::RedactedInternal`],
+///   [`ErrorExposure::ServiceNotReady`], or [`ErrorExposure::CorruptFact`]) short-circuits to
+///   `ErrorData::internal_error("Internal error", None)` with **no** `code`, `title`, `detail`,
+///   `hint`, `invalidParams`, `status`, or `.source()` fields exposed.
+/// - [`ErrorExposure::Public`] errors never expose `.diagnostic_source()`.
 #[must_use]
 pub fn map_application_error_to_jsonrpc(err: &ApplicationError) -> ErrorData {
     map_application_error_to_jsonrpc_with_policy(err, &McpErrorPolicy::default())
@@ -34,54 +43,40 @@ pub fn map_application_error_to_jsonrpc(err: &ApplicationError) -> ErrorData {
 /// [`McpErrorPolicy`].
 ///
 /// # Security guarantees
-/// - All `5xx` errors (`status >= 500`, including `502`/`503`/`504`/`SERVICE_NOT_READY`) and any
-///   error carrying a [`svrkit_core::CorruptFact`] in its source chain ALWAYS short-circuit to
-///   fail-closed redaction: original `code`, `title`, `detail`, `hint`, `invalidParams`, entity/
-///   field names, and `.source()` are never emitted. When [`McpErrorPolicy::includes_title_in_data`]
-///   is `true`, only the static caller-configured `internal_error_code` and `internal_error_title`
-///   are placed in `data`; otherwise `data` is `None`.
-/// - Safe `4xx` errors never expose `.diagnostic_source()`.
+/// - Every non-public [`ApplicationError::exposure`] ([`ErrorExposure::RedactedInternal`],
+///   [`ErrorExposure::ServiceNotReady`], and [`ErrorExposure::CorruptFact`]) ALWAYS short-circuits
+///   to fail-closed redaction: original `code`, `title`, `detail`, `hint`, `invalidParams`,
+///   `status`, entity/field names, and `.source()` are never emitted. When
+///   [`McpErrorPolicy::includes_title_in_data`] is `true`, only the static caller-configured
+///   `internal_error_code` and `internal_error_title` fields are placed in `data`; otherwise
+///   `data` is `None`.
+/// - [`ErrorExposure::Public`] errors decide JSON-RPC codes directly from [`ApplicationError::kind`]
+///   (with [`ErrorKind::UnsupportedOperation`] mapping to [`ErrorCode::METHOD_NOT_FOUND`]), emit
+///   `data.status` strictly as a final wire projection via [`svrkit_http::status_code`], and never
+///   expose `.diagnostic_source()`.
 #[must_use]
 pub fn map_application_error_to_jsonrpc_with_policy(
     err: &ApplicationError,
     policy: &McpErrorPolicy,
 ) -> ErrorData {
-    if err.is_corrupt_fact() || err.is_server_error() {
-        let code = policy
-            .other_error_code()
-            .map_or(ErrorCode::INTERNAL_ERROR, ErrorCode);
-        let message: Cow<'static, str> = policy
-            .public_message()
-            .map(|m| Cow::Owned(m.to_owned()))
-            .unwrap_or(Cow::Borrowed(DEFAULT_INTERNAL_JSONRPC_MESSAGE));
-        let data = policy.includes_title_in_data().then(|| {
-            let mut obj = Map::new();
-            obj.insert(
-                "code".to_owned(),
-                Value::String(policy.internal_error_code().to_owned()),
-            );
-            obj.insert(
-                "title".to_owned(),
-                Value::String(policy.internal_error_title().to_owned()),
-            );
-            Value::Object(obj)
-        });
-        return ErrorData::new(code, message, data);
+    match err.exposure() {
+        ErrorExposure::RedactedInternal
+        | ErrorExposure::CorruptFact
+        | ErrorExposure::ServiceNotReady => {
+            return redacted_internal_error_data(policy);
+        }
+        ErrorExposure::Public => {}
     }
 
-    let status = err.status_code();
-    let is_auth = matches!(
-        err.kind(),
-        ErrorKind::Unauthenticated | ErrorKind::Forbidden
-    );
-    let code = if is_auth {
+    let kind = err.kind();
+    let code = if is_auth_error_kind(kind) {
         policy
             .auth_error_code()
-            .map_or_else(|| jsonrpc_error_code(err.kind(), status), ErrorCode)
+            .map_or_else(|| jsonrpc_error_code(kind), ErrorCode)
     } else {
         policy
             .other_error_code()
-            .map_or_else(|| jsonrpc_error_code(err.kind(), status), ErrorCode)
+            .map_or_else(|| jsonrpc_error_code(kind), ErrorCode)
     };
 
     let message: Cow<'static, str> = policy
@@ -96,7 +91,7 @@ pub fn map_application_error_to_jsonrpc_with_policy(
                     let title = err.title().trim();
                     (!title.is_empty()).then(|| Cow::Owned(title.to_owned()))
                 })
-                .unwrap_or_else(|| Cow::Borrowed(err.kind().default_title()))
+                .unwrap_or_else(|| Cow::Borrowed(kind.default_title()))
         });
 
     let mut data = Map::new();
@@ -104,7 +99,10 @@ pub fn map_application_error_to_jsonrpc_with_policy(
     if policy.includes_title_in_data() {
         data.insert("title".to_owned(), Value::String(err.title().to_owned()));
     }
-    data.insert("status".to_owned(), Value::from(status));
+    data.insert(
+        "status".to_owned(),
+        Value::from(svrkit_http::status_code(err)),
+    );
 
     if let Some(hint) = err.hint().map(str::trim).filter(|s| !s.is_empty()) {
         data.insert("hint".to_owned(), Value::String(hint.to_owned()));
@@ -119,21 +117,57 @@ pub fn map_application_error_to_jsonrpc_with_policy(
     ErrorData::new(code, message, Some(Value::Object(data)))
 }
 
-const fn jsonrpc_error_code(kind: ErrorKind, status: u16) -> ErrorCode {
-    if status == 405 {
-        return ErrorCode::METHOD_NOT_FOUND;
-    }
+fn redacted_internal_error_data(policy: &McpErrorPolicy) -> ErrorData {
+    let code = policy
+        .other_error_code()
+        .map_or(ErrorCode::INTERNAL_ERROR, ErrorCode);
+    let message: Cow<'static, str> = policy
+        .public_message()
+        .map(|m| Cow::Owned(m.to_owned()))
+        .unwrap_or(Cow::Borrowed(DEFAULT_INTERNAL_JSONRPC_MESSAGE));
+    let data = policy.includes_title_in_data().then(|| {
+        let mut obj = Map::new();
+        obj.insert(
+            "code".to_owned(),
+            Value::String(policy.internal_error_code().to_owned()),
+        );
+        obj.insert(
+            "title".to_owned(),
+            Value::String(policy.internal_error_title().to_owned()),
+        );
+        Value::Object(obj)
+    });
+    ErrorData::new(code, message, data)
+}
+
+const fn is_auth_error_kind(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::Unauthenticated | ErrorKind::Forbidden)
+}
+
+const fn jsonrpc_error_code(kind: ErrorKind) -> ErrorCode {
     match kind {
+        ErrorKind::UnsupportedOperation => ErrorCode::METHOD_NOT_FOUND,
         ErrorKind::NotFound => ErrorCode::RESOURCE_NOT_FOUND,
-        ErrorKind::Validation => ErrorCode::INVALID_PARAMS,
-        ErrorKind::BadRequest if status == 400 => ErrorCode::INVALID_PARAMS,
-        _ => ErrorCode::INVALID_REQUEST,
+        ErrorKind::BadRequest | ErrorKind::Validation => ErrorCode::INVALID_PARAMS,
+        ErrorKind::Unauthenticated
+        | ErrorKind::Forbidden
+        | ErrorKind::Timeout
+        | ErrorKind::Conflict
+        | ErrorKind::PreconditionFailed
+        | ErrorKind::PayloadTooLarge
+        | ErrorKind::UnsupportedMediaType
+        | ErrorKind::PreconditionRequired
+        | ErrorKind::RateLimited => ErrorCode::INVALID_REQUEST,
+        ErrorKind::Internal
+        | ErrorKind::BadGateway
+        | ErrorKind::Unavailable
+        | ErrorKind::GatewayTimeout => ErrorCode::INTERNAL_ERROR,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use svrkit_core::{CorruptFact, InvalidParameter, ValidationErrors};
+    use svrkit_core::{DataIntegrityError, ErrorDefinition, InvalidParameter, ValidationErrors};
 
     use super::*;
 
@@ -142,8 +176,8 @@ mod tests {
     struct SecretCause;
 
     #[test]
-    fn maps_all_5xx_and_corrupt_fact_fail_closed_with_zero_diagnostics() {
-        let server_errors = [
+    fn maps_all_internal_readiness_and_corrupt_fact_fail_closed_with_zero_diagnostics() {
+        let redacted_errors = [
             ApplicationError::internal("SQL_PANIC", "db host=10.0.0.9")
                 .with_detail("SELECT password FROM users")
                 .with_hint("check pg_hba.conf")
@@ -157,9 +191,12 @@ mod tests {
             ApplicationError::service_not_ready("Service not ready")
                 .with_detail("pool warming 10.0.0.3")
                 .with_source(SecretCause),
+            ApplicationError::from_definition(ErrorDefinition::SERVICE_NOT_READY)
+                .with_detail("pg startup 10.0.0.4")
+                .with_hint("retry later"),
             ApplicationError::gateway_timeout("GW_TIMEOUT", "internal timeout")
                 .with_detail("backend timed out"),
-            ApplicationError::from(CorruptFact::with_source(
+            ApplicationError::from(DataIntegrityError::with_source(
                 "ledger_entries",
                 "amount_minor",
                 "negative balance row_id=42",
@@ -167,13 +204,17 @@ mod tests {
             ))
             .with_detail("raw corrupt row")
             .with_hint("repair table"),
-            // Even a 4xx with a CorruptFact in its source chain MUST short-circuit to 500 redaction.
+            // Even a public error with a DataIntegrityError in its source chain MUST short-circuit
+            // via ErrorExposure::CorruptFact redaction.
             ApplicationError::bad_request("BAD_ROW", "bad row")
                 .with_detail("should never leak")
-                .with_source(CorruptFact::new("accounts", "state", "invalid enum")),
+                .with_source(DataIntegrityError::new("accounts", "state", "invalid enum")),
+            ApplicationError::service_not_ready("Service not ready")
+                .with_source(DataIntegrityError::new("health", "state", "corrupt")),
         ];
 
-        for err in server_errors {
+        for err in redacted_errors {
+            assert_ne!(err.exposure(), ErrorExposure::Public);
             let mapped = map_application_error_to_jsonrpc(&err);
             assert_eq!(mapped.code, ErrorCode::INTERNAL_ERROR);
             assert_eq!(mapped.message, DEFAULT_INTERNAL_JSONRPC_MESSAGE);
@@ -194,18 +235,20 @@ mod tests {
                 "accounts",
                 "should never leak",
                 "Service not ready",
+                "SERVICE_NOT_READY",
+                "health",
             ] {
                 assert!(
                     !serialized.contains(secret),
-                    "5xx/CorruptFact JSON-RPC payload leaked `{secret}`: {serialized}"
+                    "redacted JSON-RPC payload leaked `{secret}`: {serialized}"
                 );
             }
         }
     }
 
     #[test]
-    fn maps_4xx_errors_to_standard_jsonrpc_codes_without_leaking_source() {
-        // 404 -> RESOURCE_NOT_FOUND (-32002)
+    fn maps_public_error_kinds_directly_to_jsonrpc_codes_without_leaking_source() {
+        // NotFound -> RESOURCE_NOT_FOUND (-32002)
         let not_found =
             ApplicationError::not_found("ITEM_MISSING", "Item not found").with_source(SecretCause);
         let mapped_404 = map_application_error_to_jsonrpc(&not_found);
@@ -220,7 +263,7 @@ mod tests {
                 .contains("supersecret")
         );
 
-        // 422 -> INVALID_PARAMS (-32602) with invalidParams & hint
+        // Validation -> INVALID_PARAMS (-32602) with invalidParams & hint
         let mut errs = ValidationErrors::new();
         errs.push_with_allowed("mode", "unsupported option", ["fast", "accurate"]);
         let val_err = errs
@@ -245,45 +288,65 @@ mod tests {
                 .contains("supersecret")
         );
 
-        // 400 -> INVALID_PARAMS (-32602)
+        // BadRequest -> INVALID_PARAMS (-32602)
         let bad_req = ApplicationError::bad_request("INVALID_ID", "Invalid identifier");
-        assert_eq!(
-            map_application_error_to_jsonrpc(&bad_req).code,
-            ErrorCode::INVALID_PARAMS
-        );
+        let mapped_bad = map_application_error_to_jsonrpc(&bad_req);
+        assert_eq!(mapped_bad.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(mapped_bad.data.as_ref().unwrap()["status"], 400);
 
-        // 405 -> METHOD_NOT_FOUND (-32601)
+        // UnsupportedOperation -> METHOD_NOT_FOUND (-32601) directly by ErrorKind
         let method_err =
-            ApplicationError::method_not_allowed("METHOD_NOT_ALLOWED", "Method Not Allowed");
+            ApplicationError::unsupported_operation("METHOD_NOT_FOUND", "Operation not supported");
+        let mapped_method = map_application_error_to_jsonrpc(&method_err);
+        assert_eq!(mapped_method.code, ErrorCode::METHOD_NOT_FOUND);
         assert_eq!(
-            map_application_error_to_jsonrpc(&method_err).code,
-            ErrorCode::METHOD_NOT_FOUND
+            mapped_method.data.as_ref().unwrap()["code"],
+            "METHOD_NOT_FOUND"
         );
+        assert_eq!(mapped_method.data.as_ref().unwrap()["status"], 405);
 
-        // 401/403/409/412/413/429 -> INVALID_REQUEST (-32600)
+        // Other public ErrorKinds -> INVALID_REQUEST (-32600), with wire data.status projected
+        // via svrkit_http::status_code
         for err in [
             ApplicationError::unauthenticated("UNAUTHENTICATED", "Auth required"),
             ApplicationError::forbidden("FORBIDDEN", "Access denied"),
+            ApplicationError::timeout("REQUEST_TIMEOUT", "Request timed out"),
             ApplicationError::conflict("CONFLICT", "Conflict"),
             ApplicationError::precondition_failed("PRECONDITION_FAILED", "ETag mismatch"),
             ApplicationError::payload_too_large("PAYLOAD_TOO_LARGE", "Too large"),
+            ApplicationError::unsupported_media_type("UNSUPPORTED_MEDIA", "Unsupported media type"),
+            ApplicationError::precondition_required("PRECONDITION_REQUIRED", "If-Match required"),
             ApplicationError::rate_limited("RATE_LIMITED", "Slow down"),
         ] {
             let mapped = map_application_error_to_jsonrpc(&err);
             assert_eq!(mapped.code, ErrorCode::INVALID_REQUEST);
-            assert_eq!(mapped.data.as_ref().unwrap()["status"], err.status_code());
+            assert_eq!(
+                mapped.data.as_ref().unwrap()["status"],
+                svrkit_http::status_code(&err)
+            );
+        }
+
+        // Direct ErrorKind -> ErrorCode exhaustive sanity check for internal kinds
+        for internal_kind in [
+            ErrorKind::Internal,
+            ErrorKind::BadGateway,
+            ErrorKind::Unavailable,
+            ErrorKind::GatewayTimeout,
+        ] {
+            assert_eq!(jsonrpc_error_code(internal_kind), ErrorCode::INTERNAL_ERROR);
         }
     }
 
     #[test]
-    fn maps_with_custom_policy_codes_static_message_and_redacts_all_5xx_and_corrupt_fact() {
+    fn maps_with_custom_policy_codes_static_message_and_redacts_all_internal_and_corrupt_fact() {
         let policy = McpErrorPolicy::new()
             .with_error_codes(1001, 1002)
             .with_public_message("MCP request rejected")
             .with_title_in_data(true)
             .with_internal_error_data("INTERNAL_ERROR", "Service temporarily unavailable");
 
-        // Auth 4xx (401/403) -> 1001, uniform public message, data.{code,title,hint}, never source
+        // Auth public errors (Unauthenticated / Forbidden) -> 1001, uniform public message,
+        // data.{code,title,status,hint}, never source
         for err in [
             ApplicationError::unauthenticated("TOKEN_EXPIRED", "Token expired")
                 .with_detail("expired at 123")
@@ -299,13 +362,14 @@ mod tests {
             let data = mapped.data.as_ref().unwrap();
             assert_eq!(data["code"], err.code());
             assert_eq!(data["title"], err.title());
+            assert_eq!(data["status"], svrkit_http::status_code(&err));
             assert!(data["hint"].is_string());
             let raw = serde_json::to_string(&mapped).unwrap();
             assert!(!raw.contains("supersecret"));
             assert!(!raw.contains("10.0.0.9"));
         }
 
-        // Non-auth 4xx (400/404/409/422) -> 1002, uniform public message, data.{code,title,...}, never source
+        // Non-auth public errors -> 1002, uniform public message, data.{code,title,status,...}, never source
         let mut errs = ValidationErrors::new();
         errs.push("limit", "must be positive");
         let val_err = errs
@@ -318,6 +382,7 @@ mod tests {
         let val_data = mapped_val.data.as_ref().unwrap();
         assert_eq!(val_data["code"], "INVALID_INPUT");
         assert_eq!(val_data["title"], "Invalid input");
+        assert_eq!(val_data["status"], 422);
         assert_eq!(val_data["hint"], "pass limit >= 1");
         assert_eq!(val_data["invalidParams"][0]["name"], "limit");
         assert!(
@@ -334,8 +399,9 @@ mod tests {
         assert_eq!(mapped_nf.data.as_ref().unwrap()["code"], "ITEM_MISSING");
         assert_eq!(mapped_nf.data.as_ref().unwrap()["title"], "Item not found");
 
-        // ALL 5xx (500/502/503/504/service_not_ready) and CorruptFact (including nested in 4xx)
-        // MUST redact to static policy internal_error_code/title with ZERO internal causes leaked!
+        // ALL internal, ServiceNotReady, and DataIntegrityError errors (including nested in public
+        // errors) MUST redact to ONLY the static policy-allowed `{code, title}` fields with ZERO
+        // internal data details or source causes leaked!
         for err in [
             ApplicationError::internal("SQL_PANIC", "db host=10.0.0.9")
                 .with_detail("SELECT password FROM users")
@@ -351,8 +417,10 @@ mod tests {
             ApplicationError::service_not_ready("Service not ready")
                 .with_detail("pool warming")
                 .with_source(SecretCause),
+            ApplicationError::from_definition(ErrorDefinition::SERVICE_NOT_READY)
+                .with_detail("pool warming"),
             ApplicationError::gateway_timeout("GW_TIMEOUT", "backend timeout"),
-            ApplicationError::from(CorruptFact::with_source(
+            ApplicationError::from(DataIntegrityError::with_source(
                 "ledger_entries",
                 "amount_minor",
                 "negative row_id=42",
@@ -361,7 +429,7 @@ mod tests {
             .with_detail("raw corrupt row")
             .with_hint("repair table"),
             ApplicationError::forbidden("FORBIDDEN_WITH_CORRUPT", "should not leak")
-                .with_source(CorruptFact::new("accounts", "state", "bad enum")),
+                .with_source(DataIntegrityError::new("accounts", "state", "bad enum")),
         ] {
             let mapped = map_application_error_to_jsonrpc_with_policy(&err, &policy);
             assert_eq!(mapped.code, ErrorCode(1002));
@@ -373,6 +441,7 @@ mod tests {
                     "title": "Service temporarily unavailable",
                 }))
             );
+            assert_eq!(mapped.data.as_ref().unwrap().as_object().unwrap().len(), 2);
             let raw = serde_json::to_string(&mapped).unwrap();
             for secret in [
                 "supersecret",
@@ -389,22 +458,26 @@ mod tests {
                 "accounts",
                 "should not leak",
                 "Service not ready",
+                "SERVICE_NOT_READY",
             ] {
                 assert!(
                     !raw.contains(secret),
-                    "custom policy leaked `{secret}` on 5xx/CorruptFact: {raw}"
+                    "custom policy leaked `{secret}` on redacted error: {raw}"
                 );
             }
         }
 
-        // Custom codes without title_in_data keep data: None on 5xx/CorruptFact
+        // Custom codes without title_in_data keep data: None on internal/readiness/corrupt errors
         let minimal_custom = McpErrorPolicy::new().with_error_codes(1001, 1002);
-        let mapped_min = map_application_error_to_jsonrpc_with_policy(
-            &ApplicationError::internal("LEAK", "secret"),
-            &minimal_custom,
-        );
-        assert_eq!(mapped_min.code, ErrorCode(1002));
-        assert_eq!(mapped_min.message, DEFAULT_INTERNAL_JSONRPC_MESSAGE);
-        assert_eq!(mapped_min.data, None);
+        for err in [
+            ApplicationError::internal("LEAK", "secret"),
+            ApplicationError::service_not_ready("Service not ready"),
+            ApplicationError::from(DataIntegrityError::new("items", "state", "corrupt")),
+        ] {
+            let mapped_min = map_application_error_to_jsonrpc_with_policy(&err, &minimal_custom);
+            assert_eq!(mapped_min.code, ErrorCode(1002));
+            assert_eq!(mapped_min.message, DEFAULT_INTERNAL_JSONRPC_MESSAGE);
+            assert_eq!(mapped_min.data, None);
+        }
     }
 }

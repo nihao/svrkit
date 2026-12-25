@@ -10,11 +10,14 @@ use axum::http::{HeaderValue, Method, Request, StatusCode, Uri, Version, header}
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::post;
 use http_body_util::BodyExt as _;
-use svrkit_core::origin::OriginTlsPolicy;
-use svrkit_core::{ApplicationError, CorruptFact, ProblemPolicy};
-use svrkit_http::observation::{HEADER_CORRELATION_ID, ObservationConfig, with_observation};
-use svrkit_http::security::{SecurityAuditEvent, SecurityAuditSink};
-use svrkit_mcp::{
+use svrkit_axum::observation::{
+    HEADER_CORRELATION_ID, HEADER_REQUEST_ID, ObservationConfig, with_observation,
+};
+use svrkit_axum::response::ProblemObservation;
+use svrkit_axum::security::{SecurityAuditEvent, SecurityAuditKind, SecurityAuditSink};
+use svrkit_core::{ApplicationError, DataIntegrityError, ErrorKind};
+use svrkit_http::{OriginTlsPolicy, ProblemAlias, ProblemPolicy};
+use svrkit_mcp_gateway::{
     BearerAuthError, BearerAuthPolicy, BearerVerificationRequest, BearerVerifier,
     DEFAULT_MAX_BODY_BYTES, ErrorCode, McpErrorPolicy, McpGatewayConfig, McpGatewayLayer,
     OriginPolicy, ProtectedResourceMetadata, VerifiedBearerPrincipal,
@@ -82,6 +85,8 @@ impl BearerVerifier for MockBearerVerifier {
                     "mcp:read\"\r\nX-Injected: 1",
                 )),
                 "forbidden-user-token" => Err(BearerAuthError::forbidden("account suspended")),
+                "sk-live-unavailable-503" => Err(BearerAuthError::ServiceUnavailable),
+                "sk-live-internal-500" => Err(BearerAuthError::Internal),
                 _ => Err(BearerAuthError::invalid_token(
                     "token signature verification failed",
                 )),
@@ -142,7 +147,7 @@ fn build_verified_app(
                 let action = payload["method"].as_str().unwrap_or("");
                 // Real application-level authorization check on the verified principal:
                 if action == "tools/call:delete" && !claims.can_write {
-                    return svrkit_http::response::ApiError::new(ApplicationError::forbidden(
+                    return svrkit_axum::response::ApiError::new(ApplicationError::forbidden(
                         "APP_WRITE_DENIED",
                         "Principal lacks write permission for this tenant",
                     ))
@@ -851,6 +856,27 @@ async fn delegated_to_upstream_mode_documents_and_enforces_transport_only_bounda
         Some(&HeaderValue::from_static("no-store"))
     );
 
+    // Request with an arbitrary Authorization: Bearer header is NOT auto-authenticated by the
+    // gateway and still reaches the inner service without a fabricated VerifiedBearerPrincipal.
+    let unverified_bearer_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/mcp")
+                .header(header::HOST, "api.example.com")
+                .header(header::AUTHORIZATION, "Bearer forged-upstream-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unverified_bearer_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unverified_bearer_resp.headers().get(header::CACHE_CONTROL),
+        Some(&HeaderValue::from_static("no-store"))
+    );
+
     // Upstream-authenticated request succeeds with Cache-Control: no-store enforced
     let ok_resp = app
         .oneshot(
@@ -1120,7 +1146,8 @@ async fn root_resource_metadata_router_config_limits_and_jsonrpc_mapping() {
     .unwrap();
     assert!(cfg.with_max_body_bytes(0).is_err());
 
-    let corrupt = ApplicationError::from(CorruptFact::new("sessions", "token_hash", "bad hex"));
+    let corrupt =
+        ApplicationError::from(DataIntegrityError::new("sessions", "token_hash", "bad hex"));
     let rpc_err = map_application_error_to_jsonrpc(&corrupt);
     assert_eq!(rpc_err.code, ErrorCode::INTERNAL_ERROR);
     assert_eq!(rpc_err.message, "Internal error");
@@ -1293,7 +1320,7 @@ async fn opt_in_error_policy_customizes_cookie_and_origin_rejections_without_rel
         b"ok:user-admin"
     );
 
-    // 4. Policy-based JSON-RPC mapping smoke check for 1001 / 1002 & redacted CorruptFact
+    // 4. Policy-based JSON-RPC mapping smoke check for 1001 / 1002 & redacted DataIntegrityError
     let auth_rpc = map_application_error_to_jsonrpc_with_policy(
         &ApplicationError::forbidden("DENIED", "Denied"),
         &policy,
@@ -1303,7 +1330,7 @@ async fn opt_in_error_policy_customizes_cookie_and_origin_rejections_without_rel
     assert_eq!(auth_rpc.data.as_ref().unwrap()["title"], "Denied");
 
     let corrupt_rpc = map_application_error_to_jsonrpc_with_policy(
-        &ApplicationError::from(CorruptFact::new("items", "state", "secret-corrupt")),
+        &ApplicationError::from(DataIntegrityError::new("items", "state", "secret-corrupt")),
         &policy,
     );
     assert_eq!(corrupt_rpc.code, ErrorCode(1002));
@@ -1314,4 +1341,208 @@ async fn opt_in_error_policy_customizes_cookie_and_origin_rejections_without_rel
             "title": "Service temporarily unavailable",
         }))
     );
+
+    // 5. Semantic public modules + UnsupportedOperation / service_not_ready boundary checks
+    let parsed_host = svrkit_mcp_gateway::policy::AllowedHost::parse("api.example.com").unwrap();
+    assert_eq!(parsed_host.as_str(), "api.example.com");
+    let well_known = svrkit_mcp_gateway::metadata::WELL_KNOWN_OAUTH_PROTECTED_RESOURCE_PREFIX;
+    assert_eq!(well_known, "/.well-known/oauth-protected-resource");
+
+    let unsupported = ApplicationError::unsupported_operation(
+        "TOOL_METHOD_UNSUPPORTED",
+        "Tool method is not supported",
+    );
+    let unsupported_rpc =
+        svrkit_mcp_gateway::jsonrpc::map_application_error_to_jsonrpc(&unsupported);
+    assert_eq!(unsupported_rpc.code, ErrorCode::METHOD_NOT_FOUND);
+    assert_eq!(unsupported_rpc.data.as_ref().unwrap()["status"], 405);
+
+    let ready = ApplicationError::service_not_ready("Service not ready").with_detail("db warming");
+    let ready_default = svrkit_mcp_gateway::jsonrpc::map_application_error_to_jsonrpc(&ready);
+    assert_eq!(ready_default.code, ErrorCode::INTERNAL_ERROR);
+    assert_eq!(ready_default.message, "Internal error");
+    assert_eq!(ready_default.data, None);
+
+    let ready_custom =
+        svrkit_mcp_gateway::jsonrpc::map_application_error_to_jsonrpc_with_policy(&ready, &policy);
+    assert_eq!(ready_custom.code, ErrorCode(1002));
+    assert_eq!(
+        ready_custom.data,
+        Some(serde_json::json!({
+            "code": "INTERNAL_ERROR",
+            "title": "Service temporarily unavailable",
+        }))
+    );
+}
+
+#[tokio::test]
+async fn bearer_verifier_5xx_faults_project_sanitized_rfc9457_with_audit_and_aliases() {
+    const COMPAT_ALIASES: &[ProblemAlias] = &[ProblemAlias::new(
+        "INTERNAL_ERROR",
+        "service_fault",
+        "Service temporarily unavailable",
+    )];
+
+    let verifier = Arc::new(MockBearerVerifier::new("https://api.example.com/v1/mcp"));
+    let audit = Arc::new(RecordingAuditSink::default());
+    let origin_policy =
+        OriginPolicy::allow_missing_validate_present::<&str>(&[], OriginTlsPolicy::RequireHttps)
+            .unwrap();
+    let app = build_verified_app(
+        origin_policy.clone(),
+        Arc::clone(&verifier),
+        Some(Arc::clone(&audit)),
+    );
+
+    let cases = [
+        (
+            "sk-live-unavailable-503",
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorKind::Unavailable,
+            "corr-503-audit",
+            "req-503-ext",
+            "mcp_bearer_unavailable",
+        ),
+        (
+            "sk-live-internal-500",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorKind::Internal,
+            "corr-500-fault",
+            "req-500-ext",
+            "mcp_bearer_internal_error",
+        ),
+    ];
+
+    // 1. Observed router path: sanitized RFC 9457 503/500, no-store, no WWW-Authenticate, audit event
+    for (token, expected_status, _, corr_id, req_id, _) in cases {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/mcp")
+                    .header(header::HOST, "api.example.com")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(HEADER_CORRELATION_ID, corr_id)
+                    .header(HEADER_REQUEST_ID, req_id)
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), expected_status);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/problem+json"))
+        );
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store"))
+        );
+        assert!(resp.headers().get(header::WWW_AUTHENTICATE).is_none());
+        assert!(
+            resp.headers()
+                .values()
+                .all(|v| !v.to_str().unwrap_or("").contains(token))
+        );
+
+        let raw =
+            String::from_utf8(to_bytes(resp.into_body(), 4096).await.unwrap().to_vec()).unwrap();
+        assert!(!raw.contains(token));
+        assert!(!raw.contains("SERVICE_UNAVAILABLE"));
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "urn:mcp-test:problem:internal_error",
+                "title": "Internal Server Error",
+                "status": expected_status.as_u16(),
+                "code": "INTERNAL_ERROR",
+                "correlationId": corr_id,
+                "requestId": req_id,
+            })
+        );
+    }
+
+    {
+        let events = audit.events.lock().unwrap();
+        assert_eq!(events.len(), cases.len());
+        for (event, (token, _, _, corr_id, _, audit_kind)) in events.iter().zip(cases) {
+            assert_eq!(event.kind, SecurityAuditKind::Custom(audit_kind));
+            assert_eq!(event.method, "POST");
+            assert_eq!(event.path, "/v1/mcp");
+            assert_eq!(event.correlation_id.as_deref(), Some(corr_id));
+            assert!(!event.detail.contains(token));
+        }
+    }
+
+    // 2. Direct Tower service path: existing ProblemPolicy aliases, ProblemObservation, handler never called
+    let handler_calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_svc = Arc::clone(&handler_calls);
+    let cfg = McpGatewayConfig::new(
+        &["api.example.com"],
+        origin_policy,
+        path_resource_metadata(),
+        BearerAuthPolicy::Verified(verifier),
+    )
+    .unwrap();
+    let svc = ServiceBuilder::new()
+        .layer(McpGatewayLayer::new(cfg))
+        .service_fn(move |_req: Request<Body>| {
+            let calls = Arc::clone(&calls_for_svc);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, std::convert::Infallible>(StatusCode::OK.into_response())
+            }
+        });
+
+    let aliased_policy = ProblemPolicy::new("urn:compat:problem:")
+        .with_legacy_error_mirror(true)
+        .with_aliases(COMPAT_ALIASES);
+
+    for (token, expected_status, expected_kind, _, _, _) in cases {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/mcp")
+            .header(header::HOST, "api.example.com")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(aliased_policy.clone());
+
+        let resp = svc.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), expected_status);
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store"))
+        );
+        assert!(resp.headers().get(header::WWW_AUTHENTICATE).is_none());
+
+        let obs = resp
+            .extensions()
+            .get::<ProblemObservation>()
+            .expect("ProblemObservation attached")
+            .clone();
+        assert_eq!(obs.status, expected_status.as_u16());
+        assert_eq!(obs.kind, expected_kind);
+        assert_eq!(obs.code, "service_fault");
+        assert_eq!(obs.title, "Service temporarily unavailable");
+        assert_eq!(obs.problem_type, "urn:compat:problem:service_fault");
+        assert!(obs.is_server_error);
+        assert!(!obs.is_corrupt_fact);
+        assert!(!obs.safe_diagnostic.as_deref().unwrap_or("").contains(token));
+
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["status"], expected_status.as_u16());
+        assert_eq!(body["code"], "service_fault");
+        assert_eq!(body["title"], "Service temporarily unavailable");
+        assert_eq!(body["type"], "urn:compat:problem:service_fault");
+        assert_eq!(body["error"]["code"], "service_fault");
+        assert_eq!(body["error"]["message"], "Service temporarily unavailable");
+        assert!(body.get("detail").is_none());
+    }
+
+    assert_eq!(handler_calls.load(Ordering::SeqCst), 0);
 }

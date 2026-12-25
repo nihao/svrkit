@@ -1,5 +1,5 @@
 [package]
-name = "svrkit-mcp"
+name = "svrkit-mcp-gateway"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,7 @@ rmcp = { version = "3.10", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 svrkit-core.workspace = true
+svrkit-axum.workspace = true
 svrkit-http.workspace = true
 thiserror.workspace = true
 tower.workspace = true

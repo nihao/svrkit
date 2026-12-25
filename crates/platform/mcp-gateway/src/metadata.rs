@@ -1,4 +1,5 @@
-//! RFC 9728 OAuth 2.0 Protected Resource Metadata Axum response & router helpers.
+//! RFC 9728 OAuth 2.0 Protected Resource Metadata builders, `WWW-Authenticate` formatters,
+//! and Axum response / router helpers.
 
 use std::sync::Arc;
 
@@ -7,10 +8,14 @@ use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::get;
+use svrkit_axum::response::ApiError;
 use svrkit_core::ApplicationError;
-use svrkit_http::response::ApiError;
 
-use crate::pure::ProtectedResourceMetadata;
+pub use crate::pure::{
+    DEFAULT_BEARER_METHOD, HeaderSafetyError, MetadataValidationError, ProtectedResourceMetadata,
+    ProtectedResourceMetadataBuilder, WELL_KNOWN_OAUTH_PROTECTED_RESOURCE_PREFIX,
+    build_www_authenticate_bearer, is_valid_scope_list,
+};
 
 /// Builds a `200 OK` `application/json` response with `Cache-Control: no-store` for `metadata`.
 #[must_use]

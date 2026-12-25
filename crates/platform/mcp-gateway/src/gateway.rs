@@ -5,8 +5,10 @@
 //!   malformed, or mismatched `Host` vs `:authority` with `403 Forbidden`).
 //! - Strict `Origin` allowlisting with explicit missing-`Origin` policy (`403 Forbidden`).
 //! - Ambient `Cookie` rejection (`401 Unauthorized` + `WWW-Authenticate: Bearer resource_metadata="..."`).
-//! - Explicit Bearer authentication boundary via injected [`BearerVerifier`] (or explicit
-//!   [`BearerAuthPolicy::DelegatedToUpstream`]); never mistakes mere header presence for auth.
+//! - Explicit Bearer authentication boundary via injected [`BearerVerifier`] or
+//!   [`BearerAuthPolicy::DelegatedToUpstream`] (never auto-authenticates or trusts header presence).
+//! - Observation-only [`SecurityAuditSink`]; strong-consistency/persistent auditing stays with the
+//!   external [`BearerVerifier`] or application layer.
 //! - Request body size limit (default `64 KiB`), enforced for both `Content-Length` and streaming
 //!   / chunked transfer bodies (`413 Payload Too Large`), plus duplicate/invalid `Content-Length`
 //!   rejection (`400 Bad Request`).
@@ -29,20 +31,22 @@ use axum::response::{IntoResponse as _, Response};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::{LengthLimitError, Limited};
 use serde_json::json;
+use svrkit_axum::headers::{SingleHeaderError, extract_optional_bearer_str, single_header};
+use svrkit_axum::middleware::apply_body_limit_layer;
+use svrkit_axum::observation::current_correlation_id;
+use svrkit_axum::response::ApiError;
+use svrkit_axum::security::{SecurityAuditEvent, SecurityAuditKind, SecurityAuditSink};
 use svrkit_core::ApplicationError;
-use svrkit_http::headers::{SingleHeaderError, extract_optional_bearer_str, single_header};
-use svrkit_http::middleware::apply_body_limit_layer;
-use svrkit_http::observation::current_correlation_id;
-use svrkit_http::protocol::OriginCheckError;
-use svrkit_http::response::ApiError;
-use svrkit_http::security::{SecurityAuditEvent, SecurityAuditKind, SecurityAuditSink};
+use svrkit_http::origin::OriginCheckError;
 use tower::{Layer, Service};
 
 use crate::jsonrpc::map_application_error_to_jsonrpc_with_policy;
-use crate::pure::{
-    AllowedHost, DEFAULT_MAX_BODY_BYTES, HeaderSafetyError, HostCheckError, HostValidationError,
-    McpErrorPolicy, OriginPolicy, ProtectedResourceMetadata, build_www_authenticate_bearer,
-    evaluate_host_and_authority, evaluate_mcp_origin, parse_allowed_hosts,
+use crate::metadata::{
+    HeaderSafetyError, ProtectedResourceMetadata, build_www_authenticate_bearer,
+};
+use crate::policy::{
+    AllowedHost, DEFAULT_MAX_BODY_BYTES, HostCheckError, HostValidationError, McpErrorPolicy,
+    OriginPolicy, evaluate_host_and_authority, evaluate_mcp_origin, parse_allowed_hosts,
 };
 
 /// Authenticated principal returned by an injected [`BearerVerifier`] and inserted into request
@@ -130,6 +134,12 @@ pub enum BearerAuthError {
     InsufficientScope { required_scope: Option<String> },
     /// Caller is authenticated but not authorized for this resource/action (`403 Forbidden`).
     Forbidden { detail: Option<String> },
+    /// Auth backend or required persistent-audit store is unavailable (`503 Service Unavailable`).
+    /// Carries no detail; projects via sanitized RFC 9457 `5xx` with `no-store` and no challenge.
+    ServiceUnavailable,
+    /// Unexpected internal verifier fault (`500 Internal Server Error`).
+    /// Carries no detail; projects via sanitized RFC 9457 `5xx` with `no-store` and no challenge.
+    Internal,
 }
 
 impl BearerAuthError {
@@ -163,6 +173,10 @@ impl BearerAuthError {
 /// authentication. Downstream services must either inject a concrete [`BearerVerifier`] or
 /// explicitly opt into [`BearerAuthPolicy::DelegatedToUpstream`] when an application-owned auth
 /// layer executes verification and authorization.
+///
+/// Return [`BearerAuthError::ServiceUnavailable`] (`503`) on identity-store or required
+/// persistent-audit outages, and [`BearerAuthError::Internal`] (`500`) on unexpected internal
+/// faults rather than mapping them to `401`/`403`.
 pub trait BearerVerifier: Send + Sync + 'static {
     fn verify<'a>(
         &'a self,
@@ -179,12 +193,12 @@ pub enum BearerAuthPolicy {
     Verified(Arc<dyn BearerVerifier>),
     /// Transport-only gateway mode: the gateway enforces `Host`/`:authority`, `Origin`, `Cookie`
     /// rejection (`401` + `WWW-Authenticate`), `64 KiB` body limit, and `Cache-Control: no-store`,
-    /// and **does not authenticate `Authorization` headers**.
+    /// and **does not automatically authenticate `Authorization` headers**.
     ///
     /// **Security boundary**: Callers selecting this mode MUST compose a real application Bearer
-    /// authentication and authorization middleware/handler; this mode never inserts
-    /// [`VerifiedBearerPrincipal`] and will pass requests without `Authorization` to the inner
-    /// service.
+    /// authentication and authorization middleware/handler; this mode never validates
+    /// `Authorization` headers, never fabricates [`VerifiedBearerPrincipal`], and forwards both
+    /// unauthenticated and `Authorization`-bearing requests directly to the inner service.
     DelegatedToUpstream,
 }
 
@@ -295,7 +309,11 @@ impl McpGatewayConfig {
         Ok(self)
     }
 
-    /// Attaches a [`SecurityAuditSink`] from `svrkit-http` notified on every gateway rejection.
+    /// Attaches an observation-only [`SecurityAuditSink`] notified on every gateway rejection.
+    ///
+    /// Strong-consistency/persistent auditing remains the responsibility of the external
+    /// [`BearerVerifier`] (returning [`BearerAuthError::ServiceUnavailable`] on failure) or
+    /// application layer.
     #[must_use]
     pub fn with_audit_sink(mut self, sink: Arc<dyn SecurityAuditSink>) -> Self {
         self.audit_sink = Some(sink);
@@ -559,6 +577,31 @@ where
                             ApiError::new(app_err).with_no_store().into_response(),
                         ));
                     }
+                    Err(BearerAuthError::ServiceUnavailable) => {
+                        return Ok(bearer_5xx_rejection_response(
+                            &config,
+                            req.extensions(),
+                            &method,
+                            &path,
+                            "mcp_bearer_unavailable",
+                            "bearer verifier service unavailable",
+                            ApplicationError::unavailable(
+                                "SERVICE_UNAVAILABLE",
+                                "Service Unavailable",
+                            ),
+                        ));
+                    }
+                    Err(BearerAuthError::Internal) => {
+                        return Ok(bearer_5xx_rejection_response(
+                            &config,
+                            req.extensions(),
+                            &method,
+                            &path,
+                            "mcp_bearer_internal_error",
+                            "bearer verifier internal error",
+                            ApplicationError::internal("INTERNAL_ERROR", "Internal Server Error"),
+                        ));
+                    }
                 }
             }
 
@@ -600,7 +643,7 @@ where
     }
 }
 
-/// Wraps an Axum [`Router`] with `svrkit-http`'s [`apply_body_limit_layer`] (setting Axum's
+/// Wraps an Axum [`Router`] with `svrkit-axum`'s [`apply_body_limit_layer`] (setting Axum's
 /// `DefaultBodyLimit`) and [`McpGatewayLayer`].
 pub fn with_mcp_gateway<S>(router: Router<S>, config: McpGatewayConfig) -> Router<S>
 where
@@ -679,22 +722,48 @@ fn verify_request_host(
     })
 }
 
+fn bearer_5xx_rejection_response(
+    config: &McpGatewayConfig,
+    extensions: &axum::http::Extensions,
+    method: &Method,
+    path: &str,
+    audit_kind: &'static str,
+    audit_detail: &'static str,
+    app_err: ApplicationError,
+) -> Response {
+    emit_audit(
+        config.audit_sink.as_ref(),
+        SecurityAuditKind::Custom(audit_kind),
+        method,
+        path,
+        audit_detail,
+    );
+    enforce_no_store(
+        ApiError::new(app_err)
+            .with_no_store()
+            .into_response_for_extensions(extensions),
+    )
+}
+
 fn cookie_rejection_response(config: &McpGatewayConfig) -> Response {
-    let app_err = match config.error_policy.cookie_rejection() {
+    let api_err = match config.error_policy.cookie_rejection() {
         Some(spec) => {
-            let mut err = ApplicationError::unauthenticated(spec.code.clone(), spec.title.clone());
+            let mut api_err = ApiError::new(ApplicationError::unauthenticated(
+                spec.code.clone(),
+                spec.title.clone(),
+            ));
             if let Some(problem_type) = &spec.problem_type {
-                err = err.with_problem_type(problem_type.clone());
+                api_err = api_err.with_problem_type(problem_type.clone());
             }
-            err
+            api_err
         }
-        None => ApplicationError::unauthenticated(
+        None => ApiError::new(ApplicationError::unauthenticated(
             "COOKIE_NOT_ALLOWED",
             "Cookie authentication is not allowed on MCP endpoints",
-        ),
+        )),
     };
 
-    ApiError::new(app_err)
+    api_err
         .with_no_store()
         .with_header(
             header::WWW_AUTHENTICATE,

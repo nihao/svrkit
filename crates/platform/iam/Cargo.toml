@@ -1,0 +1,22 @@
+[package]
+name = "svrkit-iam"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Zero-I/O pure identity, access decision, and optional password hashing primitives for svrkit"
+
+[features]
+default = []
+access = ["dep:svrkit-core"]
+identity = ["dep:svrkit-auth", "dep:svrkit-core"]
+password = ["dep:argon2", "dep:secrecy"]
+
+[dependencies]
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash", "zeroize"], optional = true }
+secrecy = { version = "0.10.3", default-features = false, optional = true }
+svrkit-auth = { workspace = true, optional = true }
+svrkit-core = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[lints]
+workspace = true

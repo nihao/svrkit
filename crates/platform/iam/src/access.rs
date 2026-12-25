@@ -1,0 +1,769 @@
+//! Pure scope/action access evaluation over upstream-trusted authorization facts.
+//!
+//! # Contract and Trust Boundary
+//!
+//! - Exact scope matching: [`Scope::Global`] matches only [`Scope::Global`] (never implicitly
+//!   grants access to [`Scope::Resource`]), and [`GrantSource::Relation`] is valid only on
+//!   [`Scope::Resource`].
+//! - Non-amplifying delegation: when [`AccessRequest::delegation`] is `Some`, effective permission
+//!   is the strict intersection of `delegator_snapshot`, `actor_snapshot`, `delegation.scope`,
+//!   `delegation.allowed_actions`, and any OAuth action ceiling.
+//! - OAuth ceiling: [`PrincipalSource::OAuthToken`] requires `oauth_allowed_actions: Some(...)`
+//!   containing `request.action` (`None` and `Some(&[])` both deny); for any other source,
+//!   `Some(...)` strictly narrows permitted actions.
+//! - Trusted inputs: callers must load [`Principal`], [`PrincipalSnapshot`], [`Grant`],
+//!   [`DelegationFact`], and `oauth_allowed_actions` exclusively from authoritative server-side
+//!   stores or verified tokens/sessions at a consistent point in time, expanding any
+//!   application-specific role or resource hierarchy into explicit [`Grant`] facts before invoking
+//!   [`evaluate_access`].
+
+use svrkit_core::EpochMs;
+use thiserror::Error;
+
+use crate::is_valid_token;
+use crate::principal::{Principal, PrincipalId, PrincipalSource};
+
+/// Exact authorization boundary: [`Scope::Global`] matches only [`Scope::Global`], and
+/// [`Scope::Resource`] matches only the exact same `(kind, id)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Scope<'a> {
+    /// Application/tenant-wide scope (never implicitly matches concrete resources).
+    Global,
+    /// Concrete resource identified by `(kind, id)`.
+    Resource { kind: &'a str, id: &'a str },
+}
+
+impl<'a> Scope<'a> {
+    /// Convenience constructor for [`Scope::Resource`].
+    #[must_use]
+    pub const fn resource(kind: &'a str, id: &'a str) -> Self {
+        Self::Resource { kind, id }
+    }
+
+    /// Returns `true` when this scope is syntactically valid.
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        match self {
+            Self::Global => true,
+            Self::Resource { kind, id } => is_valid_token(kind) && is_valid_token(id),
+        }
+    }
+
+    /// Strict equality match on valid scopes (fail-closed on invalid scopes).
+    #[must_use]
+    pub fn matches(self, target: Scope<'_>) -> bool {
+        self.is_valid() && target.is_valid() && self == target
+    }
+}
+
+/// Half-open validity window `[not_before, expires_at)` in Unix epoch milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ValidityWindow {
+    pub not_before: Option<EpochMs>,
+    pub expires_at: Option<EpochMs>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowStatus {
+    Valid,
+    NotYetValid,
+    Expired,
+    Invalid,
+}
+
+impl ValidityWindow {
+    /// Unbounded validity window.
+    #[must_use]
+    pub const fn always() -> Self {
+        Self {
+            not_before: None,
+            expires_at: None,
+        }
+    }
+
+    /// Active strictly before `expires_at` (`now < expires_at`).
+    #[must_use]
+    pub const fn until(expires_at: EpochMs) -> Self {
+        Self {
+            not_before: None,
+            expires_at: Some(expires_at),
+        }
+    }
+
+    /// Half-open validity window `[not_before, expires_at)`.
+    #[must_use]
+    pub const fn between(not_before: EpochMs, expires_at: EpochMs) -> Self {
+        Self {
+            not_before: Some(not_before),
+            expires_at: Some(expires_at),
+        }
+    }
+
+    fn check(self, now: EpochMs) -> WindowStatus {
+        if let (Some(start), Some(end)) = (self.not_before, self.expires_at)
+            && end <= start
+        {
+            return WindowStatus::Invalid;
+        }
+        if self.not_before.is_some_and(|start| now < start) {
+            return WindowStatus::NotYetValid;
+        }
+        if self.expires_at.is_some_and(|end| now >= end) {
+            return WindowStatus::Expired;
+        }
+        WindowStatus::Valid
+    }
+}
+
+/// Origin of an authorization [`Grant`]: a role assignment or a resource relationship.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GrantSource<'a> {
+    /// Application-defined role identifier.
+    Role(&'a str),
+    /// Application-defined resource relationship (valid only with [`Scope::Resource`]).
+    Relation(&'a str),
+}
+
+impl GrantSource<'_> {
+    fn is_valid_for(self, scope: Scope<'_>) -> bool {
+        match self {
+            Self::Role(name) => is_valid_token(name) && scope.is_valid(),
+            Self::Relation(name) => {
+                is_valid_token(name) && matches!(scope, Scope::Resource { .. }) && scope.is_valid()
+            }
+        }
+    }
+}
+
+/// Explicit authorization grant fact owned by a principal on an exact [`Scope`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Grant<'a> {
+    pub source: GrantSource<'a>,
+    pub scope: Scope<'a>,
+    pub actions: &'a [&'a str],
+    pub revoked: bool,
+    pub validity: ValidityWindow,
+}
+
+/// Current authorization snapshot explicitly bound to a [`PrincipalId`].
+///
+/// Must be loaded from an authoritative server-side store; never construct from client input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrincipalSnapshot<'a> {
+    pub principal: &'a PrincipalId,
+    pub active: bool,
+    pub revoked: bool,
+    pub grants: &'a [Grant<'a>],
+}
+
+/// Bounded, finite, revocable delegation binding `delegator` to `delegatee` (actor).
+///
+/// Effective permission is the strict intersection of `delegator_snapshot`, `actor_snapshot`,
+/// `scope` + `allowed_actions`, and any OAuth action ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DelegationFact<'a> {
+    pub delegation_id: &'a str,
+    pub delegator: &'a PrincipalId,
+    pub delegatee: &'a PrincipalId,
+    pub revoked: bool,
+    pub not_before: Option<EpochMs>,
+    pub expires_at: EpochMs,
+    pub scope: Scope<'a>,
+    pub allowed_actions: &'a [&'a str],
+    pub delegator_snapshot: PrincipalSnapshot<'a>,
+}
+
+/// Borrowed authorization request evaluated purely by [`evaluate_access`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccessRequest<'a> {
+    pub actor: &'a Principal,
+    pub actor_snapshot: PrincipalSnapshot<'a>,
+    pub target: Scope<'a>,
+    pub action: &'a str,
+    /// Mandatory for [`PrincipalSource::OAuthToken`] (`None` and `Some(&[])` both deny); strictly
+    /// narrows allowed actions for any source when `Some`.
+    pub oauth_allowed_actions: Option<&'a [&'a str]>,
+    pub delegation: Option<DelegationFact<'a>>,
+}
+
+/// Borrowed grant match recorded in [`AccessEvidence`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MatchedGrant<'a> {
+    pub source: GrantSource<'a>,
+    pub scope: Scope<'a>,
+}
+
+/// Borrowed audit evidence for the delegation leg of an authorized request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DelegationEvidence<'a> {
+    pub delegation_id: &'a str,
+    pub delegator: &'a PrincipalId,
+    pub delegator_grant: MatchedGrant<'a>,
+}
+
+/// Borrowed audit evidence returned on authorization success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccessEvidence<'a> {
+    pub actor: &'a PrincipalId,
+    pub actor_source: PrincipalSource,
+    pub target: Scope<'a>,
+    pub action: &'a str,
+    pub actor_grant: MatchedGrant<'a>,
+    pub delegation: Option<DelegationEvidence<'a>>,
+    pub oauth_constrained: bool,
+}
+
+/// Cause explaining why a principal's grants failed to authorize a target/action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
+pub enum GrantRejectCause {
+    #[error("no matching grant permits the requested action on target scope")]
+    NotGranted,
+    #[error("matching grant has been revoked")]
+    Revoked,
+    #[error("matching grant has expired")]
+    Expired,
+    #[error("matching grant is not yet valid")]
+    NotYetValid,
+}
+
+/// Fail-closed denial reason returned by [`evaluate_access`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
+pub enum DenyReason {
+    #[error("access request contains invalid action or target scope")]
+    InvalidRequest,
+    #[error("authorization snapshot principal does not match evaluated principal")]
+    SnapshotPrincipalMismatch,
+    #[error("actor account is disabled")]
+    ActorDisabled,
+    #[error("actor authorization has been revoked")]
+    ActorRevoked,
+    #[error("actor lacks active permission: {0}")]
+    ActorGrant(GrantRejectCause),
+    #[error("OAuth allowed actions do not permit the requested action")]
+    OAuthScopeDenied,
+    #[error("delegation record is invalid")]
+    InvalidDelegation,
+    #[error("delegation delegatee does not match authenticated actor")]
+    DelegationPrincipalMismatch,
+    #[error("delegator account is disabled")]
+    DelegatorDisabled,
+    #[error("delegator authorization has been revoked")]
+    DelegatorRevoked,
+    #[error("delegation has been revoked")]
+    DelegationRevoked,
+    #[error("delegation has expired")]
+    DelegationExpired,
+    #[error("delegation is not yet valid")]
+    DelegationNotYetValid,
+    #[error("delegation scope does not match target scope")]
+    DelegationScopeExceeded,
+    #[error("delegation allowed actions do not permit the requested action")]
+    DelegationActionNotAllowed,
+    #[error("delegator lacks active permission: {0}")]
+    DelegatorGrant(GrantRejectCause),
+}
+
+/// Pure fail-closed scope/action authorization decision at explicit timestamp `now`.
+///
+/// Evaluation order (fail-closed):
+/// 1. Target scope and action syntax (`InvalidRequest`).
+/// 2. Actor snapshot principal binding, active flag, and revocation flag
+///    (`SnapshotPrincipalMismatch`, `ActorDisabled`, `ActorRevoked`).
+/// 3. Optional delegation validity, delegatee binding, delegator snapshot checks, delegation
+///    revocation/window/scope/actions, and delegator grant match.
+/// 4. Actor grant match (`ActorGrant`, with rejection precedence `Revoked > Expired > NotYetValid
+///    > NotGranted` when no matching grant is active).
+/// 5. OAuth action ceiling (`OAuthScopeDenied`).
+pub fn evaluate_access<'a>(
+    request: &AccessRequest<'a>,
+    now: EpochMs,
+) -> Result<AccessEvidence<'a>, DenyReason> {
+    if !request.target.is_valid() || !is_valid_token(request.action) {
+        return Err(DenyReason::InvalidRequest);
+    }
+    validate_snapshot(
+        &request.actor_snapshot,
+        &request.actor.id,
+        DenyReason::ActorDisabled,
+        DenyReason::ActorRevoked,
+    )?;
+
+    let delegation = request
+        .delegation
+        .as_ref()
+        .map(|del| evaluate_delegation(request, del, now))
+        .transpose()?;
+    let actor_grant = match_grant(
+        request.actor_snapshot.grants,
+        request.target,
+        request.action,
+        now,
+    )
+    .map_err(DenyReason::ActorGrant)?;
+
+    let oauth_constrained = match (request.actor.source, request.oauth_allowed_actions) {
+        (PrincipalSource::OAuthToken, None) => return Err(DenyReason::OAuthScopeDenied),
+        (_, Some(allowed)) if !allowed.contains(&request.action) => {
+            return Err(DenyReason::OAuthScopeDenied);
+        }
+        (_, Some(_)) => true,
+        (_, None) => false,
+    };
+
+    Ok(AccessEvidence {
+        actor: &request.actor.id,
+        actor_source: request.actor.source,
+        target: request.target,
+        action: request.action,
+        actor_grant,
+        delegation,
+        oauth_constrained,
+    })
+}
+
+fn validate_snapshot(
+    snapshot: &PrincipalSnapshot<'_>,
+    expected_principal: &PrincipalId,
+    disabled_reason: DenyReason,
+    revoked_reason: DenyReason,
+) -> Result<(), DenyReason> {
+    if snapshot.principal != expected_principal {
+        return Err(DenyReason::SnapshotPrincipalMismatch);
+    }
+    if !snapshot.active {
+        return Err(disabled_reason);
+    }
+    if snapshot.revoked {
+        return Err(revoked_reason);
+    }
+    Ok(())
+}
+
+fn evaluate_delegation<'a>(
+    request: &AccessRequest<'a>,
+    del: &DelegationFact<'a>,
+    now: EpochMs,
+) -> Result<DelegationEvidence<'a>, DenyReason> {
+    if !is_valid_token(del.delegation_id) || !del.scope.is_valid() || del.delegator == del.delegatee
+    {
+        return Err(DenyReason::InvalidDelegation);
+    }
+    if del.delegatee != &request.actor.id {
+        return Err(DenyReason::DelegationPrincipalMismatch);
+    }
+    validate_snapshot(
+        &del.delegator_snapshot,
+        del.delegator,
+        DenyReason::DelegatorDisabled,
+        DenyReason::DelegatorRevoked,
+    )?;
+    if del.revoked {
+        return Err(DenyReason::DelegationRevoked);
+    }
+    let window = ValidityWindow {
+        not_before: del.not_before,
+        expires_at: Some(del.expires_at),
+    };
+    match window.check(now) {
+        WindowStatus::Valid => {}
+        WindowStatus::Invalid => return Err(DenyReason::InvalidDelegation),
+        WindowStatus::NotYetValid => return Err(DenyReason::DelegationNotYetValid),
+        WindowStatus::Expired => return Err(DenyReason::DelegationExpired),
+    }
+    if !del.scope.matches(request.target) {
+        return Err(DenyReason::DelegationScopeExceeded);
+    }
+    if !del.allowed_actions.contains(&request.action) {
+        return Err(DenyReason::DelegationActionNotAllowed);
+    }
+
+    let delegator_grant = match_grant(
+        del.delegator_snapshot.grants,
+        request.target,
+        request.action,
+        now,
+    )
+    .map_err(DenyReason::DelegatorGrant)?;
+
+    Ok(DelegationEvidence {
+        delegation_id: del.delegation_id,
+        delegator: del.delegator,
+        delegator_grant,
+    })
+}
+
+fn match_grant<'a>(
+    grants: &[Grant<'a>],
+    target: Scope<'_>,
+    action: &str,
+    now: EpochMs,
+) -> Result<MatchedGrant<'a>, GrantRejectCause> {
+    let mut best = GrantRejectCause::NotGranted;
+    for grant in grants {
+        if !grant.source.is_valid_for(grant.scope)
+            || !grant.scope.matches(target)
+            || !grant.actions.contains(&action)
+        {
+            continue;
+        }
+        if grant.revoked {
+            best = promote_reject(best, GrantRejectCause::Revoked);
+            continue;
+        }
+        match grant.validity.check(now) {
+            WindowStatus::Valid => {
+                return Ok(MatchedGrant {
+                    source: grant.source,
+                    scope: grant.scope,
+                });
+            }
+            WindowStatus::Expired => best = promote_reject(best, GrantRejectCause::Expired),
+            WindowStatus::NotYetValid => best = promote_reject(best, GrantRejectCause::NotYetValid),
+            WindowStatus::Invalid => {}
+        }
+    }
+    Err(best)
+}
+
+const fn promote_reject(
+    current: GrantRejectCause,
+    candidate: GrantRejectCause,
+) -> GrantRejectCause {
+    const fn rank(cause: GrantRejectCause) -> u8 {
+        match cause {
+            GrantRejectCause::NotGranted => 0,
+            GrantRejectCause::NotYetValid => 1,
+            GrantRejectCause::Expired => 2,
+            GrantRejectCause::Revoked => 3,
+        }
+    }
+    if rank(candidate) > rank(current) {
+        candidate
+    } else {
+        current
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::principal::PrincipalKind;
+
+    fn user_principal(id: &str, source: PrincipalSource) -> Principal {
+        Principal::new(
+            PrincipalId::parse(id).expect("valid principal id"),
+            PrincipalKind::User,
+            source,
+        )
+    }
+
+    fn active_snapshot<'a>(
+        principal: &'a PrincipalId,
+        grants: &'a [Grant<'a>],
+    ) -> PrincipalSnapshot<'a> {
+        PrincipalSnapshot {
+            principal,
+            active: true,
+            revoked: false,
+            grants,
+        }
+    }
+
+    #[test]
+    fn scope_grant_and_oauth_boundaries() {
+        let now = EpochMs(5_000);
+        let workspace = Scope::resource("workspace", "ws-1");
+        let other_workspace = Scope::resource("workspace", "ws-2");
+        assert!(Scope::Global.matches(Scope::Global));
+        assert!(!Scope::Global.matches(workspace));
+        assert!(!Scope::resource("", "ws-1").is_valid());
+        assert!(!GrantSource::Relation("owner").is_valid_for(Scope::Global));
+
+        let future = Grant {
+            source: GrantSource::Role("editor"),
+            scope: workspace,
+            actions: &["item.write"],
+            revoked: false,
+            validity: ValidityWindow::between(EpochMs(6_000), EpochMs(9_000)),
+        };
+        let expired = Grant {
+            validity: ValidityWindow::between(EpochMs(1_000), EpochMs(5_000)),
+            ..future
+        };
+        let revoked = Grant {
+            revoked: true,
+            validity: ValidityWindow::always(),
+            ..future
+        };
+        let inverted = Grant {
+            validity: ValidityWindow::between(EpochMs(5_000), EpochMs(5_000)),
+            ..future
+        };
+        let valid = Grant {
+            validity: ValidityWindow::between(EpochMs(1_000), EpochMs(9_000)),
+            ..future
+        };
+        assert_eq!(
+            match_grant(&[inverted], workspace, "item.write", now),
+            Err(GrantRejectCause::NotGranted)
+        );
+        assert_eq!(
+            match_grant(&[future, expired], workspace, "item.write", now),
+            Err(GrantRejectCause::Expired)
+        );
+        assert_eq!(
+            match_grant(&[future, expired, revoked], workspace, "item.write", now),
+            Err(GrantRejectCause::Revoked)
+        );
+        assert!(match_grant(&[revoked, expired, valid], workspace, "item.write", now).is_ok());
+
+        let session_actor = user_principal("u-actor", PrincipalSource::OpaqueSession);
+        let oauth_actor = user_principal("u-actor", PrincipalSource::OAuthToken);
+        let valid_grants = [valid];
+        let global_grants = [Grant {
+            scope: Scope::Global,
+            ..valid
+        }];
+        let base = AccessRequest {
+            actor: &session_actor,
+            actor_snapshot: active_snapshot(&session_actor.id, &valid_grants),
+            target: workspace,
+            action: "item.write",
+            oauth_allowed_actions: None,
+            delegation: None,
+        };
+        assert!(
+            !evaluate_access(&base, now)
+                .expect("valid")
+                .oauth_constrained
+        );
+
+        let mut req = base;
+        req.actor_snapshot.grants = &global_grants;
+        assert_eq!(
+            evaluate_access(&req, now),
+            Err(DenyReason::ActorGrant(GrantRejectCause::NotGranted))
+        );
+
+        let mut req = base;
+        req.target = other_workspace;
+        assert_eq!(
+            evaluate_access(&req, now),
+            Err(DenyReason::ActorGrant(GrantRejectCause::NotGranted))
+        );
+        assert_eq!(
+            evaluate_access(&base, EpochMs(999)),
+            Err(DenyReason::ActorGrant(GrantRejectCause::NotYetValid))
+        );
+        assert_eq!(
+            evaluate_access(&base, EpochMs(9_000)),
+            Err(DenyReason::ActorGrant(GrantRejectCause::Expired))
+        );
+
+        let mut req = base;
+        req.oauth_allowed_actions = Some(&["item.read"]);
+        assert_eq!(
+            evaluate_access(&req, now),
+            Err(DenyReason::OAuthScopeDenied)
+        );
+
+        let mut oauth_req = AccessRequest {
+            actor: &oauth_actor,
+            ..base
+        };
+        for ceiling in [None, Some(&[][..]), Some(&["item.read"][..])] {
+            oauth_req.oauth_allowed_actions = ceiling;
+            assert_eq!(
+                evaluate_access(&oauth_req, now),
+                Err(DenyReason::OAuthScopeDenied)
+            );
+        }
+        oauth_req.oauth_allowed_actions = Some(&["item.write"]);
+        assert!(
+            evaluate_access(&oauth_req, now)
+                .expect("oauth")
+                .oauth_constrained
+        );
+    }
+
+    #[test]
+    fn delegation_bounds_and_strict_denial_precedence() {
+        let now = EpochMs(5_000);
+        let expired_now = EpochMs(10_000);
+        let workspace = Scope::resource("workspace", "ws-1");
+        let other_workspace = Scope::resource("workspace", "ws-2");
+        let owner = user_principal("u-owner", PrincipalSource::OpaqueSession);
+        let oauth_actor = user_principal("u-actor", PrincipalSource::OAuthToken);
+        let other_actor = user_principal("u-other", PrincipalSource::OpaqueSession);
+
+        let empty_grants: [Grant<'_>; 0] = [];
+        let owner_grants = [Grant {
+            source: GrantSource::Relation("owner"),
+            scope: workspace,
+            actions: &["item.read", "item.write", "item.delete"],
+            revoked: false,
+            validity: ValidityWindow::always(),
+        }];
+        let actor_grants = [Grant {
+            source: GrantSource::Role("operator"),
+            scope: workspace,
+            actions: &["item.read", "item.write"],
+            revoked: false,
+            validity: ValidityWindow::always(),
+        }];
+
+        // Start with every denial condition active simultaneously, peeling one layer at a time.
+        let mut req = AccessRequest {
+            actor: &oauth_actor,
+            actor_snapshot: PrincipalSnapshot {
+                principal: &owner.id,
+                active: false,
+                revoked: true,
+                grants: &empty_grants,
+            },
+            target: other_workspace,
+            action: " ",
+            oauth_allowed_actions: None,
+            delegation: Some(DelegationFact {
+                delegation_id: "",
+                delegator: &owner.id,
+                delegatee: &other_actor.id,
+                revoked: true,
+                not_before: Some(EpochMs(1_000)),
+                expires_at: expired_now,
+                scope: workspace,
+                allowed_actions: &["item.write", "item.delete"],
+                delegator_snapshot: PrincipalSnapshot {
+                    principal: &oauth_actor.id,
+                    active: false,
+                    revoked: true,
+                    grants: &empty_grants,
+                },
+            }),
+        };
+
+        assert_eq!(
+            evaluate_access(&req, expired_now),
+            Err(DenyReason::InvalidRequest)
+        );
+        req.action = "item.read";
+        assert_eq!(
+            evaluate_access(&req, expired_now),
+            Err(DenyReason::SnapshotPrincipalMismatch)
+        );
+        req.actor_snapshot.principal = &oauth_actor.id;
+        assert_eq!(
+            evaluate_access(&req, expired_now),
+            Err(DenyReason::ActorDisabled)
+        );
+        req.actor_snapshot.active = true;
+        assert_eq!(
+            evaluate_access(&req, expired_now),
+            Err(DenyReason::ActorRevoked)
+        );
+        req.actor_snapshot.revoked = false;
+        assert_eq!(
+            evaluate_access(&req, expired_now),
+            Err(DenyReason::InvalidDelegation)
+        );
+        req.delegation.as_mut().expect("del").delegation_id = "del-1";
+        assert_eq!(
+            evaluate_access(&req, expired_now),
+            Err(DenyReason::DelegationPrincipalMismatch)
+        );
+        req.delegation.as_mut().expect("del").delegatee = &oauth_actor.id;
+        assert_eq!(
+            evaluate_access(&req, expired_now),
+            Err(DenyReason::SnapshotPrincipalMismatch)
+        );
+        req.delegation
+            .as_mut()
+            .expect("del")
+            .delegator_snapshot
+            .principal = &owner.id;
+        assert_eq!(
+            evaluate_access(&req, expired_now),
+            Err(DenyReason::DelegatorDisabled)
+        );
+        req.delegation
+            .as_mut()
+            .expect("del")
+            .delegator_snapshot
+            .active = true;
+        assert_eq!(
+            evaluate_access(&req, expired_now),
+            Err(DenyReason::DelegatorRevoked)
+        );
+        req.delegation
+            .as_mut()
+            .expect("del")
+            .delegator_snapshot
+            .revoked = false;
+        assert_eq!(
+            evaluate_access(&req, expired_now),
+            Err(DenyReason::DelegationRevoked)
+        );
+        req.delegation.as_mut().expect("del").revoked = false;
+        assert_eq!(
+            evaluate_access(&req, expired_now),
+            Err(DenyReason::DelegationExpired)
+        );
+        assert_eq!(
+            evaluate_access(&req, now),
+            Err(DenyReason::DelegationScopeExceeded)
+        );
+        req.target = workspace;
+        assert_eq!(
+            evaluate_access(&req, now),
+            Err(DenyReason::DelegationActionNotAllowed)
+        );
+        req.action = "item.write";
+        assert_eq!(
+            evaluate_access(&req, now),
+            Err(DenyReason::DelegatorGrant(GrantRejectCause::NotGranted))
+        );
+        req.delegation
+            .as_mut()
+            .expect("del")
+            .delegator_snapshot
+            .grants = &owner_grants;
+        assert_eq!(
+            evaluate_access(&req, now),
+            Err(DenyReason::ActorGrant(GrantRejectCause::NotGranted))
+        );
+        req.actor_snapshot.grants = &actor_grants;
+        assert_eq!(
+            evaluate_access(&req, now),
+            Err(DenyReason::OAuthScopeDenied)
+        );
+        req.oauth_allowed_actions = Some(&["item.write"]);
+        let evidence = evaluate_access(&req, now).expect("valid once all denials cleared");
+        assert_eq!(evidence.delegation.expect("del").delegation_id, "del-1");
+
+        // Remaining unique delegation edges (non-amplification, not-yet-valid, inverted, self).
+        let mut edge = req;
+        edge.action = "item.delete";
+        assert_eq!(
+            evaluate_access(&edge, now),
+            Err(DenyReason::ActorGrant(GrantRejectCause::NotGranted))
+        );
+        assert_eq!(
+            evaluate_access(&req, EpochMs(999)),
+            Err(DenyReason::DelegationNotYetValid)
+        );
+
+        let mut edge = req;
+        edge.delegation.as_mut().expect("del").not_before = Some(expired_now);
+        assert_eq!(
+            evaluate_access(&edge, now),
+            Err(DenyReason::InvalidDelegation)
+        );
+
+        let mut edge = req;
+        edge.delegation.as_mut().expect("del").delegator = &oauth_actor.id;
+        assert_eq!(
+            evaluate_access(&edge, now),
+            Err(DenyReason::InvalidDelegation)
+        );
+    }
+}

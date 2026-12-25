@@ -10,10 +10,10 @@ use core::str::FromStr;
 use std::borrow::Cow;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use svrkit_core::origin::{
-    OriginTlsPolicy, OriginValidationError, PureOrigin, parse_allowed_origins,
+use svrkit_http::origin::{
+    OriginCheckError, OriginTlsPolicy, OriginValidationError, WebOrigin, evaluate_origin_allowlist,
+    parse_allowed_origins,
 };
-use svrkit_http::protocol::{OriginCheckError, evaluate_origin_allowlist};
 use thiserror::Error;
 
 /// Default maximum request body size enforced by the MCP Streamable HTTP gateway (`64 KiB`).
@@ -26,12 +26,12 @@ pub const WELL_KNOWN_OAUTH_PROTECTED_RESOURCE_PREFIX: &str =
 /// Default OAuth bearer token transport method advertised in RFC 9728 metadata.
 pub const DEFAULT_BEARER_METHOD: &str = "header";
 
-/// Default static machine-readable code used for redacted `5xx` / `CorruptFact` payloads when
-/// structured `data` output is opted into via [`McpErrorPolicy`].
+/// Default static machine-readable code used for redacted internal, `ServiceNotReady`, and
+/// `DataIntegrityError` payloads when structured `data` output is opted into via [`McpErrorPolicy`].
 pub const DEFAULT_INTERNAL_ERROR_CODE: &str = "INTERNAL_ERROR";
 
-/// Default static public title used for redacted `5xx` / `CorruptFact` payloads when structured
-/// `data` output is opted into via [`McpErrorPolicy`].
+/// Default static public title used for redacted internal, `ServiceNotReady`, and
+/// `DataIntegrityError` payloads when structured `data` output is opted into via [`McpErrorPolicy`].
 pub const DEFAULT_INTERNAL_ERROR_TITLE: &str = "Internal Server Error";
 
 /// Pure-data specification customizing RFC 9457 `401` Cookie rejection fields in [`McpErrorPolicy`].
@@ -53,8 +53,9 @@ pub struct OriginRejectionJsonRpcSpec {
 /// Small, pure-data opt-in policy customizing JSON-RPC error mapping and gateway rejection shapes.
 ///
 /// [`McpErrorPolicy::default`] preserves standard `rmcp` JSON-RPC error codes (`-32603`/`-32602`/
-/// `-32601`/`-32600`/`-32002`), fail-closed `data: None` on `5xx`/`CorruptFact`, and standard
-/// RFC 9457 gateway rejections (`COOKIE_NOT_ALLOWED` / `ORIGIN_NOT_ALLOWED`).
+/// `-32601`/`-32600`/`-32002`), fail-closed `data: None` on redacted internal, `ServiceNotReady`,
+/// and `DataIntegrityError` errors, and standard RFC 9457 gateway rejections (`COOKIE_NOT_ALLOWED` /
+/// `ORIGIN_NOT_ALLOWED`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpErrorPolicy {
     auth_error_code: Option<i32>,
@@ -89,23 +90,23 @@ impl McpErrorPolicy {
         }
     }
 
-    /// Sets a custom JSON-RPC `i32` error code for `Unauthenticated` (`401`) and `Forbidden`
-    /// (`403`) errors.
+    /// Sets a custom JSON-RPC `i32` error code for `Unauthenticated` and `Forbidden` errors.
     #[must_use]
     pub const fn with_auth_error_code(mut self, code: i32) -> Self {
         self.auth_error_code = Some(code);
         self
     }
 
-    /// Sets a custom JSON-RPC `i32` error code for non-auth `4xx` errors and redacted
-    /// `5xx`/`CorruptFact` errors.
+    /// Sets a custom JSON-RPC `i32` error code for non-auth public errors and redacted internal,
+    /// `ServiceNotReady`, and `DataIntegrityError` errors.
     #[must_use]
     pub const fn with_other_error_code(mut self, code: i32) -> Self {
         self.other_error_code = Some(code);
         self
     }
 
-    /// Convenience builder setting both `auth_error_code` (`401`/`403`) and `other_error_code`.
+    /// Convenience builder setting both `auth_error_code` (`Unauthenticated`/`Forbidden`) and
+    /// `other_error_code`.
     #[must_use]
     pub const fn with_error_codes(mut self, auth_code: i32, other_code: i32) -> Self {
         self.auth_error_code = Some(auth_code);
@@ -124,9 +125,9 @@ impl McpErrorPolicy {
         self
     }
 
-    /// Enables including `"title"` in `ErrorData.data` for `4xx` errors and emitting safe static
-    /// `{ "code", "title" }` in `ErrorData.data` for redacted `5xx`/`CorruptFact` errors (instead
-    /// of `data: None`).
+    /// Enables including `"title"` in `ErrorData.data` for public errors and emitting only safe
+    /// static `{ "code", "title" }` in `ErrorData.data` for redacted internal, `ServiceNotReady`,
+    /// and `DataIntegrityError` errors (instead of `data: None`).
     #[must_use]
     pub const fn with_title_in_data(mut self, include: bool) -> Self {
         self.include_title_in_data = include;
@@ -134,7 +135,8 @@ impl McpErrorPolicy {
     }
 
     /// Configures the static public `code` and `title` emitted in `ErrorData.data` for redacted
-    /// `5xx` and `CorruptFact` errors when [`Self::with_title_in_data`] is enabled.
+    /// internal, `ServiceNotReady`, and `DataIntegrityError` errors when
+    /// [`Self::with_title_in_data`] is enabled.
     ///
     /// Blank values fall back to [`DEFAULT_INTERNAL_ERROR_CODE`] /
     /// [`DEFAULT_INTERNAL_ERROR_TITLE`]. Never exposes internal diagnostics or source chains.
@@ -409,14 +411,14 @@ pub fn evaluate_host_and_authority(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OriginPolicy {
     /// Fail-closed default: every request MUST include a single valid `Origin` header matching
-    /// one of the configured [`PureOrigin`] entries. Missing, duplicate, malformed, or unlisted
+    /// one of the configured [`WebOrigin`] entries. Missing, duplicate, malformed, or unlisted
     /// origins are rejected with `403 Forbidden`.
-    RequireAllowed(Vec<PureOrigin>),
+    RequireAllowed(Vec<WebOrigin>),
     /// Permits non-browser MCP clients that omit the `Origin` header, while still strictly
     /// validating any present `Origin` header against the allowlist (rejecting duplicates,
     /// `"null"`, malformed, or unlisted origins with `403 Forbidden`). An empty allowlist rejects
     /// all requests carrying an `Origin` header.
-    AllowMissingValidatePresent(Vec<PureOrigin>),
+    AllowMissingValidatePresent(Vec<WebOrigin>),
 }
 
 impl OriginPolicy {
@@ -439,14 +441,14 @@ impl OriginPolicy {
     ) -> Result<Self, OriginValidationError> {
         let mut parsed = Vec::with_capacity(origins.len());
         for origin in origins {
-            parsed.push(PureOrigin::parse(origin.as_ref(), tls_policy)?);
+            parsed.push(WebOrigin::parse(origin.as_ref(), tls_policy)?);
         }
         Ok(Self::AllowMissingValidatePresent(parsed))
     }
 
     /// Returns the configured allowed origins slice.
     #[must_use]
-    pub fn allowed_origins(&self) -> &[PureOrigin] {
+    pub fn allowed_origins(&self) -> &[WebOrigin] {
         match self {
             Self::RequireAllowed(origins) | Self::AllowMissingValidatePresent(origins) => origins,
         }
