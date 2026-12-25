@@ -1298,3 +1298,173 @@ LLM_API_KEY=
     assert!(cfg.secrets.llm_api_key.is_none());
     assert!(!format!("{cfg:?}").contains("quote"));
 }
+
+#[cfg(all(
+    feature = "workflow",
+    feature = "sqlite",
+    feature = "notify-http",
+    feature = "http-client-router"
+))]
+#[tokio::test]
+async fn workflow_outbox_notify_end_to_end_contract() {
+    use std::sync::{Arc, Mutex};
+
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use svrkit::core::{
+        ClassifyRetry, EpochMs, EpochSecs, OutboxDispatchOutcome, OutboxJob, OutboxJobSpec,
+        OutboxTopic,
+    };
+    use svrkit::http_client::{HttpBaseUrl, JsonTransport, TransportConfig};
+    use svrkit::notify::{
+        ChannelRouter, NotificationMessage, OutboundUrlPolicy, WebhookChannel,
+        WebhookChannelConfig, verify_webhook_signature,
+    };
+    use svrkit::runtime::{OutboxWorker, OutboxWorkerConfig};
+    use svrkit::sqlite::{
+        SqliteOutboxError, SqliteOutboxStore, SqlitePool, SqlitePoolOutboxStore,
+        SqliteWorkflowStore, outbox_jobs_migration, workflow_schema_migration,
+    };
+    use svrkit::workflow::{
+        ApprovalCommand, ApprovalInstance, ApprovalPolicy, ApprovalStatus, ApprovalStepMode,
+        ApprovalStepSpec,
+    };
+
+    let pool = SqlitePool::open_in_memory().expect("open sqlite");
+    pool.migrate(&[outbox_jobs_migration(1), workflow_schema_migration(2)])
+        .expect("migrate");
+
+    let now = EpochMs(1_700_000_000_000);
+    let policy = ApprovalPolicy::new(vec![ApprovalStepSpec::new(
+        "finance",
+        ApprovalStepMode::AnyOf,
+        vec!["approver-1".to_owned()],
+    )]);
+
+    // 1. Pure workflow start + atomic DB persist + transactional outbox enqueue in one tx.
+    let created = ApprovalInstance::start("apr-e2e-1", "po", "po-99", "requester-1", policy, now)
+        .expect("start");
+    let topic = OutboxTopic::parse("notify.approval").expect("topic");
+    let outbox_spec = OutboxJobSpec::new(
+        topic,
+        serde_json::json!({
+            "route": "ops-webhook",
+            "recipient": "approver-1",
+            "subject": "Approval requested for po-99",
+            "body": "Please review purchase order po-99"
+        }),
+        now,
+    )
+    .with_dedup_key("apr-e2e-1:v1")
+    .expect("dedup");
+
+    pool.write_tx::<_, SqliteOutboxError, _>(|tx| {
+        SqliteWorkflowStore::create_instance(tx, &created).expect("create wf");
+        SqliteOutboxStore::enqueue(tx, "job-e2e-1", &outbox_spec, now)?;
+        Ok(())
+    })
+    .expect("atomic commit");
+
+    // 2. Capture signed webhook delivery over zero-port in-memory router.
+    type CapturedDelivery = (String, Vec<u8>);
+    let received: Arc<Mutex<Vec<CapturedDelivery>>> = Arc::new(Mutex::new(Vec::new()));
+    let recv_clone = Arc::clone(&received);
+    let webhook_app = axum::Router::new().route(
+        "/events",
+        post(move |headers: HeaderMap, body: axum::body::Bytes| {
+            let recv = Arc::clone(&recv_clone);
+            async move {
+                let sig = headers
+                    .get("x-webhook-signature")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                recv.lock().expect("lock").push((sig, body.to_vec()));
+                (StatusCode::OK, "accepted")
+            }
+        }),
+    );
+
+    let secret = SecretString::from_str_value("whsec_e2e_secret");
+    let clock = EpochClock::fixed_millis(now.as_ms());
+    let transport = JsonTransport::from_router(TransportConfig::default(), webhook_app);
+    let wh_cfg = WebhookChannelConfig::new(
+        HttpBaseUrl::parse("https://hooks.example.com/events").expect("url"),
+        OutboundUrlPolicy::default().allow_host("hooks.example.com"),
+    )
+    .expect("wh_cfg")
+    .with_signing_secret(secret.clone())
+    .with_clock(clock.clone());
+    let router = Arc::new(ChannelRouter::new().register(
+        "ops-webhook",
+        Arc::new(WebhookChannel::new(transport, wh_cfg)),
+    ));
+
+    // 3. Drive OutboxWorker once -> delivers signed webhook & acks outbox job.
+    let worker = OutboxWorker::new(
+        SqlitePoolOutboxStore::new(pool.clone()),
+        {
+            let router = Arc::clone(&router);
+            move |job: OutboxJob| {
+                let router = Arc::clone(&router);
+                async move {
+                    let route = job.payload["route"].as_str().unwrap_or("");
+                    let msg = NotificationMessage::new(
+                        job.id.clone(),
+                        job.payload["recipient"].as_str().unwrap_or(""),
+                        job.payload["subject"].as_str().unwrap_or(""),
+                        job.payload["body"].as_str().unwrap_or(""),
+                        job.created_at,
+                    )
+                    .expect("msg");
+                    match router.send(route, &msg).await {
+                        Ok(_) => OutboxDispatchOutcome::Ack,
+                        Err(err) => OutboxDispatchOutcome::Fail {
+                            retry_class: err.retry_class(),
+                            reason: err.to_string(),
+                        },
+                    }
+                }
+            }
+        },
+        clock,
+        OutboxWorkerConfig::new("e2e-worker").expect("worker cfg"),
+    );
+
+    let summary = worker.run_once().await.expect("run_once");
+    assert_eq!(summary.claimed, 1);
+    assert_eq!(summary.acked, 1);
+
+    let deliveries = received.lock().expect("lock");
+    assert_eq!(deliveries.len(), 1);
+    assert!(
+        verify_webhook_signature(
+            &secret,
+            &deliveries[0].0,
+            &deliveries[0].1,
+            EpochSecs(1_700_000_005),
+            300,
+        )
+        .is_ok()
+    );
+
+    // 4. Approve the workflow instance and verify optimistic-concurrency commit.
+    let loaded = pool
+        .read_tx::<_, svrkit::sqlite::SqliteWorkflowError, _>(|tx| {
+            SqliteWorkflowStore::load_instance(tx, "apr-e2e-1")
+        })
+        .expect("load")
+        .expect("exists");
+    let approved = loaded
+        .apply(ApprovalCommand::Approve {
+            actor_id: "approver-1".to_owned(),
+            comment: Some("approved".to_owned()),
+            now: EpochMs(now.as_ms() + 1_000),
+        })
+        .expect("approve");
+    assert_eq!(approved.next.status, ApprovalStatus::Approved);
+    pool.write_tx::<_, svrkit::sqlite::SqliteWorkflowError, _>(|tx| {
+        SqliteWorkflowStore::commit_transition(tx, loaded.version, &approved)
+    })
+    .expect("commit approval");
+}

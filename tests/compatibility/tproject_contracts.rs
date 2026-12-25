@@ -1139,10 +1139,30 @@ mod postgres_model_contracts {
     };
     use svrkit::postgres::sqlx::types::Uuid;
     use svrkit::postgres::{
-        IdempotencyReplay, IdempotencyRequest, NewIdempotencyReceipt, PgIdempotencyError,
-        PgIdempotencyStore, advisory_lock_resource_kind, canonical_batch_lock_keys,
-        is_valid_resource_kind, is_valid_storage_idempotency_key,
+        DbPrivilegePolicy, IdempotencyReplay, IdempotencyRequest, NewIdempotencyReceipt,
+        PgIdempotencyError, PgIdempotencyStore, TablePrivilegeRule, TablePrivileges,
+        advisory_lock_resource_kind, canonical_batch_lock_keys, is_valid_resource_kind,
+        is_valid_storage_idempotency_key,
     };
+
+    #[test]
+    fn tproject_pg_declarative_table_privilege_policy_supports_insert_update_tier() {
+        let policy = DbPrivilegePolicy::new()
+            .with_managed_schemas(["database", "erp"])
+            .with_required_usage_schemas(["database", "erp"])
+            .with_read_only_tables(["database._sqlx_migrations"])
+            .with_append_only_tables(["database.idempotency_receipts"])
+            .with_insert_update_tables(["erp.stateful_entities"])
+            .with_table_rule("erp.status_cache", TablePrivileges::MUTABLE);
+        policy.validate().expect("valid declarative policy");
+        assert_eq!(
+            policy.table_rules,
+            vec![
+                TablePrivilegeRule::new("erp.stateful_entities", TablePrivileges::INSERT_UPDATE),
+                TablePrivilegeRule::new("erp.status_cache", TablePrivileges::MUTABLE),
+            ]
+        );
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     struct SyntheticCreateReceiptPayload {
@@ -1873,5 +1893,183 @@ mod mcp_contracts {
                 })
             );
         }
+    }
+}
+
+/// Phase-A LLM wire-codec contracts (OpenAI reasoning, Gemini thinking + thoughtSignature, Vertex AI).
+#[cfg(feature = "llm")]
+mod llm_contracts {
+    use serde_json::json;
+    use svrkit::llm::{
+        ChatCompletionRequest, ChatMessage, ReasoningEffort, ThinkingConfig, ThinkingLevel,
+        ToolCall, ToolChoice, build_gemini_generate_content_request, build_openai_chat_request,
+        parse_gemini_generate_content_response, parse_openai_chat_response,
+        resolve_gemini_generate_content_url,
+    };
+
+    #[test]
+    fn tproject_llm_thinking_thought_signature_tool_choice_usage_and_vertex_urls() {
+        let vertex_url = resolve_gemini_generate_content_url(
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/bytron/locations/us-central1",
+            "gemini-2.5-pro",
+        )
+        .expect("vertex url");
+        assert_eq!(
+            vertex_url.as_str(),
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/bytron/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent"
+        );
+
+        let gemini_req = ChatCompletionRequest::new(
+            "gemini-2.5-pro",
+            vec![
+                ChatMessage::user("summarize"),
+                ChatMessage::assistant_tool_calls(
+                    "",
+                    vec![
+                        ToolCall::new("query_ledger", json!({ "period": "2026-01" }))
+                            .with_thought_signature("sig-roundtrip-1"),
+                    ],
+                ),
+            ],
+        )
+        .with_thinking(ThinkingConfig::new().with_level(ThinkingLevel::Medium))
+        .with_tool_choice(ToolChoice::None);
+
+        let g_body = build_gemini_generate_content_request(&gemini_req);
+        assert_eq!(
+            g_body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "MEDIUM"
+        );
+        assert_eq!(
+            g_body["toolConfig"]["functionCallingConfig"]["mode"],
+            "NONE"
+        );
+        assert_eq!(
+            g_body["contents"][1]["parts"][0]["thoughtSignature"],
+            "sig-roundtrip-1"
+        );
+
+        let g_parsed = parse_gemini_generate_content_response(
+            &json!({
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {
+                        "role": "model",
+                        "parts": [{
+                            "functionCall": { "name": "query_ledger", "args": {} },
+                            "thoughtSignature": "sig-roundtrip-2"
+                        }]
+                    }
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 50,
+                    "candidatesTokenCount": 20,
+                    "totalTokenCount": 100,
+                    "cachedContentTokenCount": 40,
+                    "thoughtsTokenCount": 30
+                }
+            })
+            .to_string(),
+        )
+        .expect("parse gemini");
+        assert_eq!(
+            g_parsed.tool_calls[0].thought_signature.as_deref(),
+            Some("sig-roundtrip-2")
+        );
+        assert_eq!(
+            g_parsed.usage.as_ref().and_then(|u| u.cached_tokens),
+            Some(40)
+        );
+        assert_eq!(
+            g_parsed.usage.as_ref().and_then(|u| u.reasoning_tokens),
+            Some(30)
+        );
+
+        let oai_req = ChatCompletionRequest::new("o4-mini", vec![ChatMessage::user("hi")])
+            .with_reasoning_effort(ReasoningEffort::High)
+            .with_tool_choice(ToolChoice::None);
+        let oai_body = build_openai_chat_request(&oai_req);
+        assert_eq!(oai_body["reasoning_effort"], "high");
+        assert_eq!(oai_body["tool_choice"], "none");
+
+        let oai_parsed = parse_openai_chat_response(
+            &json!({
+                "choices": [{ "finish_reason": "stop", "message": { "content": "done" } }],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                    "total_tokens": 15,
+                    "prompt_tokens_details": { "cached_tokens": 8 },
+                    "completion_tokens_details": { "reasoning_tokens": 4 }
+                }
+            })
+            .to_string(),
+        )
+        .expect("parse openai");
+        assert_eq!(
+            oai_parsed.usage.as_ref().and_then(|u| u.cached_tokens),
+            Some(8)
+        );
+        assert_eq!(
+            oai_parsed.usage.as_ref().and_then(|u| u.reasoning_tokens),
+            Some(4)
+        );
+    }
+}
+
+/// Phase-A object-store `list_prefix` pagination and `last_modified` contracts.
+#[cfg(feature = "object-store")]
+mod object_store_list_contracts {
+    use svrkit::object_store::{
+        ListObjectsOptions, LocalFsConfig, LocalFsStorage, ObjectKey, ObjectStorage as _,
+        PutOptions, parse_s3_list_objects_v2_xml,
+    };
+
+    #[tokio::test]
+    async fn tproject_object_store_list_prefix_and_s3_xml_gc_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = LocalFsStorage::new(LocalFsConfig::new(dir.path())).expect("init");
+        for k in ["artifacts/01/a.bin", "artifacts/02/b.bin", "other/c.bin"] {
+            storage
+                .put(
+                    &ObjectKey::parse(k).expect("key"),
+                    axum::body::Bytes::from_static(b"data"),
+                    PutOptions::new(),
+                )
+                .await
+                .expect("put");
+        }
+
+        let p1 = storage
+            .list_prefix(
+                &ListObjectsOptions::new()
+                    .try_with_prefix("artifacts/")
+                    .expect("prefix")
+                    .with_max_keys(1),
+            )
+            .await
+            .expect("page 1");
+        assert!(p1.is_truncated);
+        assert_eq!(p1.objects[0].key.as_str(), "artifacts/01/a.bin");
+        assert!(p1.objects[0].last_modified.is_some());
+
+        let p2 = storage
+            .list_prefix(
+                &ListObjectsOptions::new()
+                    .try_with_prefix("artifacts/")
+                    .expect("prefix")
+                    .with_max_keys(1)
+                    .with_continuation_token(p1.next_continuation_token.expect("token")),
+            )
+            .await
+            .expect("page 2");
+        assert!(!p2.is_truncated);
+        assert_eq!(p2.objects.len(), 1);
+        assert_eq!(p2.objects[0].key.as_str(), "artifacts/02/b.bin");
+
+        let xml = r#"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>artifacts/01/a.bin</Key><LastModified>2026-01-15T00:00:00Z</LastModified><Size>4</Size></Contents></ListBucketResult>"#;
+        let parsed = parse_s3_list_objects_v2_xml(xml).expect("parse xml");
+        assert_eq!(parsed.objects.len(), 1);
+        assert!(parsed.objects[0].last_modified.is_some());
     }
 }
