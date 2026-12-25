@@ -1,13 +1,85 @@
-//! Pure OpenAI Chat Completions wire protocol builders, parsers, and URL resolution.
+//! Pure OpenAI Chat Completions wire protocol codec, builders, parsers, and URL resolution.
 
 use serde_json::{Map, Value, json};
 use svrkit_http_client::{HttpBaseUrl, HttpBaseUrlError};
 
 use crate::chat::{
-    ChatCompletionRequest, ChatCompletionResponse, ChatRole, JsonSchemaSpec, ProtocolError,
-    StreamDelta, StreamEvent, TokenUsage, ToolCall, ToolCallDelta,
+    ChatCompletionRequest, ChatCompletionResponse, ChatRole, JsonSchemaSpec, LlmProvider,
+    ProtocolError, StreamDelta, StreamEvent, TokenUsage, ToolCall, ToolCallDelta, ToolChoice,
 };
+use crate::protocol::{LlmWireCodec, PreparedProviderRequest, ProviderAuthScheme};
 use crate::sse::SseDataFrame;
+
+/// Built-in [`LlmWireCodec`] for OpenAI Chat Completions (`/chat/completions`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenAiChatCodec {
+    auth_scheme: Option<ProviderAuthScheme>,
+}
+
+impl OpenAiChatCodec {
+    /// Creates an OpenAI Chat Completions codec using `Authorization: Bearer`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { auth_scheme: None }
+    }
+
+    /// Overrides the HTTP authentication header scheme (e.g. `SecretHeader("api-key")` for Azure).
+    #[must_use]
+    pub const fn with_auth_scheme(mut self, scheme: ProviderAuthScheme) -> Self {
+        self.auth_scheme = Some(scheme);
+        self
+    }
+
+    const fn effective_auth(&self) -> ProviderAuthScheme {
+        match self.auth_scheme {
+            Some(scheme) => scheme,
+            None => ProviderAuthScheme::Bearer,
+        }
+    }
+}
+
+impl LlmWireCodec for OpenAiChatCodec {
+    fn provider_name(&self) -> &'static str {
+        "openai_chat"
+    }
+
+    fn provider_kind(&self) -> LlmProvider {
+        LlmProvider::OpenAiChat
+    }
+
+    fn resolve_client_endpoint(
+        &self,
+        base_url: &HttpBaseUrl,
+    ) -> Result<HttpBaseUrl, ProtocolError> {
+        Ok(resolve_openai_chat_completions_url(base_url.as_str())?)
+    }
+
+    fn prepare_request(
+        &self,
+        base_url: &HttpBaseUrl,
+        request: &ChatCompletionRequest,
+        stream: bool,
+    ) -> Result<PreparedProviderRequest, ProtocolError> {
+        let url = resolve_openai_chat_completions_url(base_url.as_str())?;
+        let mut req = request.clone();
+        req.stream = stream;
+        Ok(PreparedProviderRequest {
+            url,
+            query_params: Vec::new(),
+            extra_headers: Vec::new(),
+            auth_scheme: self.effective_auth(),
+            body: build_openai_chat_request(&req),
+        })
+    }
+
+    fn decode_response(&self, raw_json: &str) -> Result<ChatCompletionResponse, ProtocolError> {
+        parse_openai_chat_response(raw_json)
+    }
+
+    fn decode_sse_frame(&self, frame: &SseDataFrame) -> Result<Option<StreamEvent>, ProtocolError> {
+        parse_openai_sse_data(frame)
+    }
+}
 
 /// Resolves a clean base URL into an OpenAI-compatible `/chat/completions` [`HttpBaseUrl`].
 pub fn resolve_openai_chat_completions_url(
@@ -106,6 +178,12 @@ pub fn build_openai_chat_request(req: &ChatCompletionRequest) -> Value {
     if let Some(max_tokens) = req.max_tokens {
         body.insert("max_tokens".to_owned(), json!(max_tokens));
     }
+    if let Some(effort) = req.reasoning_effort {
+        body.insert(
+            "reasoning_effort".to_owned(),
+            Value::String(effort.as_str().to_owned()),
+        );
+    }
     if !req.tools.is_empty() {
         let tools: Vec<Value> = req
             .tools
@@ -124,6 +202,18 @@ pub fn build_openai_chat_request(req: &ChatCompletionRequest) -> Value {
             })
             .collect();
         body.insert("tools".to_owned(), Value::Array(tools));
+    }
+    if let Some(choice) = &req.tool_choice {
+        let wire_choice = match choice {
+            ToolChoice::Auto => Value::String("auto".to_owned()),
+            ToolChoice::None => Value::String("none".to_owned()),
+            ToolChoice::Required => Value::String("required".to_owned()),
+            ToolChoice::Named(name) => json!({
+                "type": "function",
+                "function": { "name": name },
+            }),
+        };
+        body.insert("tool_choice".to_owned(), wire_choice);
     }
     if let Some(schema) = &req.response_schema {
         body.insert(
@@ -158,10 +248,20 @@ fn extract_openai_content_text(value: &Value) -> Option<String> {
 
 fn parse_openai_usage(root: &Value) -> Option<TokenUsage> {
     let usage = root.get("usage")?.as_object()?;
+    let cached_tokens = usage
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64);
+    let reasoning_tokens = usage
+        .get("completion_tokens_details")
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(Value::as_u64);
     Some(TokenUsage {
         prompt_tokens: usage.get("prompt_tokens").and_then(Value::as_u64),
         completion_tokens: usage.get("completion_tokens").and_then(Value::as_u64),
         total_tokens: usage.get("total_tokens").and_then(Value::as_u64),
+        cached_tokens,
+        reasoning_tokens,
     })
 }
 
@@ -218,6 +318,7 @@ pub fn parse_openai_chat_response(raw_json: &str) -> Result<ChatCompletionRespon
                 id,
                 name,
                 arguments,
+                thought_signature: None,
             });
         }
     }
@@ -302,6 +403,7 @@ pub fn parse_openai_sse_data(frame: &SseDataFrame) -> Result<Option<StreamEvent>
                         name,
                         arguments_delta,
                         arguments_value: None,
+                        thought_signature: None,
                     });
                 }
             }
@@ -322,7 +424,7 @@ pub fn parse_openai_sse_data(frame: &SseDataFrame) -> Result<Option<StreamEvent>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::{ChatMessage, ToolCallAccumulator, ToolDefinition};
+    use crate::chat::{ChatMessage, ReasoningEffort, ToolCallAccumulator, ToolDefinition};
 
     #[test]
     fn openai_url_resolution_normalizes_and_rejects_invalid_inputs() {
@@ -349,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_request_response_schema_tool_calls_and_streaming_round_trip() {
+    fn openai_request_response_reasoning_tool_choice_and_usage_details_round_trip() {
         let schema = JsonSchemaSpec::new(
             "weather_reply",
             json!({
@@ -370,17 +472,21 @@ mod tests {
         )
         .with_temperature(0.2)
         .with_max_tokens(256)
+        .with_reasoning_effort(ReasoningEffort::Medium)
         .with_tools(vec![ToolDefinition {
             name: "lookup_weather".to_owned(),
             description: Some("Lookup weather by city".to_owned()),
             parameters: json!({"type": "object", "properties": {"city": {"type": "string"}}}),
         }])
+        .with_tool_choice(ToolChoice::None)
         .with_response_schema(schema)
         .with_stream(true);
 
         let payload = build_openai_chat_request(&req);
         assert_eq!(payload["model"], "gpt-test");
         assert_eq!(payload["stream"], true);
+        assert_eq!(payload["reasoning_effort"], "medium");
+        assert_eq!(payload["tool_choice"], "none");
         assert_eq!(payload["response_format"]["type"], "json_schema");
         assert_eq!(
             payload["response_format"]["json_schema"]["name"],
@@ -389,7 +495,16 @@ mod tests {
         assert_eq!(payload["response_format"]["json_schema"]["strict"], true);
         assert_eq!(payload["tools"][0]["function"]["name"], "lookup_weather");
 
-        // Tool-call-only response (content: null)
+        let named_payload = build_openai_chat_request(
+            &ChatCompletionRequest::new("gpt-test", vec![ChatMessage::user("hi")])
+                .with_tool_choice(ToolChoice::Named("lookup_weather".to_owned())),
+        );
+        assert_eq!(
+            named_payload["tool_choice"],
+            json!({ "type": "function", "function": { "name": "lookup_weather" } })
+        );
+
+        // Tool-call-only response (content: null) with cached + reasoning token details
         let tool_resp = json!({
             "choices": [{
                 "finish_reason": "tool_calls",
@@ -406,7 +521,13 @@ mod tests {
                     }]
                 }
             }],
-            "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 50,
+                "total_tokens": 150,
+                "prompt_tokens_details": { "cached_tokens": 64 },
+                "completion_tokens_details": { "reasoning_tokens": 30 }
+            }
         })
         .to_string();
 
@@ -417,7 +538,10 @@ mod tests {
         assert_eq!(parsed.tool_calls[0].id.as_deref(), Some("call_1"));
         assert_eq!(parsed.tool_calls[0].name, "lookup_weather");
         assert_eq!(parsed.tool_calls[0].arguments, json!({"city": "Paris"}));
-        assert_eq!(parsed.usage.as_ref().and_then(|u| u.total_tokens), Some(15));
+        let usage = parsed.usage.as_ref().expect("usage");
+        assert_eq!(usage.total_tokens, Some(150));
+        assert_eq!(usage.cached_tokens, Some(64));
+        assert_eq!(usage.reasoning_tokens, Some(30));
 
         // Object and array content shapes with JSON fence stripping
         let obj_resp = json!({

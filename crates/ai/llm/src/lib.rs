@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
-//! Multi-protocol async LLM client and pure wire protocol codecs (OpenAI Chat Completions &
-//! Google Gemini `generateContent` / `streamGenerateContent`) built on `svrkit-http-client`.
+//! Multi-protocol async LLM client and pluggable pure wire-protocol codecs (OpenAI Chat
+//! Completions & Google Gemini AI Studio / Vertex AI `generateContent` / `streamGenerateContent`)
+//! built on `svrkit-http-client`.
 //!
 //! # Core Invariants
 //!
-//! - **Unified entry points**: [`LlmClient`], [`LlmProvider`], [`LlmError`], and [`LlmEventStream`].
+//! - **Extensible wire codecs**: [`LlmWireCodec`] separates pure zero-I/O protocol encoding and
+//!   decoding (`protocol/{openai,gemini}`) from the shared bounded transport shell ([`LlmClient`],
+//!   [`LlmEventStream`]), allowing external providers via [`LlmClient::with_codec`].
 //! - **Bounded streaming & cancellation**: incremental SSE decoding ([`SseDataDecoder`]), first-byte /
 //!   chunk-idle / total-wall timeouts, `max_response_bytes`, and [`svrkit_runtime::cancel::CancellationToken`]
 //!   preemption.
@@ -46,25 +49,31 @@
 
 pub mod chat;
 pub mod client;
-pub mod gemini;
-pub mod openai;
+pub mod protocol;
 pub mod sse;
+
+pub use protocol::gemini;
+pub use protocol::openai;
 
 pub use chat::{
     ChatCompletionRequest, ChatCompletionResponse, ChatMessage, ChatRole, GeminiSchemaField,
-    JsonSchemaSpec, LlmProvider, ProtocolError, StreamDelta, StreamEvent, TokenUsage, ToolCall,
-    ToolCallAccumulator, ToolCallDelta, ToolDefinition, strip_json_fence,
+    JsonSchemaSpec, LlmProvider, ProtocolError, ReasoningEffort, StreamDelta, StreamEvent,
+    ThinkingConfig, ThinkingLevel, TokenUsage, ToolCall, ToolCallAccumulator, ToolCallDelta,
+    ToolChoice, ToolDefinition, strip_json_fence,
 };
 pub use client::{
     DEFAULT_LLM_TIMEOUT, DEFAULT_MAX_RESPONSE_BYTES, LlmClient, LlmError, LlmEventStream,
 };
-pub use gemini::{
+pub use protocol::gemini::{
     build_gemini_generate_content_request, build_gemini_json_schema_config,
     parse_gemini_generate_content_response, parse_gemini_sse_data,
     resolve_gemini_generate_content_url, resolve_gemini_stream_generate_content_url,
 };
-pub use openai::{
+pub use protocol::openai::{
     build_openai_chat_request, build_openai_json_schema_response_format,
     parse_openai_chat_response, parse_openai_sse_data, resolve_openai_chat_completions_url,
+};
+pub use protocol::{
+    GeminiCodec, LlmWireCodec, OpenAiChatCodec, PreparedProviderRequest, ProviderAuthScheme,
 };
 pub use sse::{DEFAULT_MAX_SSE_EVENT_BYTES, SseDataDecoder, SseDataFrame};

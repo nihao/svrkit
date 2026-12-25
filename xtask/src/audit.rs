@@ -267,7 +267,7 @@ pub fn is_pure_core_source_path(rel: &Path) -> bool {
             ("core" | "auth" | "http" | "iam", _)
             | ("config", ["template.rs"])
             | ("http-client", ["url.rs" | "retry.rs"])
-            | ("llm", ["chat.rs" | "sse.rs" | "openai.rs" | "gemini.rs"])
+            | ("llm", ["chat.rs" | "sse.rs"])
             | ("postgres", ["sqlstate.rs"])
             | (
                 _,
@@ -1452,8 +1452,9 @@ mod tests {
             "crates/web/http-client/src/retry.rs",
             "crates/ai/llm/src/chat.rs",
             "crates/ai/llm/src/sse.rs",
-            "crates/ai/llm/src/openai.rs",
-            "crates/ai/llm/src/gemini.rs",
+            "crates/ai/llm/src/protocol/mod.rs",
+            "crates/ai/llm/src/protocol/openai.rs",
+            "crates/ai/llm/src/protocol/gemini.rs",
             "crates/storage/postgres/src/sqlstate.rs",
             "crates/storage/object-store/src/pure.rs",
             "crates/storage/object-store/src/pure/mod.rs",
@@ -1550,7 +1551,8 @@ mod tests {
             "crates/storage/sqlite/src/idempotency.rs",
             "crates/storage/postgres/src/sqlstate.rs",
             "crates/security/iam/src/password.rs",
-            "crates/ai/llm/src/openai.rs",
+            "crates/ai/llm/src/protocol/openai.rs",
+            "crates/ai/llm/src/protocol/gemini.rs",
             "crates/ai/mcp-gateway/src/gateway.rs",
         ] {
             assert!(rels.contains(Path::new(expected)), "missing `{expected}`");

@@ -1,5 +1,5 @@
-//! Provider-neutral conversation types, tool-call assembly, JSON Schema specs, stream events,
-//! and pure protocol errors shared across OpenAI and Gemini codecs.
+//! Provider-neutral conversation types, tool-call assembly, reasoning/thinking configuration,
+//! JSON Schema specs, stream events, and pure protocol errors shared across LLM wire codecs.
 
 use std::collections::BTreeMap;
 
@@ -7,15 +7,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use svrkit_http_client::HttpBaseUrlError;
 
-/// Supported upstream LLM wire protocols.
+/// Supported built-in upstream LLM wire protocols.
+///
+/// For additional or custom upstream dialects, implement [`crate::protocol::LlmWireCodec`] and
+/// construct [`crate::LlmClient::with_codec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LlmProvider {
     OpenAiChat,
     Gemini,
+    VertexGemini,
+    Custom,
 }
 
-/// Logical message role shared across OpenAI and Gemini request builders.
+/// Logical message role shared across LLM request builders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatRole {
@@ -25,6 +30,121 @@ pub enum ChatRole {
     Tool,
 }
 
+/// Reasoning effort level for reasoning-capable OpenAI-compatible models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    #[serde(rename = "xhigh")]
+    XHigh,
+}
+
+impl ReasoningEffort {
+    /// Returns the wire-format lowercase string expected by OpenAI-compatible endpoints.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+        }
+    }
+}
+
+/// Discrete thinking effort level for Gemini thinking models (`thinkingConfig.thinkingLevel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ThinkingLevel {
+    Minimal,
+    Low,
+    Medium,
+    High,
+}
+
+impl ThinkingLevel {
+    /// Returns the wire-format uppercase string expected by Gemini `thinkingConfig.thinkingLevel`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "MINIMAL",
+            Self::Low => "LOW",
+            Self::Medium => "MEDIUM",
+            Self::High => "HIGH",
+        }
+    }
+}
+
+/// Thinking configuration for Gemini thinking models (`generationConfig.thinkingConfig`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThinkingConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_thoughts: Option<bool>,
+}
+
+impl ThinkingConfig {
+    /// Creates an empty [`ThinkingConfig`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            level: None,
+            budget_tokens: None,
+            include_thoughts: None,
+        }
+    }
+
+    /// Configures a discrete [`ThinkingLevel`].
+    #[must_use]
+    pub const fn with_level(mut self, level: ThinkingLevel) -> Self {
+        self.level = Some(level);
+        self
+    }
+
+    /// Configures an explicit thinking token budget (`thinkingBudget`).
+    #[must_use]
+    pub const fn with_budget_tokens(mut self, budget_tokens: u32) -> Self {
+        self.budget_tokens = Some(budget_tokens);
+        self
+    }
+
+    /// Controls whether model thought summaries are requested (`includeThoughts`).
+    #[must_use]
+    pub const fn with_include_thoughts(mut self, include_thoughts: bool) -> Self {
+        self.include_thoughts = Some(include_thoughts);
+        self
+    }
+
+    /// Returns `true` when no thinking fields are configured.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.level.is_none() && self.budget_tokens.is_none() && self.include_thoughts.is_none()
+    }
+}
+
+/// Controls how the model selects among declared function tools.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    /// Model decides whether to call a tool or reply directly.
+    Auto,
+    /// Forbids tool calls on this turn (useful for final synthesis turns).
+    None,
+    /// Requires the model to invoke at least one declared tool.
+    Required,
+    /// Forces the model to invoke the specifically named tool.
+    Named(String),
+}
+
 /// A single function/tool invocation produced or supplied in a conversation turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -32,6 +152,37 @@ pub struct ToolCall {
     pub id: Option<String>,
     pub name: String,
     pub arguments: Value,
+    /// Opaque provider thought signature attached to a tool call (required by Gemini thinking
+    /// models when replaying multi-turn function calls).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
+}
+
+impl ToolCall {
+    /// Creates a [`ToolCall`] with `name` and structured `arguments`.
+    #[must_use]
+    pub fn new(name: impl Into<String>, arguments: Value) -> Self {
+        Self {
+            id: None,
+            name: name.into(),
+            arguments,
+            thought_signature: None,
+        }
+    }
+
+    /// Attaches an optional provider call identifier.
+    #[must_use]
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// Attaches an opaque provider thought signature for multi-turn replay.
+    #[must_use]
+    pub fn with_thought_signature(mut self, signature: impl Into<String>) -> Self {
+        self.thought_signature = Some(signature.into());
+        self
+    }
 }
 
 /// An incremental tool-call chunk emitted by an SSE stream.
@@ -48,6 +199,9 @@ pub struct ToolCallDelta {
     /// Complete structured arguments value when emitted atomically (Gemini streaming style).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments_value: Option<Value>,
+    /// Opaque provider thought signature attached to this tool-call part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 /// Function/tool schema declaration passed to a model.
@@ -211,7 +365,13 @@ pub struct ChatCompletionRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolDefinition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_schema: Option<JsonSchemaSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<ThinkingConfig>,
     #[serde(default)]
     pub stream: bool,
 }
@@ -226,7 +386,10 @@ impl ChatCompletionRequest {
             temperature: None,
             max_tokens: None,
             tools: Vec::new(),
+            tool_choice: None,
             response_schema: None,
+            reasoning_effort: None,
+            thinking: None,
             stream: false,
         }
     }
@@ -252,10 +415,31 @@ impl ChatCompletionRequest {
         self
     }
 
+    /// Controls tool selection behavior (e.g. [`ToolChoice::None`] on a final synthesis turn).
+    #[must_use]
+    pub fn with_tool_choice(mut self, choice: ToolChoice) -> Self {
+        self.tool_choice = Some(choice);
+        self
+    }
+
     /// Attaches a structured JSON Schema constraint.
     #[must_use]
     pub fn with_response_schema(mut self, schema: JsonSchemaSpec) -> Self {
         self.response_schema = Some(schema);
+        self
+    }
+
+    /// Configures OpenAI-compatible reasoning effort (`reasoning_effort`).
+    #[must_use]
+    pub const fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
+        self.reasoning_effort = Some(effort);
+        self
+    }
+
+    /// Configures Gemini thinking behavior (`generationConfig.thinkingConfig`).
+    #[must_use]
+    pub const fn with_thinking(mut self, thinking: ThinkingConfig) -> Self {
+        self.thinking = Some(thinking);
         self
     }
 
@@ -273,6 +457,10 @@ pub struct TokenUsage {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
 }
 
 /// Provider-neutral non-streaming completion response.
@@ -371,6 +559,7 @@ struct PendingToolCall {
     name: String,
     arguments_buf: String,
     arguments_value: Option<Value>,
+    thought_signature: Option<String>,
 }
 
 impl ToolCallAccumulator {
@@ -397,6 +586,9 @@ impl ToolCallAccumulator {
         if let Some(val) = delta.arguments_value {
             entry.arguments_value = Some(val);
         }
+        if let Some(sig) = delta.thought_signature {
+            entry.thought_signature = Some(sig);
+        }
     }
 
     /// Consumes the accumulator and parses all accumulated tool calls into [`ToolCall`]s.
@@ -418,6 +610,7 @@ impl ToolCallAccumulator {
                 id: pending.id,
                 name: pending.name,
                 arguments,
+                thought_signature: pending.thought_signature,
             });
         }
         Ok(calls)
@@ -437,5 +630,21 @@ mod tests {
         assert_eq!(strip_json_fence("```\r\n[1, 2]\r\n```"), "[1, 2]");
         assert_eq!(strip_json_fence("  {\"plain\":1}  "), "{\"plain\":1}");
         assert_eq!(strip_json_fence("```json\nunclosed"), "```json\nunclosed");
+    }
+
+    #[test]
+    fn tool_call_accumulator_preserves_thought_signature() {
+        let mut acc = ToolCallAccumulator::new();
+        acc.push(ToolCallDelta {
+            index: 0,
+            id: Some("call_1".to_owned()),
+            name: Some("lookup".to_owned()),
+            arguments_delta: String::new(),
+            arguments_value: Some(serde_json::json!({ "id": 7 })),
+            thought_signature: Some("sig-abc-123".to_owned()),
+        });
+        let calls = acc.finish().expect("finish");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].thought_signature.as_deref(), Some("sig-abc-123"));
     }
 }

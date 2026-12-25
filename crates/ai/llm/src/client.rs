@@ -1,8 +1,9 @@
-//! Async multi-protocol [`LlmClient`] and incremental [`LlmEventStream`] backed by
-//! [`svrkit_http_client::JsonTransport`].
+//! Provider-agnostic async [`LlmClient`] and incremental [`LlmEventStream`] backed by
+//! [`svrkit_http_client::JsonTransport`] and pluggable [`LlmWireCodec`] implementations.
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use svrkit_core::SecretString;
@@ -14,14 +15,8 @@ use svrkit_runtime::cancel::CancellationToken;
 use crate::chat::{
     ChatCompletionRequest, ChatCompletionResponse, LlmProvider, ProtocolError, StreamEvent,
 };
-use crate::gemini::{
-    build_gemini_generate_content_request, parse_gemini_generate_content_response,
-    parse_gemini_sse_data, resolve_gemini_generate_content_url,
-    resolve_gemini_stream_generate_content_url,
-};
-use crate::openai::{
-    build_openai_chat_request, parse_openai_chat_response, parse_openai_sse_data,
-    resolve_openai_chat_completions_url,
+use crate::protocol::{
+    GeminiCodec, LlmWireCodec, OpenAiChatCodec, PreparedProviderRequest, ProviderAuthScheme,
 };
 use crate::sse::{SseDataDecoder, SseDataFrame};
 
@@ -51,14 +46,27 @@ impl LlmError {
     }
 }
 
-/// Async multi-protocol LLM client powered by [`JsonTransport`] supporting OpenAI Chat Completions
-/// and Google Gemini `generateContent` / `streamGenerateContent` (non-streaming and incremental SSE).
+fn builtin_codec(provider: LlmProvider) -> Result<Arc<dyn LlmWireCodec>, LlmError> {
+    match provider {
+        LlmProvider::OpenAiChat => Ok(Arc::new(OpenAiChatCodec::new())),
+        LlmProvider::Gemini => Ok(Arc::new(GeminiCodec::ai_studio())),
+        LlmProvider::VertexGemini => Ok(Arc::new(GeminiCodec::vertex_ai())),
+        LlmProvider::Custom => Err(LlmError::Protocol(ProtocolError::MissingField(
+            "custom LlmWireCodec (use LlmClient::with_codec)",
+        ))),
+    }
+}
+
+/// Async multi-protocol LLM client powered by [`JsonTransport`] and any [`LlmWireCodec`].
+///
+/// Built-in codecs cover OpenAI Chat Completions, Google AI Studio Gemini, and Vertex AI Gemini;
+/// additional providers can be plugged in via [`Self::with_codec`] without modifying `svrkit-llm`.
 ///
 /// Never performs implicit retries; callers decide retry policy based on [`LlmError`].
 #[derive(Clone)]
 pub struct LlmClient {
     transport: JsonTransport,
-    provider: LlmProvider,
+    codec: Arc<dyn LlmWireCodec>,
     base_url: HttpBaseUrl,
     endpoint_url: HttpBaseUrl,
     api_key: SecretString,
@@ -71,7 +79,7 @@ pub struct LlmClient {
 impl fmt::Debug for LlmClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LlmClient")
-            .field("provider", &self.provider)
+            .field("provider", &self.codec.provider_name())
             .field("base_url", &self.base_url)
             .field("endpoint_url", &self.endpoint_url)
             .field("api_key", &self.api_key)
@@ -83,27 +91,28 @@ impl fmt::Debug for LlmClient {
 }
 
 impl LlmClient {
-    /// Constructs an [`LlmClient`] for `provider` targeting `base_url` with `api_key`, backed by a
-    /// local `rustls` (`ring` + `webpki-roots`) [`JsonTransport`].
+    /// Constructs an [`LlmClient`] for a built-in [`LlmProvider`] targeting `base_url` with
+    /// `api_key`, backed by a local `rustls` (`ring` + `webpki-roots`) [`JsonTransport`].
     ///
     /// - [`LlmProvider::OpenAiChat`]: resolves `/chat/completions` and sends `Authorization: Bearer`.
-    /// - [`LlmProvider::Gemini`]: resolves `/v1beta/models/{model}:{action}` per request and sends
-    ///   `x-goog-api-key`.
+    /// - [`LlmProvider::Gemini`]: resolves AI Studio / Vertex Gemini action URLs and sends `x-goog-api-key`.
+    /// - [`LlmProvider::VertexGemini`]: resolves Vertex AI Gemini action URLs and sends `Authorization: Bearer`.
     pub fn new(
         provider: LlmProvider,
         base_url: impl AsRef<str>,
         api_key: SecretString,
     ) -> Result<Self, LlmError> {
+        let codec = builtin_codec(provider)?;
         let transport = JsonTransport::new(
             TransportConfig::default()
                 .with_first_byte_timeout(DEFAULT_LLM_TIMEOUT)
                 .with_total_wall_timeout(DEFAULT_LLM_TIMEOUT)
                 .with_max_response_bytes(DEFAULT_MAX_RESPONSE_BYTES),
         )?;
-        Self::with_transport(provider, base_url, api_key, transport)
+        Self::with_codec(codec, base_url, api_key, transport)
     }
 
-    /// Constructs an [`LlmClient`] with an explicit [`LlmProvider`] and custom [`JsonTransport`]
+    /// Constructs an [`LlmClient`] with a built-in [`LlmProvider`] and custom [`JsonTransport`]
     /// (such as `JsonTransport::from_router` with the `router` feature enabled).
     pub fn with_transport(
         provider: LlmProvider,
@@ -111,17 +120,24 @@ impl LlmClient {
         api_key: SecretString,
         transport: JsonTransport,
     ) -> Result<Self, LlmError> {
+        let codec = builtin_codec(provider)?;
+        Self::with_codec(codec, base_url, api_key, transport)
+    }
+
+    /// Constructs an [`LlmClient`] driven by an arbitrary [`LlmWireCodec`] implementation.
+    pub fn with_codec(
+        codec: Arc<dyn LlmWireCodec>,
+        base_url: impl AsRef<str>,
+        api_key: SecretString,
+        transport: JsonTransport,
+    ) -> Result<Self, LlmError> {
         let clean_base =
             HttpBaseUrl::parse(base_url.as_ref().trim()).map_err(ProtocolError::from)?;
-        let endpoint_url = match provider {
-            LlmProvider::OpenAiChat => resolve_openai_chat_completions_url(clean_base.as_str())
-                .map_err(ProtocolError::from)?,
-            LlmProvider::Gemini => clean_base.clone(),
-        };
+        let endpoint_url = codec.resolve_client_endpoint(&clean_base)?;
         let cfg = transport.config().clone();
         Ok(Self {
             transport,
-            provider,
+            codec,
             base_url: clean_base,
             endpoint_url,
             api_key,
@@ -161,10 +177,16 @@ impl LlmClient {
         self
     }
 
-    /// Returns the configured wire protocol provider.
+    /// Returns the configured wire protocol provider tag.
     #[must_use]
-    pub const fn provider(&self) -> LlmProvider {
-        self.provider
+    pub fn provider(&self) -> LlmProvider {
+        self.codec.provider_kind()
+    }
+
+    /// Returns the active wire codec's stable diagnostic name.
+    #[must_use]
+    pub fn provider_name(&self) -> &'static str {
+        self.codec.provider_name()
     }
 
     /// Returns a reference to the underlying [`JsonTransport`].
@@ -179,77 +201,42 @@ impl LlmClient {
         &self.base_url
     }
 
-    /// Returns the resolved `/chat/completions` endpoint URL (or base URL for Gemini).
+    /// Returns the resolved static endpoint URL (or base URL for per-model codecs like Gemini).
     #[must_use]
     pub fn endpoint_url(&self) -> &str {
         self.endpoint_url.as_str()
     }
 
-    /// Executes a non-streaming structured completion using the configured [`LlmProvider`].
+    /// Executes a non-streaming structured completion using the configured [`LlmWireCodec`].
     pub async fn complete(
         &self,
         request: &ChatCompletionRequest,
         cancel: Option<CancellationToken>,
     ) -> Result<ChatCompletionResponse, LlmError> {
-        let mut req = request.clone();
-        req.stream = false;
-
-        let opts = self.base_request_options(cancel);
-        match self.provider {
-            LlmProvider::OpenAiChat => {
-                let payload = build_openai_chat_request(&req);
-                let raw = self
-                    .transport
-                    .post_json_text(&self.endpoint_url, &payload, &opts)
-                    .await?;
-                Ok(parse_openai_chat_response(&raw)?)
-            }
-            LlmProvider::Gemini => {
-                let target =
-                    resolve_gemini_generate_content_url(self.base_url.as_str(), &req.model)?;
-                let payload = build_gemini_generate_content_request(&req);
-                let raw = self
-                    .transport
-                    .post_json_text(&target, &payload, &opts)
-                    .await?;
-                Ok(parse_gemini_generate_content_response(&raw)?)
-            }
-        }
+        let prepared = self.codec.prepare_request(&self.base_url, request, false)?;
+        let opts = self.request_options(&prepared, cancel, false);
+        let raw = self
+            .transport
+            .post_json_text(&prepared.url, &prepared.body, &opts)
+            .await?;
+        Ok(self.codec.decode_response(&raw)?)
     }
 
-    /// Opens a truly incremental SSE completion stream using the configured [`LlmProvider`].
+    /// Opens a truly incremental SSE completion stream using the configured [`LlmWireCodec`].
     pub async fn stream_complete(
         &self,
         request: &ChatCompletionRequest,
         cancel: Option<CancellationToken>,
     ) -> Result<LlmEventStream, LlmError> {
-        let mut req = request.clone();
-        req.stream = true;
-
-        let mut opts = self
-            .base_request_options(cancel)
-            .with_header("accept", "text/event-stream");
-
-        let stream = match self.provider {
-            LlmProvider::OpenAiChat => {
-                let payload = build_openai_chat_request(&req);
-                self.transport
-                    .post_json_stream(&self.endpoint_url, &payload, &opts)
-                    .await?
-            }
-            LlmProvider::Gemini => {
-                let target =
-                    resolve_gemini_stream_generate_content_url(self.base_url.as_str(), &req.model)?;
-                let payload = build_gemini_generate_content_request(&req);
-                opts = opts.with_query_param("alt", "sse");
-                self.transport
-                    .post_json_stream(&target, &payload, &opts)
-                    .await?
-            }
-        };
+        let prepared = self.codec.prepare_request(&self.base_url, request, true)?;
+        let opts = self.request_options(&prepared, cancel, true);
+        let stream = self
+            .transport
+            .post_json_stream(&prepared.url, &prepared.body, &opts)
+            .await?;
 
         Ok(LlmEventStream {
-            provider: self.provider,
+            codec: Arc::clone(&self.codec),
             stream,
             decoder: SseDataDecoder::new(),
             pending: VecDeque::new(),
@@ -257,7 +244,12 @@ impl LlmClient {
         })
     }
 
-    fn base_request_options(&self, cancel: Option<CancellationToken>) -> RequestOptions {
+    fn request_options(
+        &self,
+        prepared: &PreparedProviderRequest,
+        cancel: Option<CancellationToken>,
+        stream: bool,
+    ) -> RequestOptions {
         let mut opts = RequestOptions::new()
             .with_total_wall_timeout(self.timeout)
             .with_max_response_bytes(self.max_response_bytes);
@@ -271,17 +263,28 @@ impl LlmClient {
         if let Some(token) = cancel {
             opts = opts.with_cancel_token(token);
         }
+        if stream {
+            opts = opts.with_header("accept", "text/event-stream");
+        }
+        for (k, v) in &prepared.extra_headers {
+            opts = opts.with_header(k.clone(), v.clone());
+        }
+        for (k, v) in &prepared.query_params {
+            opts = opts.with_query_param(k.clone(), v.clone());
+        }
 
-        match self.provider {
-            LlmProvider::OpenAiChat => opts.with_bearer_token(self.api_key.clone()),
-            LlmProvider::Gemini => opts.with_secret_header("x-goog-api-key", self.api_key.clone()),
+        match prepared.auth_scheme {
+            ProviderAuthScheme::Bearer => opts.with_bearer_token(self.api_key.clone()),
+            ProviderAuthScheme::SecretHeader(name) => {
+                opts.with_secret_header(name, self.api_key.clone())
+            }
         }
     }
 }
 
 /// Incremental SSE event stream returned by [`LlmClient::stream_complete`].
 pub struct LlmEventStream {
-    provider: LlmProvider,
+    codec: Arc<dyn LlmWireCodec>,
     stream: StreamResponse,
     decoder: SseDataDecoder,
     pending: VecDeque<StreamEvent>,
@@ -291,7 +294,7 @@ pub struct LlmEventStream {
 impl fmt::Debug for LlmEventStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LlmEventStream")
-            .field("provider", &self.provider)
+            .field("provider", &self.codec.provider_name())
             .field("stream", &self.stream)
             .field("pending_events", &self.pending.len())
             .field("eof", &self.eof)
@@ -332,11 +335,7 @@ impl LlmEventStream {
 
     fn enqueue_frames(&mut self, frames: Vec<SseDataFrame>) -> Result<(), LlmError> {
         for frame in frames {
-            let parsed = match self.provider {
-                LlmProvider::OpenAiChat => parse_openai_sse_data(&frame)?,
-                LlmProvider::Gemini => parse_gemini_sse_data(&frame)?,
-            };
-            if let Some(event) = parsed {
+            if let Some(event) = self.codec.decode_sse_frame(&frame)? {
                 self.pending.push_back(event);
             }
         }
@@ -356,12 +355,12 @@ mod tests {
     use axum::http::{HeaderMap, StatusCode, header};
     use axum::routing::post;
     use bytes::Bytes;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use svrkit_http_client::TransportConfig;
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::chat::{ChatMessage, ToolCallAccumulator};
+    use crate::chat::{ChatMessage, StreamDelta, ToolCallAccumulator};
 
     struct ReceiverStream<T>(mpsc::Receiver<T>);
 
@@ -404,6 +403,16 @@ mod tests {
             gemini.endpoint_url(),
             "https://generativelanguage.googleapis.com"
         );
+
+        let vertex = LlmClient::new(
+            LlmProvider::VertexGemini,
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1",
+            SecretString::from_str_value("ya29-secret-token"),
+        )
+        .expect("vertex client builds cleanly");
+        assert_eq!(vertex.provider(), LlmProvider::VertexGemini);
+        assert_eq!(vertex.provider_name(), "vertex_gemini");
+        assert!(!format!("{vertex:?}").contains("ya29-secret-token"));
     }
 
     #[tokio::test]
@@ -513,7 +522,6 @@ mod tests {
         let rendered = format!("{err} | {err:?}");
         assert!(!rendered.contains(secret_body));
 
-        // Deterministic first-byte / wall timeout handling without TCP
         let slow_router = axum::Router::new().route(
             "/v1/chat/completions",
             post(|| async {
@@ -544,7 +552,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn llm_client_multi_protocol_streaming_openai_and_gemini_in_memory() {
+    async fn llm_client_multi_protocol_streaming_openai_gemini_and_vertex_in_memory() {
         // OpenAI streaming with split UTF-8 + tool calls + [DONE]
         let openai_router = axum::Router::new().route(
             "/v1/chat/completions",
@@ -612,7 +620,7 @@ mod tests {
         assert_eq!(calls[0].name, "sum");
         assert_eq!(calls[0].arguments, json!({"a": 2}));
 
-        // Gemini non-streaming & SSE streaming with x-goog-api-key + alt=sse
+        // Gemini AI Studio + Vertex AI Bearer routing
         let gemini_router = axum::Router::new()
             .route(
                 "/v1beta/models/gemini-2.0-flash:generateContent",
@@ -658,6 +666,23 @@ mod tests {
                         )
                     },
                 ),
+            )
+            .route(
+                "/v1/projects/demo/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent",
+                post(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("Bearer vertex-oauth-token")
+                    );
+                    Json(json!({
+                        "candidates": [{
+                            "finishReason": "STOP",
+                            "content": { "parts": [{ "text": "vertex-ok" }] }
+                        }]
+                    }))
+                }),
             );
         let gemini_transport =
             JsonTransport::from_router(TransportConfig::default(), gemini_router);
@@ -666,7 +691,7 @@ mod tests {
             LlmProvider::Gemini,
             "https://generativelanguage.googleapis.com",
             SecretString::from_str_value("gk-test"),
-            gemini_transport,
+            gemini_transport.clone(),
         )
         .expect("gemini client");
 
@@ -688,6 +713,117 @@ mod tests {
             }
         }
         assert_eq!(g_text, "hello");
+
+        let vertex_client = LlmClient::with_transport(
+            LlmProvider::VertexGemini,
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/demo/locations/us-central1",
+            SecretString::from_str_value("vertex-oauth-token"),
+            gemini_transport,
+        )
+        .expect("vertex client");
+        let v_resp = vertex_client
+            .complete(
+                &ChatCompletionRequest::new("gemini-2.5-pro", vec![ChatMessage::user("hi")]),
+                None,
+            )
+            .await
+            .expect("vertex complete");
+        assert_eq!(v_resp.text.as_deref(), Some("vertex-ok"));
+    }
+
+    #[tokio::test]
+    async fn llm_client_supports_custom_pluggable_wire_codec() {
+        #[derive(Debug)]
+        struct EchoCodec;
+
+        impl LlmWireCodec for EchoCodec {
+            fn provider_name(&self) -> &'static str {
+                "echo_custom"
+            }
+
+            fn prepare_request(
+                &self,
+                base_url: &HttpBaseUrl,
+                request: &ChatCompletionRequest,
+                _stream: bool,
+            ) -> Result<PreparedProviderRequest, ProtocolError> {
+                Ok(PreparedProviderRequest {
+                    url: base_url.join_path("/v1/messages")?,
+                    query_params: Vec::new(),
+                    extra_headers: vec![("x-custom-version".to_owned(), "2026-01".to_owned())],
+                    auth_scheme: ProviderAuthScheme::SecretHeader("x-api-key"),
+                    body: json!({ "model": request.model }),
+                })
+            }
+
+            fn decode_response(
+                &self,
+                raw_json: &str,
+            ) -> Result<ChatCompletionResponse, ProtocolError> {
+                let v: Value =
+                    serde_json::from_str(raw_json).map_err(|_| ProtocolError::InvalidJson)?;
+                Ok(ChatCompletionResponse {
+                    text: v
+                        .get("reply")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    tool_calls: Vec::new(),
+                    finish_reason: Some("end_turn".to_owned()),
+                    usage: None,
+                })
+            }
+
+            fn decode_sse_frame(
+                &self,
+                frame: &SseDataFrame,
+            ) -> Result<Option<StreamEvent>, ProtocolError> {
+                match frame {
+                    SseDataFrame::Done => Ok(Some(StreamEvent::Done)),
+                    SseDataFrame::Data(d) => Ok(Some(StreamEvent::Delta(StreamDelta {
+                        text: d.clone(),
+                        ..StreamDelta::default()
+                    }))),
+                }
+            }
+        }
+
+        let router = axum::Router::new().route(
+            "/v1/messages",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(
+                    headers.get("x-api-key").and_then(|v| v.to_str().ok()),
+                    Some("custom-secret")
+                );
+                assert_eq!(
+                    headers
+                        .get("x-custom-version")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("2026-01")
+                );
+                Json(json!({ "reply": format!("echo:{}", body["model"].as_str().unwrap_or("")) }))
+            }),
+        );
+
+        let transport = JsonTransport::from_router(TransportConfig::default(), router);
+        let client = LlmClient::with_codec(
+            Arc::new(EchoCodec),
+            "https://custom.example.com",
+            SecretString::from_str_value("custom-secret"),
+            transport,
+        )
+        .expect("custom codec client");
+
+        assert_eq!(client.provider(), LlmProvider::Custom);
+        assert_eq!(client.provider_name(), "echo_custom");
+
+        let resp = client
+            .complete(
+                &ChatCompletionRequest::new("custom-1", vec![ChatMessage::user("hi")]),
+                None,
+            )
+            .await
+            .expect("custom complete");
+        assert_eq!(resp.text.as_deref(), Some("echo:custom-1"));
     }
 
     #[tokio::test(start_paused = true)]
