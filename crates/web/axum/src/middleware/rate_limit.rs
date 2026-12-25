@@ -161,23 +161,119 @@ fn truncate_key(raw: &str, max_bytes: usize) -> String {
     raw[..end].to_owned()
 }
 
-#[derive(Debug, Clone)]
-struct TokenBucket {
+#[derive(Debug)]
+struct BucketNode {
+    key: String,
     tokens: f64,
     last_refill_micros: i64,
-    last_seen_seq: u64,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
-#[derive(Debug)]
+/// Strictly $O(1)$ intrusive indexed doubly-linked LRU backing [`RateLimiter`].
+///
+/// `head` is the least-recently-seen entry (and earliest idle candidate); `tail` is the
+/// most-recently-seen entry. Every lookup, touch, idle eviction, and capacity eviction runs in
+/// constant time without scanning `HashMap` entries under the lock.
+#[derive(Debug, Default)]
 struct LimiterState {
-    buckets: HashMap<String, TokenBucket>,
-    access_seq: u64,
+    index: HashMap<String, usize>,
+    nodes: Vec<Option<BucketNode>>,
+    free_slots: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl LimiterState {
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = match self.nodes[idx].as_mut() {
+            Some(node) => (node.prev.take(), node.next.take()),
+            None => return,
+        };
+        match prev {
+            Some(p) => {
+                if let Some(prev_node) = self.nodes[p].as_mut() {
+                    prev_node.next = next;
+                }
+            }
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => {
+                if let Some(next_node) = self.nodes[n].as_mut() {
+                    next_node.prev = prev;
+                }
+            }
+            None => self.tail = prev,
+        }
+    }
+
+    fn push_tail(&mut self, idx: usize) {
+        let old_tail = self.tail;
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = old_tail;
+            node.next = None;
+        }
+        match old_tail {
+            Some(t) => {
+                if let Some(tail_node) = self.nodes[t].as_mut() {
+                    tail_node.next = Some(idx);
+                }
+            }
+            None => self.head = Some(idx),
+        }
+        self.tail = Some(idx);
+    }
+
+    fn touch(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.push_tail(idx);
+    }
+
+    fn evict_head(&mut self) {
+        let Some(head_idx) = self.head else {
+            return;
+        };
+        self.unlink(head_idx);
+        if let Some(node) = self.nodes[head_idx].take() {
+            self.index.remove(&node.key);
+            self.free_slots.push(head_idx);
+        }
+    }
+
+    fn insert_at_tail(&mut self, key: String, tokens: f64, now_micros: i64) -> usize {
+        let node = BucketNode {
+            key: key.clone(),
+            tokens,
+            last_refill_micros: now_micros,
+            prev: None,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.free_slots.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.index.insert(key, idx);
+        self.push_tail(idx);
+        idx
+    }
 }
 
 /// Thread-safe, memory-bounded keyed token-bucket rate limiter.
 ///
-/// Guarantees `tracked_keys() <= config.max_keys` under arbitrary attacker-controlled keys by
-/// evicting idle entries first and least-recently-seen entries when full.
+/// Guarantees `tracked_keys() <= config.max_keys` and strictly $O(1)$ per-request work under
+/// arbitrary attacker-controlled keys by maintaining an intrusive indexed LRU queue.
 #[derive(Clone)]
 pub struct RateLimiter {
     config: RateLimitConfig,
@@ -202,14 +298,11 @@ impl RateLimiter {
         Self {
             config,
             key_extractor,
-            state: Arc::new(Mutex::new(LimiterState {
-                buckets: HashMap::new(),
-                access_seq: 0,
-            })),
+            state: Arc::new(Mutex::new(LimiterState::default())),
         }
     }
 
-    /// Evaluates admission for `key` at the current clock timestamp.
+    /// Evaluates admission for `key` at the current clock timestamp in strictly $O(1)$ time.
     #[must_use]
     pub fn check_key(&self, key: &str) -> RateLimitDecision {
         let now_micros = self.config.clock.now_micros();
@@ -221,35 +314,38 @@ impl RateLimiter {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.access_seq = state.access_seq.saturating_add(1);
-        let seq = state.access_seq;
 
-        if !state.buckets.contains_key(key) && state.buckets.len() >= self.config.max_keys {
-            // 1. Evict idle entries first.
-            state
-                .buckets
-                .retain(|_, b| now_micros.saturating_sub(b.last_refill_micros) < idle_micros);
-
-            // 2. If still at capacity, evict the least-recently-seen entry.
-            if state.buckets.len() >= self.config.max_keys
-                && let Some(oldest_key) = state
-                    .buckets
-                    .iter()
-                    .min_by_key(|(_, b)| b.last_seen_seq)
-                    .map(|(k, _)| k.clone())
-            {
-                state.buckets.remove(&oldest_key);
+        let idx = if let Some(&existing_idx) = state.index.get(key) {
+            state.touch(existing_idx);
+            existing_idx
+        } else {
+            // Opportunistically evict up to 2 idle entries from the LRU head in O(1), and always
+            // evict the LRU head if still at `max_keys`.
+            for _ in 0..2 {
+                let head_idle = state
+                    .head
+                    .and_then(|h| state.nodes[h].as_ref())
+                    .is_some_and(|n| {
+                        now_micros.saturating_sub(n.last_refill_micros) >= idle_micros
+                    });
+                if head_idle {
+                    state.evict_head();
+                } else {
+                    break;
+                }
             }
-        }
+            if state.len() >= self.config.max_keys {
+                state.evict_head();
+            }
+            state.insert_at_tail(key.to_owned(), burst_f, now_micros)
+        };
 
-        let bucket = state
-            .buckets
-            .entry(key.to_owned())
-            .or_insert_with(|| TokenBucket {
-                tokens: burst_f,
-                last_refill_micros: now_micros,
-                last_seen_seq: seq,
-            });
+        let Some(bucket) = state.nodes[idx].as_mut() else {
+            return RateLimitDecision::Allowed {
+                remaining: self.config.burst.saturating_sub(1),
+                limit: self.config.burst,
+            };
+        };
 
         let elapsed_micros = now_micros.saturating_sub(bucket.last_refill_micros).max(0);
         if elapsed_micros > 0 {
@@ -258,7 +354,6 @@ impl RateLimiter {
                 (bucket.tokens + elapsed_secs * self.config.refill_per_sec).min(burst_f);
             bucket.last_refill_micros = now_micros;
         }
-        bucket.last_seen_seq = seq;
 
         if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
@@ -295,7 +390,6 @@ impl RateLimiter {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .buckets
             .len()
     }
 
@@ -459,5 +553,49 @@ mod tests {
             let _ = limiter.check_key(&format!("attacker-{i}"));
             assert!(limiter.tracked_keys() <= 3);
         }
+    }
+
+    #[test]
+    fn high_cardinality_flood_stays_o1_bounded_and_preserves_hot_keys() {
+        let clock = EpochClock::fixed_secs(1_700_000_000);
+        let limiter = RateLimiter::new(
+            RateLimitConfig::new(2, 0.1)
+                .with_max_keys(DEFAULT_RATE_LIMIT_MAX_KEYS)
+                .with_idle_evict_after(Duration::from_secs(300))
+                .with_clock(clock.clone()),
+            RateLimitKeyExtractor::Global,
+        );
+
+        // Exhaust hot key's burst.
+        assert!(matches!(
+            limiter.check_key("hot-legit"),
+            RateLimitDecision::Allowed { remaining: 1, .. }
+        ));
+        assert!(matches!(
+            limiter.check_key("hot-legit"),
+            RateLimitDecision::Allowed { remaining: 0, .. }
+        ));
+
+        // Flood 30_000 distinct attacker keys while periodically touching `hot-legit`.
+        for i in 0..30_000_u32 {
+            let _ = limiter.check_key(&format!("flood-{i}"));
+            if i % 2_000 == 0 {
+                // Hot key stays pinned near tail and remains accurately throttled.
+                assert!(matches!(
+                    limiter.check_key("hot-legit"),
+                    RateLimitDecision::Limited { .. }
+                ));
+            }
+        }
+        assert_eq!(limiter.tracked_keys(), DEFAULT_RATE_LIMIT_MAX_KEYS);
+        assert!(matches!(
+            limiter.check_key("hot-legit"),
+            RateLimitDecision::Limited { .. }
+        ));
+
+        // Advance past idle eviction threshold: opportunistic head eviction shrinks idle keys.
+        clock.advance_duration(Duration::from_secs(301));
+        let _ = limiter.check_key("fresh-after-idle");
+        assert!(limiter.tracked_keys() < DEFAULT_RATE_LIMIT_MAX_KEYS);
     }
 }

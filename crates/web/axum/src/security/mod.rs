@@ -198,8 +198,20 @@ pub fn reject_conflicting_credentials(
     headers: &HeaderMap,
     policy: &CredentialConflictPolicy,
 ) -> Result<(), ApiError> {
+    reject_conflicting_credentials_ref(
+        headers,
+        policy.session_cookie_name.as_deref(),
+        &policy.forbidden_headers,
+    )
+}
+
+fn reject_conflicting_credentials_ref(
+    headers: &HeaderMap,
+    session_cookie_name: Option<&str>,
+    forbidden_headers: &[HeaderName],
+) -> Result<(), ApiError> {
     let has_auth = headers.contains_key(header::AUTHORIZATION);
-    let has_session_cookie = match &policy.session_cookie_name {
+    let has_session_cookie = match session_cookie_name {
         Some(name) => match cookie_value(headers, name) {
             Ok(Some(_)) => true,
             Ok(None) => false,
@@ -213,8 +225,7 @@ pub fn reject_conflicting_credentials(
         },
         None => headers.contains_key(header::COOKIE),
     };
-    let has_forbidden = policy
-        .forbidden_headers
+    let has_forbidden = forbidden_headers
         .iter()
         .any(|name| headers.contains_key(name));
 
@@ -282,6 +293,24 @@ pub fn verify_unsafe_origin(
     headers: &HeaderMap,
     config: &OriginGuardConfig,
 ) -> Result<(), ApiError> {
+    verify_unsafe_origin_ref(
+        method,
+        path,
+        headers,
+        &config.allowed_origins,
+        config.require_origin_on_unsafe,
+        config.audit_sink.as_ref(),
+    )
+}
+
+fn verify_unsafe_origin_ref(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    allowed_origins: &[WebOrigin],
+    require_origin_on_unsafe: bool,
+    audit_sink: Option<&Arc<dyn SecurityAuditSink>>,
+) -> Result<(), ApiError> {
     if is_safe_http_method(method.as_str()) {
         return Ok(());
     }
@@ -290,7 +319,7 @@ pub fn verify_unsafe_origin(
         Ok(val) => val,
         Err(_) => {
             emit_audit(
-                config.audit_sink.as_ref(),
+                audit_sink,
                 SecurityAuditKind::OriginRejected,
                 method,
                 path,
@@ -304,18 +333,16 @@ pub fn verify_unsafe_origin(
         }
     };
 
-    if let Err(err) = evaluate_origin_allowlist(
-        origin_header,
-        &config.allowed_origins,
-        config.require_origin_on_unsafe,
-    ) {
+    if let Err(err) =
+        evaluate_origin_allowlist(origin_header, allowed_origins, require_origin_on_unsafe)
+    {
         let detail = match err {
             OriginCheckError::MissingOrigin => "missing Origin header on unsafe method",
             OriginCheckError::MalformedOrigin => "malformed Origin header",
             OriginCheckError::OriginNotAllowed => "Origin header not in allowlist",
         };
         emit_audit(
-            config.audit_sink.as_ref(),
+            audit_sink,
             SecurityAuditKind::OriginRejected,
             method,
             path,
@@ -541,21 +568,21 @@ pub fn verify_origin_and_csrf(
     headers: &HeaderMap,
     config: &CsrfOriginGuardConfig,
 ) -> Result<(), ApiError> {
-    if config.reject_conflicting_credentials {
-        let conflict_policy = CredentialConflictPolicy {
-            session_cookie_name: Some(config.session_cookie_name.clone()),
-            forbidden_headers: config.forbidden_headers.clone(),
-        };
-        if let Err(err) = reject_conflicting_credentials(headers, &conflict_policy) {
-            emit_audit(
-                config.audit_sink.as_ref(),
-                SecurityAuditKind::ConflictingCredentials,
-                method,
-                path,
-                "conflicting authentication credentials rejected",
-            );
-            return Err(err);
-        }
+    if config.reject_conflicting_credentials
+        && let Err(err) = reject_conflicting_credentials_ref(
+            headers,
+            Some(&config.session_cookie_name),
+            &config.forbidden_headers,
+        )
+    {
+        emit_audit(
+            config.audit_sink.as_ref(),
+            SecurityAuditKind::ConflictingCredentials,
+            method,
+            path,
+            "conflicting authentication credentials rejected",
+        );
+        return Err(err);
     }
 
     if is_safe_http_method(method.as_str()) {
@@ -596,12 +623,14 @@ pub fn verify_origin_and_csrf(
         };
     };
 
-    let origin_cfg = OriginGuardConfig {
-        allowed_origins: config.allowed_origins.clone(),
-        require_origin_on_unsafe: config.require_origin_on_unsafe,
-        audit_sink: config.audit_sink.clone(),
-    };
-    verify_unsafe_origin(method, path, headers, &origin_cfg)?;
+    verify_unsafe_origin_ref(
+        method,
+        path,
+        headers,
+        &config.allowed_origins,
+        config.require_origin_on_unsafe,
+        config.audit_sink.as_ref(),
+    )?;
 
     let csrf_header = match single_header(headers, &config.csrf_header_name) {
         Ok(Some(val)) => val,

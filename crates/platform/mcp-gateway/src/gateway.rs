@@ -27,16 +27,17 @@ use std::task::{Context, Poll};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
-use axum::response::{IntoResponse as _, Response};
+use axum::response::Response;
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::{LengthLimitError, Limited};
 use serde_json::json;
 use svrkit_axum::headers::{SingleHeaderError, extract_optional_bearer_str, single_header};
 use svrkit_axum::middleware::apply_body_limit_layer;
-use svrkit_axum::observation::current_correlation_id;
+use svrkit_axum::observation::{ObservedContext, current_correlation_id};
 use svrkit_axum::response::ApiError;
 use svrkit_axum::security::{SecurityAuditEvent, SecurityAuditKind, SecurityAuditSink};
 use svrkit_core::ApplicationError;
+use svrkit_http::ProblemPolicy;
 use svrkit_http::origin::OriginCheckError;
 use tower::{Layer, Service};
 
@@ -452,7 +453,10 @@ where
                     &path,
                     "ambient Cookie header rejected on MCP endpoint",
                 );
-                return Ok(enforce_no_store(cookie_rejection_response(&config)));
+                return Ok(enforce_no_store(cookie_rejection_response(
+                    &config,
+                    req.extensions(),
+                )));
             }
 
             // 4. Explicit Bearer authentication boundary (injected verifier vs upstream delegation).
@@ -477,7 +481,7 @@ where
                                 header::WWW_AUTHENTICATE,
                                 config.base_www_authenticate.clone(),
                             )
-                            .into_response(),
+                            .into_response_for_extensions(req.extensions()),
                         ));
                     }
                     Err(_) => {
@@ -498,7 +502,7 @@ where
                                 header::WWW_AUTHENTICATE,
                                 config.invalid_token_www_authenticate.clone(),
                             )
-                            .into_response(),
+                            .into_response_for_extensions(req.extensions()),
                         ));
                     }
                 };
@@ -537,7 +541,7 @@ where
                                     header::WWW_AUTHENTICATE,
                                     config.invalid_token_www_authenticate.clone(),
                                 )
-                                .into_response(),
+                                .into_response_for_extensions(req.extensions()),
                         ));
                     }
                     Err(BearerAuthError::InsufficientScope { required_scope }) => {
@@ -557,7 +561,7 @@ where
                             ))
                             .with_no_store()
                             .with_header(header::WWW_AUTHENTICATE, www_auth)
-                            .into_response(),
+                            .into_response_for_extensions(req.extensions()),
                         ));
                     }
                     Err(BearerAuthError::Forbidden { detail }) => {
@@ -574,7 +578,9 @@ where
                             app_err = app_err.with_detail(d);
                         }
                         return Ok(enforce_no_store(
-                            ApiError::new(app_err).with_no_store().into_response(),
+                            ApiError::new(app_err)
+                                .with_no_store()
+                                .into_response_for_extensions(req.extensions()),
                         ));
                     }
                     Err(BearerAuthError::ServiceUnavailable) => {
@@ -606,7 +612,9 @@ where
             }
 
             // 5. Enforce Content-Length validity and streaming/chunked body limit (default 64 KiB).
-            if let Err(resp) = verify_content_length(req.headers(), config.max_body_bytes) {
+            if let Err(resp) =
+                verify_content_length(req.headers(), req.extensions(), config.max_body_bytes)
+            {
                 emit_audit(
                     config.audit_sink.as_ref(),
                     SecurityAuditKind::Custom("mcp_body_rejected"),
@@ -617,6 +625,7 @@ where
                 return Ok(enforce_no_store(resp));
             }
 
+            let problem_extensions = snapshot_problem_extensions(req.extensions());
             let exceeded = Arc::new(AtomicBool::new(false));
             let (parts, body) = req.into_parts();
             let limited_body = TrackedLimitedBody {
@@ -635,7 +644,7 @@ where
                     &path,
                     "streaming/chunked request body exceeded MCP limit",
                 );
-                response = payload_too_large_response(config.max_body_bytes);
+                response = payload_too_large_response(config.max_body_bytes, &problem_extensions);
             }
 
             Ok(enforce_no_store(response))
@@ -675,7 +684,7 @@ fn verify_request_host(
                     .with_detail("Duplicate Host header is not allowed"),
             )
             .with_no_store()
-            .into_response());
+            .into_response_for_extensions(req.extensions()));
         }
         Err(SingleHeaderError::InvalidText) => {
             emit_audit(
@@ -690,7 +699,7 @@ fn verify_request_host(
                     .with_detail("Host header contains invalid characters"),
             )
             .with_no_store()
-            .into_response());
+            .into_response_for_extensions(req.extensions()));
         }
     };
 
@@ -718,7 +727,7 @@ fn verify_request_host(
                 .with_detail(detail),
         )
         .with_no_store()
-        .into_response()
+        .into_response_for_extensions(req.extensions())
     })
 }
 
@@ -745,7 +754,10 @@ fn bearer_5xx_rejection_response(
     )
 }
 
-fn cookie_rejection_response(config: &McpGatewayConfig) -> Response {
+fn cookie_rejection_response(
+    config: &McpGatewayConfig,
+    extensions: &axum::http::Extensions,
+) -> Response {
     let api_err = match config.error_policy.cookie_rejection() {
         Some(spec) => {
             let mut api_err = ApiError::new(ApplicationError::unauthenticated(
@@ -769,10 +781,14 @@ fn cookie_rejection_response(config: &McpGatewayConfig) -> Response {
             header::WWW_AUTHENTICATE,
             config.base_www_authenticate.clone(),
         )
-        .into_response()
+        .into_response_for_extensions(extensions)
 }
 
-fn origin_rejection_response(config: &McpGatewayConfig, detail: &'static str) -> Response {
+fn origin_rejection_response(
+    config: &McpGatewayConfig,
+    extensions: &axum::http::Extensions,
+    detail: &'static str,
+) -> Response {
     if let Some(spec) = config.error_policy.origin_rejection_jsonrpc() {
         let app_err = ApplicationError::forbidden(spec.code.clone(), spec.title.clone());
         let error_data =
@@ -798,12 +814,13 @@ fn origin_rejection_response(config: &McpGatewayConfig, detail: &'static str) ->
             .with_detail(detail),
     )
     .with_no_store()
-    .into_response()
+    .into_response_for_extensions(extensions)
 }
 
 fn verify_request_origin(req: &Request<Body>, config: &McpGatewayConfig) -> Result<(), Response> {
     let method = req.method();
     let path = req.uri().path();
+    let extensions = req.extensions();
     let origin_header = match single_header(req.headers(), header::ORIGIN) {
         Ok(val) => val,
         Err(SingleHeaderError::Duplicate) => {
@@ -816,6 +833,7 @@ fn verify_request_origin(req: &Request<Body>, config: &McpGatewayConfig) -> Resu
             );
             return Err(origin_rejection_response(
                 config,
+                extensions,
                 "Duplicate Origin header is not allowed",
             ));
         }
@@ -829,6 +847,7 @@ fn verify_request_origin(req: &Request<Body>, config: &McpGatewayConfig) -> Resu
             );
             return Err(origin_rejection_response(
                 config,
+                extensions,
                 "Origin header contains invalid characters",
             ));
         }
@@ -847,11 +866,15 @@ fn verify_request_origin(req: &Request<Body>, config: &McpGatewayConfig) -> Resu
             path,
             detail,
         );
-        origin_rejection_response(config, detail)
+        origin_rejection_response(config, extensions, detail)
     })
 }
 
-fn verify_content_length(headers: &HeaderMap, max_bytes: usize) -> Result<(), Response> {
+fn verify_content_length(
+    headers: &HeaderMap,
+    extensions: &axum::http::Extensions,
+    max_bytes: usize,
+) -> Result<(), Response> {
     if headers.contains_key(header::TRANSFER_ENCODING)
         && headers.contains_key(header::CONTENT_LENGTH)
     {
@@ -860,7 +883,7 @@ fn verify_content_length(headers: &HeaderMap, max_bytes: usize) -> Result<(), Re
             "Transfer-Encoding and Content-Length must not both be present",
         ))
         .with_no_store()
-        .into_response());
+        .into_response_for_extensions(extensions));
     }
 
     let raw = match single_header(headers, header::CONTENT_LENGTH) {
@@ -872,7 +895,7 @@ fn verify_content_length(headers: &HeaderMap, max_bytes: usize) -> Result<(), Re
                 "Invalid or duplicate Content-Length header",
             ))
             .with_no_store()
-            .into_response());
+            .into_response_for_extensions(extensions));
         }
     };
 
@@ -883,22 +906,33 @@ fn verify_content_length(headers: &HeaderMap, max_bytes: usize) -> Result<(), Re
             "Invalid Content-Length header",
         ))
         .with_no_store()
-        .into_response());
+        .into_response_for_extensions(extensions));
     }
 
     match trimmed.parse::<usize>() {
         Ok(len) if len <= max_bytes => Ok(()),
-        _ => Err(payload_too_large_response(max_bytes)),
+        _ => Err(payload_too_large_response(max_bytes, extensions)),
     }
 }
 
-fn payload_too_large_response(max_bytes: usize) -> Response {
+fn snapshot_problem_extensions(src: &axum::http::Extensions) -> axum::http::Extensions {
+    let mut dst = axum::http::Extensions::new();
+    if let Some(policy) = src.get::<ProblemPolicy>() {
+        dst.insert(policy.clone());
+    }
+    if let Some(ctx) = src.get::<ObservedContext>() {
+        dst.insert(ctx.clone());
+    }
+    dst
+}
+
+fn payload_too_large_response(max_bytes: usize, extensions: &axum::http::Extensions) -> Response {
     ApiError::new(
         ApplicationError::payload_too_large("PAYLOAD_TOO_LARGE", "Payload Too Large")
             .with_detail(format!("Request body exceeds maximum of {max_bytes} bytes")),
     )
     .with_no_store()
-    .into_response()
+    .into_response_for_extensions(extensions)
 }
 
 fn enforce_no_store(mut response: Response) -> Response {

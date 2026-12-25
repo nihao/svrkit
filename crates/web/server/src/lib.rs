@@ -150,7 +150,8 @@ where
             res
         }
         _ = &mut drain_rx => {
-            let drain_deadline = tokio::time::Instant::now() + drain_timeout;
+            let drain_deadline =
+                svrkit_runtime::checked_deadline(tokio::time::Instant::now(), drain_timeout);
             match tokio::time::timeout_at(drain_deadline, async {
                 let ((), res) = tokio::join!(
                     run_shutdown_hooks(&before_drain),
@@ -574,7 +575,8 @@ impl Server {
         lifecycle.begin_shutdown();
 
         let cleanup_timeout = self.cleanup_timeout.unwrap_or(self.drain_timeout);
-        let cleanup_deadline = tokio::time::Instant::now() + cleanup_timeout;
+        let cleanup_deadline =
+            svrkit_runtime::checked_deadline(tokio::time::Instant::now(), cleanup_timeout);
         let cleanup_outcome: Result<Result<(), TaskSupervisionError<E>>, ServerError<E>> =
             match tokio::time::timeout_at(cleanup_deadline, async {
                 run_shutdown_hooks(&after_drain).await;

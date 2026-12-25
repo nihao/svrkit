@@ -1546,3 +1546,100 @@ async fn bearer_verifier_5xx_faults_project_sanitized_rfc9457_with_audit_and_ali
 
     assert_eq!(handler_calls.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn extension_injected_problem_policy_applies_uniformly_to_4xx_gateway_rejections() {
+    let verifier = Arc::new(MockBearerVerifier::new("https://api.example.com/v1/mcp"));
+    let cfg = McpGatewayConfig::new(
+        &["api.example.com"],
+        OriginPolicy::allow_missing_validate_present(
+            &["https://app.example.com"],
+            OriginTlsPolicy::RequireHttps,
+        )
+        .unwrap(),
+        path_resource_metadata(),
+        BearerAuthPolicy::Verified(verifier),
+    )
+    .unwrap()
+    .with_max_body_bytes(16)
+    .unwrap();
+
+    let svc = tower::ServiceBuilder::new()
+        .layer(McpGatewayLayer::new(cfg))
+        .service_fn(|req: Request<Body>| async move {
+            let _ = to_bytes(req.into_body(), 1024).await;
+            Ok::<_, std::convert::Infallible>(StatusCode::OK.into_response())
+        });
+
+    let custom_policy = ProblemPolicy::new("urn:custom-ext:problem:");
+
+    let test_cases = [
+        (
+            "bad-host",
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/mcp")
+                .header(header::HOST, "evil.example.com")
+                .body(Body::empty())
+                .unwrap(),
+            StatusCode::FORBIDDEN,
+            "urn:custom-ext:problem:host_not_allowed",
+        ),
+        (
+            "bad-origin",
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/mcp")
+                .header(header::HOST, "api.example.com")
+                .header(header::ORIGIN, "https://evil.example.com")
+                .body(Body::empty())
+                .unwrap(),
+            StatusCode::FORBIDDEN,
+            "urn:custom-ext:problem:origin_not_allowed",
+        ),
+        (
+            "ambient-cookie",
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/mcp")
+                .header(header::HOST, "api.example.com")
+                .header(header::COOKIE, "__Host-sess=abc")
+                .body(Body::empty())
+                .unwrap(),
+            StatusCode::UNAUTHORIZED,
+            "urn:custom-ext:problem:cookie_not_allowed",
+        ),
+        (
+            "missing-bearer",
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/mcp")
+                .header(header::HOST, "api.example.com")
+                .body(Body::empty())
+                .unwrap(),
+            StatusCode::UNAUTHORIZED,
+            "urn:custom-ext:problem:bearer_token_required",
+        ),
+        (
+            "oversized-body",
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/mcp")
+                .header(header::HOST, "api.example.com")
+                .header(header::AUTHORIZATION, "Bearer valid-read-token")
+                .body(Body::from(vec![b'x'; 32]))
+                .unwrap(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "urn:custom-ext:problem:payload_too_large",
+        ),
+    ];
+
+    for (label, mut req, expected_status, expected_type) in test_cases {
+        req.extensions_mut().insert(custom_policy.clone());
+        let resp = svc.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), expected_status, "case `{label}` status");
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["type"], expected_type, "case `{label}` problem type");
+    }
+}

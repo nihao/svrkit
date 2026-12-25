@@ -155,6 +155,9 @@ pub enum TransportError {
 pub enum HttpMethod {
     Get,
     Post,
+    Put,
+    Patch,
+    Delete,
 }
 
 /// Per-request headers, credentials, query pairs, cancellation token, and budget overrides.
@@ -560,6 +563,70 @@ impl JsonTransport {
         .await
     }
 
+    /// Sends an HTTP `PUT` request with a JSON body and deserializes a bounded JSON response.
+    pub async fn put_json<B: Serialize + ?Sized, T: DeserializeOwned>(
+        &self,
+        url: &HttpBaseUrl,
+        body: &B,
+        options: &RequestOptions,
+    ) -> Result<T, TransportError> {
+        let payload = serde_json::to_vec(body).map_err(|_| TransportError::RequestSerialization)?;
+        let stream = self
+            .dispatch(
+                HttpMethod::Put,
+                url,
+                Some(Bytes::from(payload)),
+                options,
+                true,
+            )
+            .await?;
+        stream.into_json().await
+    }
+
+    /// Sends an HTTP `PATCH` request with a JSON body and deserializes a bounded JSON response.
+    pub async fn patch_json<B: Serialize + ?Sized, T: DeserializeOwned>(
+        &self,
+        url: &HttpBaseUrl,
+        body: &B,
+        options: &RequestOptions,
+    ) -> Result<T, TransportError> {
+        let payload = serde_json::to_vec(body).map_err(|_| TransportError::RequestSerialization)?;
+        let stream = self
+            .dispatch(
+                HttpMethod::Patch,
+                url,
+                Some(Bytes::from(payload)),
+                options,
+                true,
+            )
+            .await?;
+        stream.into_json().await
+    }
+
+    /// Sends an HTTP `DELETE` request and collects a bounded UTF-8 response string.
+    pub async fn delete(
+        &self,
+        url: &HttpBaseUrl,
+        options: &RequestOptions,
+    ) -> Result<String, TransportError> {
+        let stream = self
+            .dispatch(HttpMethod::Delete, url, None, options, true)
+            .await?;
+        stream.into_string().await
+    }
+
+    /// Sends an HTTP `DELETE` request and deserializes a bounded JSON response.
+    pub async fn delete_json<T: DeserializeOwned>(
+        &self,
+        url: &HttpBaseUrl,
+        options: &RequestOptions,
+    ) -> Result<T, TransportError> {
+        let stream = self
+            .dispatch(HttpMethod::Delete, url, None, options, true)
+            .await?;
+        stream.into_json().await
+    }
+
     /// Sends an HTTP `POST` request with a JSON body and returns a [`StreamResponse`] for any
     /// HTTP status code (including non-2xx), allowing callers to inspect status codes or bounded
     /// prefixes explicitly.
@@ -607,8 +674,8 @@ impl JsonTransport {
             .unwrap_or(self.config.max_response_bytes);
 
         let started_at = tokio::time::Instant::now();
-        let wall_deadline = started_at + total_wall_timeout;
-        let first_byte_deadline = started_at + first_byte_timeout;
+        let wall_deadline = svrkit_runtime::checked_deadline(started_at, total_wall_timeout);
+        let first_byte_deadline = svrkit_runtime::checked_deadline(started_at, first_byte_timeout);
         let effective_deadline = first_byte_deadline.min(wall_deadline);
 
         let send_fut = self.send_backend(method, url, body, options);
@@ -687,6 +754,9 @@ impl JsonTransport {
                 let mut req = match method {
                     HttpMethod::Get => client.get(target_url),
                     HttpMethod::Post => client.post(target_url),
+                    HttpMethod::Put => client.put(target_url),
+                    HttpMethod::Patch => client.patch(target_url),
+                    HttpMethod::Delete => client.delete(target_url),
                 };
 
                 for (name, value) in &merged_headers {
@@ -768,6 +838,9 @@ impl JsonTransport {
                     .method(match method {
                         HttpMethod::Get => axum::http::Method::GET,
                         HttpMethod::Post => axum::http::Method::POST,
+                        HttpMethod::Put => axum::http::Method::PUT,
+                        HttpMethod::Patch => axum::http::Method::PATCH,
+                        HttpMethod::Delete => axum::http::Method::DELETE,
                     })
                     .uri(uri);
 
@@ -951,7 +1024,8 @@ impl StreamResponse {
             }
 
             let now = tokio::time::Instant::now();
-            let wall_deadline = self.started_at + self.total_wall_timeout;
+            let wall_deadline =
+                svrkit_runtime::checked_deadline(self.started_at, self.total_wall_timeout);
             if now >= wall_deadline {
                 self.finished = true;
                 return Err(TransportError::TotalWallTimeout {
@@ -959,7 +1033,7 @@ impl StreamResponse {
                 });
             }
 
-            let idle_deadline = now + self.chunk_idle_timeout;
+            let idle_deadline = svrkit_runtime::checked_deadline(now, self.chunk_idle_timeout);
             let effective_deadline = idle_deadline.min(wall_deadline);
 
             let chunk_res = tokio::select! {
@@ -1620,6 +1694,55 @@ mod tests {
                 .await,
             Err(TransportError::ResponseTooLarge { max_bytes: 8 })
         );
+    }
+
+    #[tokio::test]
+    async fn transport_supports_put_patch_delete_and_clamps_extreme_timeouts() {
+        let transport = JsonTransport::from_handler(
+            TransportConfig::default()
+                .with_first_byte_timeout(Duration::MAX)
+                .with_chunk_idle_timeout(Duration::MAX)
+                .with_total_wall_timeout(Duration::MAX),
+            |req| async move {
+                match (req.method, req.url.path()) {
+                    (HttpMethod::Put, "/item/1") => {
+                        MockResponse::json(200, &json!({ "verb": "PUT" }))
+                    }
+                    (HttpMethod::Patch, "/item/1") => {
+                        MockResponse::json(200, &json!({ "verb": "PATCH" }))
+                    }
+                    (HttpMethod::Delete, "/item/1") => {
+                        MockResponse::json(200, &json!({ "verb": "DELETE" }))
+                    }
+                    _ => Ok(MockResponse::bytes(404, "not found")),
+                }
+            },
+        );
+
+        let url = HttpBaseUrl::parse("https://svc.internal/item/1").unwrap();
+        let put_v: Value = transport
+            .put_json(&url, &json!({"a": 1}), &RequestOptions::new())
+            .await
+            .unwrap();
+        assert_eq!(put_v["verb"], "PUT");
+
+        let patch_v: Value = transport
+            .patch_json(&url, &json!({"a": 2}), &RequestOptions::new())
+            .await
+            .unwrap();
+        assert_eq!(patch_v["verb"], "PATCH");
+
+        let del_v: Value = transport
+            .delete_json(&url, &RequestOptions::new())
+            .await
+            .unwrap();
+        assert_eq!(del_v["verb"], "DELETE");
+
+        let del_text = transport
+            .delete(&url, &RequestOptions::new())
+            .await
+            .unwrap();
+        assert!(del_text.contains("DELETE"));
     }
 
     #[cfg(feature = "router")]
