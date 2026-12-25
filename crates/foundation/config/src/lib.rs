@@ -83,6 +83,30 @@ impl Secret<String> {
     }
 }
 
+impl<T: Zeroize> From<SecretBox<T>> for Secret<T> {
+    fn from(value: SecretBox<T>) -> Self {
+        Self(value)
+    }
+}
+
+impl<T: Zeroize> From<Secret<T>> for SecretBox<T> {
+    fn from(value: Secret<T>) -> Self {
+        value.0
+    }
+}
+
+impl From<secrecy::SecretString> for Secret<String> {
+    fn from(value: secrecy::SecretString) -> Self {
+        Self::new(value.expose_secret().to_owned())
+    }
+}
+
+impl From<Secret<String>> for secrecy::SecretString {
+    fn from(value: Secret<String>) -> Self {
+        Self::from(value.expose_secret().to_owned())
+    }
+}
+
 impl<T: Zeroize> fmt::Debug for Secret<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("\"[REDACTED]\"")
@@ -890,5 +914,20 @@ WEAPP_APP_SECRET=''
                 port: 8080,
             }
         );
+    }
+
+    #[test]
+    fn secret_string_converts_cleanly_with_secrecy_types() {
+        let cfg_secret = SecretString::from_str_value("top-secret-token");
+        let secrecy_str: secrecy::SecretString = cfg_secret.clone().into();
+        assert_eq!(secrecy_str.expose_secret(), "top-secret-token");
+
+        let roundtrip: SecretString = secrecy_str.into();
+        assert_eq!(roundtrip.expose_secret(), "top-secret-token");
+        assert_eq!(format!("{roundtrip:?}"), "\"[REDACTED]\"");
+
+        let boxed: SecretBox<String> = cfg_secret.into();
+        let back: Secret<String> = boxed.into();
+        assert_eq!(back.expose_secret(), "top-secret-token");
     }
 }

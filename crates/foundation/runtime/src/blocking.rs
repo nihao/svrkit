@@ -389,7 +389,7 @@ impl BlockingExecutor {
         }
 
         let now = Instant::now();
-        let deadline_at = options.deadline.map(|d| now + d);
+        let deadline_at = options.deadline.map(|d| crate::checked_deadline(now, d));
         let acquire_timeout = options.acquire_timeout.or(self.default_acquire_timeout);
 
         let permit = self
@@ -450,7 +450,9 @@ impl BlockingExecutor {
             Err(TryAcquireError::Closed) => return Err(BlockingError::Closed),
         };
 
-        let deadline_at = options.deadline.map(|d| Instant::now() + d);
+        let deadline_at = options
+            .deadline
+            .map(|d| crate::checked_deadline(Instant::now(), d));
         self.execute_with_permit(permit, options.deadline, deadline_at, options.cancel, work)
             .await
     }
@@ -475,14 +477,14 @@ impl BlockingExecutor {
         let _queued_guard = AtomicCounterGuard::enter_queued(Arc::clone(&self.metrics));
         let wait_deadline = match (acquire_timeout, deadline_at) {
             (Some(t), Some(dl)) => {
-                let acq_dl = started + t;
+                let acq_dl = crate::checked_deadline(started, t);
                 if dl <= acq_dl {
                     Some((dl, true))
                 } else {
                     Some((acq_dl, false))
                 }
             }
-            (Some(t), None) => Some((started + t, false)),
+            (Some(t), None) => Some((crate::checked_deadline(started, t), false)),
             (None, Some(dl)) => Some((dl, true)),
             (None, None) => None,
         };
@@ -1123,5 +1125,27 @@ mod tests {
                     && *span == Some("blocking_parent_span")),
             "expected event on blocking thread inside propagated `blocking_parent_span`, got {events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn extreme_duration_max_deadlines_never_panic() {
+        let executor = BlockingExecutor::new(1);
+        let opts = BlockingOptions::new()
+            .with_acquire_timeout(Duration::MAX)
+            .with_deadline(Duration::MAX);
+        let out = executor
+            .run_with(opts.clone(), |ctx| {
+                assert!(ctx.remaining().is_some());
+                7_u32
+            })
+            .await
+            .expect("extreme deadline must clamp cleanly without panic");
+        assert_eq!(out, 7);
+
+        let out_try = executor
+            .try_run_with(opts, |_| 9_u32)
+            .await
+            .expect("try_run_with extreme deadline must clamp cleanly");
+        assert_eq!(out_try, 9);
     }
 }

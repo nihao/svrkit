@@ -76,13 +76,19 @@ impl<Tag: ?Sized> TypedId<Tag> {
         })
     }
 
-    /// Constructs a [`TypedId`] from a trusted internal string without re-validating.
+    /// Constructs a [`TypedId`] from a trusted internal string without re-validating in release
+    /// builds (debug builds assert the same format invariants as [`TypedId::parse`]).
     ///
     /// Prefer [`TypedId::parse`] for any untrusted or boundary input.
     #[must_use]
     pub fn from_trusted(value: impl Into<String>) -> Self {
+        let value = value.into();
+        debug_assert!(
+            Self::parse(&value).is_ok(),
+            "TypedId::from_trusted received invalid identifier"
+        );
         Self {
-            value: value.into(),
+            value,
             _marker: PhantomData,
         }
     }
