@@ -53,9 +53,9 @@
 | `telemetry` | 否 | `server` + `svrkit-server/telemetry`（`try_init_tracing`，仅日志订阅器，**不含 TLS**） | 否 | 二进制 `main` 显式初始化日志 |
 | `rustls-ring` | 否 | `server` + `svrkit-server/rustls-ring`（`ensure_rustls_ring_provider`，**独立于 `telemetry`**） | 否 | 二进制 `main` 显式安装 Ring TLS Provider |
 | `auth` | 否 | `svrkit-auth` + 联动 `svrkit-axum?/auth`、`svrkit-testing?/auth`（双提交 CSRF、HMAC 令牌、RFC 9700 刷新吊销） | 单独是 | Web 会话与 CSRF/签名令牌鉴权 |
-| `iam-access` | 否 | `svrkit-iam/access`（`Scope` 精确匹配、非提权委托交集、OAuth action 上限，**不含 `svrkit-auth`/`argon2`**） | 是 | 纯授权决策核 |
-| `iam-identity` | 否 | `svrkit-iam/identity`（`(issuer, application, environment)` 三元组 `IdentityBinding`、复用 `svrkit-auth` 会话与撤销水位，**不含 `argon2`/`oauth2`**） | 是 | 身份绑定与会话生命周期决策 |
-| `iam` | 否 | 组合 `iam-access` + `iam-identity`（**不含 `iam-password` 与 `iam-oidc`**） | 是 | 标准零 Tokio 纯 IAM 决策套件 |
+| `iam-access` | 否 | `svrkit-iam/access`（`Scope` 精确匹配、非提权委托交集、有限期任务执行租约 `execution`、无敏感审计记录 `audit`、OAuth action 上限；组合启用 `axum`/`postgres` 时自动联动 `svrkit-axum?/iam-access` 与 `svrkit-postgres?/iam-access`，**单独启用不含 `svrkit-auth`/`argon2`**） | 单独是 | 纯授权决策核与任务执行租约 |
+| `iam-identity` | 否 | `svrkit-iam/identity`（`(issuer, application, environment)` 三元组 `IdentityBinding`、账户生命周期与外部身份关联状态机 `account`、复用 `svrkit-auth` 会话与撤销水位；组合启用 `axum`/`sqlite`/`postgres` 时自动联动对应 IAM 适配器，**单独启用不含 `argon2`/`oauth2`**） | 单独是 | 身份绑定、账户生命周期与会话决策 |
+| `iam` | 否 | 组合 `iam-access` + `iam-identity`（**不含 `iam-password` 与 `iam-oidc`**） | 单独是 | 标准零 Tokio 纯 IAM 决策套件 |
 | `iam-password` | 否 | `svrkit-iam/password`（同步 Argon2id `v=19` PHC 哈希与有界验证、`secrecy::SecretString`，禁隐式 RNG，**不含 `svrkit-auth`**） | 是 | 显式安全盐密码哈希（异步须卸载至阻塞舱壁） |
 | `iam-oidc` | 否 | `iam-identity` + `http-client` + `svrkit-http-client/oidc`（`svrkit::http_client::oidc::OidcHttpClient` 实现 `oauth2` 5 `AsyncHttpClient`，**不含 `server`/`axum`/`db`/`llm`/`iam-password`**） | 否 | 为上游 `openidconnect` / `oauth2` 提供有界出站传输（**绝非 IdP**） |
 | `toml` | 否 | `svrkit-config/toml`（`TomlConfigLoader`、AST `${ENV}` 插值） | 是 | Config-first TOML 配置加载 |
@@ -369,11 +369,11 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features --lock
 
 ### 条件 PostgreSQL 真实实例测试（一次性库纪律）
 
-[crates/data/postgres/tests/postgres.rs](crates/data/postgres/tests/postgres.rs) 中的 5 个集成测试默认标记 `#[ignore = "requires SVRKIT_TEST_PG_URL"]`。测试会创建并清理临时 schema 与角色，**必须仅指向专门的一次性测试数据库，严禁指向共享或生产库**：
+[crates/data/postgres/tests/postgres.rs](crates/data/postgres/tests/postgres.rs) 中的 6 个集成测试（含硬化连接池、角色/迁移校验、幂等、事务重试及 IAM 账户/会话/RFC 9700 刷新轮换/授权审计落库）默认标记 `#[ignore = "requires SVRKIT_TEST_PG_URL"]`。测试会创建并清理临时 schema 与角色，**必须仅指向专门的一次性测试数据库，严禁指向共享或生产库**：
 
 ```bash
 SVRKIT_TEST_PG_URL="postgres://postgres:postgres@127.0.0.1:5432/svrkit_disposable_test" \
-  cargo test --locked -p svrkit-postgres --test postgres -- --ignored
+  cargo test --locked -p svrkit-postgres --all-features --test postgres -- --ignored
 ```
 
 未设置 `SVRKIT_TEST_PG_URL` 时，`xtask verify` 会显式报告 `skipped (SVRKIT_TEST_PG_URL unset)`。

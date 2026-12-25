@@ -19,15 +19,15 @@ svrkit-auth        (crates/foundation/auth)        → svrkit-core（零 Tokio �
 
 # crates/web/（6 个子包：纯 HTTP 协议、Axum 集成、运行宿主、测试、OpenAPI 与出站客户端）
 svrkit-http        (crates/web/http)               → svrkit-core（零 Tokio / 零 Axum 纯同步 HTTP 协议层）
-svrkit-axum        (crates/web/axum)               → svrkit-core, svrkit-http, svrkit-runtime[tokio], svrkit-auth (opt: auth)
+svrkit-axum        (crates/web/axum)               → svrkit-core, svrkit-http, svrkit-runtime[tokio], svrkit-auth (opt: auth), svrkit-iam (opt: iam-access/iam-identity/iam)
 svrkit-server      (crates/web/server)             → svrkit-runtime[tokio], svrkit-config (opt: telemetry)（不依赖 svrkit-axum）
 svrkit-testing     (crates/web/testing)            → svrkit-axum, svrkit-http, svrkit-runtime[tokio]（不依赖 svrkit-server）
 svrkit-openapi     (crates/web/openapi)            → svrkit-core（opt: axum/scalar/utoipa/schemars）
 svrkit-http-client (crates/web/http-client)        → svrkit-core, svrkit-config, svrkit-runtime[tokio]（opt: router → axum/tower; opt: oidc → oauth2 5）
 
 # crates/data/（3 个子包：持久化与对象存储，全部零 HTTP/Axum/server 依赖）
-svrkit-postgres    (crates/data/postgres)          → svrkit-core, svrkit-runtime[tokio]（sqlx 0.8）
-svrkit-sqlite      (crates/data/sqlite)            → svrkit-core, svrkit-runtime[tokio]（rusqlite WAL）
+svrkit-postgres    (crates/data/postgres)          → svrkit-core, svrkit-runtime[tokio], svrkit-auth/svrkit-iam (opt: iam-identity/iam-access/iam)（sqlx 0.8）
+svrkit-sqlite      (crates/data/sqlite)            → svrkit-core, svrkit-runtime[tokio], svrkit-auth/svrkit-iam (opt: iam)（rusqlite WAL）
 svrkit-object-store(crates/data/object-store)      → svrkit-core, svrkit-runtime[tokio] (opt: backend)（默认零 Tokio SigV4）
 
 # crates/platform/（3 个子包：纯 IAM 决策、LLM 与 MCP 网关，全部禁止依赖 svrkit-server）
@@ -41,11 +41,11 @@ svrkit             → svrkit-core, svrkit-config, svrkit-runtime (default-featu
                      iam / llm / object-store / openapi / sqlite / postgres / mcp-gateway
 ```
 
-### 根门面 5 个 IAM Feature 组合边界（均无默认启用）
+### 根门面 5 个 IAM Feature 组合边界（均无默认启用，弱依赖按需联动）
 
-- `iam-access` → `svrkit-iam/access`（零 Tokio，不含 `svrkit-auth`/`argon2`/`oauth2`）
-- `iam-identity` → `svrkit-iam/identity`（零 Tokio，复用 `svrkit-auth`，不含 `argon2`/`oauth2`）
-- `iam` → `["iam-access", "iam-identity"]`（零 Tokio，**不含 `iam-password` 与 `iam-oidc`**）
+- `iam-access` → `svrkit-iam/access`（`access` / `execution` / `audit`；弱依赖联动 `svrkit-axum?/iam-access`、`svrkit-postgres?/iam-access`；单独启用零 Tokio、不含 `svrkit-auth`/`argon2`/`oauth2`）
+- `iam-identity` → `svrkit-iam/identity`（`identity` / `account`；弱依赖联动 `svrkit-axum?/iam-identity`、`svrkit-postgres?/iam-identity`、`svrkit-sqlite?/iam`；单独启用零 Tokio、不含 `argon2`/`oauth2`）
+- `iam` → `["iam-access", "iam-identity"]`（单独启用零 Tokio，**不含 `iam-password` 与 `iam-oidc`**；与 `axum`/`sqlite`/`postgres` 组合时自动启用对应 IAM 适配器）
 - `iam-password` → `svrkit-iam/password`（零 Tokio，不含 `svrkit-auth` 与隐式 OS RNG）
 - `iam-oidc` → `["iam-identity", "http-client", "svrkit-http-client/oidc"]`（仅拉入有界出站 HTTP + `oauth2` 5 传输，不含 `server`/`axum`/`db`/`llm`/`iam-password`）
 
