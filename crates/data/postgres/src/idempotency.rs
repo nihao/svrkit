@@ -25,7 +25,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::{PgExecutor, Postgres, Transaction};
 use svrkit_core::{
-    DataIntegrityError, DigestBindingOutcome, EpochMicros, IdempotencyScope,
+    DataIntegrityError, DigestBindingOutcome, EpochMicros, IdempotencyOutcome, IdempotencyScope,
     evaluate_digest_binding,
 };
 use thiserror::Error;
@@ -229,6 +229,42 @@ impl PgIdempotencyStore {
             .await
     }
 
+    /// Evaluates an existing receipt inside `tx` without acquiring an advisory lock, returning
+    /// [`IdempotencyOutcome::New`], [`IdempotencyOutcome::Replay`], or
+    /// [`IdempotencyOutcome::Mismatch`] without treating digest/kind mismatch as an error.
+    pub async fn evaluate_replay(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        scope: &IdempotencyScope,
+        req: &IdempotencyRequest<'_>,
+    ) -> Result<IdempotencyOutcome<IdempotencyReplay>, PgIdempotencyError> {
+        validate_request_input(req)?;
+        let Some(receipt) = self
+            .fetch_receipt(&mut **tx, scope, req.resource_kind, req.idempotency_key)
+            .await?
+        else {
+            return Ok(IdempotencyOutcome::New);
+        };
+        evaluate_receipt_outcome(receipt, req.command_digest, req.resource_kind)
+    }
+
+    /// Acquires the transaction-scoped advisory lock and then evaluates any committed receipt in a
+    /// **separate SQL statement** so PostgreSQL `READ COMMITTED` always observes a fresh snapshot
+    /// after waiting on a concurrent writer, returning a non-error [`IdempotencyOutcome`].
+    pub async fn lock_and_evaluate(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        scope: &IdempotencyScope,
+        req: &IdempotencyRequest<'_>,
+    ) -> Result<IdempotencyOutcome<IdempotencyReplay>, PgIdempotencyError> {
+        validate_request_input(req)?;
+        // Statement 1: acquire xact advisory lock.
+        self.lock(tx, scope, req.resource_kind, req.idempotency_key)
+            .await?;
+        // Statement 2: separate SELECT ensures a fresh READ COMMITTED MVCC snapshot.
+        self.evaluate_replay(tx, scope, req).await
+    }
+
     /// Checks for an existing replay inside `tx` without acquiring an advisory lock.
     pub async fn replay(
         &self,
@@ -236,14 +272,11 @@ impl PgIdempotencyStore {
         scope: &IdempotencyScope,
         req: &IdempotencyRequest<'_>,
     ) -> Result<Option<IdempotencyReplay>, PgIdempotencyError> {
-        validate_request_input(req)?;
-        let Some(receipt) = self
-            .fetch_receipt(&mut **tx, scope, req.resource_kind, req.idempotency_key)
-            .await?
-        else {
-            return Ok(None);
-        };
-        evaluate_receipt_replay(receipt, req.command_digest, req.resource_kind).map(Some)
+        match self.evaluate_replay(tx, scope, req).await? {
+            IdempotencyOutcome::New => Ok(None),
+            IdempotencyOutcome::Replay(replay) => Ok(Some(replay)),
+            IdempotencyOutcome::Mismatch => Err(PgIdempotencyError::Mismatch),
+        }
     }
 
     /// Acquires the transaction-scoped advisory lock and then reads any committed receipt in a
@@ -255,12 +288,11 @@ impl PgIdempotencyStore {
         scope: &IdempotencyScope,
         req: &IdempotencyRequest<'_>,
     ) -> Result<Option<IdempotencyReplay>, PgIdempotencyError> {
-        validate_request_input(req)?;
-        // Statement 1: acquire xact advisory lock.
-        self.lock(tx, scope, req.resource_kind, req.idempotency_key)
-            .await?;
-        // Statement 2: separate SELECT ensures a fresh READ COMMITTED MVCC snapshot.
-        self.replay(tx, scope, req).await
+        match self.lock_and_evaluate(tx, scope, req).await? {
+            IdempotencyOutcome::New => Ok(None),
+            IdempotencyOutcome::Replay(replay) => Ok(Some(replay)),
+            IdempotencyOutcome::Mismatch => Err(PgIdempotencyError::Mismatch),
+        }
     }
 
     /// Convenience wrapper around [`Self::lock_and_replay`] decoding a required JSONB payload `T`.
@@ -737,22 +769,36 @@ pub(crate) fn decode_receipt_row(
     })
 }
 
-pub(crate) fn evaluate_receipt_replay(
+pub(crate) fn evaluate_receipt_outcome(
     receipt: IdempotencyReceipt,
     expected_digest: [u8; 32],
     expected_resource_kind: &str,
-) -> Result<IdempotencyReplay, PgIdempotencyError> {
+) -> Result<IdempotencyOutcome<IdempotencyReplay>, PgIdempotencyError> {
     match evaluate_digest_binding(
         expected_resource_kind,
         &expected_digest,
         &receipt.resource_kind,
         &receipt.command_digest,
     )? {
-        DigestBindingOutcome::Matched => Ok(IdempotencyReplay {
+        DigestBindingOutcome::Matched => Ok(IdempotencyOutcome::Replay(IdempotencyReplay {
             resource_id: receipt.resource_id,
             receipt_payload: receipt.receipt_payload,
-        }),
-        DigestBindingOutcome::Mismatch => Err(PgIdempotencyError::Mismatch),
+        })),
+        DigestBindingOutcome::Mismatch => Ok(IdempotencyOutcome::Mismatch),
+    }
+}
+
+pub(crate) fn evaluate_receipt_replay(
+    receipt: IdempotencyReceipt,
+    expected_digest: [u8; 32],
+    expected_resource_kind: &str,
+) -> Result<IdempotencyReplay, PgIdempotencyError> {
+    match evaluate_receipt_outcome(receipt, expected_digest, expected_resource_kind)? {
+        IdempotencyOutcome::Replay(replay) => Ok(replay),
+        IdempotencyOutcome::Mismatch => Err(PgIdempotencyError::Mismatch),
+        IdempotencyOutcome::New => {
+            unreachable!("evaluate_receipt_outcome only returns Replay or Mismatch")
+        }
     }
 }
 
@@ -800,6 +846,24 @@ mod tests {
         let (decoded_id, val): (Uuid, serde_json::Value) = replay.decode_payload().unwrap();
         assert_eq!(decoded_id, id);
         assert_eq!(val, serde_json::json!({"ok": true}));
+
+        // Non-error outcome evaluation returns Replay on match and Mismatch on digest/kind mismatch.
+        assert_eq!(
+            evaluate_receipt_outcome(receipt.clone(), dig_a, "ORDER_CREATE").expect("match"),
+            IdempotencyOutcome::Replay(IdempotencyReplay {
+                resource_id: id,
+                receipt_payload: Some(serde_json::json!({"ok": true})),
+            })
+        );
+        assert_eq!(
+            evaluate_receipt_outcome(receipt.clone(), dig_b, "ORDER_CREATE")
+                .expect("digest mismatch"),
+            IdempotencyOutcome::Mismatch
+        );
+        assert_eq!(
+            evaluate_receipt_outcome(receipt.clone(), dig_a, "OTHER_KIND").expect("kind mismatch"),
+            IdempotencyOutcome::Mismatch
+        );
 
         // Digest or kind mismatch -> typed protocol-agnostic Mismatch (Permanent retry class).
         let digest_err =

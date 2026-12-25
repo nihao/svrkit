@@ -157,9 +157,7 @@ pub(super) fn quoted_table(table: &QualifiedTable) -> String {
     format!("\"{}\".\"{}\"", table.schema(), table.table())
 }
 
-pub(super) fn is_valid_token(value: &str) -> bool {
-    !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
-}
+pub(super) use svrkit_core::is_valid_token;
 
 pub(super) fn is_sqlstate(error: &sqlx::Error, expected: &str) -> bool {
     error

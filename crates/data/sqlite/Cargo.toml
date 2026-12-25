@@ -7,7 +7,9 @@ description = "SQLite WAL connection pool, migrations, and scoped idempotency ad
 
 [features]
 default = []
-iam = ["dep:svrkit-auth", "dep:svrkit-iam", "svrkit-iam/identity"]
+iam-identity = ["dep:svrkit-auth", "dep:svrkit-iam", "svrkit-iam/identity"]
+iam-access = ["dep:svrkit-iam", "svrkit-iam/access"]
+iam = ["iam-identity", "iam-access"]
 
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }
