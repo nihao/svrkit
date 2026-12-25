@@ -3,11 +3,13 @@
 //! Submodules are grouped by `#[cfg(feature = ...)]` at module entry so `--no-default-features`,
 //! any single feature, default features, and `--all-features` all compile cleanly.
 
-use svrkit::ProblemPolicy;
-use svrkit::error::ProblemAlias;
+#[cfg(feature = "http")]
+use svrkit::http::{ProblemAlias, ProblemPolicy};
 
+#[cfg(feature = "http")]
 const TPROJECT_CSRF_DENIED_TITLE: &str = "变更请求缺少可信来源或有效 CSRF 证明";
 
+#[cfg(feature = "http")]
 const TPROJECT_PROBLEM_ALIASES: &[ProblemAlias] = &[
     ProblemAlias::new(
         "DUPLICATE_IDEMPOTENCY_KEY",
@@ -32,6 +34,7 @@ const TPROJECT_PROBLEM_ALIASES: &[ProblemAlias] = &[
 ];
 
 /// Single shared `tproject` Problem profile used across core and HTTP compatibility contracts.
+#[cfg(feature = "http")]
 fn tproject_problem_policy() -> ProblemPolicy {
     ProblemPolicy::new("urn:bytron:problem:")
         .with_include_request_id(true)
@@ -40,13 +43,104 @@ fn tproject_problem_policy() -> ProblemPolicy {
         .with_aliases(TPROJECT_PROBLEM_ALIASES)
 }
 
-/// Pure `svrkit` core contracts (runs even under `--no-default-features`).
+/// Pure zero-Tokio, zero-HTTP `svrkit::core` contracts (runs even under `--no-default-features`).
+mod core_contracts {
+    use serde_json::json;
+    use svrkit::core::{
+        ApplicationError, ClassifyRetry as _, DigestBindingOutcome, ErrorKind, IdempotencyKey,
+        IdempotencyKeyError, IdempotencyPolicy, IdempotencyScope, RetryClass,
+        compute_payload_sha256_bytes, evaluate_digest_binding,
+    };
+
+    #[test]
+    fn tproject_core_required_160_safe_key_scope_and_digest_binding() {
+        let policy = IdempotencyPolicy::REQUIRED_160_SAFE;
+
+        let missing_err = policy
+            .parse_optional_key(None)
+            .expect_err("required key missing");
+        assert_eq!(missing_err, IdempotencyKeyError::Missing);
+        let missing_app = ApplicationError::from(missing_err);
+        assert_eq!(missing_app.kind(), ErrorKind::BadRequest);
+        assert_eq!(missing_app.code(), "IDEMPOTENCY_KEY_REQUIRED");
+
+        let safe_prefix = "cmd:2026/01_v2.ok-";
+        let exact_160 = format!("{safe_prefix}{}", "a".repeat(160 - safe_prefix.len()));
+        assert_eq!(exact_160.len(), 160);
+        assert_eq!(
+            policy
+                .parse_optional_key(Some(&exact_160))
+                .expect("160 safe ok")
+                .map(IdempotencyKey::into_inner),
+            Some(exact_160)
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "has space",
+            "bad@char",
+            "bad?query",
+            &"x".repeat(161),
+        ] {
+            let app = ApplicationError::from(
+                policy
+                    .parse_optional_key(Some(bad))
+                    .expect_err("unsafe/overlong key must fail"),
+            );
+            assert_eq!(app.kind(), ErrorKind::BadRequest);
+            assert_eq!(app.code(), "INVALID_IDEMPOTENCY_KEY");
+        }
+
+        assert_eq!(IdempotencyScope::GLOBAL.scope_kind(), "GLOBAL");
+        assert_eq!(IdempotencyScope::GLOBAL.scope_key(), "");
+        let scoped = IdempotencyScope::new("CONSOLIDATION_UNIT", "cu-0001").expect("valid scope");
+        assert_eq!(scoped.scope_kind(), "CONSOLIDATION_UNIT");
+        assert_eq!(scoped.scope_key(), "cu-0001");
+        assert!(IdempotencyScope::new("GLOBAL", "non-empty").is_err());
+
+        let digest = compute_payload_sha256_bytes(&json!({ "entity": "e-01" })).expect("digest 1");
+        let other_digest =
+            compute_payload_sha256_bytes(&json!({ "entity": "e-02" })).expect("digest 2");
+
+        assert_eq!(
+            evaluate_digest_binding("entity_create", &digest, "entity_create", &digest)
+                .expect("matching digest binding"),
+            DigestBindingOutcome::Matched
+        );
+        assert_eq!(
+            evaluate_digest_binding("entity_create", &digest, "entity_create", &other_digest)
+                .expect("digest mismatch"),
+            DigestBindingOutcome::Mismatch
+        );
+        assert_eq!(
+            evaluate_digest_binding("entity_create", &digest, "entity_update", &digest)
+                .expect("operation mismatch"),
+            DigestBindingOutcome::Mismatch
+        );
+
+        let corrupt_fact =
+            evaluate_digest_binding("entity_create", &digest, "entity_create", &[0_u8; 16])
+                .expect_err("short stored digest");
+        assert_eq!(corrupt_fact.retry_class(), RetryClass::Permanent);
+        let corrupt_app = ApplicationError::from(corrupt_fact);
+        assert!(corrupt_app.is_corrupt_fact());
+        assert_eq!(corrupt_app.kind(), ErrorKind::Internal);
+    }
+}
+
+/// Zero-Tokio HTTP protocol (`svrkit::http`) Problem Details and digest-binding projection contracts.
+#[cfg(feature = "http")]
 mod problem_and_idempotency_core {
     use serde_json::{Value, json};
-    use svrkit::{
-        ApplicationError, CorruptFact, IdempotencyKey, IdempotencyKeyError,
-        IdempotencyMismatchPolicy, IdempotencyPolicy, IdempotencyScope, TraceIds,
-        compute_payload_sha256_bytes, evaluate_digest_binding, render_problem,
+    use svrkit::core::{
+        ApplicationError, DataIntegrityError, DigestBindingOutcome, IdempotencyKey,
+        IdempotencyKeyError, IdempotencyPolicy, IdempotencyScope, compute_payload_sha256_bytes,
+        evaluate_digest_binding,
+    };
+    use svrkit::http::{
+        IdempotencyMismatchPolicy, ProblemRenderOptions, TraceIds, render_problem,
+        render_problem_with_options, status_code,
     };
 
     use super::tproject_problem_policy;
@@ -86,29 +180,44 @@ mod problem_and_idempotency_core {
         let bare_trace = TraceIds::new("corr-bare-003");
         assert_eq!(render_problem(&err, &bare_trace, &policy).request_id, None);
 
-        let err_with_req_id = ApplicationError::unauthenticated("UNAUTHENTICATED", "Auth required")
-            .with_request_id()
-            .with_problem_type("about:blank");
-        let doc_fallback = render_problem(&err_with_req_id, &bare_trace, &policy);
+        let err_with_req_id = ApplicationError::unauthenticated("UNAUTHENTICATED", "Auth required");
+        let doc_fallback = render_problem_with_options(
+            &err_with_req_id,
+            &bare_trace,
+            &policy,
+            &ProblemRenderOptions::new()
+                .with_request_id_fallback(true)
+                .with_problem_type("about:blank"),
+        );
         assert_eq!(doc_fallback.problem_type, "about:blank");
         assert_eq!(doc_fallback.request_id.as_deref(), Some("corr-bare-003"));
         assert!(doc_fallback.error.is_none());
 
-        let custom_4xx = ApplicationError::forbidden("FORBIDDEN_RESOURCE", "Access denied")
-            .with_problem_type("urn:bytron:problem:custom_override");
+        let custom_4xx = ApplicationError::forbidden("FORBIDDEN_RESOURCE", "Access denied");
         assert_eq!(
-            render_problem(&custom_4xx, &bare_trace, &policy).problem_type,
+            render_problem_with_options(
+                &custom_4xx,
+                &bare_trace,
+                &policy,
+                &ProblemRenderOptions::new()
+                    .with_problem_type("urn:bytron:problem:custom_override"),
+            )
+            .problem_type,
             "urn:bytron:problem:custom_override"
         );
 
-        let custom_5xx = ApplicationError::internal("DB_DOWN", "raw pg failure")
-            .with_problem_type("urn:bytron:problem:leaked_type");
-        let doc_5xx = render_problem(&custom_5xx, &bare_trace, &policy);
+        let custom_5xx = ApplicationError::internal("DB_DOWN", "raw pg failure");
+        let doc_5xx = render_problem_with_options(
+            &custom_5xx,
+            &bare_trace,
+            &policy,
+            &ProblemRenderOptions::new().with_problem_type("urn:bytron:problem:leaked_type"),
+        );
         assert_eq!(doc_5xx.problem_type, "urn:bytron:problem:internal_error");
         assert_eq!(doc_5xx.title, "服务暂时无法完成请求");
         assert!(doc_5xx.error.is_none());
 
-        let corrupt = ApplicationError::corrupt_fact(CorruptFact::new(
+        let corrupt = ApplicationError::corrupt_fact(DataIntegrityError::new(
             "idempotency_receipts",
             "command_digest",
             "bad length",
@@ -129,7 +238,7 @@ mod problem_and_idempotency_core {
             .expect_err("required key missing");
         assert_eq!(missing_err, IdempotencyKeyError::Missing);
         let missing_app = ApplicationError::from(missing_err);
-        assert_eq!(missing_app.status_code(), 400);
+        assert_eq!(status_code(&missing_app), 400);
         assert_eq!(missing_app.code(), "IDEMPOTENCY_KEY_REQUIRED");
 
         let safe_prefix = "cmd:2026/01_v2.ok-";
@@ -156,7 +265,7 @@ mod problem_and_idempotency_core {
                     .parse_optional_key(Some(bad))
                     .expect_err("unsafe/overlong key must fail"),
             );
-            assert_eq!(app.status_code(), 400);
+            assert_eq!(status_code(&app), 400);
             assert_eq!(app.code(), "INVALID_IDEMPOTENCY_KEY");
         }
 
@@ -170,49 +279,39 @@ mod problem_and_idempotency_core {
         let digest = compute_payload_sha256_bytes(&json!({ "entity": "e-01" })).expect("digest 1");
         let other_digest =
             compute_payload_sha256_bytes(&json!({ "entity": "e-02" })).expect("digest 2");
-        evaluate_digest_binding(
-            "entity_create",
-            &digest,
-            "entity_create",
-            &digest,
-            IdempotencyMismatchPolicy::Conflict409,
-        )
-        .expect("matching digest binding");
+        let matched = evaluate_digest_binding("entity_create", &digest, "entity_create", &digest)
+            .expect("matching digest binding");
+        assert_eq!(matched, DigestBindingOutcome::Matched);
+        IdempotencyMismatchPolicy::Conflict409
+            .resolve_digest_binding(matched)
+            .expect("resolved match");
 
-        let conflict = evaluate_digest_binding(
-            "entity_create",
-            &digest,
-            "entity_create",
-            &other_digest,
-            IdempotencyMismatchPolicy::Conflict409,
-        )
-        .expect_err("digest mismatch");
-        assert_eq!(conflict.status_code(), 409);
+        let digest_mismatch =
+            evaluate_digest_binding("entity_create", &digest, "entity_create", &other_digest)
+                .expect("pure digest mismatch");
+        assert_eq!(digest_mismatch, DigestBindingOutcome::Mismatch);
+        let conflict = IdempotencyMismatchPolicy::Conflict409
+            .resolve_digest_binding(digest_mismatch)
+            .expect_err("409 conflict");
+        assert_eq!(status_code(&conflict), 409);
         assert_eq!(conflict.code(), "IDEMPOTENCY_KEY_REUSED");
 
-        assert_eq!(
-            evaluate_digest_binding(
-                "entity_create",
-                &digest,
-                "entity_update",
-                &digest,
-                IdempotencyMismatchPolicy::Conflict409,
-            )
-            .expect_err("operation mismatch")
-            .status_code(),
-            409
-        );
+        let op_mismatch =
+            evaluate_digest_binding("entity_create", &digest, "entity_update", &digest)
+                .expect("pure operation mismatch");
+        assert_eq!(op_mismatch, DigestBindingOutcome::Mismatch);
+        let op_conflict = IdempotencyMismatchPolicy::Conflict409
+            .resolve_digest_binding(op_mismatch)
+            .expect_err("operation mismatch");
+        assert_eq!(status_code(&op_conflict), 409);
+        assert_eq!(op_conflict.code(), "IDEMPOTENCY_KEY_REUSED");
 
-        let corrupt_digest = evaluate_digest_binding(
-            "entity_create",
-            &digest,
-            "entity_create",
-            &[0_u8; 16],
-            IdempotencyMismatchPolicy::Conflict409,
-        )
-        .expect_err("short stored digest");
+        let corrupt_fact =
+            evaluate_digest_binding("entity_create", &digest, "entity_create", &[0_u8; 16])
+                .expect_err("short stored digest");
+        let corrupt_digest = ApplicationError::from(corrupt_fact);
         assert!(corrupt_digest.is_corrupt_fact());
-        assert_eq!(corrupt_digest.status_code(), 500);
+        assert_eq!(status_code(&corrupt_digest), 500);
     }
 }
 
@@ -256,8 +355,8 @@ mod csrf_golden_contracts {
     }
 }
 
-/// HTTP end-to-end `tproject` contracts via `TestContext` / `TestHost`.
-#[cfg(feature = "test-support")]
+/// HTTP end-to-end `tproject` contracts via `TestContext` / `TestClient`.
+#[cfg(feature = "testing")]
 mod http_contracts {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -268,16 +367,17 @@ mod http_contracts {
     use axum::response::IntoResponse as _;
     use axum::routing::{get, post, put};
     use serde_json::{Value, json};
-    use svrkit::http::headers::HEADER_IDEMPOTENCY_KEY;
-    use svrkit::http::observation::{CorrelationIdStrategy, ObservedContext};
-    use svrkit::http::request::{
+    use svrkit::axum::headers::HEADER_IDEMPOTENCY_KEY;
+    use svrkit::axum::observation::{CorrelationIdStrategy, ObservedContext};
+    use svrkit::axum::request::{
         IfMatchVersion, IfMatchVersionAllowZero, PreconditionHeaders, RequiredIdempotencyKey,
     };
-    use svrkit::http::response::{
+    use svrkit::axum::response::{
         ApiError, ReplyWithEtag, conditional_cookie_response, conditional_immutable_response,
     };
+    use svrkit::core::{ApplicationError, IdempotencyPolicy};
+    use svrkit::http::{ProblemPolicy, TraceIds};
     use svrkit::testing::TestContext;
-    use svrkit::{ApplicationError, IdempotencyPolicy, ProblemPolicy, TraceIds};
 
     use super::tproject_problem_policy;
 
@@ -303,11 +403,14 @@ mod http_contracts {
                 .route(
                     "/about-blank",
                     get(|| async {
-                        Err::<(), ApiError>(ApiError::new(
-                            ApplicationError::unauthenticated("UNAUTHENTICATED", "Auth required")
-                                .with_request_id()
-                                .with_problem_type("about:blank"),
-                        ))
+                        Err::<(), ApiError>(
+                            ApiError::new(ApplicationError::unauthenticated(
+                                "UNAUTHENTICATED",
+                                "Auth required",
+                            ))
+                            .with_request_id_fallback(true)
+                            .with_problem_type("about:blank"),
+                        )
                     }),
                 )
                 .route(
@@ -747,7 +850,7 @@ mod http_contracts {
 }
 
 /// `__Host-` Cookie + Origin + CSRF + dual-credential conflict end-to-end contracts.
-#[cfg(all(feature = "test-support", feature = "auth"))]
+#[cfg(all(feature = "testing", feature = "auth"))]
 mod http_csrf_contracts {
     use std::sync::{Arc, Mutex};
 
@@ -756,14 +859,13 @@ mod http_csrf_contracts {
     use axum::response::IntoResponse as _;
     use axum::routing::{get, post};
     use serde_json::json;
-    use svrkit::ProblemPolicy;
     use svrkit::auth::CsrfPolicy;
-    use svrkit::http::protocol::{HostCookieAttributes, OriginTlsPolicy};
-    use svrkit::http::security::{
+    use svrkit::axum::security::{
         CsrfEnforcementMode, CsrfOriginGuardConfig, DEFAULT_CSRF_HEADER, SecurityAuditEvent,
         SecurityAuditKind, SecurityAuditSink, clear_host_cookie_header, set_host_cookie_header,
         with_csrf_origin_guard,
     };
+    use svrkit::http::{HostCookieAttributes, OriginTlsPolicy, ProblemPolicy};
     use svrkit::testing::TestContext;
 
     use super::{TPROJECT_CSRF_DENIED_TITLE, tproject_problem_policy};
@@ -784,7 +886,7 @@ mod http_csrf_contracts {
     fn build_csrf_host(
         policy: ProblemPolicy,
         audit: Arc<RecordingAuditSink>,
-    ) -> svrkit::testing::TestHost {
+    ) -> svrkit::testing::TestClient {
         let csrf_policy = CsrfPolicy::sha256_domain("tplatform:web:csrf:v1").expect("csrf policy");
         let strict_guard = CsrfOriginGuardConfig::new(
             &[ALLOWED_ORIGIN],
@@ -1026,20 +1128,20 @@ mod http_csrf_contracts {
     }
 }
 
-/// PostgreSQL resource-ID + optional JSONB payload binding model contracts (live PG runs in `db-postgres`).
-#[cfg(feature = "db-postgres")]
+/// PostgreSQL resource-ID + optional JSONB payload binding model contracts (live PG runs in `postgres`).
+#[cfg(feature = "postgres")]
 mod postgres_model_contracts {
     use serde::{Deserialize, Serialize};
     use serde_json::json;
-    use svrkit::db_postgres::sqlx::types::Uuid;
-    use svrkit::db_postgres::{
+    use svrkit::core::{
+        ApplicationError, ClassifyRetry as _, DataIntegrityError, EpochMicros, ErrorKind,
+        IdempotencyScope, RetryClass, compute_payload_sha256_bytes,
+    };
+    use svrkit::postgres::sqlx::types::Uuid;
+    use svrkit::postgres::{
         IdempotencyReplay, IdempotencyRequest, NewIdempotencyReceipt, PgIdempotencyError,
         PgIdempotencyStore, advisory_lock_resource_kind, canonical_batch_lock_keys,
         is_valid_resource_kind, is_valid_storage_idempotency_key,
-    };
-    use svrkit::{
-        ClassifyRetry as _, CorruptFact, EpochMicros, IdempotencyMismatchPolicy, IdempotencyScope,
-        RetryClass, compute_payload_sha256_bytes,
     };
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1111,29 +1213,52 @@ mod postgres_model_contracts {
         assert_eq!(decoded_id, resource_id);
         assert_eq!(decoded_payload.version, 1);
 
-        let missing_err = IdempotencyReplay {
+        let missing_raw = IdempotencyReplay {
             resource_id,
             receipt_payload: None,
         }
         .decode_payload::<SyntheticCreateReceiptPayload>()
-        .expect_err("missing payload")
-        .into_application_error(IdempotencyMismatchPolicy::Conflict409);
+        .expect_err("missing payload");
+        assert_eq!(missing_raw.retry_class(), RetryClass::Permanent);
+        let PgIdempotencyError::Corrupt(missing_fact) = missing_raw else {
+            panic!("expected PgIdempotencyError::Corrupt for missing payload");
+        };
+        let missing_err = ApplicationError::from(missing_fact);
         assert!(missing_err.is_corrupt_fact());
+        assert_eq!(missing_err.kind(), ErrorKind::Internal);
         assert_eq!(missing_err.retry_class(), RetryClass::Permanent);
 
-        let conflict_err = PgIdempotencyError::Conflict
-            .into_application_error(IdempotencyMismatchPolicy::Conflict409);
-        assert_eq!(conflict_err.status_code(), 409);
-        assert_eq!(conflict_err.code(), "IDEMPOTENCY_KEY_REUSED");
+        let mismatch_raw = PgIdempotencyError::Mismatch;
+        assert_eq!(mismatch_raw.retry_class(), RetryClass::Permanent);
 
-        let corrupt_err = PgIdempotencyError::Corrupt(CorruptFact::new(
+        let corrupt_raw = PgIdempotencyError::Corrupt(DataIntegrityError::new(
             "idempotency_receipts",
             "command_digest",
             "unexpected length",
-        ))
-        .into_application_error(IdempotencyMismatchPolicy::Conflict409);
+        ));
+        assert_eq!(corrupt_raw.retry_class(), RetryClass::Permanent);
+        let PgIdempotencyError::Corrupt(corrupt_fact) = corrupt_raw else {
+            panic!("expected PgIdempotencyError::Corrupt");
+        };
+        let corrupt_err = ApplicationError::from(corrupt_fact);
         assert!(corrupt_err.is_corrupt_fact());
-        assert_eq!(corrupt_err.status_code(), 500);
+        assert_eq!(corrupt_err.kind(), ErrorKind::Internal);
+
+        #[cfg(feature = "http")]
+        {
+            use svrkit::http::{IdempotencyMismatchPolicy, status_code};
+
+            let conflict_err = match mismatch_raw {
+                PgIdempotencyError::Mismatch => {
+                    IdempotencyMismatchPolicy::Conflict409.to_application_error()
+                }
+                _ => unreachable!("expected PgIdempotencyError::Mismatch"),
+            };
+            assert_eq!(status_code(&conflict_err), 409);
+            assert_eq!(conflict_err.code(), "IDEMPOTENCY_KEY_REUSED");
+            assert_eq!(status_code(&missing_err), 500);
+            assert_eq!(status_code(&corrupt_err), 500);
+        }
     }
 }
 
@@ -1321,7 +1446,7 @@ mod openapi_contracts {
 }
 
 /// Streamable HTTP MCP gateway (standard vs `tproject` `McpErrorPolicy`) + JSON-RPC redaction.
-#[cfg(feature = "mcp")]
+#[cfg(feature = "mcp-gateway")]
 mod mcp_contracts {
     use std::future::Future;
     use std::pin::Pin;
@@ -1333,15 +1458,15 @@ mod mcp_contracts {
     use axum::routing::post;
     use axum::{Json, Router};
     use serde_json::{Value, json};
-    use svrkit::http::protocol::OriginTlsPolicy;
-    use svrkit::mcp::{
+    use svrkit::core::{ApplicationError, DataIntegrityError, InvalidParameter};
+    use svrkit::http::OriginTlsPolicy;
+    use svrkit::mcp_gateway::{
         BearerAuthError, BearerAuthPolicy, BearerVerificationRequest, BearerVerifier,
         DEFAULT_MAX_BODY_BYTES, ErrorCode, McpErrorPolicy, McpGatewayConfig, OriginPolicy,
         ProtectedResourceMetadataBuilder, VerifiedBearerPrincipal,
         map_application_error_to_jsonrpc, map_application_error_to_jsonrpc_with_policy,
         protected_resource_metadata_router, with_mcp_gateway,
     };
-    use svrkit::{ApplicationError, CorruptFact, InvalidParameter};
     use tower::ServiceExt as _;
 
     #[derive(Debug, thiserror::Error)]
@@ -1440,14 +1565,14 @@ mod mcp_contracts {
                 .with_detail("internal host 10.0.0.42"),
             ApplicationError::service_not_ready("db pool exhausted"),
             ApplicationError::gateway_timeout("DB_TIMEOUT", "db statement timeout"),
-            ApplicationError::corrupt_fact(CorruptFact::with_source(
+            ApplicationError::corrupt_fact(DataIntegrityError::with_source(
                 "entities",
                 "state",
                 "corrupt enum 'SECRET_STATE'",
                 SecretPgError,
             )),
             ApplicationError::bad_request("MASKED_400", "should still redact")
-                .with_source(CorruptFact::new("audit", "digest", "bad bytes")),
+                .with_source(DataIntegrityError::new("audit", "digest", "bad bytes")),
         ];
 
         for err in &secret_cases {

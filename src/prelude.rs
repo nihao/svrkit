@@ -1,38 +1,25 @@
 #![forbid(unsafe_code)]
-//! Lightweight, selective prelude for common `svrkit` application types.
+//! Selective 15-item prelude for high-frequency `svrkit` primitives.
 //!
-//! Only high-frequency primitives are included here; feature-gated items activate alongside their
-//! corresponding Cargo features so `--no-default-features` stays zero-Tokio.
+//! Each item activates strictly alongside its Cargo feature so `--no-default-features` remains
+//! zero-Tokio and avoids collisions with third-party crates such as `axum`.
 
-pub use crate::{
-    ApplicationError, CancelOnDrop, CancelToken, CancelledError, ConfigIssues, CorruptFact,
-    EpochClock, EpochMicros, EpochMs, EpochSecs, ErrorKind, GridPage, IdempotencyKey,
-    IdempotencyMismatchPolicy, IdempotencyPolicy, Page, PageLimit, ProblemAlias, ProblemPolicy,
-    PureOrigin, RetryClass, RuntimeEnv, Secret, SecretString, TraceIds, TypedId, ValidationErrors,
-    define_id_type,
-};
-
-#[cfg(feature = "toml")]
-pub use crate::TomlConfigLoader;
+pub use crate::config::RuntimeEnv;
+pub use crate::core::{ApplicationError, IdempotencyKey};
+pub use crate::runtime::CancellationToken;
 
 #[cfg(feature = "runtime")]
-pub use crate::{
-    CpuControl, CpuError, CpuPool, CpuPoolConfig, CpuRunOptions, ReadinessRegistry, run_cpu,
-    run_cpu_with, try_run_cpu,
-};
+pub use crate::runtime::{ReadinessRegistry, TaskSupervisor};
 
 #[cfg(feature = "http")]
-pub use crate::{
-    ApiError, AppBuilder, HttpMetricsCollector, HttpStack, IfMatchVersion, ObservationConfig,
-    OptionalIdempotencyKey, ParsedJson, ReplyWithEtag, RequiredIdempotencyKey, RouteGroup,
-    ServerModule, SseConfig, SseFrame, spawn_sequenced_sse_response, spawn_sse_response,
-};
+pub use crate::http::ProblemPolicy;
 
-#[cfg(feature = "host")]
-pub use crate::{
-    HealthInfo, HostBuild, HostContext, HostError, Lifecycle, Readiness, ReadinessMonitor,
-    ServerHost, ShutdownSignal, TaskSupervisor, health_router,
-};
+#[cfg(feature = "axum")]
+pub use crate::axum::health::health_router;
+#[cfg(feature = "axum")]
+pub use crate::axum::response::ApiError;
+#[cfg(feature = "axum")]
+pub use crate::axum::routing::{RouteGroup, RouterBuilder};
 
-#[cfg(feature = "test-support")]
-pub use crate::{TestContext, TestHost};
+#[cfg(feature = "server")]
+pub use crate::server::{Server, ServerError, ServerParts, StartupContext};

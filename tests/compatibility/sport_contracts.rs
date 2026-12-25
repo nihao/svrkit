@@ -3,9 +3,10 @@
 //! Submodules are grouped by `#[cfg(feature = ...)]` at module entry so `--no-default-features`,
 //! any single feature, default features, and `--all-features` all compile cleanly.
 
-use svrkit::ProblemPolicy;
-use svrkit::error::ProblemAlias;
+#[cfg(feature = "http")]
+use svrkit::http::{ProblemAlias, ProblemPolicy};
 
+#[cfg(feature = "http")]
 const SPORT_PROBLEM_ALIASES: &[ProblemAlias] = &[
     ProblemAlias::new("INTERNAL_ERROR", "internal_error", "Internal server error"),
     ProblemAlias::new(
@@ -16,6 +17,7 @@ const SPORT_PROBLEM_ALIASES: &[ProblemAlias] = &[
 ];
 
 /// Single shared `sport` Problem profile used across core and HTTP compatibility contracts.
+#[cfg(feature = "http")]
 fn sport_problem_policy() -> ProblemPolicy {
     ProblemPolicy::new("urn:sport:problem:")
         .with_include_request_id(false)
@@ -24,16 +26,202 @@ fn sport_problem_policy() -> ProblemPolicy {
         .with_aliases(SPORT_PROBLEM_ALIASES)
 }
 
-/// Pure `svrkit` core contracts (runs even under `--no-default-features`).
+/// Pure zero-Tokio, zero-HTTP `svrkit::core` contracts (runs even under `--no-default-features`).
+mod core_contracts {
+    use serde::{Deserialize, Serialize};
+    use svrkit::core::{
+        ApplicationError, ClassifyRetry as _, DataIntegrityError, DiagnosticRedactor, ErrorKind,
+        IdempotencyKey, IdempotencyOutcome, IdempotencyPolicy, RetryClass, StoredIdempotencyRecord,
+        compute_payload_sha256, evaluate_idempotency_replay, format_safe_diagnostic,
+    };
+
+    const SPORT_PAYLOAD_SHA256_GOLDEN: &str =
+        "4f00349c81dd9f39a4844ba0ae3655cfe0f518b1d9e05fa646ab145fcabc5842";
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("sqlite secret leak: SELECT * FROM credentials WHERE token='SECRET-999'")]
+    struct SecretDbError;
+
+    #[derive(Serialize)]
+    struct SyntheticBookingPayload {
+        game_id: &'static str,
+        seats: u8,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct StoredBookingReceipt {
+        #[serde(rename = "bookingId")]
+        booking_id: String,
+    }
+
+    fn redact_secret_db(err: &(dyn std::error::Error + 'static)) -> Option<String> {
+        let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+        while let Some(e) = cur {
+            if e.is::<SecretDbError>() {
+                return Some("REDACTED_SQLITE_FAULT".to_owned());
+            }
+            cur = e.source();
+        }
+        None
+    }
+
+    #[test]
+    fn sport_core_corrupt_fact_and_safe_diagnostic_redaction() {
+        let fact = DataIntegrityError::with_source(
+            "games",
+            "sport",
+            "unexpected token 'Polo-SECRET-999'",
+            SecretDbError,
+        );
+        let corrupt_err = ApplicationError::corrupt_fact(fact);
+        assert!(corrupt_err.is_corrupt_fact());
+        assert_eq!(corrupt_err.kind(), ErrorKind::Internal);
+        assert_eq!(corrupt_err.retry_class(), RetryClass::Permanent);
+        assert_eq!(
+            format_safe_diagnostic(&corrupt_err, None),
+            "corrupt_fact(games.sport)"
+        );
+
+        let wrapped =
+            ApplicationError::bad_request("IGNORED_4XX", "Should be overridden").with_source(
+                DataIntegrityError::new("bookings", "status", "unknown enum"),
+            );
+        assert!(wrapped.is_corrupt_fact());
+        assert!(wrapped.is_internal());
+
+        let internal = ApplicationError::internal("SQL_CRASH", "raw sqlite crash")
+            .with_detail("SELECT * FROM credentials")
+            .with_hint("check disk")
+            .with_source(SecretDbError);
+        assert_eq!(internal.kind(), ErrorKind::Internal);
+        assert_eq!(
+            format_safe_diagnostic(&internal, None),
+            "redacted_application_error(kind=Internal)"
+        );
+        assert_eq!(
+            format_safe_diagnostic(&internal, Some(DiagnosticRedactor::new(redact_secret_db))),
+            "REDACTED_SQLITE_FAULT"
+        );
+    }
+
+    #[test]
+    fn sport_core_optional_128_printable_key_policy_and_replay_outcomes() {
+        let policy = IdempotencyPolicy::OPTIONAL_128_PRINTABLE;
+        assert_eq!(
+            policy.parse_optional_key(None).expect("optional none"),
+            None
+        );
+
+        let exact_128 = "k".repeat(128);
+        assert_eq!(
+            policy
+                .parse_optional_key(Some(&exact_128))
+                .expect("128 printable ok")
+                .map(IdempotencyKey::into_inner),
+            Some(exact_128)
+        );
+        assert!(
+            policy
+                .parse_optional_key(Some("sport key!@# $%^&*()_+-=[]{}"))
+                .is_ok()
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "\tkey",
+            "bad\nkey",
+            "bad\x7fkey",
+            &"k".repeat(129),
+        ] {
+            let err = policy
+                .parse_optional_key(Some(bad))
+                .expect_err("invalid printable key must fail");
+            let app = ApplicationError::from(err);
+            assert_eq!(app.kind(), ErrorKind::BadRequest);
+            assert_eq!(app.code(), "INVALID_IDEMPOTENCY_KEY");
+        }
+
+        let payload = SyntheticBookingPayload {
+            game_id: "game-001",
+            seats: 2,
+        };
+        let digest = compute_payload_sha256(&payload).expect("sha256");
+        assert_eq!(digest, SPORT_PAYLOAD_SHA256_GOLDEN);
+
+        let stored = StoredIdempotencyRecord {
+            operation: "POST /api/v1/bookings",
+            request_digest: &digest,
+            payload_json: r#"{"bookingId":"bk-001"}"#,
+        };
+
+        assert_eq!(
+            evaluate_idempotency_replay::<StoredBookingReceipt>(
+                "POST /api/v1/bookings",
+                &digest,
+                None,
+            )
+            .expect("new"),
+            IdempotencyOutcome::New
+        );
+        assert_eq!(
+            evaluate_idempotency_replay::<StoredBookingReceipt>(
+                "POST /api/v1/bookings",
+                &digest,
+                Some(stored),
+            )
+            .expect("replay"),
+            IdempotencyOutcome::Replay(StoredBookingReceipt {
+                booking_id: "bk-001".to_owned(),
+            })
+        );
+        assert_eq!(
+            evaluate_idempotency_replay::<StoredBookingReceipt>(
+                "POST /api/v1/bookings",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                Some(stored),
+            )
+            .expect("digest mismatch"),
+            IdempotencyOutcome::Mismatch
+        );
+        assert_eq!(
+            evaluate_idempotency_replay::<StoredBookingReceipt>(
+                "POST /api/v1/other",
+                &digest,
+                Some(stored),
+            )
+            .expect("operation mismatch"),
+            IdempotencyOutcome::Mismatch
+        );
+
+        let corrupt_fact = evaluate_idempotency_replay::<StoredBookingReceipt>(
+            "POST /api/v1/bookings",
+            &digest,
+            Some(StoredIdempotencyRecord {
+                payload_json: "{not-json",
+                ..stored
+            }),
+        )
+        .expect_err("corrupt row");
+        assert_eq!(corrupt_fact.retry_class(), RetryClass::Permanent);
+        assert!(ApplicationError::from(corrupt_fact).is_corrupt_fact());
+    }
+}
+
+/// Zero-Tokio HTTP protocol (`svrkit::http`) Problem Details and idempotency projection contracts.
+#[cfg(feature = "http")]
 mod problem_and_idempotency_core {
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
-    use svrkit::{
-        ApplicationError, ClassifyRetry as _, CorruptFact, DiagnosticRedactor, ErrorKind,
-        IdempotencyKey, IdempotencyMismatchPolicy, IdempotencyOutcome, IdempotencyPolicy,
-        InvalidParameter, ProblemPolicy, RetryClass, StoredIdempotencyRecord, TraceIds,
-        compute_payload_sha256, evaluate_idempotency_replay, format_safe_diagnostic,
-        render_problem,
+    use svrkit::core::{
+        ApplicationError, ClassifyRetry as _, DataIntegrityError, DiagnosticRedactor, ErrorKind,
+        IdempotencyKey, IdempotencyOutcome, IdempotencyPolicy, InvalidParameter, RetryClass,
+        StoredIdempotencyRecord, compute_payload_sha256, evaluate_idempotency_replay,
+        format_safe_diagnostic,
+    };
+    use svrkit::http::{
+        IdempotencyMismatchPolicy, ProblemPolicy, ProblemRenderOptions, TraceIds, render_problem,
+        render_problem_with_options, status_code,
     };
 
     use super::sport_problem_policy;
@@ -130,7 +318,7 @@ mod problem_and_idempotency_core {
             .with_fallback_5xx_title("Internal server error");
         let trace = TraceIds::new("corr-sport-500");
 
-        let fact = CorruptFact::with_source(
+        let fact = DataIntegrityError::with_source(
             "games",
             "sport",
             "unexpected token 'Polo-SECRET-999'",
@@ -166,32 +354,40 @@ mod problem_and_idempotency_core {
             "corrupt_fact(games.sport)"
         );
 
-        // CorruptFact nested inside a 4xx source chain still short-circuits to 500 corrupt_fact.
-        let wrapped = ApplicationError::bad_request("IGNORED_4XX", "Should be overridden")
-            .with_source(CorruptFact::new("bookings", "status", "unknown enum"));
+        // DataIntegrityError nested inside a 4xx source chain still short-circuits to 500 corrupt_fact.
+        let wrapped =
+            ApplicationError::bad_request("IGNORED_4XX", "Should be overridden").with_source(
+                DataIntegrityError::new("bookings", "status", "unknown enum"),
+            );
         assert!(wrapped.is_corrupt_fact());
         let wrapped_doc = render_problem(&wrapped, &trace, &sport_policy);
         assert_eq!(wrapped_doc.status, 500);
         assert_eq!(wrapped_doc.code, "corrupt_fact");
 
         // Internal 5xx: framework default keeps uppercase `INTERNAL_ERROR`; sport alias maps
-        // post-sanitization to lowercase `internal_error` while keeping zero detail/secret leakage.
+        // post-sanitization to lowercase `internal_error` while keeping zero detail/secret/type leakage.
         let internal = ApplicationError::internal("SQL_CRASH", "raw sqlite crash")
             .with_detail("SELECT * FROM credentials")
             .with_hint("check disk")
-            .with_problem_type("urn:leak:internal")
             .with_source(SecretDbError);
+        let leak_opts = ProblemRenderOptions::new().with_problem_type("urn:leak:internal");
         assert_eq!(internal.kind(), ErrorKind::Internal);
 
-        let default_doc = render_problem(&internal, &trace, &default_policy);
+        let default_doc =
+            render_problem_with_options(&internal, &trace, &default_policy, &leak_opts);
         assert_eq!(default_doc.code, "INTERNAL_ERROR");
         assert_eq!(
             default_doc.error.as_ref().map(|m| m.code.as_str()),
             Some("internal_error")
         );
 
-        let sport_json = serde_json::to_string(&render_problem(&internal, &trace, &sport_policy))
-            .expect("serialize 500");
+        let sport_json = serde_json::to_string(&render_problem_with_options(
+            &internal,
+            &trace,
+            &sport_policy,
+            &leak_opts,
+        ))
+        .expect("serialize 500");
         let sport_val: Value = serde_json::from_str(&sport_json).expect("parse 500");
         assert_eq!(
             sport_val,
@@ -209,11 +405,12 @@ mod problem_and_idempotency_core {
         );
         assert!(!sport_json.contains("SELECT"));
         assert!(!sport_json.contains("SECRET-999"));
+        assert!(!sport_json.contains("urn:leak:internal"));
 
         // Safe diagnostic redacts raw internal errors by default, or uses registered redactor.
         assert_eq!(
             format_safe_diagnostic(&internal, None),
-            "redacted_application_error(status=500, kind=Internal)"
+            "redacted_application_error(kind=Internal)"
         );
         assert_eq!(
             format_safe_diagnostic(&internal, Some(DiagnosticRedactor::new(redact_secret_db))),
@@ -254,7 +451,7 @@ mod problem_and_idempotency_core {
             let err = policy
                 .parse_optional_key(Some(bad))
                 .expect_err("invalid printable key must fail");
-            assert_eq!(ApplicationError::from(err).status_code(), 400);
+            assert_eq!(status_code(&ApplicationError::from(err)), 400);
         }
 
         let payload = SyntheticBookingPayload {
@@ -267,69 +464,82 @@ mod problem_and_idempotency_core {
         let stored = StoredIdempotencyRecord {
             operation: "POST /api/v1/bookings",
             request_digest: &digest,
-            status_code: 201,
-            response_json: r#"{"bookingId":"bk-001"}"#,
+            payload_json: r#"{"bookingId":"bk-001"}"#,
         };
 
+        let fresh = evaluate_idempotency_replay::<StoredBookingReceipt>(
+            "POST /api/v1/bookings",
+            &digest,
+            None,
+        )
+        .expect("fresh");
+        assert_eq!(fresh, IdempotencyOutcome::New);
         assert_eq!(
-            evaluate_idempotency_replay::<StoredBookingReceipt>(
-                "POST /api/v1/bookings",
-                &digest,
-                None,
-                IdempotencyMismatchPolicy::Rejected422,
-            )
-            .expect("fresh"),
-            IdempotencyOutcome::Fresh
+            IdempotencyMismatchPolicy::Rejected422
+                .resolve_outcome(fresh)
+                .expect("fresh resolved"),
+            None
         );
 
+        let replay = evaluate_idempotency_replay::<StoredBookingReceipt>(
+            "POST /api/v1/bookings",
+            &digest,
+            Some(stored),
+        )
+        .expect("replay");
         assert_eq!(
-            evaluate_idempotency_replay::<StoredBookingReceipt>(
-                "POST /api/v1/bookings",
-                &digest,
-                Some(stored),
-                IdempotencyMismatchPolicy::Rejected422,
-            )
-            .expect("replay"),
-            IdempotencyOutcome::Replay {
-                status_code: 201,
-                response: StoredBookingReceipt {
-                    booking_id: "bk-001".to_owned(),
-                },
-            }
+            replay,
+            IdempotencyOutcome::Replay(StoredBookingReceipt {
+                booking_id: "bk-001".to_owned(),
+            })
+        );
+        assert_eq!(
+            IdempotencyMismatchPolicy::Rejected422
+                .resolve_outcome(replay)
+                .expect("replay resolved"),
+            Some(StoredBookingReceipt {
+                booking_id: "bk-001".to_owned(),
+            })
         );
 
-        let mismatch_422 = evaluate_idempotency_replay::<StoredBookingReceipt>(
+        let digest_mismatch = evaluate_idempotency_replay::<StoredBookingReceipt>(
             "POST /api/v1/bookings",
             "0000000000000000000000000000000000000000000000000000000000000000",
             Some(stored),
-            IdempotencyMismatchPolicy::Rejected422,
         )
-        .expect_err("422 mismatch");
-        assert_eq!(mismatch_422.status_code(), 422);
+        .expect("pure mismatch");
+        assert_eq!(digest_mismatch, IdempotencyOutcome::Mismatch);
+        let mismatch_422 = IdempotencyMismatchPolicy::Rejected422
+            .resolve_outcome(digest_mismatch)
+            .expect_err("422 mismatch");
+        assert_eq!(status_code(&mismatch_422), 422);
         assert_eq!(mismatch_422.code(), "IDEMPOTENCY_KEY_REUSED");
 
-        let mismatch_409 = evaluate_idempotency_replay::<StoredBookingReceipt>(
+        let op_mismatch = evaluate_idempotency_replay::<StoredBookingReceipt>(
             "POST /api/v1/other",
             &digest,
             Some(stored),
-            IdempotencyMismatchPolicy::Conflict409,
         )
-        .expect_err("409 mismatch");
-        assert_eq!(mismatch_409.status_code(), 409);
+        .expect("pure mismatch");
+        assert_eq!(op_mismatch, IdempotencyOutcome::Mismatch);
+        let mismatch_409 = IdempotencyMismatchPolicy::Conflict409
+            .resolve_outcome(op_mismatch)
+            .expect_err("409 mismatch");
+        assert_eq!(status_code(&mismatch_409), 409);
         assert_eq!(mismatch_409.code(), "IDEMPOTENCY_KEY_REUSED");
 
-        let corrupt_err = evaluate_idempotency_replay::<StoredBookingReceipt>(
+        let corrupt_fact = evaluate_idempotency_replay::<StoredBookingReceipt>(
             "POST /api/v1/bookings",
             &digest,
             Some(StoredIdempotencyRecord {
-                status_code: 99,
+                payload_json: "{not-json",
                 ..stored
             }),
-            IdempotencyMismatchPolicy::Rejected422,
         )
         .expect_err("corrupt row");
+        let corrupt_err = ApplicationError::from(corrupt_fact);
         assert!(corrupt_err.is_corrupt_fact());
-        assert_eq!(corrupt_err.status_code(), 500);
+        assert_eq!(status_code(&corrupt_err), 500);
     }
 }
 
@@ -582,8 +792,8 @@ mod auth_contracts {
     }
 }
 
-/// HTTP end-to-end `sport` contracts driven via `TestContext` / `TestHost`.
-#[cfg(feature = "test-support")]
+/// HTTP end-to-end `sport` contracts driven via `TestContext` / `TestClient`.
+#[cfg(feature = "testing")]
 mod http_contracts {
     use std::sync::{Arc, Mutex};
 
@@ -592,14 +802,15 @@ mod http_contracts {
     use axum::response::Response;
     use axum::routing::{get, post};
     use serde_json::{Value, json};
-    use svrkit::http::headers::HEADER_IDEMPOTENCY_KEY;
-    use svrkit::http::observation::{ObservationHook, ObservedContext, ResponseMetaSlot};
-    use svrkit::http::request::OptionalIdempotencyKey;
-    use svrkit::http::response::{ApiError, ProblemObservation};
-    use svrkit::testing::TestContext;
-    use svrkit::{
-        ApplicationError, CorruptFact, DiagnosticRedactor, IdempotencyPolicy, ProblemPolicy,
+    use svrkit::axum::headers::HEADER_IDEMPOTENCY_KEY;
+    use svrkit::axum::observation::{ObservationHook, ObservedContext, ResponseMetaSlot};
+    use svrkit::axum::request::OptionalIdempotencyKey;
+    use svrkit::axum::response::{ApiError, ProblemObservation};
+    use svrkit::core::{
+        ApplicationError, DataIntegrityError, DiagnosticRedactor, IdempotencyPolicy,
     };
+    use svrkit::http::ProblemPolicy;
+    use svrkit::testing::TestContext;
 
     use super::sport_problem_policy;
 
@@ -671,7 +882,7 @@ mod http_contracts {
                     "/corrupt",
                     get(|| async {
                         Err::<(), ApiError>(ApiError::new(ApplicationError::corrupt_fact(
-                            CorruptFact::with_source(
+                            DataIntegrityError::with_source(
                                 "games",
                                 "sport",
                                 "bad enum 'Polo-SECRET'",
@@ -760,7 +971,7 @@ mod http_contracts {
         );
         assert_eq!(
             observations[4].safe_diagnostic.as_deref(),
-            Some("redacted_application_error(status=500, kind=Internal)")
+            Some("redacted_application_error(kind=Internal)")
         );
     }
 
@@ -861,18 +1072,17 @@ mod http_contracts {
     }
 }
 
-/// Real file-backed SQLite WAL scoped idempotency replay contracts (`201` + `422`/`409`).
-#[cfg(feature = "db-sqlite")]
+/// Real file-backed SQLite WAL scoped idempotency replay contracts (`201` + mismatch/corrupt).
+#[cfg(feature = "sqlite")]
 mod sqlite_contracts {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use serde::{Deserialize, Serialize};
-    use svrkit::db_sqlite::{
-        IdempotentResponse, Migration, SqliteConfig, SqliteError, SqliteIdempotencySpec,
-        SqlitePool, execute_idempotent, execute_optional_idempotent, idempotency_records_migration,
-    };
-    use svrkit::{
-        ApplicationError, IdempotencyKey, IdempotencyMismatchPolicy, compute_payload_sha256,
+    use svrkit::core::{ApplicationError, ErrorKind, IdempotencyKey, compute_payload_sha256};
+    use svrkit::sqlite::{
+        IdempotencyReceipt, IdempotentExecution, Migration, SqliteConfig, SqliteError,
+        SqliteIdempotencySpec, SqlitePool, execute_idempotent, execute_optional_idempotent,
+        idempotency_records_migration,
     };
     use tempfile::TempDir;
 
@@ -938,19 +1148,24 @@ mod sqlite_contracts {
                     let booking_id = format!("bk-{n:03}");
                     tx.execute(
                         "INSERT INTO bookings (id, scope_key, seats) VALUES (?1, ?2, ?3)",
-                        svrkit::db_sqlite::rusqlite::params![&booking_id, "user:u-001", 2_i64],
+                        svrkit::sqlite::rusqlite::params![&booking_id, "user:u-001", 2_i64],
                     )
                     .map_err(SqliteError::from)?;
-                    Ok(IdempotentResponse::created(BookingReceipt {
-                        booking_id,
-                        seats: 2,
-                    }))
+                    Ok(IdempotencyReceipt::with_code(
+                        201,
+                        BookingReceipt {
+                            booking_id,
+                            seats: 2,
+                        },
+                    ))
                 })
             })
             .expect("fresh create");
-        assert_eq!(first.status_code, 201);
-        assert!(!first.replayed);
-        assert_eq!(first.response.booking_id, "bk-001");
+        let IdempotentExecution::Executed(first_receipt) = first else {
+            panic!("expected Executed receipt");
+        };
+        assert_eq!(first_receipt.code, 201);
+        assert_eq!(first_receipt.payload.booking_id, "bk-001");
 
         let replayed = pool
             .write_tx::<_, ApplicationError, _>(|tx| {
@@ -963,16 +1178,21 @@ mod sqlite_contracts {
                 );
                 execute_idempotent(tx, &spec, |_tx| {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(IdempotentResponse::created(BookingReceipt {
-                        booking_id: "should-never-run".to_owned(),
-                        seats: 9,
-                    }))
+                    Ok(IdempotencyReceipt::with_code(
+                        201,
+                        BookingReceipt {
+                            booking_id: "should-never-run".to_owned(),
+                            seats: 9,
+                        },
+                    ))
                 })
             })
             .expect("replay");
-        assert_eq!(replayed.status_code, 201);
-        assert!(replayed.replayed);
-        assert_eq!(replayed.response, first.response);
+        let IdempotentExecution::Replayed(replayed_receipt) = replayed else {
+            panic!("expected Replayed receipt");
+        };
+        assert_eq!(replayed_receipt.code, 201);
+        assert_eq!(replayed_receipt.payload, first_receipt.payload);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         let other_scope = pool
@@ -989,22 +1209,27 @@ mod sqlite_contracts {
                     let booking_id = format!("bk-{n:03}");
                     tx.execute(
                         "INSERT INTO bookings (id, scope_key, seats) VALUES (?1, ?2, ?3)",
-                        svrkit::db_sqlite::rusqlite::params![&booking_id, "user:u-002", 4_i64],
+                        svrkit::sqlite::rusqlite::params![&booking_id, "user:u-002", 4_i64],
                     )
                     .map_err(SqliteError::from)?;
-                    Ok(IdempotentResponse::created(BookingReceipt {
-                        booking_id,
-                        seats: 4,
-                    }))
+                    Ok(IdempotencyReceipt::with_code(
+                        201,
+                        BookingReceipt {
+                            booking_id,
+                            seats: 4,
+                        },
+                    ))
                 })
             })
             .expect("other scope fresh");
-        assert_eq!(other_scope.status_code, 201);
-        assert!(!other_scope.replayed);
-        assert_eq!(other_scope.response.booking_id, "bk-002");
+        let IdempotentExecution::Executed(other_receipt) = other_scope else {
+            panic!("expected Executed receipt for other scope");
+        };
+        assert_eq!(other_receipt.code, 201);
+        assert_eq!(other_receipt.payload.booking_id, "bk-002");
 
-        let err_422 = pool
-            .write_tx::<BookingReceipt, ApplicationError, _>(|tx| {
+        let digest_mismatch = pool
+            .write_tx::<IdempotentExecution<BookingReceipt>, ApplicationError, _>(|tx| {
                 let spec = SqliteIdempotencySpec::new(
                     "user:u-001",
                     &key,
@@ -1012,29 +1237,37 @@ mod sqlite_contracts {
                     &digest_b,
                     1_760_000_007_000,
                 );
-                execute_idempotent(tx, &spec, |_tx| unreachable!("must not run on 422"))
-                    .map(|r| r.response)
+                execute_idempotent(tx, &spec, |_tx| unreachable!("must not run on mismatch"))
             })
-            .expect_err("422 expected");
-        assert_eq!(err_422.status_code(), 422);
-        assert_eq!(err_422.code(), "IDEMPOTENCY_KEY_REUSED");
+            .expect("digest mismatch returns protocol-agnostic Mismatch");
+        assert_eq!(digest_mismatch, IdempotentExecution::Mismatch);
 
-        let err_409 = pool
-            .write_tx::<BookingReceipt, ApplicationError, _>(|tx| {
+        let op_mismatch = pool
+            .write_tx::<IdempotentExecution<BookingReceipt>, ApplicationError, _>(|tx| {
                 let spec = SqliteIdempotencySpec::new(
                     "user:u-001",
                     &key,
                     "POST /api/v1/legacy-bookings",
                     &digest_a,
                     1_760_000_008_000,
-                )
-                .with_mismatch_policy(IdempotencyMismatchPolicy::Conflict409);
-                execute_idempotent(tx, &spec, |_tx| unreachable!("must not run on 409"))
-                    .map(|r| r.response)
+                );
+                execute_idempotent(tx, &spec, |_tx| unreachable!("must not run on mismatch"))
             })
-            .expect_err("409 expected");
-        assert_eq!(err_409.status_code(), 409);
-        assert_eq!(err_409.code(), "IDEMPOTENCY_KEY_REUSED");
+            .expect("operation mismatch returns protocol-agnostic Mismatch");
+        assert_eq!(op_mismatch, IdempotentExecution::Mismatch);
+
+        #[cfg(feature = "http")]
+        {
+            use svrkit::http::{IdempotencyMismatchPolicy, status_code};
+
+            let err_422 = IdempotencyMismatchPolicy::Rejected422.to_application_error();
+            assert_eq!(status_code(&err_422), 422);
+            assert_eq!(err_422.code(), "IDEMPOTENCY_KEY_REUSED");
+
+            let err_409 = IdempotencyMismatchPolicy::Conflict409.to_application_error();
+            assert_eq!(status_code(&err_409), 409);
+            assert_eq!(err_409.code(), "IDEMPOTENCY_KEY_REUSED");
+        }
 
         let unkeyed = pool
             .write_tx::<_, ApplicationError, _>(|tx| {
@@ -1044,15 +1277,21 @@ mod sqlite_contracts {
                         [],
                     )
                     .map_err(SqliteError::from)?;
-                    Ok(IdempotentResponse::created(BookingReceipt {
-                        booking_id: "bk-unkeyed".to_owned(),
-                        seats: 1,
-                    }))
+                    Ok(IdempotencyReceipt::with_code(
+                        201,
+                        BookingReceipt {
+                            booking_id: "bk-unkeyed".to_owned(),
+                            seats: 1,
+                        },
+                    ))
                 })
             })
             .expect("unkeyed create");
-        assert_eq!(unkeyed.status_code, 201);
-        assert!(!unkeyed.replayed);
+        let IdempotentExecution::Executed(unkeyed_receipt) = unkeyed else {
+            panic!("expected Executed receipt for unkeyed call");
+        };
+        assert_eq!(unkeyed_receipt.code, 201);
+        assert_eq!(unkeyed_receipt.payload.booking_id, "bk-unkeyed");
 
         pool.write_tx::<_, SqliteError, _>(|tx| {
             tx.execute(
@@ -1060,12 +1299,17 @@ mod sqlite_contracts {
                 [],
             )
             .map_err(SqliteError::from)?;
+            tx.execute(
+                "UPDATE idempotency_records SET status_code = 99 WHERE scope_key = 'user:u-002'",
+                [],
+            )
+            .map_err(SqliteError::from)?;
             Ok(())
         })
-        .expect("corrupt stored row");
+        .expect("corrupt stored rows");
 
         let corrupt = pool
-            .write_tx::<BookingReceipt, ApplicationError, _>(|tx| {
+            .write_tx::<IdempotentExecution<BookingReceipt>, ApplicationError, _>(|tx| {
                 let spec = SqliteIdempotencySpec::new(
                     "user:u-001",
                     &key,
@@ -1074,16 +1318,38 @@ mod sqlite_contracts {
                     1_760_000_009_000,
                 );
                 execute_idempotent(tx, &spec, |_tx| unreachable!("must not run on corrupt row"))
-                    .map(|r| r.response)
             })
-            .expect_err("corrupt fact expected");
+            .expect_err("corrupt json expected");
         assert!(corrupt.is_corrupt_fact());
-        assert_eq!(corrupt.status_code(), 500);
+        assert_eq!(corrupt.kind(), ErrorKind::Internal);
+
+        let corrupt_code = pool
+            .write_tx::<IdempotentExecution<BookingReceipt>, ApplicationError, _>(|tx| {
+                let spec = SqliteIdempotencySpec::new(
+                    "user:u-002",
+                    &key,
+                    endpoint,
+                    &digest_b,
+                    1_760_000_010_000,
+                );
+                execute_idempotent(tx, &spec, |_tx| {
+                    unreachable!("must not run on corrupt receipt code")
+                })
+            })
+            .expect_err("corrupt receipt code expected");
+        assert!(corrupt_code.is_corrupt_fact());
+        assert_eq!(corrupt_code.kind(), ErrorKind::Internal);
+
+        #[cfg(feature = "http")]
+        {
+            assert_eq!(svrkit::http::status_code(&corrupt), 500);
+            assert_eq!(svrkit::http::status_code(&corrupt_code), 500);
+        }
     }
 }
 
 /// Full HTTP + real SQLite WAL end-to-end `sport` compatibility contract.
-#[cfg(all(feature = "test-support", feature = "db-sqlite"))]
+#[cfg(all(feature = "testing", feature = "sqlite"))]
 mod http_sqlite_e2e {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1094,16 +1360,16 @@ mod http_sqlite_e2e {
     use axum::response::{IntoResponse as _, Response};
     use axum::routing::post;
     use serde::{Deserialize, Serialize};
-    use svrkit::db_sqlite::{
-        IdempotentResponse, Migration, SqliteConfig, SqliteError, SqliteIdempotencySpec,
-        SqlitePool, execute_optional_idempotent, idempotency_records_migration,
+    use svrkit::axum::request::OptionalIdempotencyKey;
+    use svrkit::axum::response::ApiError;
+    use svrkit::core::{ApplicationError, IdempotencyPolicy, compute_payload_sha256};
+    use svrkit::http::IdempotencyMismatchPolicy;
+    use svrkit::sqlite::{
+        IdempotencyReceipt, IdempotentExecution, Migration, SqliteConfig, SqliteError,
+        SqliteIdempotencySpec, SqlitePool, execute_optional_idempotent,
+        idempotency_records_migration,
     };
-    use svrkit::http::request::OptionalIdempotencyKey;
-    use svrkit::http::response::ApiError;
     use svrkit::testing::TestContext;
-    use svrkit::{
-        ApplicationError, IdempotencyMismatchPolicy, IdempotencyPolicy, compute_payload_sha256,
-    };
     use tempfile::TempDir;
 
     use super::sport_problem_policy;
@@ -1140,7 +1406,7 @@ mod http_sqlite_e2e {
         let seq = Arc::clone(&state.seq);
         let outcome = state
             .pool
-            .write_tx_async(move |tx| {
+            .write_tx_async::<_, ApplicationError, _>(move |tx| {
                 let spec = key_opt.as_ref().map(|k| {
                     SqliteIdempotencySpec::new(
                         "user:u-org-001",
@@ -1149,34 +1415,44 @@ mod http_sqlite_e2e {
                         &digest,
                         1_760_000_000_000,
                     )
-                    .with_mismatch_policy(mismatch_policy)
                 });
                 execute_optional_idempotent(tx, spec.as_ref(), |tx| {
                     let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
                     let booking_id = format!("bk-{n:03}");
                     tx.execute(
                         "INSERT INTO bookings (id, game_id, seats) VALUES (?1, ?2, ?3)",
-                        svrkit::db_sqlite::rusqlite::params![
+                        svrkit::sqlite::rusqlite::params![
                             &booking_id,
                             &req.game_id,
                             i64::from(req.seats)
                         ],
                     )
                     .map_err(SqliteError::from)?;
-                    Ok(IdempotentResponse::created(CreateBookingResp {
-                        booking_id,
-                        game_id: req.game_id.clone(),
-                        seats: req.seats,
-                    }))
+                    Ok(IdempotencyReceipt::with_code(
+                        201,
+                        CreateBookingResp {
+                            booking_id,
+                            game_id: req.game_id.clone(),
+                            seats: req.seats,
+                        },
+                    ))
                 })
             })
             .await?;
 
-        let status = StatusCode::from_u16(outcome.status_code).unwrap_or(StatusCode::CREATED);
-        let mut resp = (status, Json(outcome.response)).into_response();
+        let (receipt, replayed) = match outcome {
+            IdempotentExecution::Executed(receipt) => (receipt, false),
+            IdempotentExecution::Replayed(receipt) => (receipt, true),
+            IdempotentExecution::Mismatch => {
+                return Err(ApiError::new(mismatch_policy.to_application_error()));
+            }
+        };
+
+        let status = StatusCode::from_u16(receipt.code).unwrap_or(StatusCode::CREATED);
+        let mut resp = (status, Json(receipt.payload)).into_response();
         resp.headers_mut().insert(
             HeaderName::from_static("idempotency-replayed"),
-            HeaderValue::from_static(if outcome.replayed { "true" } else { "false" }),
+            HeaderValue::from_static(if replayed { "true" } else { "false" }),
         );
         Ok(resp)
     }

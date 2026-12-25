@@ -1,6 +1,6 @@
 //! Declarative `cargo tree -e normal` isolation rules, dynamic root/sub-crate feature test
 //! matrix (checking `--lib` without dev-dependencies before running tests), and libtest/doctest
-//! output assertions for `docs/rd-plan.md` §7.
+//! output assertions for 0.3 workspace verification.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -11,20 +11,57 @@ pub const MIN_DOCTEST_COUNT: usize = 10;
 pub const MIN_PG_IGNORED_TESTS: usize = 5;
 
 const REQUIRED_COMPAT_SUITES: &[&str] = &["sport_contracts", "tproject_contracts"];
-const EXTRA_ROOT_FEATURE_COMBOS: &[&str] = &["toml,dotenv", "http,auth"];
+const REQUIRED_IAM_CONTRACT_SUITES: &[&str] = &[
+    "access_contracts",
+    "identity_contracts",
+    "combined_iam_contracts",
+    "password_contracts",
+];
+const EXTRA_ROOT_FEATURE_COMBOS: &[&str] = &[
+    "toml,dotenv",
+    "http,auth",
+    "axum,auth",
+    "testing,auth",
+    "telemetry,rustls-ring",
+    "iam,iam-password",
+];
 
-/// Foundation crates verified together under `--no-default-features` (zero Tokio).
-pub const PURE_FOUNDATION_CRATES: &[&str] = &["svrkit-core", "svrkit-config", "svrkit-runtime"];
-
-/// Optional-feature sub-crates verified individually under `--no-default-features` so cross-crate
-/// feature unification cannot mask missing feature gates (`--all-features` is shared via workspace).
-pub const NO_DEFAULT_SUBCRATES: &[&str] = &[
-    "svrkit-storage",
-    "svrkit-openapi",
-    "svrkit-client",
+/// Zero-Tokio foundation crates verified together under `--no-default-features`.
+pub const PURE_FOUNDATION_CRATES: &[&str] = &[
+    "svrkit-core",
+    "svrkit-auth",
     "svrkit-http",
+    "svrkit-config",
+    "svrkit-runtime",
+];
+
+/// Optional-feature and downstream sub-crates verified individually under `--no-default-features`
+/// so cross-crate feature unification cannot mask missing feature gates.
+pub const NO_DEFAULT_SUBCRATES: &[&str] = &[
+    "svrkit-iam",
+    "svrkit-object-store",
+    "svrkit-openapi",
+    "svrkit-http-client",
+    "svrkit-llm",
+    "svrkit-axum",
     "svrkit-testing",
-    "svrkit-host",
+    "svrkit-server",
+];
+
+/// Isolated sub-crate single-feature runs verifying sub-crate unit tests without workspace
+/// `--all-features` unification.
+pub const SUBCRATE_ISOLATED_FEATURES: &[(&str, &str)] = &[
+    ("svrkit-iam", "access"),
+    ("svrkit-iam", "identity"),
+    ("svrkit-iam", "password"),
+    ("svrkit-iam", "access,identity,password"),
+    ("svrkit-openapi", "axum"),
+    ("svrkit-http-client", "router"),
+    ("svrkit-http-client", "oidc"),
+    ("svrkit-axum", "auth"),
+    ("svrkit-testing", "auth"),
+    ("svrkit-server", "telemetry"),
+    ("svrkit-server", "rustls-ring"),
 ];
 
 // ---------- Shared forbidden normal-dependency groups ----------
@@ -35,43 +72,126 @@ pub const NO_TOKIO_OR_IO: &[&str] = &[
     "tower",
     "tower-http",
     "reqwest",
+    "oauth2",
+    "rusqlite",
+    "sqlx",
+    "rmcp",
+    "rustls",
+    "tracing-subscriber",
+    "svrkit-axum",
+    "svrkit-server",
+    "svrkit-testing",
+    "svrkit-http-client",
+    "svrkit-llm",
+];
+
+const IAM_NO_RNG: &[&str] = &["getrandom", "rand"];
+const IAM_NO_AUTH_OR_RNG: &[&str] = &["svrkit-auth", "getrandom", "rand"];
+const IAM_NO_ARGON2_OR_RNG: &[&str] = &["argon2", "getrandom", "rand"];
+const IAM_NO_AUTH_ARGON2_OR_RNG: &[&str] = &["svrkit-auth", "argon2", "getrandom", "rand"];
+
+pub const NO_DEFAULT_ROOT_FORBIDDEN: &[&str] = &[
+    "tokio",
+    "axum",
+    "tower",
+    "tower-http",
+    "reqwest",
+    "oauth2",
+    "argon2",
+    "rusqlite",
+    "sqlx",
+    "rmcp",
+    "rustls",
+    "tracing-subscriber",
+    "dotenvy",
+    "toml",
+    "svrkit-http",
+    "svrkit-auth",
+    "svrkit-iam",
+    "svrkit-axum",
+    "svrkit-server",
+    "svrkit-testing",
+    "svrkit-http-client",
+    "svrkit-llm",
+    "svrkit-object-store",
+    "svrkit-openapi",
+    "svrkit-sqlite",
+    "svrkit-postgres",
+    "svrkit-mcp-gateway",
+];
+
+pub const PURE_HTTP_SUBSET_FORBIDDEN: &[&str] = &[
+    "tokio",
+    "axum",
+    "tower",
+    "tower-http",
+    "reqwest",
+    "oauth2",
+    "argon2",
+    "rusqlite",
+    "sqlx",
+    "rmcp",
+    "rustls",
+    "tracing-subscriber",
+    "dotenvy",
+    "toml",
+    "svrkit-auth",
+    "svrkit-iam",
+    "svrkit-axum",
+    "svrkit-server",
+    "svrkit-testing",
+    "svrkit-http-client",
+    "svrkit-llm",
+    "svrkit-object-store",
+    "svrkit-openapi",
+    "svrkit-sqlite",
+    "svrkit-postgres",
+    "svrkit-mcp-gateway",
+];
+
+pub const SYNC_TOOL_SUBSET_FORBIDDEN: &[&str] = &[
+    "tokio",
+    "axum",
+    "tower",
+    "tower-http",
+    "reqwest",
+    "oauth2",
+    "argon2",
     "rusqlite",
     "sqlx",
     "rmcp",
     "rustls",
     "tracing-subscriber",
     "svrkit-http",
-    "svrkit-host",
-];
-
-pub const NO_HTTP_DB_OR_MCP: &[&str] = &[
-    "axum",
-    "svrkit-http",
-    "svrkit-host",
-    "rusqlite",
-    "sqlx",
-    "rmcp",
-    "svrkit-db-sqlite",
-    "svrkit-db-postgres",
-    "svrkit-mcp",
-    "svrkit-auth",
-    "svrkit-storage",
-    "svrkit-openapi",
+    "svrkit-iam",
+    "svrkit-axum",
+    "svrkit-server",
+    "svrkit-testing",
+    "svrkit-http-client",
+    "svrkit-llm",
+    "svrkit-sqlite",
+    "svrkit-postgres",
+    "svrkit-mcp-gateway",
 ];
 
 pub const DEFAULT_FACADE_FORBIDDEN: &[&str] = &[
     "svrkit-auth",
-    "svrkit-client",
+    "svrkit-iam",
+    "argon2",
+    "oauth2",
+    "svrkit-testing",
+    "svrkit-http-client",
+    "svrkit-llm",
     "reqwest",
-    "svrkit-storage",
+    "svrkit-object-store",
     "svrkit-openapi",
     "utoipa",
     "schemars",
-    "svrkit-db-sqlite",
+    "svrkit-sqlite",
     "rusqlite",
-    "svrkit-db-postgres",
+    "svrkit-postgres",
     "sqlx",
-    "svrkit-mcp",
+    "svrkit-mcp-gateway",
     "rmcp",
     "rustls",
     "webpki-roots",
@@ -80,48 +200,213 @@ pub const DEFAULT_FACADE_FORBIDDEN: &[&str] = &[
     "native-tls",
     "openssl",
     "tracing-subscriber",
+    "dotenvy",
+    "toml",
 ];
 
-pub const HTTP_DEFAULT_FORBIDDEN: &[&str] = &[
+pub const AXUM_DEFAULT_FORBIDDEN: &[&str] = &[
     "svrkit-auth",
-    "svrkit-host",
+    "svrkit-server",
+    "svrkit-testing",
+    "svrkit-http-client",
+    "svrkit-llm",
     "rustls",
+    "tracing-subscriber",
     "rusqlite",
     "sqlx",
     "rmcp",
 ];
 
+pub const TESTING_FORBIDDEN: &[&str] = &[
+    "svrkit-auth",
+    "svrkit-server",
+    "svrkit-http-client",
+    "svrkit-llm",
+    "svrkit-object-store",
+    "svrkit-openapi",
+    "svrkit-sqlite",
+    "svrkit-postgres",
+    "svrkit-mcp-gateway",
+    "rusqlite",
+    "sqlx",
+    "rmcp",
+    "rustls",
+    "tracing-subscriber",
+];
+
+/// Same isolation boundary as [`TESTING_FORBIDDEN`] while allowing `svrkit-auth`.
+pub const TESTING_AUTH_FORBIDDEN: &[&str] = TESTING_FORBIDDEN.split_at(1).1;
+
+pub const TELEMETRY_FORBIDDEN: &[&str] = &[
+    "rustls",
+    "webpki-roots",
+    "ring",
+    "aws-lc-rs",
+    "native-tls",
+    "openssl",
+    "svrkit-auth",
+    "svrkit-testing",
+    "svrkit-http-client",
+    "svrkit-llm",
+    "svrkit-sqlite",
+    "svrkit-postgres",
+    "svrkit-mcp-gateway",
+];
+
+pub const RUSTLS_RING_FORBIDDEN: &[&str] = &[
+    "tracing-subscriber",
+    "svrkit-auth",
+    "svrkit-testing",
+    "svrkit-http-client",
+    "svrkit-llm",
+    "svrkit-sqlite",
+    "svrkit-postgres",
+    "svrkit-mcp-gateway",
+];
+
+pub const HTTP_CLIENT_FORBIDDEN: &[&str] = &[
+    "svrkit-llm",
+    "axum",
+    "svrkit-http",
+    "svrkit-axum",
+    "svrkit-server",
+    "svrkit-testing",
+    "rusqlite",
+    "sqlx",
+    "rmcp",
+    "svrkit-sqlite",
+    "svrkit-postgres",
+    "svrkit-mcp-gateway",
+    "svrkit-auth",
+    "svrkit-iam",
+    "svrkit-object-store",
+    "svrkit-openapi",
+    "oauth2",
+    "argon2",
+];
+
+/// Isolation boundary for `iam-oidc` (allows `svrkit-http-client`, `svrkit-iam`, `svrkit-auth`, `oauth2`).
+pub const IAM_OIDC_FORBIDDEN: &[&str] = &[
+    "svrkit-llm",
+    "axum",
+    "svrkit-http",
+    "svrkit-axum",
+    "svrkit-server",
+    "svrkit-testing",
+    "rusqlite",
+    "sqlx",
+    "rmcp",
+    "svrkit-sqlite",
+    "svrkit-postgres",
+    "svrkit-mcp-gateway",
+    "svrkit-object-store",
+    "svrkit-openapi",
+    "argon2",
+];
+
+pub const HTTP_CLIENT_ROUTER_FORBIDDEN: &[&str] = &[
+    "oauth2",
+    "svrkit-iam",
+    "argon2",
+    "svrkit-llm",
+    "svrkit-http",
+    "svrkit-axum",
+    "svrkit-server",
+    "svrkit-testing",
+    "rusqlite",
+    "sqlx",
+    "rmcp",
+    "svrkit-sqlite",
+    "svrkit-postgres",
+    "svrkit-mcp-gateway",
+    "svrkit-auth",
+    "svrkit-object-store",
+    "svrkit-openapi",
+];
+
+pub const LLM_FORBIDDEN: &[&str] = &[
+    "oauth2",
+    "svrkit-iam",
+    "argon2",
+    "axum",
+    "svrkit-http",
+    "svrkit-axum",
+    "svrkit-server",
+    "svrkit-testing",
+    "rusqlite",
+    "sqlx",
+    "rmcp",
+    "svrkit-sqlite",
+    "svrkit-postgres",
+    "svrkit-mcp-gateway",
+    "svrkit-auth",
+    "svrkit-object-store",
+    "svrkit-openapi",
+];
+
+pub const OPENAPI_AXUM_FORBIDDEN: &[&str] = &[
+    "svrkit-server",
+    "svrkit-axum",
+    "svrkit-http",
+    "svrkit-testing",
+    "svrkit-auth",
+    "svrkit-http-client",
+    "svrkit-llm",
+    "svrkit-object-store",
+    "svrkit-sqlite",
+    "svrkit-postgres",
+    "svrkit-mcp-gateway",
+    "utoipa",
+    "schemars",
+    "rusqlite",
+    "sqlx",
+    "rmcp",
+    "reqwest",
+];
+
 pub const MCP_FORBIDDEN: &[&str] = &[
-    "svrkit-host",
+    "svrkit-server",
+    "svrkit-testing",
     "svrkit-auth",
     "rusqlite",
     "sqlx",
-    "svrkit-db-sqlite",
-    "svrkit-db-postgres",
+    "svrkit-sqlite",
+    "svrkit-postgres",
     "reqwest",
-    "svrkit-client",
-    "svrkit-storage",
+    "svrkit-http-client",
+    "svrkit-llm",
+    "svrkit-object-store",
     "svrkit-openapi",
 ];
 
 pub const SQLITE_FORBIDDEN: &[&str] = &[
-    "svrkit-db-postgres",
+    "svrkit-postgres",
     "sqlx",
-    "svrkit-host",
+    "svrkit-server",
     "svrkit-http",
+    "svrkit-axum",
+    "svrkit-testing",
+    "svrkit-http-client",
+    "svrkit-llm",
     "axum",
+    "reqwest",
     "rmcp",
-    "svrkit-mcp",
+    "svrkit-mcp-gateway",
 ];
 
 pub const POSTGRES_FORBIDDEN: &[&str] = &[
-    "svrkit-db-sqlite",
+    "svrkit-sqlite",
     "rusqlite",
-    "svrkit-host",
+    "svrkit-server",
     "svrkit-http",
+    "svrkit-axum",
+    "svrkit-testing",
+    "svrkit-http-client",
+    "svrkit-llm",
     "axum",
+    "reqwest",
     "rmcp",
-    "svrkit-mcp",
+    "svrkit-mcp-gateway",
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -130,6 +415,8 @@ pub struct TreeCheck {
     pub no_default_features: bool,
     pub features: Option<&'static str>,
     pub forbidden: &'static [&'static str],
+    pub extra_forbidden: &'static [&'static str],
+    pub required: &'static [&'static str],
 }
 
 impl TreeCheck {
@@ -139,6 +426,8 @@ impl TreeCheck {
             no_default_features: true,
             features: None,
             forbidden,
+            extra_forbidden: &[],
+            required: &[],
         }
     }
 
@@ -148,6 +437,8 @@ impl TreeCheck {
             no_default_features: false,
             features: None,
             forbidden,
+            extra_forbidden: &[],
+            required: &[],
         }
     }
 
@@ -161,7 +452,19 @@ impl TreeCheck {
             no_default_features: true,
             features: Some(features),
             forbidden,
+            extra_forbidden: &[],
+            required: &[],
         }
+    }
+
+    const fn with_extra_forbidden(mut self, extra_forbidden: &'static [&'static str]) -> Self {
+        self.extra_forbidden = extra_forbidden;
+        self
+    }
+
+    const fn with_required(mut self, required: &'static [&'static str]) -> Self {
+        self.required = required;
+        self
     }
 
     pub fn label(&self) -> String {
@@ -187,34 +490,93 @@ impl TreeCheck {
     }
 }
 
-/// Complete `cargo tree -e normal` dependency isolation table for WP-7 §7.
+/// Complete `cargo tree -e normal` dependency isolation table for 0.3 architecture invariants.
 pub const TREE_CHECKS: &[TreeCheck] = &[
-    // Zero-Tokio / zero-I/O crates & features
-    TreeCheck::no_default("svrkit", NO_TOKIO_OR_IO),
+    // Zero-Tokio / zero-I/O pure cores, no-default root, pure http subset & sync tool subsets
+    TreeCheck::no_default("svrkit", NO_DEFAULT_ROOT_FORBIDDEN),
     TreeCheck::default_of("svrkit-core", NO_TOKIO_OR_IO),
     TreeCheck::default_of("svrkit-auth", NO_TOKIO_OR_IO),
+    TreeCheck::default_of("svrkit-http", NO_TOKIO_OR_IO),
     TreeCheck::no_default("svrkit-config", NO_TOKIO_OR_IO),
     TreeCheck::no_default("svrkit-runtime", NO_TOKIO_OR_IO),
-    TreeCheck::no_default("svrkit-storage", NO_TOKIO_OR_IO),
+    TreeCheck::no_default("svrkit-object-store", NO_TOKIO_OR_IO),
     TreeCheck::no_default("svrkit-openapi", NO_TOKIO_OR_IO),
-    TreeCheck::single_feature("svrkit", "s3-presign", NO_TOKIO_OR_IO),
-    TreeCheck::single_feature("svrkit", "auth", NO_TOKIO_OR_IO),
-    TreeCheck::single_feature("svrkit", "openapi", NO_TOKIO_OR_IO),
-    // Default facade (`http` + `host`): excludes auth/db/mcp/client/storage/openapi & heavy TLS
+    TreeCheck::single_feature("svrkit", "http", PURE_HTTP_SUBSET_FORBIDDEN),
+    TreeCheck::single_feature("svrkit", "http,auth", NO_TOKIO_OR_IO),
+    TreeCheck::single_feature("svrkit", "toml,dotenv", SYNC_TOOL_SUBSET_FORBIDDEN),
+    TreeCheck::single_feature("svrkit", "s3-presign", SYNC_TOOL_SUBSET_FORBIDDEN),
+    TreeCheck::single_feature("svrkit", "auth", SYNC_TOOL_SUBSET_FORBIDDEN),
+    TreeCheck::single_feature("svrkit", "openapi", SYNC_TOOL_SUBSET_FORBIDDEN),
+    // Pure IAM sub-crate & root features: zero Tokio/SQLx/Axum, strict auth/argon2/RNG/oauth2 isolation
+    TreeCheck::no_default("svrkit-iam", NO_TOKIO_OR_IO)
+        .with_extra_forbidden(IAM_NO_AUTH_ARGON2_OR_RNG),
+    TreeCheck::single_feature("svrkit-iam", "access", NO_TOKIO_OR_IO)
+        .with_extra_forbidden(IAM_NO_AUTH_ARGON2_OR_RNG)
+        .with_required(&["svrkit-core"]),
+    TreeCheck::single_feature("svrkit-iam", "identity", NO_TOKIO_OR_IO)
+        .with_extra_forbidden(IAM_NO_ARGON2_OR_RNG)
+        .with_required(&["svrkit-core", "svrkit-auth"]),
+    TreeCheck::single_feature("svrkit-iam", "password", NO_TOKIO_OR_IO)
+        .with_extra_forbidden(IAM_NO_AUTH_OR_RNG)
+        .with_required(&["argon2", "secrecy"]),
+    TreeCheck::single_feature("svrkit-iam", "access,identity,password", NO_TOKIO_OR_IO)
+        .with_extra_forbidden(IAM_NO_RNG)
+        .with_required(&["svrkit-core", "svrkit-auth", "argon2"]),
+    TreeCheck::single_feature("svrkit", "iam-access", NO_TOKIO_OR_IO)
+        .with_extra_forbidden(IAM_NO_AUTH_ARGON2_OR_RNG)
+        .with_required(&["svrkit-iam", "svrkit-core"]),
+    TreeCheck::single_feature("svrkit", "iam-identity", NO_TOKIO_OR_IO)
+        .with_extra_forbidden(IAM_NO_ARGON2_OR_RNG)
+        .with_required(&["svrkit-iam", "svrkit-auth"]),
+    TreeCheck::single_feature("svrkit", "iam", NO_TOKIO_OR_IO)
+        .with_extra_forbidden(IAM_NO_ARGON2_OR_RNG)
+        .with_required(&["svrkit-iam", "svrkit-core", "svrkit-auth"]),
+    TreeCheck::single_feature("svrkit", "iam-password", NO_TOKIO_OR_IO)
+        .with_extra_forbidden(IAM_NO_AUTH_OR_RNG)
+        .with_required(&["svrkit-iam", "argon2"]),
+    TreeCheck::single_feature("svrkit", "iam,iam-password", NO_TOKIO_OR_IO)
+        .with_extra_forbidden(IAM_NO_RNG)
+        .with_required(&["svrkit-iam", "svrkit-auth", "argon2"]),
+    // Default facade (`server` -> `axum` -> `http` + `runtime`): excludes optional adapters, testing, TLS, tracing-subscriber
     TreeCheck::default_of("svrkit", DEFAULT_FACADE_FORBIDDEN),
-    TreeCheck::default_of("svrkit-http", HTTP_DEFAULT_FORBIDDEN),
-    // Client / AI client: zero axum/http/host/db/mcp
-    TreeCheck::no_default("svrkit-client", NO_HTTP_DB_OR_MCP),
-    TreeCheck::single_feature("svrkit", "ai-client", NO_HTTP_DB_OR_MCP),
-    TreeCheck::single_feature("svrkit", "client", NO_HTTP_DB_OR_MCP),
-    // MCP: zero host/db/client/storage/openapi/auth
-    TreeCheck::default_of("svrkit-mcp", MCP_FORBIDDEN),
-    TreeCheck::single_feature("svrkit", "mcp", MCP_FORBIDDEN),
-    // DB adapters: mutually isolated and zero host/http/mcp
-    TreeCheck::default_of("svrkit-db-sqlite", SQLITE_FORBIDDEN),
-    TreeCheck::single_feature("svrkit", "db-sqlite", SQLITE_FORBIDDEN),
-    TreeCheck::default_of("svrkit-db-postgres", POSTGRES_FORBIDDEN),
-    TreeCheck::single_feature("svrkit", "db-postgres", POSTGRES_FORBIDDEN),
+    TreeCheck::default_of("svrkit-axum", AXUM_DEFAULT_FORBIDDEN),
+    TreeCheck::single_feature("svrkit", "axum", AXUM_DEFAULT_FORBIDDEN),
+    // Testing harness: zero svrkit-server, zero optional adapters (auth allowed only when enabled)
+    TreeCheck::no_default("svrkit-testing", TESTING_FORBIDDEN),
+    TreeCheck::single_feature("svrkit", "testing", TESTING_FORBIDDEN),
+    TreeCheck::single_feature("svrkit-testing", "auth", TESTING_AUTH_FORBIDDEN),
+    TreeCheck::single_feature("svrkit", "testing,auth", TESTING_AUTH_FORBIDDEN),
+    // Telemetry (tracing-only) and rustls-ring stay mutually independent
+    TreeCheck::single_feature("svrkit-server", "telemetry", TELEMETRY_FORBIDDEN),
+    TreeCheck::single_feature("svrkit", "telemetry", TELEMETRY_FORBIDDEN),
+    TreeCheck::single_feature("svrkit-server", "rustls-ring", RUSTLS_RING_FORBIDDEN),
+    TreeCheck::single_feature("svrkit", "rustls-ring", RUSTLS_RING_FORBIDDEN),
+    // Outbound HTTP client (must not pull LLM/oauth2), OIDC/IAM-OIDC (HTTP client + oauth2, zero server/axum/db/llm/argon2) & LLM client
+    TreeCheck::no_default("svrkit-http-client", HTTP_CLIENT_FORBIDDEN),
+    TreeCheck::single_feature("svrkit", "http-client", HTTP_CLIENT_FORBIDDEN),
+    TreeCheck::single_feature("svrkit", "http-client-router", HTTP_CLIENT_ROUTER_FORBIDDEN),
+    TreeCheck::single_feature("svrkit-http-client", "oidc", IAM_OIDC_FORBIDDEN)
+        .with_extra_forbidden(&["svrkit-auth", "svrkit-iam"])
+        .with_required(&["oauth2", "reqwest"]),
+    TreeCheck::single_feature("svrkit", "iam-oidc", IAM_OIDC_FORBIDDEN).with_required(&[
+        "svrkit-http-client",
+        "svrkit-iam",
+        "svrkit-auth",
+        "oauth2",
+    ]),
+    TreeCheck::default_of("svrkit-llm", LLM_FORBIDDEN),
+    TreeCheck::single_feature("svrkit", "llm", LLM_FORBIDDEN),
+    // OpenAPI Axum adapter: zero server/svrkit-axum/db/mcp/utoipa/schemars
+    TreeCheck::single_feature("svrkit-openapi", "axum", OPENAPI_AXUM_FORBIDDEN),
+    TreeCheck::single_feature("svrkit", "openapi-axum", OPENAPI_AXUM_FORBIDDEN),
+    // MCP: zero server/testing/db/client/llm/storage/openapi/auth
+    TreeCheck::default_of("svrkit-mcp-gateway", MCP_FORBIDDEN),
+    TreeCheck::single_feature("svrkit", "mcp-gateway", MCP_FORBIDDEN),
+    // DB adapters: mutually isolated and zero HTTP/server/axum/client/mcp
+    TreeCheck::default_of("svrkit-sqlite", SQLITE_FORBIDDEN),
+    TreeCheck::single_feature("svrkit", "sqlite", SQLITE_FORBIDDEN),
+    TreeCheck::default_of("svrkit-postgres", POSTGRES_FORBIDDEN),
+    TreeCheck::single_feature("svrkit", "postgres", POSTGRES_FORBIDDEN),
 ];
 
 pub fn verify_cargo_tree_isolation<F>(root: &Path, mut run_output: F) -> Result<(), String>
@@ -224,17 +586,36 @@ where
     for check in TREE_CHECKS {
         let args = check.cargo_args();
         let output = run_output(root, &args)?;
-        check_tree_output(&check.label(), &output, check.forbidden)?;
+        check_tree_isolation(
+            &check.label(),
+            &output,
+            check.forbidden,
+            check.extra_forbidden,
+            check.required,
+        )?;
     }
     Ok(())
 }
 
-pub fn check_tree_output(label: &str, output: &str, forbidden: &[&str]) -> Result<(), String> {
+pub fn check_tree_isolation(
+    label: &str,
+    output: &str,
+    forbidden: &[&str],
+    extra_forbidden: &[&str],
+    required: &[&str],
+) -> Result<(), String> {
     let present: BTreeSet<&str> = output
         .lines()
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    for &banned in forbidden {
+    for &needed in required {
+        if !present.contains(needed) {
+            return Err(format!(
+                "dependency boundary violation for `{label}`: required normal dependency `{needed}` missing from cargo tree"
+            ));
+        }
+    }
+    for &banned in forbidden.iter().chain(extra_forbidden.iter()) {
         if present.contains(banned) {
             return Err(format!(
                 "dependency isolation violation for `{label}`: forbidden normal dependency `{banned}` appeared in cargo tree"
@@ -294,7 +675,8 @@ impl FeatureRun {
 
 /// Builds the complete independent root `svrkit` feature matrix directly from Cargo metadata:
 /// `--no-default-features`, default, every declared public feature individually,
-/// `toml,dotenv`, `http,auth`, and `--all-features`.
+/// key feature combos (`toml,dotenv`, `http,auth`, `axum,auth`, `testing,auth`,
+/// `telemetry,rustls-ring`), and `--all-features`.
 pub fn build_root_feature_matrix(metadata: &CargoMetadata) -> Result<Vec<FeatureRun>, String> {
     let root_pkg = metadata.workspace_package("svrkit")?;
     let public_features: Vec<&str> = root_pkg
@@ -351,7 +733,8 @@ pub fn build_root_feature_matrix(metadata: &CargoMetadata) -> Result<Vec<Feature
 }
 
 pub fn build_subcrate_no_default_matrix() -> Vec<FeatureRun> {
-    let mut runs = Vec::with_capacity(NO_DEFAULT_SUBCRATES.len() + 1);
+    let mut runs =
+        Vec::with_capacity(NO_DEFAULT_SUBCRATES.len() + SUBCRATE_ISOLATED_FEATURES.len() + 1);
     runs.push(FeatureRun {
         packages: PURE_FOUNDATION_CRATES
             .iter()
@@ -363,6 +746,12 @@ pub fn build_subcrate_no_default_matrix() -> Vec<FeatureRun> {
         runs.push(FeatureRun {
             packages: vec![crate_name.to_owned()],
             mode: FeatureMode::NoDefault,
+        });
+    }
+    for &(crate_name, feature) in SUBCRATE_ISOLATED_FEATURES {
+        runs.push(FeatureRun {
+            packages: vec![crate_name.to_owned()],
+            mode: FeatureMode::Only(feature.to_owned()),
         });
     }
     runs
@@ -457,9 +846,21 @@ pub struct CompatReport {
 }
 
 pub fn verify_compatibility_output(stdout: &str) -> Result<CompatReport, String> {
-    let summary = verify_min_passed("compatibility", stdout, 2)?;
-    let mut suite_counts = Vec::with_capacity(REQUIRED_COMPAT_SUITES.len());
-    for &suite in REQUIRED_COMPAT_SUITES {
+    verify_contract_suites("compatibility", stdout, REQUIRED_COMPAT_SUITES)
+}
+
+pub fn verify_iam_contracts_output(stdout: &str) -> Result<CompatReport, String> {
+    verify_contract_suites("iam_contracts", stdout, REQUIRED_IAM_CONTRACT_SUITES)
+}
+
+fn verify_contract_suites(
+    label: &str,
+    stdout: &str,
+    required_suites: &[&'static str],
+) -> Result<CompatReport, String> {
+    let summary = verify_min_passed(label, stdout, required_suites.len())?;
+    let mut suite_counts = Vec::with_capacity(required_suites.len());
+    for &suite in required_suites {
         let count = summary
             .passed_tests
             .iter()
@@ -467,7 +868,7 @@ pub fn verify_compatibility_output(stdout: &str) -> Result<CompatReport, String>
             .count();
         if count == 0 {
             return Err(format!(
-                "`compatibility` executed 0 passing tests for required suite `{suite}` (must not pass silently)"
+                "`{label}` executed 0 passing tests for required suite `{suite}` (must not pass silently)"
             ));
         }
         suite_counts.push((suite, count));
@@ -487,13 +888,18 @@ fn matches_contract_suite(test_name: &str, suite: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dag::FORBIDDEN_LEGACY_FEATURES;
 
     fn parse_meta(json: &str) -> CargoMetadata {
         serde_json::from_str(json).expect("valid cargo metadata fixture")
     }
 
+    fn check_tree_output(label: &str, output: &str, forbidden: &[&str]) -> Result<(), String> {
+        check_tree_isolation(label, output, forbidden, &[], &[])
+    }
+
     #[test]
-    fn tree_checks_validate_args_and_isolation_detection() {
+    fn tree_checks_cover_03_targets_and_detect_isolation_violations() {
         assert!(!TREE_CHECKS.is_empty());
         let first = TREE_CHECKS[0];
         assert_eq!(
@@ -510,33 +916,149 @@ mod tests {
             ]
         );
 
-        let clean = "svrkit v0.2.0\nsvrkit-core v0.2.0\nserde v1.0.219\n";
-        assert!(check_tree_output("svrkit --no-default-features", clean, NO_TOKIO_OR_IO).is_ok());
+        let labels: BTreeSet<String> = TREE_CHECKS.iter().map(TreeCheck::label).collect();
+        for required in [
+            "svrkit --no-default-features",
+            "svrkit-http (default)",
+            "svrkit --no-default-features --features http",
+            "svrkit --no-default-features --features toml,dotenv",
+            "svrkit --no-default-features --features axum",
+            "svrkit-testing --no-default-features",
+            "svrkit --no-default-features --features testing",
+            "svrkit-testing --no-default-features --features auth",
+            "svrkit --no-default-features --features testing,auth",
+            "svrkit-server --no-default-features --features telemetry",
+            "svrkit --no-default-features --features telemetry",
+            "svrkit-server --no-default-features --features rustls-ring",
+            "svrkit --no-default-features --features rustls-ring",
+            "svrkit --no-default-features --features http-client",
+            "svrkit --no-default-features --features http-client-router",
+            "svrkit-llm (default)",
+            "svrkit --no-default-features --features llm",
+            "svrkit-openapi --no-default-features --features axum",
+            "svrkit --no-default-features --features openapi-axum",
+        ] {
+            assert!(
+                labels.contains(required),
+                "missing required tree check `{required}`"
+            );
+        }
+        assert!(
+            !TREE_CHECKS.iter().any(|check| {
+                check.features.is_some_and(|feats| {
+                    feats
+                        .split(',')
+                        .any(|feat| FORBIDDEN_LEGACY_FEATURES.contains(&feat))
+                })
+            }),
+            "removed 0.2 features must not appear in TREE_CHECKS"
+        );
+
+        let clean = "svrkit v0.3.0\nsvrkit-core v0.3.0\nserde v1.0.219\n";
+        assert!(
+            check_tree_output(
+                "svrkit --no-default-features",
+                clean,
+                NO_DEFAULT_ROOT_FORBIDDEN
+            )
+            .is_ok()
+        );
+
+        // `testing,auth` and `svrkit-testing --features auth` permit `svrkit-auth` but still forbid
+        // `svrkit-server` and unrelated adapters.
+        let testing_with_auth =
+            "svrkit-testing v0.3.0\nsvrkit-axum v0.3.0\nsvrkit-http v0.3.0\nsvrkit-auth v0.3.0\n";
+        assert!(
+            check_tree_output(
+                "svrkit-testing --no-default-features --features auth",
+                testing_with_auth,
+                TESTING_AUTH_FORBIDDEN,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_tree_output(
+                "svrkit-testing --no-default-features",
+                testing_with_auth,
+                TESTING_FORBIDDEN,
+            )
+            .is_err()
+        );
 
         for (label, output, banned) in [
             (
-                "default",
-                "svrkit v0.2.0\nrustls v0.23.43\n",
+                "no-default-pulls-http",
+                "svrkit v0.3.0\nsvrkit-http v0.3.0\n",
+                NO_DEFAULT_ROOT_FORBIDDEN,
+            ),
+            (
+                "pure-http-pulls-tokio",
+                "svrkit-http v0.3.0\ntokio v1.44.0\n",
+                PURE_HTTP_SUBSET_FORBIDDEN,
+            ),
+            (
+                "default-pulls-testing",
+                "svrkit v0.3.0\nsvrkit-testing v0.3.0\n",
                 DEFAULT_FACADE_FORBIDDEN,
             ),
             (
-                "mcp",
-                "svrkit-mcp v0.2.0\nsvrkit-host v0.2.0\n",
+                "default-pulls-rustls",
+                "svrkit v0.3.0\nrustls v0.23.43\n",
+                DEFAULT_FACADE_FORBIDDEN,
+            ),
+            (
+                "testing-pulls-server",
+                "svrkit-testing v0.3.0\nsvrkit-server v0.3.0\n",
+                TESTING_FORBIDDEN,
+            ),
+            (
+                "testing-auth-pulls-server",
+                "svrkit-testing v0.3.0\nsvrkit-auth v0.3.0\nsvrkit-server v0.3.0\n",
+                TESTING_AUTH_FORBIDDEN,
+            ),
+            (
+                "testing-auth-pulls-unrelated-adapter",
+                "svrkit v0.3.0\nsvrkit-testing v0.3.0\nsvrkit-auth v0.3.0\nsvrkit-sqlite v0.3.0\n",
+                TESTING_AUTH_FORBIDDEN,
+            ),
+            (
+                "telemetry-pulls-rustls",
+                "svrkit-server v0.3.0\nrustls v0.23.43\n",
+                TELEMETRY_FORBIDDEN,
+            ),
+            (
+                "rustls-pulls-tracing-subscriber",
+                "svrkit-server v0.3.0\ntracing-subscriber v0.3.19\n",
+                RUSTLS_RING_FORBIDDEN,
+            ),
+            (
+                "http-client-pulls-llm",
+                "svrkit-http-client v0.3.0\nsvrkit-llm v0.3.0\n",
+                HTTP_CLIENT_FORBIDDEN,
+            ),
+            (
+                "llm-pulls-axum",
+                "svrkit-llm v0.3.0\naxum v0.8.0\n",
+                LLM_FORBIDDEN,
+            ),
+            (
+                "openapi-axum-pulls-server",
+                "svrkit-openapi v0.3.0\nsvrkit-server v0.3.0\n",
+                OPENAPI_AXUM_FORBIDDEN,
+            ),
+            (
+                "mcp-gateway",
+                "svrkit-mcp-gateway v0.3.0\nsvrkit-server v0.3.0\n",
                 MCP_FORBIDDEN,
             ),
             (
-                "openapi",
-                "svrkit-openapi v0.2.0\naxum v0.8.0\n",
-                NO_TOKIO_OR_IO,
-            ),
-            (
-                "sqlite",
-                "svrkit-db-sqlite v0.2.0\nsqlx v0.8.0\n",
+                "sqlite-pulls-http",
+                "svrkit-sqlite v0.3.0\nsvrkit-http v0.3.0\n",
                 SQLITE_FORBIDDEN,
             ),
             (
-                "postgres",
-                "svrkit-db-postgres v0.2.0\nrusqlite v0.32.0\n",
+                "postgres-pulls-http",
+                "svrkit-postgres v0.3.0\nsvrkit-http v0.3.0\n",
                 POSTGRES_FORBIDDEN,
             ),
         ] {
@@ -545,10 +1067,77 @@ mod tests {
                 "expected isolation failure for `{label}`"
             );
         }
+
+        // Verify real IAM & OIDC TREE_CHECKS entries (positive + negative boundaries).
+        let run_tree = |label: &str, crates: &str| {
+            let check = TREE_CHECKS
+                .iter()
+                .find(|c| c.label() == label)
+                .unwrap_or_else(|| panic!("missing tree check `{label}`"));
+            check_tree_isolation(
+                label,
+                &crates.replace(' ', "\n"),
+                check.forbidden,
+                check.extra_forbidden,
+                check.required,
+            )
+        };
+        assert!(
+            run_tree(
+                "svrkit --no-default-features --features iam-oidc",
+                "svrkit svrkit-http-client svrkit-iam svrkit-auth oauth2",
+            )
+            .is_ok()
+        );
+        assert!(
+            run_tree(
+                "svrkit-http-client --no-default-features --features oidc",
+                "svrkit-http-client reqwest oauth2",
+            )
+            .is_ok()
+        );
+        for (label, bad_crates) in [
+            ("svrkit --no-default-features", "svrkit svrkit-iam"),
+            ("svrkit (default)", "svrkit argon2"),
+            ("svrkit (default)", "svrkit oauth2"),
+            (
+                "svrkit-iam --no-default-features --features access",
+                "svrkit-iam svrkit-core svrkit-auth",
+            ),
+            (
+                "svrkit --no-default-features --features iam",
+                "svrkit svrkit-iam svrkit-core svrkit-auth argon2",
+            ),
+            (
+                "svrkit-iam --no-default-features --features password",
+                "svrkit-iam argon2 secrecy getrandom",
+            ),
+            (
+                "svrkit --no-default-features --features iam-oidc",
+                "svrkit svrkit-iam svrkit-auth oauth2",
+            ),
+            (
+                "svrkit --no-default-features --features iam-oidc",
+                "svrkit svrkit-http-client svrkit-iam svrkit-auth oauth2 argon2",
+            ),
+            (
+                "svrkit --no-default-features --features http-client",
+                "svrkit svrkit-http-client oauth2",
+            ),
+            (
+                "svrkit --no-default-features --features llm",
+                "svrkit svrkit-llm oauth2",
+            ),
+        ] {
+            assert!(
+                run_tree(label, bad_crates).is_err(),
+                "expected tree check failure for `{label}`"
+            );
+        }
     }
 
     #[test]
-    fn root_feature_matrix_auto_discovers_all_declared_public_features_including_telemetry() {
+    fn root_and_subcrate_matrices_cover_all_03_features_and_isolated_subcrates() {
         let meta = parse_meta(
             r#"{
                 "workspace_members": ["id-root"],
@@ -556,15 +1145,35 @@ mod tests {
                     "id": "id-root",
                     "name": "svrkit",
                     "features": {
-                        "default": ["http", "host"],
+                        "default": ["server"],
+                        "runtime": [],
                         "http": [],
-                        "host": [],
                         "auth": [],
-                        "toml": [],
-                        "dotenv": [],
+                        "iam-access": [],
+                        "iam-identity": [],
+                        "iam": [],
+                        "iam-password": [],
+                        "iam-oidc": [],
+                        "axum": [],
+                        "server": [],
                         "telemetry": [],
-                        "telemetry-tracing": [],
                         "rustls-ring": [],
+                        "s3-presign": [],
+                        "object-store": [],
+                        "http-client": [],
+                        "http-client-router": [],
+                        "llm": [],
+                        "openapi": [],
+                        "openapi-axum": [],
+                        "openapi-utoipa": [],
+                        "openapi-schemars": [],
+                        "openapi-scalar": [],
+                        "sqlite": [],
+                        "postgres": [],
+                        "mcp-gateway": [],
+                        "dotenv": [],
+                        "toml": [],
+                        "testing": [],
                         "_internal": []
                     }
                 }]
@@ -575,30 +1184,80 @@ mod tests {
 
         assert_eq!(labels[0], "svrkit --no-default-features");
         assert_eq!(labels[1], "svrkit (default)");
-        assert!(labels.contains(&"svrkit --no-default-features --features telemetry".to_owned()));
-        assert!(
-            labels
-                .contains(&"svrkit --no-default-features --features telemetry-tracing".to_owned())
-        );
-        assert!(labels.contains(&"svrkit --no-default-features --features rustls-ring".to_owned()));
-        assert!(labels.contains(&"svrkit --no-default-features --features toml,dotenv".to_owned()));
-        assert!(labels.contains(&"svrkit --no-default-features --features http,auth".to_owned()));
+        for expected in [
+            "svrkit --no-default-features --features http",
+            "svrkit --no-default-features --features axum",
+            "svrkit --no-default-features --features server",
+            "svrkit --no-default-features --features telemetry",
+            "svrkit --no-default-features --features rustls-ring",
+            "svrkit --no-default-features --features http-client",
+            "svrkit --no-default-features --features http-client-router",
+            "svrkit --no-default-features --features llm",
+            "svrkit --no-default-features --features testing",
+            "svrkit --no-default-features --features openapi-axum",
+            "svrkit --no-default-features --features toml,dotenv",
+            "svrkit --no-default-features --features http,auth",
+            "svrkit --no-default-features --features axum,auth",
+            "svrkit --no-default-features --features testing,auth",
+            "svrkit --no-default-features --features telemetry,rustls-ring",
+            "svrkit --no-default-features --features iam-access",
+            "svrkit --no-default-features --features iam-identity",
+            "svrkit --no-default-features --features iam",
+            "svrkit --no-default-features --features iam-password",
+            "svrkit --no-default-features --features iam-oidc",
+            "svrkit --no-default-features --features iam,iam-password",
+        ] {
+            assert!(
+                labels.contains(&expected.to_owned()),
+                "missing root matrix run `{expected}`"
+            );
+        }
         assert!(!labels.iter().any(|l| l.contains("_internal")));
         assert_eq!(
             labels.last().map(String::as_str),
             Some("svrkit --all-features")
         );
+
+        let subcrate_labels: Vec<String> = build_subcrate_no_default_matrix()
+            .iter()
+            .map(FeatureRun::label)
+            .collect();
+        assert_eq!(
+            subcrate_labels[0],
+            "svrkit-core,svrkit-auth,svrkit-http,svrkit-config,svrkit-runtime --no-default-features"
+        );
+        for expected in [
+            "svrkit-iam --no-default-features",
+            "svrkit-iam --no-default-features --features access",
+            "svrkit-iam --no-default-features --features identity",
+            "svrkit-iam --no-default-features --features password",
+            "svrkit-iam --no-default-features --features access,identity,password",
+            "svrkit-llm --no-default-features",
+            "svrkit-testing --no-default-features",
+            "svrkit-openapi --no-default-features --features axum",
+            "svrkit-http-client --no-default-features --features router",
+            "svrkit-http-client --no-default-features --features oidc",
+            "svrkit-axum --no-default-features --features auth",
+            "svrkit-testing --no-default-features --features auth",
+            "svrkit-server --no-default-features --features telemetry",
+            "svrkit-server --no-default-features --features rustls-ring",
+        ] {
+            assert!(
+                subcrate_labels.contains(&expected.to_owned()),
+                "missing sub-crate matrix run `{expected}`"
+            );
+        }
     }
 
     #[test]
     fn doctest_and_compatibility_parsers_reject_silent_zero_and_missing_suites() {
         let doctest_ok = "\
 running 6 tests
-test crates/core/src/lib.rs - a (line 1) ... ok
+test crates/foundation/core/src/lib.rs - a (line 1) ... ok
 test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.10s
 
 running 5 tests
-test crates/http/src/lib.rs - b (line 2) ... ok (compile)
+test crates/web/axum/src/lib.rs - b (line 2) ... ok (compile)
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
 ";
         let summary = verify_min_passed("doctests", doctest_ok, MIN_DOCTEST_COUNT)
@@ -633,6 +1292,27 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
         let compat_zero = "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored;\n";
         assert!(verify_compatibility_output(compat_zero).is_err());
+
+        let iam_ok = "\
+running 5 tests
+test access_contracts::club_relation_global_isolation_revocation_and_oauth ... ok
+test access_contracts::delegation_intersection_and_negative_bounds ... ok
+test identity_contracts::identity_binding_verify_and_watermark_cutoff ... ok
+test combined_iam_contracts::verified_oauth_identity_flows_into_club_access ... ok
+test password_contracts::argon2id_explicit_salt_bounds_and_redacted_debug ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+";
+        let iam = verify_iam_contracts_output(iam_ok).expect("all iam contract suites non-zero");
+        assert_eq!(iam.summary.passed, 5);
+        assert_eq!(iam.suite_counts.len(), 4);
+        assert!(verify_iam_contracts_output(compat_zero).is_err());
+        let iam_missing_pw = "\
+test access_contracts::a ... ok
+test identity_contracts::b ... ok
+test combined_iam_contracts::c ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored;
+";
+        assert!(verify_iam_contracts_output(iam_missing_pw).is_err());
 
         let pg_five =
             "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n";

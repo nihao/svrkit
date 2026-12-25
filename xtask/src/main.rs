@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 //! Workspace verification runner (`cargo run -p xtask -- verify`) enforcing `SK-AR-01`,
-//! `SK-AR-02`, `SK-AR-07`, `SK-AR-08`, dependency isolation, full WP-7 §7 feature/contract/example
-//! verification, and explicit `SVRKIT_TEST_PG_URL` PostgreSQL integration status reporting.
+//! `SK-AR-02`, core protocol-purity, DB HTTP-isolation, root prelude symbol budget, `SK-AR-07`,
+//! dependency isolation, full 0.3 feature/contract/example verification, and explicit
+//! `SVRKIT_TEST_PG_URL` PostgreSQL integration status reporting.
 
 mod audit;
 mod dag;
@@ -60,6 +61,14 @@ fn cargo_bin() -> String {
 
 fn owned_args(args: &[&str]) -> Vec<String> {
     args.iter().map(|&s| s.to_owned()).collect()
+}
+
+fn format_suite_counts(counts: &[(&str, usize)]) -> String {
+    counts
+        .iter()
+        .map(|(name, count)| format!("{name}={count}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn redact_secret(text: &str, secret: Option<&str>) -> String {
@@ -149,7 +158,7 @@ fn run_postgres_gate(root: &Path) -> Result<(), String> {
     let args = owned_args(&[
         "test",
         "-p",
-        "svrkit-db-postgres",
+        "svrkit-postgres",
         "--test",
         "postgres",
         "--",
@@ -157,7 +166,7 @@ fn run_postgres_gate(root: &Path) -> Result<(), String> {
     ]);
     let stdout = run_cargo_output_redacted(root, &args, Some(&secret_url))?;
     let summary = matrix::verify_min_passed(
-        "svrkit-db-postgres --test postgres --ignored",
+        "svrkit-postgres --test postgres --ignored",
         &stdout,
         MIN_PG_IGNORED_TESTS,
     )?;
@@ -183,10 +192,18 @@ fn run_verify() -> Result<(), String> {
 
     log_stdout("==> [SK-AR-02] Auditing pure-core dependencies & production AST");
     dag::verify_pure_core_deps(&metadata)?;
-    audit::verify_pure_core_sources(&root)?;
+    let library_files = audit::collect_library_rs_files(&root, &metadata)?;
+    audit::verify_pure_core_sources(&root, &library_files)?;
+
+    log_stdout(
+        "==> [Boundaries] Auditing core protocol-purity, DB HTTP-isolation & prelude budget",
+    );
+    audit::verify_core_protocol_purity(&root, &library_files)?;
+    audit::verify_db_http_isolation(&root, &library_files)?;
+    audit::verify_prelude_budget(&root)?;
 
     log_stdout("==> [SK-AR-07] Auditing library production AST for product-neutrality");
-    audit::verify_product_neutrality(&root)?;
+    audit::verify_product_neutrality(&root, &library_files)?;
 
     log_stdout("==> [Isolation] Auditing cargo tree -e normal dependency boundaries");
     matrix::verify_cargo_tree_isolation(&root, run_cargo_output)?;
@@ -299,15 +316,28 @@ fn run_verify() -> Result<(), String> {
         ]),
     )?;
     let compat = matrix::verify_compatibility_output(&compat_out)?;
-    let suite_desc: Vec<String> = compat
-        .suite_counts
-        .iter()
-        .map(|(name, count)| format!("{name}={count}"))
-        .collect();
     log_stdout(&format!(
         "  ok: compatibility ({} passed: {})",
         compat.summary.passed,
-        suite_desc.join(", ")
+        format_suite_counts(&compat.suite_counts)
+    ));
+
+    let iam_out = run_cargo_output(
+        &root,
+        &owned_args(&[
+            "test",
+            "-p",
+            "svrkit",
+            "--test",
+            "iam_contracts",
+            "--all-features",
+        ]),
+    )?;
+    let iam_contracts = matrix::verify_iam_contracts_output(&iam_out)?;
+    log_stdout(&format!(
+        "  ok: iam_contracts ({} passed: {})",
+        iam_contracts.summary.passed,
+        format_suite_counts(&iam_contracts.suite_counts)
     ));
 
     log_stdout("==> [Matrix] Running independent root `svrkit` feature checks & tests");
@@ -315,7 +345,9 @@ fn run_verify() -> Result<(), String> {
         run_feature_run(&root, &run)?;
     }
 
-    log_stdout("==> [Sub-crates] Running independent `--no-default-features` checks & tests");
+    log_stdout(
+        "==> [Sub-crates] Running independent `--no-default-features` & isolated feature checks",
+    );
     for run in matrix::build_subcrate_no_default_matrix() {
         run_feature_run(&root, &run)?;
     }

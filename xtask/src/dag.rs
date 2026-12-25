@@ -2,6 +2,7 @@
 //! backed by minimal serde deserialization of `cargo metadata --no-deps --format-version 1`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use serde::Deserialize;
 
@@ -9,40 +10,40 @@ use serde::Deserialize;
 const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
     ("svrkit-core", &[]),
     ("svrkit-auth", &["svrkit-core"]),
-    ("svrkit-config", &["svrkit-core"]),
-    ("svrkit-runtime", &["svrkit-core"]),
+    ("svrkit-config", &[]),
+    ("svrkit-runtime", &[]),
+    ("svrkit-http", &["svrkit-core"]),
     (
-        "svrkit-http",
-        &["svrkit-core", "svrkit-runtime", "svrkit-auth"],
-    ),
-    (
-        "svrkit-host",
+        "svrkit-axum",
         &[
             "svrkit-core",
             "svrkit-http",
             "svrkit-runtime",
-            "svrkit-config",
+            "svrkit-auth",
         ],
     ),
+    ("svrkit-server", &["svrkit-runtime", "svrkit-config"]),
     (
         "svrkit-testing",
-        &[
-            "svrkit-core",
-            "svrkit-host",
-            "svrkit-http",
-            "svrkit-runtime",
-            "svrkit-config",
-        ],
+        &["svrkit-axum", "svrkit-http", "svrkit-runtime"],
     ),
     (
-        "svrkit-client",
+        "svrkit-http-client",
         &["svrkit-core", "svrkit-runtime", "svrkit-config"],
     ),
-    ("svrkit-storage", &["svrkit-core", "svrkit-runtime"]),
+    (
+        "svrkit-llm",
+        &["svrkit-config", "svrkit-http-client", "svrkit-runtime"],
+    ),
+    ("svrkit-object-store", &["svrkit-core", "svrkit-runtime"]),
     ("svrkit-openapi", &["svrkit-core"]),
-    ("svrkit-db-sqlite", &["svrkit-core", "svrkit-runtime"]),
-    ("svrkit-db-postgres", &["svrkit-core", "svrkit-runtime"]),
-    ("svrkit-mcp", &["svrkit-core", "svrkit-http"]),
+    ("svrkit-sqlite", &["svrkit-core", "svrkit-runtime"]),
+    ("svrkit-postgres", &["svrkit-core", "svrkit-runtime"]),
+    ("svrkit-iam", &["svrkit-core", "svrkit-auth"]),
+    (
+        "svrkit-mcp-gateway",
+        &["svrkit-core", "svrkit-axum", "svrkit-http"],
+    ),
     (
         "svrkit",
         &[
@@ -51,36 +52,24 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
             "svrkit-config",
             "svrkit-runtime",
             "svrkit-http",
-            "svrkit-host",
+            "svrkit-axum",
+            "svrkit-server",
             "svrkit-testing",
-            "svrkit-client",
-            "svrkit-storage",
+            "svrkit-http-client",
+            "svrkit-iam",
+            "svrkit-llm",
+            "svrkit-object-store",
             "svrkit-openapi",
-            "svrkit-db-sqlite",
-            "svrkit-db-postgres",
-            "svrkit-mcp",
+            "svrkit-sqlite",
+            "svrkit-postgres",
+            "svrkit-mcp-gateway",
         ],
     ),
     ("xtask", &[]),
 ];
 
-/// Optional adapter and lower-layer crates that must never depend on `svrkit-host` (`SK-AR-01`).
-const ADAPTERS_FORBIDDEN_HOST: &[&str] = &[
-    "svrkit-core",
-    "svrkit-auth",
-    "svrkit-config",
-    "svrkit-runtime",
-    "svrkit-http",
-    "svrkit-client",
-    "svrkit-storage",
-    "svrkit-openapi",
-    "svrkit-db-sqlite",
-    "svrkit-db-postgres",
-    "svrkit-mcp",
-];
-
 /// Pure L0 crates whose normal dependencies are audited under `SK-AR-02`.
-const PURE_CORE_CRATES: &[&str] = &["svrkit-core", "svrkit-auth"];
+const PURE_CORE_CRATES: &[&str] = &["svrkit-core", "svrkit-auth", "svrkit-http", "svrkit-iam"];
 
 const FORBIDDEN_PURE_DEPS: &[&str] = &[
     "tokio",
@@ -92,77 +81,138 @@ const FORBIDDEN_PURE_DEPS: &[&str] = &[
     "sqlx",
     "rmcp",
     "dotenvy",
+    "rustls",
+    "tracing-subscriber",
+    "oauth2",
+    "getrandom",
+    "rand",
 ];
 
-/// Workspace crates that must remain optional on the root `svrkit` facade so default `http+host`
-/// never pulls auth/client/storage/openapi/db/mcp unconditionally.
-const OPTIONAL_FACADE_CRATES: &[&str] = &[
-    "svrkit-auth",
-    "svrkit-client",
-    "svrkit-storage",
-    "svrkit-openapi",
-    "svrkit-db-sqlite",
-    "svrkit-db-postgres",
-    "svrkit-mcp",
+/// Database adapter crates that must never normal-depend on HTTP layers or clients.
+const DB_ADAPTER_CRATES: &[&str] = &["svrkit-sqlite", "svrkit-postgres"];
+
+const FORBIDDEN_DB_HTTP_DEPS: &[&str] = &[
+    "svrkit-http",
+    "svrkit-axum",
+    "svrkit-server",
+    "svrkit-testing",
+    "svrkit-http-client",
+    "svrkit-llm",
+    "axum",
+    "reqwest",
 ];
 
-/// Optional features/deps that must not be enabled by `svrkit`'s `default = ["http", "host"]`.
+/// Legacy 0.2 feature names removed in 0.3 that must never reappear on `svrkit` or `svrkit-server`
+/// (matched by exact feature key; `http` is intentionally retained as the pure protocol feature).
+pub const FORBIDDEN_LEGACY_FEATURES: &[&str] = &[
+    "ai-client",
+    "telemetry-tracing",
+    "host",
+    "client",
+    "client-router",
+    "storage",
+    "db-postgres",
+    "db-sqlite",
+    "mcp",
+    "test-support",
+];
+
+/// Optional features/deps that must not be enabled by `svrkit`'s `default = ["server"]`.
 const FORBIDDEN_DEFAULT_FACADE_TARGETS: &[&str] = &[
     "auth",
     "dep:svrkit-auth",
     "svrkit-auth",
-    "svrkit-http/auth",
-    "svrkit-http?/auth",
+    "svrkit-axum/auth",
+    "svrkit-axum?/auth",
     "svrkit-testing/auth",
     "svrkit-testing?/auth",
-    "client",
-    "ai-client",
-    "client-router",
-    "dep:svrkit-client",
-    "svrkit-client",
-    "storage",
+    "testing",
+    "dep:svrkit-testing",
+    "svrkit-testing",
+    "http-client",
+    "http-client-router",
+    "dep:svrkit-http-client",
+    "svrkit-http-client",
+    "llm",
+    "dep:svrkit-llm",
+    "svrkit-llm",
+    "object-store",
     "s3-presign",
-    "dep:svrkit-storage",
-    "svrkit-storage",
+    "dep:svrkit-object-store",
+    "svrkit-object-store",
     "openapi",
+    "openapi-axum",
     "openapi-utoipa",
     "openapi-schemars",
     "openapi-scalar",
     "dep:svrkit-openapi",
     "svrkit-openapi",
-    "db-sqlite",
-    "dep:svrkit-db-sqlite",
-    "svrkit-db-sqlite",
-    "db-postgres",
-    "dep:svrkit-db-postgres",
-    "svrkit-db-postgres",
-    "mcp",
-    "dep:svrkit-mcp",
-    "svrkit-mcp",
+    "sqlite",
+    "dep:svrkit-sqlite",
+    "svrkit-sqlite",
+    "postgres",
+    "dep:svrkit-postgres",
+    "svrkit-postgres",
+    "mcp-gateway",
+    "dep:svrkit-mcp-gateway",
+    "svrkit-mcp-gateway",
     "telemetry",
-    "telemetry-tracing",
+    "svrkit-server/telemetry",
     "rustls-ring",
-    "svrkit-host/telemetry",
-    "svrkit-host/telemetry-tracing",
-    "svrkit-host/rustls-ring",
+    "svrkit-server/rustls-ring",
+    "dotenv",
+    "toml",
+    "svrkit-config/dotenv",
+    "svrkit-config/toml",
+    "iam",
+    "iam-access",
+    "iam-identity",
+    "iam-password",
+    "iam-oidc",
+    "dep:svrkit-iam",
+    "svrkit-iam",
+    "svrkit-iam/access",
+    "svrkit-iam/identity",
+    "svrkit-iam/password",
+    "svrkit-http-client/oidc",
 ];
 
-/// Required WP-7 executable examples registered in Cargo metadata.
+const ROOT_IAM_EXACT_FEATURES: &[(&str, &[&str])] = &[
+    ("iam-access", &["dep:svrkit-iam", "svrkit-iam/access"]),
+    ("iam-identity", &["dep:svrkit-iam", "svrkit-iam/identity"]),
+    ("iam", &["iam-access", "iam-identity"]),
+    ("iam-password", &["dep:svrkit-iam", "svrkit-iam/password"]),
+    (
+        "iam-oidc",
+        &["iam-identity", "http-client", "svrkit-http-client/oidc"],
+    ),
+];
+
+const IAM_EXACT_FEATURES: &[(&str, &[&str])] = &[
+    ("default", &[]),
+    ("access", &["dep:svrkit-core"]),
+    ("identity", &["dep:svrkit-auth", "dep:svrkit-core"]),
+    ("password", &["dep:argon2", "dep:secrecy"]),
+];
+
+/// Required executable examples registered in Cargo metadata.
 pub const REQUIRED_EXAMPLES: &[&str] = &["minimal", "modular-fcis-api", "streaming-sse"];
 
 /// Required integration test targets registered on the root `svrkit` package.
-const REQUIRED_ROOT_TESTS: &[&str] = &["integration", "compatibility"];
+const REQUIRED_ROOT_TESTS: &[&str] = &["integration", "compatibility", "iam_contracts"];
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct CargoMetadata {
     pub packages: Vec<Package>,
     pub workspace_members: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Package {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub manifest_path: PathBuf,
     #[serde(default)]
     pub dependencies: Vec<Dependency>,
     #[serde(default)]
@@ -171,20 +221,26 @@ pub struct Package {
     pub targets: Vec<Target>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Dependency {
     pub name: String,
     #[serde(default)]
     pub kind: Option<String>,
     #[serde(default)]
     pub optional: bool,
+    #[serde(default)]
+    pub uses_default_features: Option<bool>,
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Target {
     pub name: String,
     #[serde(default)]
     pub kind: Vec<String>,
+    #[serde(default)]
+    pub src_path: PathBuf,
 }
 
 impl Dependency {
@@ -245,15 +301,6 @@ pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
             )
         })?;
 
-        if pkg.name == "svrkit"
-            && feature_enables_any(&pkg.features, "default", FORBIDDEN_DEFAULT_FACADE_TARGETS)
-        {
-            return Err(
-                "root facade `svrkit` default feature must not enable auth/client/storage/openapi/db/mcp/telemetry/tls"
-                    .to_owned(),
-            );
-        }
-
         let mut direct_ws_deps = Vec::new();
         for dep in pkg.dependencies.iter().filter(|d| d.is_normal()) {
             if pkg.name == "svrkit" && !ws_names.contains(dep.name.as_str()) {
@@ -263,13 +310,22 @@ pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
                 ));
             }
 
+            if DB_ADAPTER_CRATES.contains(&pkg.name.as_str())
+                && FORBIDDEN_DB_HTTP_DEPS.contains(&dep.name.as_str())
+            {
+                return Err(format!(
+                    "SK-AR-01 violation: database adapter `{}` must not normal-depend on HTTP/client crate `{}`",
+                    pkg.name, dep.name
+                ));
+            }
+
             if !ws_names.contains(dep.name.as_str()) {
                 continue;
             }
 
-            if dep.name == "svrkit-host" && ADAPTERS_FORBIDDEN_HOST.contains(&pkg.name.as_str()) {
+            if dep.name == "svrkit-server" && pkg.name != "svrkit" {
                 return Err(format!(
-                    "SK-AR-01 violation: adapter/layer crate `{}` must not depend on `svrkit-host`",
+                    "SK-AR-01 violation: workspace crate `{}` must not normal-depend on `svrkit-server` (only root `svrkit` may)",
                     pkg.name
                 ));
             }
@@ -282,20 +338,34 @@ pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
             }
 
             if pkg.name == "svrkit"
-                && OPTIONAL_FACADE_CRATES.contains(&dep.name.as_str())
+                && !matches!(
+                    dep.name.as_str(),
+                    "svrkit-core" | "svrkit-config" | "svrkit-runtime"
+                )
                 && !dep.optional
             {
                 return Err(format!(
-                    "root facade `svrkit` must keep `{}` optional so default `http+host` stays isolated",
+                    "root facade `svrkit` must keep `{}` optional so `--no-default-features` and default `server` stay isolated",
                     dep.name
                 ));
             }
 
-            if pkg.name == "svrkit-http" && dep.name == "svrkit-auth" {
-                verify_http_auth_feature_gating(pkg, dep)?;
+            if pkg.name == "svrkit-axum" && dep.name == "svrkit-auth" {
+                verify_axum_auth_feature_gating(pkg, dep)?;
             }
 
             direct_ws_deps.push(dep.name.clone());
+        }
+
+        match pkg.name.as_str() {
+            "svrkit" => verify_root_facade_features(pkg)?,
+            "svrkit-server" => verify_server_features(pkg)?,
+            "svrkit-testing" => verify_testing_features(pkg)?,
+            "svrkit-openapi" => verify_openapi_features(pkg)?,
+            "svrkit-http-client" => verify_http_client_features(pkg)?,
+            "svrkit-iam" => verify_iam_features(pkg)?,
+            "svrkit-object-store" => verify_object_store_features(pkg)?,
+            _ => {}
         }
 
         graph.insert(pkg.name.clone(), direct_ws_deps);
@@ -335,16 +405,376 @@ pub fn verify_required_targets(metadata: &CargoMetadata) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_http_auth_feature_gating(pkg: &Package, dep: &Dependency) -> Result<(), String> {
+fn verify_no_legacy_features(pkg: &Package) -> Result<(), String> {
+    for &legacy in FORBIDDEN_LEGACY_FEATURES {
+        if pkg.features.contains_key(legacy) {
+            return Err(format!(
+                "`{}` must not declare removed 0.2 feature `{legacy}`",
+                pkg.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_root_facade_features(pkg: &Package) -> Result<(), String> {
+    verify_no_legacy_features(pkg)?;
+
+    if let Some(default_entries) = pkg.features.get("default")
+        && default_entries.as_slice() != ["server"]
+    {
+        return Err(format!(
+            "root facade `svrkit` `default` feature must be exactly `[\"server\"]` (indirectly enabling axum/http/runtime), found {default_entries:?}"
+        ));
+    }
+
+    if feature_enables_any(&pkg.features, "default", FORBIDDEN_DEFAULT_FACADE_TARGETS) {
+        return Err(
+            "root facade `svrkit` default feature must not enable auth/testing/client/llm/storage/openapi/db/mcp/telemetry/tls/config-parsers"
+                .to_owned(),
+        );
+    }
+
+    if feature_enables_any(
+        &pkg.features,
+        "testing",
+        &["server", "dep:svrkit-server", "svrkit-server"],
+    ) {
+        return Err(
+            "SK-AR-01 violation: root feature `testing` must not enable `server` / `svrkit-server`"
+                .to_owned(),
+        );
+    }
+
+    if feature_enables_any(
+        &pkg.features,
+        "telemetry",
+        &["rustls-ring", "svrkit-server/rustls-ring"],
+    ) {
+        return Err(
+            "root feature `telemetry` must remain independent from `rustls-ring`".to_owned(),
+        );
+    }
+
+    if feature_enables_any(
+        &pkg.features,
+        "rustls-ring",
+        &["telemetry", "svrkit-server/telemetry"],
+    ) {
+        return Err(
+            "root feature `rustls-ring` must remain independent from `telemetry`".to_owned(),
+        );
+    }
+
+    for client_feat in ["http-client", "http-client-router"] {
+        if feature_enables_any(
+            &pkg.features,
+            client_feat,
+            &["llm", "dep:svrkit-llm", "svrkit-llm"],
+        ) {
+            return Err(format!(
+                "root feature `{client_feat}` must not enable `llm` / `svrkit-llm`"
+            ));
+        }
+    }
+
+    for non_oidc_feat in ["http-client", "http-client-router", "llm"] {
+        if feature_enables_any(
+            &pkg.features,
+            non_oidc_feat,
+            &[
+                "iam-oidc",
+                "svrkit-http-client/oidc",
+                "oidc",
+                "dep:oauth2",
+                "oauth2",
+            ],
+        ) {
+            return Err(format!(
+                "root feature `{non_oidc_feat}` must not enable `oidc` / `oauth2`"
+            ));
+        }
+    }
+
+    if feature_enables_any(
+        &pkg.features,
+        "http",
+        &[
+            "runtime",
+            "axum",
+            "server",
+            "dep:svrkit-axum",
+            "dep:svrkit-server",
+            "svrkit-runtime/tokio",
+        ],
+    ) {
+        return Err(
+            "root feature `http` must stay a pure synchronous protocol subset without runtime/axum/server"
+                .to_owned(),
+        );
+    }
+
+    for db_feat in ["sqlite", "postgres"] {
+        if feature_enables_any(
+            &pkg.features,
+            db_feat,
+            &[
+                "http",
+                "axum",
+                "server",
+                "dep:svrkit-http",
+                "dep:svrkit-axum",
+                "dep:svrkit-server",
+            ],
+        ) {
+            return Err(format!(
+                "root database feature `{db_feat}` must not enable HTTP features (`http`/`axum`/`server`)"
+            ));
+        }
+    }
+
+    require_exact_features(pkg, ROOT_IAM_EXACT_FEATURES)
+}
+
+fn verify_server_features(pkg: &Package) -> Result<(), String> {
+    verify_no_legacy_features(pkg)?;
+
+    if feature_enables_any(
+        &pkg.features,
+        "default",
+        &[
+            "telemetry",
+            "rustls-ring",
+            "dep:tracing-subscriber",
+            "tracing-subscriber",
+            "dep:rustls",
+            "rustls",
+            "dep:svrkit-config",
+            "svrkit-config",
+        ],
+    ) {
+        return Err(
+            "`svrkit-server` default features must not enable `telemetry` or `rustls-ring`"
+                .to_owned(),
+        );
+    }
+
+    if feature_enables_any(
+        &pkg.features,
+        "telemetry",
+        &["rustls-ring", "dep:rustls", "rustls"],
+    ) {
+        return Err(
+            "`svrkit-server` feature `telemetry` must remain tracing-only without `rustls-ring`"
+                .to_owned(),
+        );
+    }
+
+    if feature_enables_any(
+        &pkg.features,
+        "rustls-ring",
+        &["telemetry", "dep:tracing-subscriber", "tracing-subscriber"],
+    ) {
+        return Err(
+            "`svrkit-server` feature `rustls-ring` must remain independent from `telemetry`"
+                .to_owned(),
+        );
+    }
+
+    for dep in pkg.dependencies.iter().filter(|d| d.is_normal()) {
+        if matches!(
+            dep.name.as_str(),
+            "rustls" | "tracing-subscriber" | "svrkit-config"
+        ) && !dep.optional
+        {
+            return Err(format!(
+                "`svrkit-server` must keep `{}` optional behind explicit features",
+                dep.name
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_testing_features(pkg: &Package) -> Result<(), String> {
+    if feature_enables_any(
+        &pkg.features,
+        "default",
+        &["auth", "svrkit-axum/auth", "dep:svrkit-auth", "svrkit-auth"],
+    ) {
+        return Err("`svrkit-testing` default features must not enable `auth`".to_owned());
+    }
+    Ok(())
+}
+
+fn verify_openapi_features(pkg: &Package) -> Result<(), String> {
+    for dep in pkg.dependencies.iter().filter(|d| d.is_normal()) {
+        if matches!(dep.name.as_str(), "axum" | "utoipa" | "schemars") && !dep.optional {
+            return Err(format!(
+                "`svrkit-openapi` must keep `{}` optional so `--no-default-features` stays zero-Tokio",
+                dep.name
+            ));
+        }
+    }
+    if feature_enables_any(
+        &pkg.features,
+        "default",
+        &[
+            "axum",
+            "utoipa",
+            "schemars",
+            "scalar",
+            "dep:axum",
+            "dep:utoipa",
+            "dep:schemars",
+        ],
+    ) {
+        return Err(
+            "`svrkit-openapi` default features must not enable axum/utoipa/schemars/scalar"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn verify_http_client_features(pkg: &Package) -> Result<(), String> {
+    require_optional_deps(pkg, &["axum", "tower", "http-body-util", "oauth2"])?;
+    for dep in pkg
+        .dependencies
+        .iter()
+        .filter(|d| d.is_normal() && d.name == "oauth2")
+    {
+        if dep.uses_default_features == Some(true) {
+            return Err(
+                "`svrkit-http-client` must keep `oauth2` with `default-features = false`"
+                    .to_owned(),
+            );
+        }
+    }
+    if feature_enables_any(
+        &pkg.features,
+        "default",
+        &[
+            "router",
+            "dep:axum",
+            "axum",
+            "dep:tower",
+            "tower",
+            "oidc",
+            "dep:oauth2",
+            "oauth2",
+        ],
+    ) {
+        return Err(
+            "`svrkit-http-client` default features must not enable `router` or `oidc`".to_owned(),
+        );
+    }
+    if feature_enables_any(&pkg.features, "router", &["oidc", "dep:oauth2", "oauth2"]) {
+        return Err(
+            "`svrkit-http-client` feature `router` must not enable `oidc` / `oauth2`".to_owned(),
+        );
+    }
+    require_exact_features(pkg, &[("oidc", &["dep:oauth2"])])
+}
+
+fn verify_iam_features(pkg: &Package) -> Result<(), String> {
+    require_optional_deps(pkg, &["svrkit-auth", "svrkit-core", "argon2", "secrecy"])?;
+    for dep in pkg
+        .dependencies
+        .iter()
+        .filter(|d| d.is_normal() && d.name == "argon2")
+    {
+        if dep.uses_default_features == Some(true)
+            || dep
+                .features
+                .iter()
+                .any(|f| matches!(f.as_str(), "getrandom" | "rand" | "std"))
+        {
+            return Err(
+                "`svrkit-iam` must keep `argon2` with `default-features = false` and without implicit RNG (`getrandom`/`rand`/`std`)"
+                    .to_owned(),
+            );
+        }
+    }
+    require_exact_features(pkg, IAM_EXACT_FEATURES)
+}
+
+fn require_optional_deps(pkg: &Package, names: &[&str]) -> Result<(), String> {
+    for dep in pkg.dependencies.iter().filter(|d| d.is_normal()) {
+        if names.contains(&dep.name.as_str()) && !dep.optional {
+            return Err(format!(
+                "SK-AR-01 violation: `{}` must keep `{}` optional behind an explicit feature",
+                pkg.name, dep.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn require_exact_features(pkg: &Package, expected: &[(&str, &[&str])]) -> Result<(), String> {
+    for &(feat, want) in expected {
+        let actual = pkg
+            .features
+            .get(feat)
+            .ok_or_else(|| format!("`{}` is missing required feature `{feat}`", pkg.name))?;
+        let actual_set: BTreeSet<&str> = actual.iter().map(String::as_str).collect();
+        let want_set: BTreeSet<&str> = want.iter().copied().collect();
+        if actual_set != want_set {
+            return Err(format!(
+                "`{}` feature `{feat}` must equal {want:?}, found {actual:?}",
+                pkg.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_object_store_features(pkg: &Package) -> Result<(), String> {
+    for dep in pkg.dependencies.iter().filter(|d| d.is_normal()) {
+        if matches!(
+            dep.name.as_str(),
+            "tokio" | "reqwest" | "rustls" | "svrkit-runtime" | "bytes" | "webpki-roots"
+        ) && !dep.optional
+        {
+            return Err(format!(
+                "`svrkit-object-store` must keep `{}` optional behind `backend` so `s3-presign` stays zero-Tokio",
+                dep.name
+            ));
+        }
+    }
+    if feature_enables_any(
+        &pkg.features,
+        "default",
+        &[
+            "backend",
+            "dep:tokio",
+            "tokio",
+            "dep:reqwest",
+            "reqwest",
+            "dep:rustls",
+            "rustls",
+            "dep:svrkit-runtime",
+            "svrkit-runtime",
+        ],
+    ) {
+        return Err(
+            "`svrkit-object-store` default features must not enable async `backend`".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn verify_axum_auth_feature_gating(pkg: &Package, dep: &Dependency) -> Result<(), String> {
     if !dep.optional {
         return Err(
-            "SK-AR-01 violation: `svrkit-http` may only depend on `svrkit-auth` as an optional dependency behind an explicit `auth` feature"
+            "SK-AR-01 violation: `svrkit-axum` may only depend on `svrkit-auth` as an optional dependency behind an explicit `auth` feature"
                 .to_owned(),
         );
     }
     if !feature_enables_any(&pkg.features, "auth", &["dep:svrkit-auth", "svrkit-auth"]) {
         return Err(
-            "SK-AR-01 violation: `svrkit-http` depends on `svrkit-auth` without an explicit `auth` feature enabling it"
+            "SK-AR-01 violation: `svrkit-axum` depends on `svrkit-auth` without an explicit `auth` feature enabling it"
                 .to_owned(),
         );
     }
@@ -354,7 +784,7 @@ fn verify_http_auth_feature_gating(pkg: &Package, dep: &Dependency) -> Result<()
         &["auth", "dep:svrkit-auth", "svrkit-auth"],
     ) {
         return Err(
-            "SK-AR-01 violation: `svrkit-http` default features must not enable `auth` / `svrkit-auth`"
+            "SK-AR-01 violation: `svrkit-axum` default features must not enable `auth` / `svrkit-auth`"
                 .to_owned(),
         );
     }
@@ -469,10 +899,15 @@ mod tests {
     fn dag_cycle_detector_accepts_acyclic_and_rejects_cycles() {
         let acyclic = BTreeMap::from([
             ("svrkit-core".to_owned(), vec![]),
-            ("svrkit-runtime".to_owned(), vec!["svrkit-core".to_owned()]),
+            ("svrkit-http".to_owned(), vec!["svrkit-core".to_owned()]),
+            ("svrkit-runtime".to_owned(), vec![]),
             (
-                "svrkit-http".to_owned(),
-                vec!["svrkit-core".to_owned(), "svrkit-runtime".to_owned()],
+                "svrkit-axum".to_owned(),
+                vec![
+                    "svrkit-core".to_owned(),
+                    "svrkit-http".to_owned(),
+                    "svrkit-runtime".to_owned(),
+                ],
             ),
         ]);
         assert!(detect_cycles(&acyclic).is_ok());
@@ -487,10 +922,10 @@ mod tests {
     }
 
     #[test]
-    fn pure_core_and_dag_ignore_dev_deps_but_enforce_normal_deps() {
+    fn pure_core_crates_include_core_auth_http_and_ignore_dev_deps() {
         let meta = parse_meta(
             r#"{
-                "workspace_members": ["id-core", "id-auth"],
+                "workspace_members": ["id-core", "id-auth", "id-http"],
                 "packages": [
                     {
                         "id": "id-core",
@@ -505,7 +940,16 @@ mod tests {
                         "name": "svrkit-auth",
                         "dependencies": [
                             { "name": "svrkit-core", "kind": null },
-                            { "name": "svrkit-host", "kind": "dev" }
+                            { "name": "svrkit-server", "kind": "dev" }
+                        ]
+                    },
+                    {
+                        "id": "id-http",
+                        "name": "svrkit-http",
+                        "dependencies": [
+                            { "name": "svrkit-core", "kind": null },
+                            { "name": "percent-encoding", "kind": null },
+                            { "name": "tokio", "kind": "dev" }
                         ]
                     }
                 ]
@@ -514,7 +958,7 @@ mod tests {
         assert!(verify_workspace_dag(&meta).is_ok());
         assert!(verify_pure_core_deps(&meta).is_ok());
 
-        let bad_pure = parse_meta(
+        for bad in [
             r#"{
                 "workspace_members": ["id-core"],
                 "packages": [{
@@ -523,37 +967,153 @@ mod tests {
                     "dependencies": [{ "name": "tokio", "kind": null }]
                 }]
             }"#,
-        );
-        assert!(verify_pure_core_deps(&bad_pure).is_err());
-
-        let bad_adapter = parse_meta(
             r#"{
-                "workspace_members": ["id-client", "id-host"],
-                "packages": [
-                    {
-                        "id": "id-client",
-                        "name": "svrkit-client",
-                        "dependencies": [{ "name": "svrkit-host", "kind": null }]
-                    },
-                    { "id": "id-host", "name": "svrkit-host", "dependencies": [] }
-                ]
+                "workspace_members": ["id-http"],
+                "packages": [{
+                    "id": "id-http",
+                    "name": "svrkit-http",
+                    "dependencies": [{ "name": "tokio", "kind": null }]
+                }]
             }"#,
-        );
-        let err = verify_workspace_dag(&bad_adapter).expect_err("adapter must not depend on host");
-        assert!(err.contains("svrkit-host"));
+            r#"{
+                "workspace_members": ["id-http"],
+                "packages": [{
+                    "id": "id-http",
+                    "name": "svrkit-http",
+                    "dependencies": [{ "name": "axum", "kind": null }]
+                }]
+            }"#,
+        ] {
+            assert!(
+                verify_pure_core_deps(&parse_meta(bad)).is_err(),
+                "expected pure-core dep violation for `{bad}`"
+            );
+        }
     }
 
     #[test]
-    fn http_may_depend_on_auth_only_behind_explicit_non_default_auth_feature() {
+    fn adapters_including_testing_and_llm_must_not_normal_depend_on_server() {
+        for adapter in [
+            "svrkit-testing",
+            "svrkit-http-client",
+            "svrkit-llm",
+            "svrkit-http",
+        ] {
+            let bad = parse_meta(&format!(
+                r#"{{
+                    "workspace_members": ["id-adapter", "id-server"],
+                    "packages": [
+                        {{
+                            "id": "id-adapter",
+                            "name": "{adapter}",
+                            "dependencies": [{{ "name": "svrkit-server", "kind": null }}]
+                        }},
+                        {{ "id": "id-server", "name": "svrkit-server", "dependencies": [] }}
+                    ]
+                }}"#
+            ));
+            let err =
+                verify_workspace_dag(&bad).expect_err("adapter/testing must not depend on server");
+            assert!(err.contains("svrkit-server"));
+        }
+
+        // http-client must not depend on llm; sqlite/postgres must not depend on http.
+        let bad_client_llm = parse_meta(
+            r#"{
+                "workspace_members": ["id-client", "id-llm"],
+                "packages": [
+                    {
+                        "id": "id-client",
+                        "name": "svrkit-http-client",
+                        "dependencies": [{ "name": "svrkit-llm", "kind": null }]
+                    },
+                    { "id": "id-llm", "name": "svrkit-llm", "dependencies": [] }
+                ]
+            }"#,
+        );
+        assert!(verify_workspace_dag(&bad_client_llm).is_err());
+
+        let bad_db_http = parse_meta(
+            r#"{
+                "workspace_members": ["id-pg", "id-http"],
+                "packages": [
+                    {
+                        "id": "id-pg",
+                        "name": "svrkit-postgres",
+                        "dependencies": [{ "name": "svrkit-http", "kind": null }]
+                    },
+                    { "id": "id-http", "name": "svrkit-http", "dependencies": [] }
+                ]
+            }"#,
+        );
+        assert!(verify_workspace_dag(&bad_db_http).is_err());
+
+        // Valid 0.3 testing and llm edges pass.
         let valid = parse_meta(
             r#"{
-                "workspace_members": ["id-core", "id-auth", "id-http"],
+                "workspace_members": ["id-core", "id-cfg", "id-rt", "id-http", "id-axum", "id-test", "id-client", "id-llm"],
+                "packages": [
+                    { "id": "id-core", "name": "svrkit-core", "dependencies": [] },
+                    { "id": "id-cfg", "name": "svrkit-config", "dependencies": [] },
+                    { "id": "id-rt", "name": "svrkit-runtime", "dependencies": [] },
+                    { "id": "id-http", "name": "svrkit-http", "dependencies": [{ "name": "svrkit-core" }] },
+                    {
+                        "id": "id-axum",
+                        "name": "svrkit-axum",
+                        "dependencies": [
+                            { "name": "svrkit-core" },
+                            { "name": "svrkit-http" },
+                            { "name": "svrkit-runtime" }
+                        ]
+                    },
+                    {
+                        "id": "id-test",
+                        "name": "svrkit-testing",
+                        "features": { "default": [], "auth": ["svrkit-axum/auth"] },
+                        "dependencies": [
+                            { "name": "svrkit-axum" },
+                            { "name": "svrkit-http" },
+                            { "name": "svrkit-runtime" }
+                        ]
+                    },
+                    {
+                        "id": "id-client",
+                        "name": "svrkit-http-client",
+                        "features": { "default": [], "router": ["dep:axum"], "oidc": ["dep:oauth2"] },
+                        "dependencies": [
+                            { "name": "svrkit-core" },
+                            { "name": "svrkit-config" },
+                            { "name": "svrkit-runtime" },
+                            { "name": "axum", "optional": true },
+                            { "name": "oauth2", "optional": true }
+                        ]
+                    },
+                    {
+                        "id": "id-llm",
+                        "name": "svrkit-llm",
+                        "dependencies": [
+                            { "name": "svrkit-config" },
+                            { "name": "svrkit-http-client" },
+                            { "name": "svrkit-runtime" }
+                        ]
+                    }
+                ]
+            }"#,
+        );
+        assert!(verify_workspace_dag(&valid).is_ok());
+    }
+
+    #[test]
+    fn axum_may_depend_on_auth_only_behind_explicit_non_default_auth_feature() {
+        let valid = parse_meta(
+            r#"{
+                "workspace_members": ["id-core", "id-auth", "id-axum"],
                 "packages": [
                     { "id": "id-core", "name": "svrkit-core", "dependencies": [] },
                     { "id": "id-auth", "name": "svrkit-auth", "dependencies": [{ "name": "svrkit-core" }] },
                     {
-                        "id": "id-http",
-                        "name": "svrkit-http",
+                        "id": "id-axum",
+                        "name": "svrkit-axum",
                         "features": { "default": [], "auth": ["dep:svrkit-auth"] },
                         "dependencies": [
                             { "name": "svrkit-core" },
@@ -567,36 +1127,36 @@ mod tests {
 
         for bad in [
             r#"{
-                "workspace_members": ["id-auth", "id-http"],
+                "workspace_members": ["id-auth", "id-axum"],
                 "packages": [
                     { "id": "id-auth", "name": "svrkit-auth", "dependencies": [] },
                     {
-                        "id": "id-http",
-                        "name": "svrkit-http",
+                        "id": "id-axum",
+                        "name": "svrkit-axum",
                         "features": { "auth": ["dep:svrkit-auth"] },
                         "dependencies": [{ "name": "svrkit-auth", "optional": false }]
                     }
                 ]
             }"#,
             r#"{
-                "workspace_members": ["id-auth", "id-http"],
+                "workspace_members": ["id-auth", "id-axum"],
                 "packages": [
                     { "id": "id-auth", "name": "svrkit-auth", "dependencies": [] },
                     {
-                        "id": "id-http",
-                        "name": "svrkit-http",
+                        "id": "id-axum",
+                        "name": "svrkit-axum",
                         "features": { "default": ["auth"], "auth": ["dep:svrkit-auth"] },
                         "dependencies": [{ "name": "svrkit-auth", "optional": true }]
                     }
                 ]
             }"#,
             r#"{
-                "workspace_members": ["id-auth", "id-http"],
+                "workspace_members": ["id-auth", "id-axum"],
                 "packages": [
                     { "id": "id-auth", "name": "svrkit-auth", "dependencies": [] },
                     {
-                        "id": "id-http",
-                        "name": "svrkit-http",
+                        "id": "id-axum",
+                        "name": "svrkit-axum",
                         "features": { "default": [] },
                         "dependencies": [{ "name": "svrkit-auth", "optional": true }]
                     }
@@ -608,20 +1168,199 @@ mod tests {
     }
 
     #[test]
-    fn root_facade_default_feature_rejects_optional_adapters_and_tls() {
-        for bad in [
+    fn unregistered_workspace_package_without_deps_is_rejected() {
+        let unregistered = parse_meta(
             r#"{
-                "workspace_members": ["id-root", "id-auth"],
+                "workspace_members": ["id-new"],
+                "packages": [{
+                    "id": "id-new",
+                    "name": "svrkit-unregistered",
+                    "dependencies": []
+                }]
+            }"#,
+        );
+        let err = verify_workspace_dag(&unregistered)
+            .expect_err("unregistered workspace package must be rejected");
+        assert!(err.contains("svrkit-unregistered"));
+        assert!(err.contains("ALLOWED_WORKSPACE_EDGES"));
+    }
+
+    #[test]
+    fn root_facade_and_server_enforce_03_feature_boundaries_and_reject_legacy_names() {
+        let valid = parse_meta(
+            r#"{
+                "workspace_members": ["id-root", "id-server", "id-core", "id-rt", "id-cfg"],
                 "packages": [
-                    { "id": "id-auth", "name": "svrkit-auth", "dependencies": [] },
+                    { "id": "id-core", "name": "svrkit-core", "dependencies": [] },
+                    { "id": "id-rt", "name": "svrkit-runtime", "dependencies": [] },
+                    { "id": "id-cfg", "name": "svrkit-config", "dependencies": [] },
+                    {
+                        "id": "id-server",
+                        "name": "svrkit-server",
+                        "features": {
+                            "default": [],
+                            "telemetry": ["dep:tracing-subscriber", "dep:svrkit-config"],
+                            "rustls-ring": ["dep:rustls"]
+                        },
+                        "dependencies": [
+                            { "name": "svrkit-runtime" },
+                            { "name": "svrkit-config", "optional": true },
+                            { "name": "tracing-subscriber", "optional": true },
+                            { "name": "rustls", "optional": true }
+                        ]
+                    },
                     {
                         "id": "id-root",
                         "name": "svrkit",
-                        "features": { "default": ["auth"], "auth": ["dep:svrkit-auth"] },
-                        "dependencies": [{ "name": "svrkit-auth", "optional": true }]
+                        "features": {
+                            "default": ["server"],
+                            "runtime": ["svrkit-runtime/tokio"],
+                            "http": ["dep:svrkit-http"],
+                            "auth": ["dep:svrkit-auth", "svrkit-axum?/auth", "svrkit-testing?/auth"],
+                            "iam-access": ["dep:svrkit-iam", "svrkit-iam/access"],
+                            "iam-identity": ["dep:svrkit-iam", "svrkit-iam/identity"],
+                            "iam": ["iam-access", "iam-identity"],
+                            "iam-password": ["dep:svrkit-iam", "svrkit-iam/password"],
+                            "iam-oidc": ["iam-identity", "http-client", "svrkit-http-client/oidc"],
+                            "axum": ["http", "runtime", "dep:svrkit-axum"],
+                            "server": ["axum", "dep:svrkit-server"],
+                            "telemetry": ["server", "svrkit-server/telemetry"],
+                            "rustls-ring": ["server", "svrkit-server/rustls-ring"],
+                            "s3-presign": ["dep:svrkit-object-store"],
+                            "object-store": ["s3-presign", "svrkit-object-store/backend"],
+                            "http-client": ["dep:svrkit-http-client"],
+                            "http-client-router": ["http-client", "svrkit-http-client/router"],
+                            "llm": ["http-client", "dep:svrkit-llm"],
+                            "openapi": ["dep:svrkit-openapi"],
+                            "openapi-axum": ["openapi", "svrkit-openapi/axum"],
+                            "openapi-utoipa": ["openapi", "svrkit-openapi/utoipa"],
+                            "openapi-schemars": ["openapi", "svrkit-openapi/schemars"],
+                            "openapi-scalar": ["openapi-axum", "svrkit-openapi/scalar"],
+                            "sqlite": ["dep:svrkit-sqlite"],
+                            "postgres": ["dep:svrkit-postgres"],
+                            "mcp-gateway": ["axum", "dep:svrkit-mcp-gateway"],
+                            "dotenv": ["svrkit-config/dotenv"],
+                            "toml": ["svrkit-config/toml"],
+                            "testing": ["axum", "dep:svrkit-testing"]
+                        },
+                        "dependencies": [
+                            { "name": "svrkit-core" },
+                            { "name": "svrkit-runtime" },
+                            { "name": "svrkit-config" },
+                            { "name": "svrkit-server", "optional": true }
+                        ]
                     }
                 ]
             }"#,
+        );
+        assert!(verify_workspace_dag(&valid).is_ok());
+
+        for legacy in [
+            "ai-client",
+            "telemetry-tracing",
+            "host",
+            "client",
+            "client-router",
+            "storage",
+            "db-postgres",
+            "db-sqlite",
+            "mcp",
+            "test-support",
+        ] {
+            for (id, pkg_name, base_features) in [
+                (
+                    "id-root",
+                    "svrkit",
+                    r#""default": ["server"], "server": [], "#,
+                ),
+                ("id-server", "svrkit-server", r#""default": [], "#),
+            ] {
+                let bad_legacy = parse_meta(&format!(
+                    r#"{{
+                        "workspace_members": ["{id}"],
+                        "packages": [{{
+                            "id": "{id}",
+                            "name": "{pkg_name}",
+                            "features": {{ {base_features}"{legacy}": [] }},
+                            "dependencies": []
+                        }}]
+                    }}"#
+                ));
+                let err = verify_workspace_dag(&bad_legacy)
+                    .expect_err("removed 0.2 feature must be rejected");
+                assert!(
+                    err.contains(pkg_name) && err.contains(legacy),
+                    "error `{err}` should name package `{pkg_name}` and removed feature `{legacy}`"
+                );
+            }
+        }
+
+        for bad in [
+            // Default must be ["server"], not ["axum", "server"] or ["auth"].
+            r#"{
+                "workspace_members": ["id-root"],
+                "packages": [{
+                    "id": "id-root",
+                    "name": "svrkit",
+                    "features": { "default": ["axum", "server"], "axum": [], "server": [] },
+                    "dependencies": []
+                }]
+            }"#,
+            // server pulling telemetry via default fails.
+            r#"{
+                "workspace_members": ["id-root"],
+                "packages": [{
+                    "id": "id-root",
+                    "name": "svrkit",
+                    "features": {
+                        "default": ["server"],
+                        "server": ["telemetry"],
+                        "telemetry": ["svrkit-server/telemetry"]
+                    },
+                    "dependencies": []
+                }]
+            }"#,
+            // testing must not enable server.
+            r#"{
+                "workspace_members": ["id-root"],
+                "packages": [{
+                    "id": "id-root",
+                    "name": "svrkit",
+                    "features": { "default": ["server"], "server": [], "testing": ["server"] },
+                    "dependencies": []
+                }]
+            }"#,
+            // telemetry and rustls-ring must stay independent.
+            r#"{
+                "workspace_members": ["id-root"],
+                "packages": [{
+                    "id": "id-root",
+                    "name": "svrkit",
+                    "features": {
+                        "default": ["server"],
+                        "server": [],
+                        "telemetry": ["server", "rustls-ring"],
+                        "rustls-ring": ["server"]
+                    },
+                    "dependencies": []
+                }]
+            }"#,
+            // http-client must not enable llm.
+            r#"{
+                "workspace_members": ["id-root"],
+                "packages": [{
+                    "id": "id-root",
+                    "name": "svrkit",
+                    "features": {
+                        "default": ["server"],
+                        "server": [],
+                        "http-client": ["llm"],
+                        "llm": []
+                    },
+                    "dependencies": []
+                }]
+            }"#,
+            // Optional facade crate declared non-optional.
             r#"{
                 "workspace_members": ["id-root", "id-openapi"],
                 "packages": [
@@ -629,30 +1368,40 @@ mod tests {
                     {
                         "id": "id-root",
                         "name": "svrkit",
-                        "features": { "default": [] },
+                        "features": { "default": ["server"], "server": [] },
                         "dependencies": [{ "name": "svrkit-openapi", "optional": false }]
                     }
                 ]
             }"#,
+            // External normal dependency on root facade.
             r#"{
                 "workspace_members": ["id-root"],
                 "packages": [{
                     "id": "id-root",
                     "name": "svrkit",
-                    "features": { "default": ["telemetry"], "telemetry": ["svrkit-host/telemetry"] },
-                    "dependencies": []
-                }]
-            }"#,
-            r#"{
-                "workspace_members": ["id-root"],
-                "packages": [{
-                    "id": "id-root",
-                    "name": "svrkit",
+                    "features": { "default": ["server"], "server": [] },
                     "dependencies": [{ "name": "serde", "kind": null }]
                 }]
             }"#,
+            // svrkit-server telemetry enabling rustls.
+            r#"{
+                "workspace_members": ["id-server"],
+                "packages": [{
+                    "id": "id-server",
+                    "name": "svrkit-server",
+                    "features": {
+                        "default": [],
+                        "telemetry": ["dep:tracing-subscriber", "rustls-ring"],
+                        "rustls-ring": ["dep:rustls"]
+                    },
+                    "dependencies": []
+                }]
+            }"#,
         ] {
-            assert!(verify_workspace_dag(&parse_meta(bad)).is_err());
+            assert!(
+                verify_workspace_dag(&parse_meta(bad)).is_err(),
+                "expected DAG/feature violation for `{bad}`"
+            );
         }
     }
 
@@ -667,6 +1416,7 @@ mod tests {
                     "targets": [
                         { "name": "integration", "kind": ["test"] },
                         { "name": "compatibility", "kind": ["test"] },
+                        { "name": "iam_contracts", "kind": ["test"] },
                         { "name": "minimal", "kind": ["example"] },
                         { "name": "modular-fcis-api", "kind": ["example"] },
                         { "name": "streaming-sse", "kind": ["example"] }
@@ -685,6 +1435,7 @@ mod tests {
                     "targets": [
                         { "name": "integration", "kind": ["test"] },
                         { "name": "compatibility", "kind": ["test"] },
+                        { "name": "iam_contracts", "kind": ["test"] },
                         { "name": "minimal", "kind": ["example"] }
                     ]
                 }]
@@ -693,5 +1444,122 @@ mod tests {
         let err =
             verify_required_targets(&missing_example).expect_err("missing examples must fail");
         assert!(err.contains("modular-fcis-api"));
+    }
+
+    #[test]
+    fn real_workspace_metadata_and_iam_oidc_mutations() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let output = std::process::Command::new(
+            std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()),
+        )
+        .current_dir(root)
+        .args([
+            "metadata",
+            "--offline",
+            "--no-deps",
+            "--format-version",
+            "1",
+        ])
+        .output()
+        .expect("spawn cargo metadata");
+        assert!(output.status.success(), "cargo metadata failed");
+        let base: CargoMetadata =
+            serde_json::from_slice(&output.stdout).expect("parse cargo metadata JSON");
+        verify_workspace_dag(&base).expect("workspace DAG passes");
+        verify_required_targets(&base).expect("required targets pass");
+        verify_pure_core_deps(&base).expect("pure-core deps pass");
+
+        fn pkg_mut<'a>(meta: &'a mut CargoMetadata, name: &str) -> &'a mut Package {
+            meta.packages
+                .iter_mut()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("missing `{name}`"))
+        }
+        fn add_dep(pkg: &mut Package, name: &str) {
+            pkg.dependencies.push(Dependency {
+                name: name.to_owned(),
+                kind: None,
+                optional: false,
+                uses_default_features: None,
+                features: Vec::new(),
+            });
+        }
+
+        fn dep_mut<'a>(pkg: &'a mut Package, name: &str) -> &'a mut Dependency {
+            pkg.dependencies
+                .iter_mut()
+                .find(|d| d.name == name)
+                .unwrap_or_else(|| panic!("missing dep `{name}`"))
+        }
+        let assert_dag_err = |pkg: &str, mutate: fn(&mut Package)| {
+            let mut mutated = base.clone();
+            mutate(pkg_mut(&mut mutated, pkg));
+            assert!(
+                verify_workspace_dag(&mutated).is_err(),
+                "expected DAG failure on `{pkg}`"
+            );
+        };
+
+        assert_dag_err("svrkit-iam", |p| add_dep(p, "svrkit-http"));
+        assert_dag_err("svrkit-axum", |p| add_dep(p, "svrkit-iam"));
+        assert_dag_err("svrkit", |p| dep_mut(p, "svrkit-iam").optional = false);
+        assert_dag_err("svrkit-iam", |p| dep_mut(p, "svrkit-auth").optional = false);
+        assert_dag_err("svrkit-iam", |p| {
+            dep_mut(p, "argon2").uses_default_features = Some(true);
+        });
+        assert_dag_err("svrkit-iam", |p| {
+            p.features
+                .get_mut("access")
+                .expect("access")
+                .push("dep:svrkit-auth".into());
+        });
+        assert_dag_err("svrkit-iam", |p| {
+            p.features.remove("identity");
+        });
+        assert_dag_err("svrkit", |p| {
+            p.features
+                .get_mut("iam")
+                .expect("iam")
+                .push("iam-password".into());
+        });
+        assert_dag_err("svrkit", |p| {
+            p.features.remove("iam-oidc");
+        });
+        assert_dag_err("svrkit", |p| {
+            p.features
+                .get_mut("iam-oidc")
+                .expect("oidc")
+                .push("server".into());
+        });
+        assert_dag_err("svrkit", |p| {
+            p.features
+                .get_mut("http-client")
+                .expect("hc")
+                .push("svrkit-http-client/oidc".into());
+        });
+        assert_dag_err("svrkit-http-client", |p| {
+            dep_mut(p, "oauth2").optional = false;
+        });
+        assert_dag_err("svrkit-http-client", |p| {
+            p.features.remove("oidc");
+        });
+
+        // Pure-core dep & required target negative mutations.
+        for forbidden in ["oauth2", "getrandom"] {
+            let mut mutated = base.clone();
+            add_dep(pkg_mut(&mut mutated, "svrkit-iam"), forbidden);
+            assert!(verify_pure_core_deps(&mutated).is_err());
+        }
+        let mut missing_target = base.clone();
+        pkg_mut(&mut missing_target, "svrkit")
+            .targets
+            .retain(|t| t.name != "iam_contracts");
+        assert!(
+            verify_required_targets(&missing_target)
+                .expect_err("missing iam_contracts must fail")
+                .contains("iam_contracts")
+        );
     }
 }

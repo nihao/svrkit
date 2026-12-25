@@ -1,27 +1,52 @@
 use serde::{Deserialize, Serialize};
 
-use svrkit::cancel::CancelToken;
-use svrkit::clock::EpochClock;
 use svrkit::config::{
     ConfigIssues, RuntimeEnv, SecretString, expand_env_template, parse_bool_env,
     parse_optional_u64, parse_positive_u32, parse_required_env, require_host_port,
     require_http_url, require_http_url_normalized, require_non_empty, validate_secret_env_template,
 };
-use svrkit::crypto::{
+use svrkit::core::crypto::{
     base64_std_decode, base64_std_encode, base64url_decode, base64url_encode, constant_time_eq,
     hmac_sha256, sha256_hex,
 };
-use svrkit::error::{
-    DiagnosticRedactor, ErrorChain, ErrorKind, ProblemInvalidParam, sanitize_server_problem_fields,
+use svrkit::core::error::{
+    ApplicationError, DataIntegrityError, DiagnosticRedactor, ErrorExposure, ErrorKind,
+    SafeDiagnostic,
 };
-use svrkit::idempotency::{
-    IdempotencyOutcome, StoredIdempotencyError, compute_payload_sha256, evaluate_stored_idempotency,
+use svrkit::core::idempotency::{
+    DigestBindingOutcome, IdempotencyKey, IdempotencyOutcome, IdempotencyScope,
+    StoredIdempotencyRecord, compute_payload_sha256, compute_payload_sha256_bytes,
+    evaluate_digest_binding, evaluate_idempotency_replay,
 };
+use svrkit::core::retry::{
+    CommitPhase, RetryClass, classify_application_error_in_phase, contains_corrupt_fact,
+};
+use svrkit::runtime::cancel::CancellationToken;
+use svrkit::runtime::clock::EpochClock;
 
 #[test]
 fn zero_io_core_contracts_work_without_default_features() {
+    // Base prelude (4 zero-Tokio items)
+    {
+        use svrkit::prelude::{ApplicationError, CancellationToken, IdempotencyKey, RuntimeEnv};
+
+        let cancel = CancellationToken::new();
+        assert!(cancel.checkpoint().is_ok());
+        cancel.cancel();
+        assert!(cancel.checkpoint().is_err());
+
+        let key = IdempotencyKey::parse_printable_128("idem-base-1").expect("key");
+        assert_eq!(key.as_str(), "idem-base-1");
+        assert_eq!(
+            "production".parse::<RuntimeEnv>().expect("env"),
+            RuntimeEnv::Production
+        );
+        let err = ApplicationError::bad_request("INVALID_INPUT", "Invalid input");
+        assert_eq!(err.kind(), ErrorKind::BadRequest);
+    }
+
     // Cancel & clock
-    let cancel = CancelToken::new();
+    let cancel = CancellationToken::new();
     assert!(cancel.checkpoint().is_ok());
     cancel.cancel();
     assert!(cancel.checkpoint().is_err());
@@ -94,7 +119,7 @@ fn zero_io_core_contracts_work_without_default_features() {
         Some(&mac[..])
     );
 
-    // Error redaction & ErrorKind / RFC 9457 sanitization
+    // Fail-closed SafeDiagnostic redaction, protocol-agnostic ErrorKind/ErrorExposure, and retry
     #[derive(Debug, thiserror::Error)]
     #[error("raw-credential=abc")]
     struct SecretErr;
@@ -102,115 +127,365 @@ fn zero_io_core_contracts_work_without_default_features() {
         e.downcast_ref::<SecretErr>()
             .map(|_| "SAFE_SUMMARY".to_owned())
     }
-    let e = SecretErr;
+    let secret_err = SecretErr;
     assert_eq!(
-        ErrorChain::new(&e, Some(DiagnosticRedactor::new(redact))).to_string(),
+        SafeDiagnostic::new(&secret_err, Some(DiagnosticRedactor::new(redact))).to_string(),
         "SAFE_SUMMARY"
     );
-    assert_eq!(ErrorKind::Validation.status_code(), 422);
-    assert!(ErrorKind::Internal.is_server_error());
-    let (detail, hint, params) = sanitize_server_problem_fields(
-        500,
-        Some("raw db err".into()),
-        Some("secret hint".into()),
-        vec![ProblemInvalidParam {
-            name: "f".into(),
-            reason: "r".into(),
-        }],
-        Some("internal error"),
-    );
-    assert_eq!(detail.as_deref(), Some("internal error"));
-    assert_eq!(hint, None);
-    assert!(params.is_empty());
+    let fallback_diag = SafeDiagnostic::new(&secret_err, None).to_string();
+    assert!(!fallback_diag.contains("raw-credential=abc"));
 
-    // Idempotency
+    assert!(!ErrorKind::Validation.is_internal());
+    assert!(ErrorKind::Internal.is_internal());
+    assert_eq!(ErrorKind::Validation.default_code(), "VALIDATION_ERROR");
+
+    let public_err = ApplicationError::validation("INVALID_AMOUNT", "Amount must be positive");
+    assert_eq!(public_err.exposure(), ErrorExposure::Public);
+
+    let internal_err =
+        ApplicationError::internal("SQL_FAIL", "db host=10.0.0.5").with_detail("raw secret sql");
+    assert_eq!(internal_err.exposure(), ErrorExposure::RedactedInternal);
+
+    let not_ready = ApplicationError::service_not_ready("Service not ready");
+    assert_eq!(not_ready.exposure(), ErrorExposure::ServiceNotReady);
+    assert_eq!(
+        classify_application_error_in_phase(&not_ready, CommitPhase::BeforeCommit),
+        RetryClass::Transient
+    );
+
+    let gw_timeout = ApplicationError::new(
+        ErrorKind::GatewayTimeout,
+        "UPSTREAM_TIMEOUT",
+        "Upstream timed out",
+    );
+    assert_eq!(
+        classify_application_error_in_phase(&gw_timeout, CommitPhase::BeforeCommit),
+        RetryClass::Transient
+    );
+    assert_eq!(
+        classify_application_error_in_phase(&gw_timeout, CommitPhase::DuringCommit),
+        RetryClass::UnknownOutcome
+    );
+
+    let corrupt = ApplicationError::bad_request("IGNORED", "Ignored")
+        .with_source(DataIntegrityError::new("orders", "payload", "corrupt json"));
+    assert_eq!(corrupt.exposure(), ErrorExposure::CorruptFact);
+    assert!(corrupt.is_corrupt_fact());
+    assert!(contains_corrupt_fact(&corrupt));
+    assert_eq!(
+        classify_application_error_in_phase(&corrupt, CommitPhase::BeforeCommit),
+        RetryClass::Permanent
+    );
+
+    // Pure idempotency replay, mismatch, digest binding, and corrupt receipt detection
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     struct Payload {
         amount: u64,
     }
+    let scope = IdempotencyScope::new("tenant", "acct-1").expect("scope");
+    assert_eq!(scope.scope_kind(), "tenant");
+    assert_eq!(scope.scope_key(), "acct-1");
+    assert!(IdempotencyScope::GLOBAL.is_global());
+
+    let key = IdempotencyKey::parse_safe_160("pay_2026:01").expect("safe key");
+    assert_eq!(key.as_str(), "pay_2026:01");
+
     let h = compute_payload_sha256(&Payload { amount: 100 }).expect("hash");
+    let record = StoredIdempotencyRecord {
+        operation: "POST /pay",
+        request_digest: &h,
+        payload_json: r#"{"amount":100}"#,
+    };
+    let fresh: IdempotencyOutcome<Payload> =
+        evaluate_idempotency_replay("POST /pay", &h, None).expect("new");
+    assert_eq!(fresh, IdempotencyOutcome::New);
+
     let replayed: IdempotencyOutcome<Payload> =
-        evaluate_stored_idempotency("POST /pay", &h, "POST /pay", &h, 200, r#"{"amount":100}"#)
-            .expect("replay");
+        evaluate_idempotency_replay("POST /pay", &h, Some(record)).expect("replay");
     assert_eq!(
         replayed,
-        IdempotencyOutcome::Replay {
-            status_code: 200,
-            response: Payload { amount: 100 },
-        }
+        IdempotencyOutcome::Replay(Payload { amount: 100 })
+    );
+
+    let mismatched: IdempotencyOutcome<Payload> =
+        evaluate_idempotency_replay("POST /pay", "other-hash", Some(record)).expect("mismatch");
+    assert_eq!(mismatched, IdempotencyOutcome::Mismatch);
+
+    let corrupt_record = StoredIdempotencyRecord {
+        operation: "POST /pay",
+        request_digest: &h,
+        payload_json: "{broken-json",
+    };
+    let corrupt_err = evaluate_idempotency_replay::<Payload>("POST /pay", &h, Some(corrupt_record))
+        .expect_err("corrupt stored receipt must return DataIntegrityError");
+    assert_eq!(corrupt_err.entity, "idempotency_records");
+
+    let raw_digest = compute_payload_sha256_bytes(&Payload { amount: 100 }).expect("bytes hash");
+    assert_eq!(
+        evaluate_digest_binding("POST /pay", &raw_digest, "POST /pay", &raw_digest)
+            .expect("matched binding"),
+        DigestBindingOutcome::Matched
     );
     assert_eq!(
-        evaluate_stored_idempotency::<Payload>(
-            "POST /pay",
-            &h,
-            "POST /pay",
-            "other-hash",
-            200,
-            r#"{"amount":100}"#,
+        evaluate_digest_binding("POST /pay", &raw_digest, "POST /pay", &[0_u8; 32])
+            .expect("mismatched binding"),
+        DigestBindingOutcome::Mismatch
+    );
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn standalone_http_projects_errors_idempotency_and_origin_without_axum() {
+    use svrkit::core::error::{InvalidParameter, ValidationErrors};
+    use svrkit::http::{
+        IdempotencyMismatchPolicy, OriginTlsPolicy, OriginValidationError, ProblemAlias,
+        ProblemRenderOptions, TraceIds, format_content_disposition_attachment, format_version_etag,
+        kind_status_code, render_problem, render_problem_with_options, resolve_status_code,
+        status_code, validate_allowed_origins,
+    };
+    use svrkit::prelude::ProblemPolicy;
+
+    assert_eq!(kind_status_code(ErrorKind::Validation), 422);
+    assert_eq!(kind_status_code(ErrorKind::UnsupportedOperation), 405);
+    assert_eq!(kind_status_code(ErrorKind::Internal), 500);
+
+    const ALIASES: &[ProblemAlias] = &[ProblemAlias::new(
+        "LEGACY_INVALID",
+        "INVALID_PAYLOAD",
+        "Invalid payload",
+    )];
+    let policy = ProblemPolicy::new("urn:acme:problem:")
+        .with_legacy_error_mirror(true)
+        .with_aliases(ALIASES);
+    let trace = TraceIds::new("corr-http-1").with_external_request_id("req-ext-1");
+
+    // 1. Fail-closed 5xx sanitization strips detail, hint, invalidParams, custom code/title/type.
+    let mut bad_fields = ValidationErrors::new();
+    bad_fields.push("f", "r");
+    let internal = ApplicationError::internal("RAW_DB_ERR", "postgres://user:pass@10.0.0.5/db")
+        .with_detail("raw db err")
+        .with_hint("secret hint")
+        .with_invalid_parameters(bad_fields.into_params());
+    let doc_500 = render_problem_with_options(
+        &internal,
+        &trace,
+        &policy,
+        &ProblemRenderOptions::new()
+            .with_status_override(400)
+            .with_problem_type("urn:attacker:leak"),
+    );
+    assert_eq!(doc_500.status, 500);
+    assert_eq!(doc_500.code, "INTERNAL_ERROR");
+    assert_eq!(doc_500.title, "Internal Server Error");
+    assert_eq!(doc_500.problem_type, "urn:acme:problem:internal_error");
+    assert_eq!(doc_500.detail, None);
+    assert_eq!(doc_500.hint, None);
+    assert!(doc_500.invalid_params.is_empty());
+    assert_eq!(doc_500.correlation_id, "corr-http-1");
+    assert_eq!(doc_500.request_id.as_deref(), Some("req-ext-1"));
+    assert_eq!(
+        doc_500.error.as_ref().expect("mirror").code,
+        "internal_error"
+    );
+
+    // 2. DataIntegrityError always projects as 500 corrupt_fact and cannot be downgraded.
+    let corrupt = ApplicationError::not_found("MASKED", "Masked")
+        .with_source(DataIntegrityError::new("payments", "state", "bad enum"));
+    assert_eq!(status_code(&corrupt), 500);
+    assert_eq!(resolve_status_code(&corrupt, Some(404)), 500);
+    let doc_corrupt = render_problem(&corrupt, &trace, &policy);
+    assert_eq!(doc_corrupt.status, 500);
+    assert_eq!(doc_corrupt.code, "corrupt_fact");
+    assert_eq!(doc_corrupt.detail, None);
+
+    // 3. Trusted static 503 SERVICE_NOT_READY exposes code/title but strips diagnostics.
+    let not_ready = ApplicationError::service_not_ready("Service not ready");
+    let doc_503 = render_problem(&not_ready, &trace, &policy);
+    assert_eq!(doc_503.status, 503);
+    assert_eq!(doc_503.code, "SERVICE_NOT_READY");
+    assert_eq!(doc_503.title, "Service not ready");
+    assert_eq!(doc_503.detail, None);
+
+    // 4. Public 4xx error preserves detail, invalidParams, and post-sanitization alias.
+    let validation = ApplicationError::validation("LEGACY_INVALID", "Old title")
+        .with_detail("amount must be > 0")
+        .with_invalid_parameters(vec![InvalidParameter::new("amount", "must be positive")]);
+    let doc_422 = render_problem(&validation, &trace, &policy);
+    assert_eq!(doc_422.status, 422);
+    assert_eq!(doc_422.code, "INVALID_PAYLOAD");
+    assert_eq!(doc_422.title, "Invalid payload");
+    assert_eq!(doc_422.detail.as_deref(), Some("amount must be > 0"));
+    assert_eq!(doc_422.invalid_params.len(), 1);
+
+    // 5. Idempotency mismatch projection (422 vs 409) without Axum.
+    assert_eq!(
+        IdempotencyMismatchPolicy::Rejected422
+            .resolve_outcome::<u64>(IdempotencyOutcome::New)
+            .expect("new"),
+        None
+    );
+    assert_eq!(
+        IdempotencyMismatchPolicy::Conflict409
+            .resolve_outcome(IdempotencyOutcome::Replay(77_u64))
+            .expect("replay"),
+        Some(77)
+    );
+    let err_422 = IdempotencyMismatchPolicy::Rejected422
+        .resolve_outcome::<u64>(IdempotencyOutcome::Mismatch)
+        .expect_err("422 mismatch");
+    assert_eq!(status_code(&err_422), 422);
+    assert_eq!(err_422.code(), "IDEMPOTENCY_KEY_REUSED");
+
+    let err_409 = IdempotencyMismatchPolicy::Conflict409
+        .resolve_digest_binding(DigestBindingOutcome::Mismatch)
+        .expect_err("409 mismatch");
+    assert_eq!(status_code(&err_409), 409);
+    assert_eq!(err_409.code(), "IDEMPOTENCY_KEY_REUSED");
+
+    // 6. Origin TLS policy, ETag, and Content-Disposition helpers.
+    validate_allowed_origins(
+        &["https://web.example.com".into()],
+        OriginTlsPolicy::RequireHttps,
+    )
+    .expect("valid https origin");
+    assert_eq!(
+        validate_allowed_origins(
+            &["http://prod.example.com".into()],
+            OriginTlsPolicy::RequireHttps,
         ),
-        Err(StoredIdempotencyError::Mismatch)
+        Err(OriginValidationError::InsecureProductionOrigin {
+            origin: "http://prod.example.com".into(),
+        })
+    );
+    assert_eq!(format_version_etag(3), "\"v3\"");
+    assert!(
+        format_content_disposition_attachment("report 2026.pdf", Some("pdf"))
+            .starts_with("attachment; filename=")
     );
 }
 
 #[cfg(feature = "s3-presign")]
 #[test]
-fn s3_presign_contract_works_independently() {
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    use svrkit::s3_presign::{
-        PresignPutParams, format_amz_timestamps, presign_put_url, validate_safe_path_segment,
+fn object_store_s3_presign_contract_works_independently() {
+    use svrkit::object_store::{
+        PresignRequestUnixParams, S3AddressingStyle, Sha256Digest, SigV4Method,
+        content_addressed_key_for_digest, format_amz_timestamps_unix, presign_url_unix,
+        validate_safe_path_segment,
     };
 
     validate_safe_path_segment("object_id", "vid_2026-01").expect("valid segment");
-    let now: SystemTime = UNIX_EPOCH + Duration::from_secs(1_709_251_199);
+    let now_unix_secs: i64 = 1_709_251_199;
     assert_eq!(
-        format_amz_timestamps(now).expect("timestamps"),
+        format_amz_timestamps_unix(now_unix_secs).expect("timestamps"),
         ("20240229".into(), "20240229T235959Z".into())
     );
-    let signed = presign_put_url(&PresignPutParams {
+
+    let digest = Sha256Digest::of_bytes(b"svrkit-media");
+    let ca_key = content_addressed_key_for_digest("blobs", &digest).expect("content key");
+    assert!(ca_key.as_str().starts_with("blobs/"));
+
+    let signed = presign_url_unix(&PresignRequestUnixParams {
+        method: SigV4Method::Put,
         endpoint_base_url: "https://s3.us-east-1.amazonaws.com",
         bucket: "demo-bucket",
         object_key: "uploads/vid_2026-01.mp4",
         region: "us-east-1",
         access_key_id: "AKIAIOSFODNN7EXAMPLE",
         secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-        content_type: "video/mp4",
+        session_token: None,
+        addressing_style: S3AddressingStyle::PathStyle,
+        content_type: Some("video/mp4"),
+        extra_headers: &[],
+        extra_query_params: &[],
         expires_in_secs: 300,
-        now,
+        now_unix_secs,
     })
     .expect("presign");
+
     assert!(
         signed
+            .expose_url()
             .starts_with("https://s3.us-east-1.amazonaws.com/demo-bucket/uploads/vid_2026-01.mp4?")
     );
-    assert!(signed.contains("X-Amz-Signature="));
+    assert!(signed.expose_url().contains("X-Amz-Signature="));
+    assert!(signed.redacted_url().ends_with("?[REDACTED]"));
+    assert!(!format!("{signed:?}").contains("X-Amz-Signature="));
 }
 
-#[cfg(feature = "ai-client")]
-#[test]
-fn ai_client_public_helpers_and_construction_work_without_http_feature() {
-    use svrkit::ai_client::{
-        AiClient, extract_first_choice_text, resolve_chat_completions_url, strip_json_fence,
+#[cfg(feature = "http-client")]
+#[tokio::test]
+async fn http_client_transport_and_status_retry_work_independently_of_llm() {
+    use serde_json::{Value, json};
+    use svrkit::http_client::{
+        HttpBaseUrl, JsonTransport, MockResponse, RequestOptions, TransportConfig,
+        classify_http_status, is_transient_http_status,
+    };
+
+    assert_eq!(classify_http_status(503), RetryClass::Transient);
+    assert_eq!(classify_http_status(429), RetryClass::Transient);
+    assert_eq!(classify_http_status(400), RetryClass::Permanent);
+    assert!(is_transient_http_status(502));
+    assert!(!is_transient_http_status(404));
+
+    let transport = JsonTransport::from_handler(TransportConfig::default(), |_req| async {
+        MockResponse::json(200, &json!({ "status": "ok" }))
+    });
+    let url = HttpBaseUrl::parse("https://api.example.com/v1/health").expect("base url");
+    let body: Value = transport
+        .get(&url, &RequestOptions::new())
+        .await
+        .expect("get");
+    assert_eq!(body["status"], "ok");
+}
+
+#[cfg(feature = "llm")]
+#[tokio::test]
+async fn llm_helpers_redaction_and_mock_completion_work_separately_from_axum() {
+    use serde_json::json;
+    use svrkit::http_client::{JsonTransport, MockResponse, TransportConfig};
+    use svrkit::llm::{
+        ChatCompletionRequest, ChatMessage, LlmClient, LlmProvider, parse_openai_chat_response,
+        resolve_openai_chat_completions_url, strip_json_fence,
     };
 
     assert_eq!(
-        resolve_chat_completions_url("https://api.example.com/v1").expect("url"),
+        resolve_openai_chat_completions_url("https://api.example.com/v1")
+            .expect("url")
+            .as_str(),
         "https://api.example.com/v1/chat/completions"
     );
     assert_eq!(strip_json_fence("```json\n{}\n```"), "{}");
-    let text =
-        extract_first_choice_text(r#"{"choices":[{"message":{"content":"ok"}}]}"#).expect("choice");
-    assert_eq!(text, "ok");
+    let parsed = parse_openai_chat_response(r#"{"choices":[{"message":{"content":"ok"}}]}"#)
+        .expect("choice");
+    assert_eq!(parsed.text.as_deref(), Some("ok"));
 
-    let client = AiClient::new(
+    let live_client = LlmClient::new(
+        LlmProvider::OpenAiChat,
         "https://api.example.com/v1",
         SecretString::from_str_value("sk-integration-secret"),
     )
     .expect("client constructs without global crypto provider");
-    assert!(!format!("{client:?}").contains("sk-integration-secret"));
+    assert!(!format!("{live_client:?}").contains("sk-integration-secret"));
+
+    let transport = JsonTransport::from_handler(TransportConfig::default(), |_req| async {
+        MockResponse::json(
+            200,
+            &json!({ "choices": [{ "message": { "content": "pong" } }] }),
+        )
+    });
+    let mocked = LlmClient::with_transport(
+        LlmProvider::OpenAiChat,
+        "https://api.example.com/v1",
+        SecretString::from_str_value("sk-mock-secret"),
+        transport,
+    )
+    .expect("mock client");
+    let req = ChatCompletionRequest::new("gpt-test", vec![ChatMessage::user("ping")]);
+    let resp = mocked.complete(&req, None).await.expect("complete");
+    assert_eq!(resp.text.as_deref(), Some("pong"));
 }
 
-#[cfg(feature = "host")]
+#[cfg(feature = "server")]
 #[tokio::test]
 async fn graceful_shutdown_times_out_when_connection_stays_open() {
     use std::sync::Arc;
@@ -219,7 +494,8 @@ async fn graceful_shutdown_times_out_when_connection_stays_open() {
     use axum::Router;
     use axum::routing::get;
 
-    use svrkit::host::{Lifecycle, ServeError, serve_with_graceful_shutdown};
+    use svrkit::runtime::Lifecycle;
+    use svrkit::server::{ServeError, serve_with_graceful_shutdown};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -283,67 +559,241 @@ async fn graceful_shutdown_times_out_when_connection_stays_open() {
     drop(stream);
 }
 
-#[cfg(feature = "host")]
+#[cfg(feature = "server")]
 #[tokio::test]
-async fn server_host_triggers_shutdown_when_supervised_task_fails_early() {
+async fn server_triggers_shutdown_when_supervised_task_fails_early() {
     use std::time::Duration;
 
     use axum::Router;
     use axum::routing::get;
 
-    use svrkit::host::{HostError, ServerHost, TaskSupervisionError, TaskSupervisor};
+    use svrkit::runtime::{TaskSupervisionError, TaskSupervisor};
+    use svrkit::server::{Server, ServerError, ServerParts};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("local_addr");
 
-    let host = ServerHost::new(addr).with_drain_timeout(Duration::from_secs(2));
-    let err = host
-        .serve_listener_with_shutdown(listener, std::future::pending::<()>(), |_ctx| async move {
+    let server = Server::new(addr).with_drain_timeout(Duration::from_secs(2));
+    let err = server
+        .serve_with_shutdown(listener, std::future::pending::<()>(), |_ctx| async move {
             let mut supervisor = TaskSupervisor::<String>::new();
-            supervisor.spawn(async {
+            supervisor.spawn_critical("fatal-worker", async {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 Err("fatal background failure".to_owned())
             });
             let app = Router::new().route("/ping", get(|| async { "pong" }));
-            Ok((app, supervisor))
+            Ok(ServerParts::new(app, supervisor))
         })
         .await
         .expect_err("task failed");
 
     assert!(matches!(
         err,
-        HostError::Task(TaskSupervisionError::Task(ref msg)) if msg == "fatal background failure"
+        ServerError::Task(TaskSupervisionError::Task(ref msg)) if msg == "fatal background failure"
     ));
 }
 
-#[cfg(all(feature = "http", feature = "host"))]
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn default_server_one_shot_composition_and_full_prelude_work_together() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use axum::http::{HeaderValue, Request, StatusCode, header};
+    use axum::routing::get;
+    use serde_json::Value;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tower::ServiceExt as _;
+
+    // Verify all 15 recommended prelude symbols resolve cleanly with default `server` feature.
+    use svrkit::prelude::{
+        ApiError, ApplicationError, CancellationToken, IdempotencyKey, ProblemPolicy,
+        ReadinessRegistry, RouteGroup, RouterBuilder, RuntimeEnv, Server, ServerError, ServerParts,
+        StartupContext, TaskSupervisor, health_router,
+    };
+
+    let env: RuntimeEnv = "production".parse().expect("env");
+    assert!(env.is_production());
+    let idem_key = IdempotencyKey::parse_printable_128("prelude-key-1").expect("key");
+    assert_eq!(idem_key.as_str(), "prelude-key-1");
+    let cancel = CancellationToken::new();
+    assert!(cancel.checkpoint().is_ok());
+
+    fn assert_server_error_type(_: Result<(), ServerError>) {}
+    assert_server_error_type(Ok(()));
+
+    // Compare `RouterBuilder::new()` (secure defaults + Problem fallback) vs `RouterBuilder::bare()`.
+    let default_app = RouterBuilder::new()
+        .group(RouteGroup::new("/api").route(
+            "/fail",
+            get(|| async {
+                Err::<&'static str, ApiError>(ApiError::new(ApplicationError::not_found(
+                    "ITEM_MISSING",
+                    "Item not found",
+                )))
+            }),
+        ))
+        .with_problem_policy(ProblemPolicy::new("urn:demo:problem:"))
+        .build();
+
+    let not_found_default = default_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/does-not-exist")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(not_found_default.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        not_found_default.headers().get(header::CONTENT_TYPE),
+        Some(&HeaderValue::from_static("application/problem+json"))
+    );
+    assert_eq!(
+        not_found_default
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS),
+        Some(&HeaderValue::from_static("nosniff"))
+    );
+    assert_eq!(
+        not_found_default.headers().get(header::X_FRAME_OPTIONS),
+        Some(&HeaderValue::from_static("DENY"))
+    );
+
+    let api_err_resp = default_app
+        .oneshot(
+            Request::builder()
+                .uri("/api/fail")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(api_err_resp.status(), StatusCode::NOT_FOUND);
+    let err_bytes = axum::body::to_bytes(api_err_resp.into_body(), 4096)
+        .await
+        .expect("body");
+    let err_json: Value = serde_json::from_slice(&err_bytes).expect("json");
+    assert_eq!(err_json["code"], "ITEM_MISSING");
+    assert_eq!(err_json["type"], "urn:demo:problem:item_missing");
+
+    let bare_app = RouterBuilder::bare()
+        .route("/ok", get(|| async { "bare-ok" }))
+        .build();
+    let bare_404 = bare_app
+        .oneshot(
+            Request::builder()
+                .uri("/missing")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(bare_404.status(), StatusCode::NOT_FOUND);
+    assert!(bare_404.headers().get(header::X_FRAME_OPTIONS).is_none());
+    assert!(bare_404.headers().get(header::CONTENT_TYPE).is_none());
+
+    // One-shot Server composition using StartupContext, ReadinessRegistry, health_router,
+    // TaskSupervisor, and ServerParts over a real local TCP listener.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<ReadinessRegistry>();
+
+    let server_task = tokio::spawn(async move {
+        Server::new(addr)
+            .with_drain_timeout(Duration::from_secs(2))
+            .serve_with_shutdown(
+                listener,
+                async move {
+                    let _ = stop_rx.await;
+                },
+                move |ctx: StartupContext| async move {
+                    ctx.readiness
+                        .register_critical("db", Duration::from_secs(1), || async {
+                            Ok::<(), &'static str>(())
+                        })
+                        .expect("register probe");
+                    let _ = ready_tx.send(ctx.readiness.clone());
+
+                    let shutdown = ctx.shutdown.clone();
+                    let mut supervisor =
+                        TaskSupervisor::<String>::with_lifecycle(Arc::clone(&ctx.lifecycle));
+                    supervisor.spawn_critical("bg", async move {
+                        shutdown.cancelled().await;
+                        Ok(())
+                    });
+
+                    let router = RouterBuilder::new()
+                        .merge_stateless(health_router("demo-svc", "0.3.0", ctx.readiness))
+                        .with_problem_policy(ProblemPolicy::new("urn:demo:problem:"))
+                        .build();
+
+                    Ok(ServerParts::new(router, supervisor))
+                },
+            )
+            .await
+    });
+
+    let registry = ready_rx.await.expect("registry");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !registry.is_ready() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("startup probe should mark registry ready");
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    stream
+        .write_all(b"GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write");
+    let mut raw_resp = Vec::new();
+    stream.read_to_end(&mut raw_resp).await.expect("read");
+    let text = String::from_utf8(raw_resp).expect("utf8");
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(text.contains("\"code\":\"SERVICE_READY\""));
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("x-content-type-options: nosniff")
+    );
+
+    let _ = stop_tx.send(());
+    server_task.await.expect("join").expect("clean shutdown");
+}
+
+#[cfg(feature = "axum")]
 #[tokio::test]
 async fn http_stack_observation_and_admission_compose_end_to_end() {
     use std::time::Duration;
 
-    use axum::Router;
     use axum::body::Body;
     use axum::extract::Request as AxumRequest;
     use axum::http::{HeaderValue, Method, Request, StatusCode, header};
     use axum::routing::post;
     use tower::ServiceExt as _;
 
-    use svrkit::host::{
-        Lifecycle, OriginTlsPolicy, OriginValidationError, ReadinessMonitor,
-        validate_allowed_origins,
-    };
-    use svrkit::http::admission::{
+    use svrkit::axum::admission::{
         BoundedJsonWriter, ConcurrencyBudget, ResponseSlot, json_bytes_response, read_bounded_body,
     };
-    use svrkit::http::cors::CorsPolicy;
-    use svrkit::http::headers::{
+    use svrkit::axum::cors::CorsPolicy;
+    use svrkit::axum::headers::{
         PROBLEM_JSON_CONTENT_TYPE, bearer_token_strict, cookie_value, extract_optional_bearer_str,
         parse_basic_auth_str, valid_ascii_header_token,
     };
-    use svrkit::http::observation::{generate_correlation_id, route_template, target_uri};
-    use svrkit::http::stack::HttpStack;
+    use svrkit::axum::observation::{generate_correlation_id, route_template, target_uri};
+    use svrkit::axum::routing::RouterBuilder;
+    use svrkit::axum::stack::HttpDefaults;
+    use svrkit::http::origin::{OriginTlsPolicy, OriginValidationError, validate_allowed_origins};
+    use svrkit::runtime::{Lifecycle, ReadinessRegistry};
 
     let clock = EpochClock::fixed_millis(1_760_000_000_123);
     let budget = ConcurrencyBudget::new(2);
@@ -353,51 +803,53 @@ async fn http_stack_observation_and_admission_compose_end_to_end() {
         .build()
         .expect("cors");
 
-    let router = Router::new().route(
-        "/v1/items/{id}",
-        post({
-            let clock = clock.clone();
-            let budget = budget.clone();
-            move |req: AxumRequest| {
+    let app = RouterBuilder::new()
+        .route(
+            "/v1/items/{id}",
+            post({
                 let clock = clock.clone();
                 let budget = budget.clone();
-                async move {
-                    let (parts, body) = req.into_parts();
-                    let route = route_template(&parts).to_owned();
-                    let target = target_uri(&parts).to_owned();
-                    let token = extract_optional_bearer_str(&parts.headers)
-                        .expect("bearer")
-                        .unwrap_or("anon")
-                        .to_owned();
-                    let raw = read_bounded_body(
-                        body,
-                        256,
-                        tokio::time::Instant::now() + Duration::from_secs(2),
-                    )
-                    .await
-                    .expect("body");
-                    let slot = ResponseSlot::try_admit(&budget).expect("slot");
-                    let cancel = CancelToken::new();
-                    let corr = generate_correlation_id(clock.now_millis());
-                    let payload = serde_json::json!({
-                        "route": route,
-                        "target": target,
-                        "token": token,
-                        "len": raw.len(),
-                        "correlationId": corr,
-                    });
-                    let bytes =
-                        BoundedJsonWriter::encode_value(&payload, 1024, &cancel).expect("encode");
-                    json_bytes_response(slot.retain_vec(bytes))
+                move |req: AxumRequest| {
+                    let clock = clock.clone();
+                    let budget = budget.clone();
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let route = route_template(&parts).to_owned();
+                        let target = target_uri(&parts).to_owned();
+                        let token = extract_optional_bearer_str(&parts.headers)
+                            .expect("bearer")
+                            .unwrap_or("anon")
+                            .to_owned();
+                        let raw = read_bounded_body(
+                            body,
+                            256,
+                            tokio::time::Instant::now() + Duration::from_secs(2),
+                        )
+                        .await
+                        .expect("body");
+                        let slot = ResponseSlot::try_admit(&budget).expect("slot");
+                        let cancel = CancellationToken::new();
+                        let corr = generate_correlation_id(clock.now_millis());
+                        let payload = serde_json::json!({
+                            "route": route,
+                            "target": target,
+                            "token": token,
+                            "len": raw.len(),
+                            "correlationId": corr,
+                        });
+                        let bytes = BoundedJsonWriter::encode_value(&payload, 1024, &cancel)
+                            .expect("encode");
+                        json_bytes_response(slot.retain_vec(bytes))
+                    }
                 }
-            }
-        }),
-    );
-
-    let app = HttpStack::default()
-        .with_cors(Some(cors))
-        .with_max_body_bytes(Some(1024))
-        .apply(router);
+            }),
+        )
+        .with_defaults(
+            HttpDefaults::default()
+                .with_cors(Some(cors))
+                .with_max_body_bytes(Some(1024)),
+        )
+        .build();
 
     let response = app
         .oneshot(
@@ -417,6 +869,10 @@ async fn http_stack_observation_and_admission_compose_end_to_end() {
         response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
         Some(&HeaderValue::from_static("https://web.example.com"))
     );
+    assert_eq!(
+        response.headers().get(header::X_CONTENT_TYPE_OPTIONS),
+        Some(&HeaderValue::from_static("nosniff"))
+    );
 
     let body = axum::body::to_bytes(response.into_body(), 4096)
         .await
@@ -428,7 +884,7 @@ async fn http_stack_observation_and_admission_compose_end_to_end() {
     assert_eq!(json["len"], 5);
     assert_eq!(json["correlationId"].as_str().expect("str").len(), 36);
 
-    // Headers + origin + readiness contracts
+    // Headers + origin + readiness registry contracts
     let mut hdrs = axum::http::HeaderMap::new();
     hdrs.insert(
         header::AUTHORIZATION,
@@ -456,29 +912,42 @@ async fn http_stack_observation_and_admission_compose_end_to_end() {
         })
     );
     let lc = Lifecycle::default();
-    let mon = ReadinessMonitor::new(lc.signal());
-    assert!(!mon.handle().is_ready());
+    let registry = ReadinessRegistry::new(lc.signal());
+    registry
+        .register_critical("primary-db", Duration::from_secs(1), || async {
+            Ok::<(), &'static str>(())
+        })
+        .expect("register probe");
+    assert!(!registry.is_ready());
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "testing")]
 #[tokio::test]
 async fn test_support_helpers_and_app_builder_work_from_external_integration_test() {
     use std::time::Duration;
 
-    use axum::Router;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use axum::routing::get;
+    use serde_json::Value;
 
-    use svrkit::http::module::AppBuilder;
-    use svrkit::http::observation::ObservationConfig;
-    use svrkit::http::stack::HttpStack;
-    use svrkit::testing::TestHost;
+    use svrkit::axum::health::health_router;
+    use svrkit::axum::observation::ObservationConfig;
+    use svrkit::axum::routing::RouterBuilder;
+    use svrkit::axum::stack::HttpDefaults;
+    use svrkit::testing::{TestClient, TestContext};
 
-    let ctx = TestHost::context();
-    assert!(!ctx.shutdown.is_shutting_down());
+    let ctx = TestContext::new(1_760_000_000_000);
+    assert!(!ctx.shutdown().is_shutting_down());
+    ctx.readiness()
+        .register_critical("db", Duration::from_secs(1), || async {
+            Ok::<(), &'static str>(())
+        })
+        .expect("register probe");
 
-    let app = HttpStack::default().apply(Router::new().route("/ok", get(|| async { "ok" })));
+    let app = RouterBuilder::new()
+        .route("/ok", get(|| async { "ok" }))
+        .build();
     let (status, _headers, body) = svrkit::testing::send_request(
         app,
         Request::builder()
@@ -491,40 +960,178 @@ async fn test_support_helpers_and_app_builder_work_from_external_integration_tes
     assert_eq!(status, StatusCode::OK);
     assert_eq!(&body[..], b"ok");
 
-    let built = AppBuilder::new()
-        .with_liveness_route("/livez")
-        .with_readiness_route("/readyz", ctx.readiness.clone())
-        .with_openapi_31_route("/openapi.json", || {
-            serde_json::json!({
-                "openapi": "3.1.0",
-                "info": { "title": "Svrkit Demo", "version": "0.2.0" },
-                "paths": { "/livez": {} }
-            })
-        })
-        .with_stack(HttpStack::default().with_trace(false))
-        .with_observation(ObservationConfig::new())
+    let built = RouterBuilder::new()
+        .merge_stateless(health_router(
+            "svrkit-demo",
+            "0.3.0",
+            ctx.readiness().clone(),
+        ))
+        .with_defaults(HttpDefaults::default().with_trace(false))
+        .with_observation(ObservationConfig::new().with_clock(ctx.clock().clone()))
         .build();
 
-    let host = TestHost::with_clock(built, 1_760_000_000_000);
-    host.advance_clock(Duration::from_millis(500));
-    assert_eq!(host.clock().now_millis(), 1_760_000_000_500);
+    let client = TestClient::with_clock(built, 1_760_000_000_000);
+    client.advance_clock(Duration::from_millis(500));
+    assert_eq!(client.clock().now_millis(), 1_760_000_000_500);
 
-    let r1 = host
-        .get("/readyz")
+    // Before first probe refresh -> 503 SERVICE_NOT_READY Problem Details + baseline security headers.
+    let r1 = client
+        .get("/health/ready")
         .correlation_id("corr-int-1")
         .send()
         .await;
-    assert_eq!(r1.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(r1.correlation_id(), Some("corr-int-1"));
+    let problem = r1.assert_problem(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_NOT_READY");
+    assert_eq!(problem.correlation_id, "corr-int-1");
+    assert_eq!(r1.header_str("cache-control"), Some("no-store"));
+    assert_eq!(r1.header_str("x-content-type-options"), Some("nosniff"));
 
-    ctx.readiness
-        .refresh_once(|| async { Ok::<(), &'static str>(()) })
-        .await
-        .expect("probe ok");
+    // Refresh readiness probes -> 200 SERVICE_READY.
+    let report = ctx.readiness().refresh_all().await;
+    assert!(report.public.ready);
 
-    let r2 = host.get("/readyz").send().await;
-    assert_eq!(r2.status(), StatusCode::OK);
+    let r2 = client.get("/health/ready").send().await;
+    r2.assert_status(StatusCode::OK);
     assert!(r2.correlation_id().is_some());
+    let ready_json: Value = r2.json().expect("ready json");
+    assert_eq!(ready_json["code"], "SERVICE_READY");
+    assert_eq!(ready_json["service"], "svrkit-demo");
+
+    // Liveness endpoint returns 200 SERVICE_LIVE.
+    let live = client.get("/health/live").send().await;
+    live.assert_status(StatusCode::OK);
+    let live_json: Value = live.json().expect("live json");
+    assert_eq!(live_json["code"], "SERVICE_LIVE");
+
+    // Shutdown immediately flips readiness back to 503 SERVICE_NOT_READY.
+    ctx.begin_shutdown();
+    assert!(ctx.shutdown().is_shutting_down());
+    client
+        .get("/health/ready")
+        .send()
+        .await
+        .assert_problem(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_NOT_READY");
+
+    // `RouterBuilder::bare()` keeps raw Axum behavior (no implicit security headers / problem fallback).
+    let bare_client = TestClient::new(
+        RouterBuilder::bare()
+            .route("/ping", get(|| async { "pong" }))
+            .build(),
+    );
+    let bare_ok = bare_client.get("/ping").send().await;
+    bare_ok.assert_status(StatusCode::OK);
+    assert_eq!(bare_ok.header_str("x-frame-options"), None);
+    let bare_404 = bare_client.get("/unknown").send().await;
+    bare_404.assert_status(StatusCode::NOT_FOUND);
+    assert_eq!(bare_404.header_str("content-type"), None);
+}
+
+#[cfg(all(feature = "testing", feature = "openapi-axum"))]
+#[tokio::test]
+async fn openapi_audited_router_composes_into_router_builder() {
+    use axum::http::StatusCode;
+    use serde_json::{Value, json};
+
+    use svrkit::axum::routing::RouterBuilder;
+    use svrkit::openapi::openapi_router;
+    use svrkit::testing::TestContext;
+
+    let doc = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Svrkit Demo", "version": "0.3.0" },
+        "paths": {
+            "/health/live": {
+                "get": {
+                    "operationId": "healthLive",
+                    "responses": { "200": { "description": "ok" } }
+                }
+            }
+        }
+    });
+
+    let spec_router = openapi_router("/openapi.json", &doc).expect("valid openapi 3.1 doc");
+    let client = TestContext::new(1_760_000_000_000)
+        .build_stateless_app(|_ctx, app| app.merge_stateless(spec_router));
+
+    let resp = client.get("/openapi.json").send().await;
+    resp.assert_status(StatusCode::OK);
+    assert_eq!(resp.header_str("cache-control"), Some("no-store"));
+    let body: Value = resp.json().expect("openapi json");
+    assert_eq!(body["openapi"], "3.1.0");
+    assert_eq!(body["info"]["title"], "Svrkit Demo");
+
+    // Ensure `RouterBuilder::new()` accepts direct merge_stateless as well.
+    let _ = RouterBuilder::new()
+        .merge_stateless(openapi_router("/openapi.json", &doc).expect("valid"))
+        .build();
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_sqlstate_classification_lives_in_postgres_adapter() {
+    use svrkit::postgres::{classify_sqlstate, classify_sqlstate_in_phase};
+
+    assert_eq!(classify_sqlstate("40001"), RetryClass::Transient);
+    assert_eq!(classify_sqlstate("40P01"), RetryClass::Transient);
+    assert_eq!(classify_sqlstate("23505"), RetryClass::Permanent);
+    assert_eq!(classify_sqlstate("08007"), RetryClass::UnknownOutcome);
+    assert_eq!(
+        classify_sqlstate_in_phase("08006", CommitPhase::BeforeCommit),
+        RetryClass::Transient
+    );
+    assert_eq!(
+        classify_sqlstate_in_phase("08006", CommitPhase::DuringCommit),
+        RetryClass::UnknownOutcome
+    );
+}
+
+#[cfg(feature = "mcp-gateway")]
+#[test]
+fn mcp_gateway_maps_bare_error_kinds_and_redacts_internal_errors_fail_closed() {
+    use svrkit::mcp_gateway::{
+        ErrorCode, McpErrorPolicy, map_application_error_to_jsonrpc,
+        map_application_error_to_jsonrpc_with_policy,
+    };
+
+    let unsupported = ApplicationError::new(
+        ErrorKind::UnsupportedOperation,
+        "UNSUPPORTED_OP",
+        "Method not supported",
+    );
+    let mapped_unsupported = map_application_error_to_jsonrpc(&unsupported);
+    assert_eq!(mapped_unsupported.code, ErrorCode::METHOD_NOT_FOUND);
+    let unsupported_data = mapped_unsupported.data.expect("public data");
+    assert_eq!(unsupported_data["code"], "UNSUPPORTED_OP");
+    assert_eq!(unsupported_data["status"], 405);
+
+    let missing = ApplicationError::not_found("DOC_MISSING", "Document missing");
+    let mapped_missing = map_application_error_to_jsonrpc(&missing);
+    assert_eq!(mapped_missing.code, ErrorCode::RESOURCE_NOT_FOUND);
+    assert_eq!(mapped_missing.data.expect("data")["status"], 404);
+
+    let invalid = ApplicationError::validation("BAD_ARG", "Invalid argument");
+    let mapped_invalid = map_application_error_to_jsonrpc(&invalid);
+    assert_eq!(mapped_invalid.code, ErrorCode::INVALID_PARAMS);
+
+    // Internal, ServiceNotReady, and DataIntegrityError all fail closed with zero diagnostics.
+    let internal = ApplicationError::internal("DB_FAIL", "postgres://secret@db/prod")
+        .with_detail("sensitive sql");
+    let not_ready = ApplicationError::service_not_ready("Service not ready");
+    let corrupt = ApplicationError::bad_request("IGNORED", "Ignored")
+        .with_source(DataIntegrityError::new("items", "state", "corrupt"));
+
+    for err in [&internal, &not_ready, &corrupt] {
+        let mapped = map_application_error_to_jsonrpc(err);
+        assert_eq!(mapped.code, ErrorCode::INTERNAL_ERROR);
+        assert_eq!(mapped.message, "Internal error");
+        assert!(mapped.data.is_none());
+    }
+
+    let policy = McpErrorPolicy::default().with_title_in_data(true);
+    let mapped_with_policy = map_application_error_to_jsonrpc_with_policy(&internal, &policy);
+    assert_eq!(mapped_with_policy.code, ErrorCode::INTERNAL_ERROR);
+    let data = mapped_with_policy.data.expect("redacted static data");
+    assert_eq!(data["code"], "INTERNAL_ERROR");
+    assert!(!data.to_string().contains("secret"));
 }
 
 #[cfg(feature = "toml")]
@@ -532,7 +1139,7 @@ async fn test_support_helpers_and_app_builder_work_from_external_integration_tes
 fn config_first_toml_loader_and_secret_only_dotenv_compose_end_to_end() {
     use std::collections::HashMap;
 
-    use svrkit::{
+    use svrkit::config::{
         RuntimeEnv, SecretString, TomlConfigLoader, deserialize_optional_secret,
         validate_dotenv_allowlist, validate_secret_env_template,
     };

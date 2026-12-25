@@ -1,24 +1,27 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/core",
-    "crates/auth",
-    "crates/config",
-    "crates/runtime",
-    "crates/http",
-    "crates/host",
-    "crates/testing",
-    "crates/client",
-    "crates/storage",
-    "crates/openapi",
-    "crates/db-sqlite",
-    "crates/db-postgres",
-    "crates/mcp",
+    "crates/foundation/core",
+    "crates/foundation/auth",
+    "crates/foundation/config",
+    "crates/foundation/runtime",
+    "crates/web/http",
+    "crates/web/axum",
+    "crates/web/server",
+    "crates/web/openapi",
+    "crates/web/testing",
+    "crates/web/http-client",
+    "crates/data/postgres",
+    "crates/data/sqlite",
+    "crates/data/object-store",
+    "crates/platform/iam",
+    "crates/platform/llm",
+    "crates/platform/mcp-gateway",
     "xtask",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
 
@@ -40,19 +43,22 @@ tower-http = { version = "0.6", features = ["cors", "trace", "timeout", "limit"]
 tracing = "0.1"
 webpki-roots = "1"
 
-svrkit-auth = { path = "crates/auth", version = "0.2.0" }
-svrkit-client = { path = "crates/client", version = "0.2.0" }
-svrkit-config = { path = "crates/config", version = "0.2.0" }
-svrkit-core = { path = "crates/core", version = "0.2.0" }
-svrkit-db-postgres = { path = "crates/db-postgres", version = "0.2.0" }
-svrkit-db-sqlite = { path = "crates/db-sqlite", version = "0.2.0" }
-svrkit-host = { path = "crates/host", version = "0.2.0" }
-svrkit-http = { path = "crates/http", version = "0.2.0" }
-svrkit-mcp = { path = "crates/mcp", version = "0.2.0" }
-svrkit-openapi = { path = "crates/openapi", version = "0.2.0" }
-svrkit-runtime = { path = "crates/runtime", version = "0.2.0", default-features = false }
-svrkit-storage = { path = "crates/storage", version = "0.2.0" }
-svrkit-testing = { path = "crates/testing", version = "0.2.0" }
+svrkit-auth = { path = "crates/foundation/auth", version = "0.3.0" }
+svrkit-axum = { path = "crates/web/axum", version = "0.3.0" }
+svrkit-config = { path = "crates/foundation/config", version = "0.3.0" }
+svrkit-core = { path = "crates/foundation/core", version = "0.3.0" }
+svrkit-http = { path = "crates/web/http", version = "0.3.0" }
+svrkit-http-client = { path = "crates/web/http-client", version = "0.3.0" }
+svrkit-iam = { path = "crates/platform/iam", version = "0.3.0", default-features = false }
+svrkit-llm = { path = "crates/platform/llm", version = "0.3.0" }
+svrkit-mcp-gateway = { path = "crates/platform/mcp-gateway", version = "0.3.0" }
+svrkit-object-store = { path = "crates/data/object-store", version = "0.3.0" }
+svrkit-openapi = { path = "crates/web/openapi", version = "0.3.0" }
+svrkit-postgres = { path = "crates/data/postgres", version = "0.3.0" }
+svrkit-runtime = { path = "crates/foundation/runtime", version = "0.3.0", default-features = false }
+svrkit-server = { path = "crates/web/server", version = "0.3.0" }
+svrkit-sqlite = { path = "crates/data/sqlite", version = "0.3.0" }
+svrkit-testing = { path = "crates/web/testing", version = "0.3.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -74,29 +80,35 @@ rust-version.workspace = true
 description = "Safe, lightweight Rust HTTP server foundation kit"
 
 [features]
-default = ["http", "host"]
+default = ["server"]
 runtime = ["svrkit-runtime/tokio"]
-auth = ["dep:svrkit-auth", "svrkit-http?/auth", "svrkit-testing?/auth"]
-http = ["runtime", "dep:svrkit-http"]
-host = ["http", "dep:svrkit-host"]
-telemetry-tracing = ["host", "svrkit-host/telemetry-tracing"]
-rustls-ring = ["host", "svrkit-host/rustls-ring"]
-telemetry = ["telemetry-tracing", "rustls-ring", "svrkit-host/telemetry"]
-s3-presign = ["dep:svrkit-storage"]
-storage = ["s3-presign", "svrkit-storage/backend"]
-client = ["dep:svrkit-client"]
-ai-client = ["client"]
-client-router = ["client", "svrkit-client/router"]
+http = ["dep:svrkit-http"]
+auth = ["dep:svrkit-auth", "svrkit-axum?/auth", "svrkit-testing?/auth"]
+iam-access = ["dep:svrkit-iam", "svrkit-iam/access"]
+iam-identity = ["dep:svrkit-iam", "svrkit-iam/identity"]
+iam = ["iam-access", "iam-identity"]
+iam-password = ["dep:svrkit-iam", "svrkit-iam/password"]
+iam-oidc = ["iam-identity", "http-client", "svrkit-http-client/oidc"]
+axum = ["http", "runtime", "dep:svrkit-axum"]
+server = ["axum", "dep:svrkit-server"]
+telemetry = ["server", "svrkit-server/telemetry"]
+rustls-ring = ["server", "svrkit-server/rustls-ring"]
+s3-presign = ["dep:svrkit-object-store"]
+object-store = ["s3-presign", "svrkit-object-store/backend"]
+http-client = ["dep:svrkit-http-client"]
+http-client-router = ["http-client", "svrkit-http-client/router"]
+llm = ["http-client", "dep:svrkit-llm"]
 openapi = ["dep:svrkit-openapi"]
+openapi-axum = ["openapi", "svrkit-openapi/axum"]
 openapi-utoipa = ["openapi", "svrkit-openapi/utoipa"]
 openapi-schemars = ["openapi", "svrkit-openapi/schemars"]
-openapi-scalar = ["openapi", "svrkit-openapi/scalar"]
-db-sqlite = ["dep:svrkit-db-sqlite"]
-db-postgres = ["dep:svrkit-db-postgres"]
-mcp = ["http", "dep:svrkit-mcp"]
+openapi-scalar = ["openapi-axum", "svrkit-openapi/scalar"]
+sqlite = ["dep:svrkit-sqlite"]
+postgres = ["dep:svrkit-postgres"]
+mcp-gateway = ["axum", "dep:svrkit-mcp-gateway"]
 dotenv = ["svrkit-config/dotenv"]
 toml = ["svrkit-config/toml"]
-test-support = ["http", "host", "dep:svrkit-testing"]
+testing = ["axum", "dep:svrkit-testing"]
 
 [dependencies]
 svrkit-config.workspace = true
@@ -104,14 +116,17 @@ svrkit-core.workspace = true
 svrkit-runtime.workspace = true
 
 svrkit-auth = { workspace = true, optional = true }
-svrkit-client = { workspace = true, optional = true }
-svrkit-db-postgres = { workspace = true, optional = true }
-svrkit-db-sqlite = { workspace = true, optional = true }
-svrkit-host = { workspace = true, optional = true }
+svrkit-axum = { workspace = true, optional = true }
 svrkit-http = { workspace = true, optional = true }
-svrkit-mcp = { workspace = true, optional = true }
+svrkit-http-client = { workspace = true, optional = true }
+svrkit-iam = { workspace = true, optional = true }
+svrkit-llm = { workspace = true, optional = true }
+svrkit-mcp-gateway = { workspace = true, optional = true }
+svrkit-object-store = { workspace = true, optional = true }
 svrkit-openapi = { workspace = true, optional = true }
-svrkit-storage = { workspace = true, optional = true }
+svrkit-postgres = { workspace = true, optional = true }
+svrkit-server = { workspace = true, optional = true }
+svrkit-sqlite = { workspace = true, optional = true }
 svrkit-testing = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -126,17 +141,17 @@ tower = { workspace = true, features = ["util"] }
 [[example]]
 name = "minimal"
 path = "examples/minimal/main.rs"
-required-features = ["host", "toml"]
+required-features = ["server", "toml"]
 
 [[example]]
 name = "modular-fcis-api"
 path = "examples/modular-fcis-api/main.rs"
-required-features = ["host", "db-sqlite"]
+required-features = ["server", "sqlite"]
 
 [[example]]
 name = "streaming-sse"
 path = "examples/streaming-sse/main.rs"
-required-features = ["host"]
+required-features = ["server"]
 
 [lints]
 workspace = true

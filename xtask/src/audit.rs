@@ -1,5 +1,9 @@
-//! AST-based source audits for `SK-AR-02` (pure-core zero side effects) and `SK-AR-07`
-//! (library production product-neutrality), powered by `syn` 2 (`full` + `visit`).
+//! AST-based source audits powered by `syn` 2 (`full` + `visit`):
+//! - `SK-AR-02`: pure-core & pure-protocol zero side effects (`core`, `auth`, `http`, pure parsers/codecs)
+//! - Core protocol-purity boundary (`crates/foundation/core` must not publicly expose HTTP/Problem/SQLSTATE/mismatch policies)
+//! - Database HTTP-policy isolation (`crates/data/sqlite` and `crates/data/postgres` must not introduce HTTP/mismatch policies)
+//! - Root prelude symbol budget (`src/prelude.rs` <= 15 exported names, no glob re-exports)
+//! - `SK-AR-07`: library production product-neutrality
 //!
 //! All production audits skip `#[cfg(test)]` items/files, comments, and `#[doc = ...]` doc comments.
 
@@ -11,10 +15,16 @@ use proc_macro2::{Ident, Spacing, TokenStream, TokenTree};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{
-    Arm, Attribute, Expr, ExprPath, Field, ForeignItem, ImplItem, Item, ItemExternCrate, ItemUse,
-    Lit, LitByteStr, LitCStr, LitStr, Macro, Meta, MetaList, Path as SynPath, Stmt, Token,
-    TraitItem, Type, UseTree, Variant,
+    Arm, Attribute, Expr, ExprPath, Field, ForeignItem, ImplItem, ImplItemConst, ImplItemFn,
+    ImplItemType, Item, ItemConst, ItemEnum, ItemExternCrate, ItemFn, ItemMod, ItemStatic,
+    ItemStruct, ItemTrait, ItemTraitAlias, ItemType, ItemUnion, ItemUse, Lit, LitByteStr, LitCStr,
+    LitStr, Macro, Meta, MetaList, Path as SynPath, Stmt, Token, TraitItem, Type, UseTree, Variant,
+    Visibility,
 };
+
+use crate::dag::CargoMetadata;
+
+pub const MAX_PRELUDE_SYMBOLS: usize = 15;
 
 const FORBIDDEN_PURE_CRATES: &[&str] = &[
     "tokio",
@@ -25,6 +35,12 @@ const FORBIDDEN_PURE_CRATES: &[&str] = &[
     "rusqlite",
     "sqlx",
     "rmcp",
+    "rustls",
+    "tracing_subscriber",
+    "dotenvy",
+    "oauth2",
+    "getrandom",
+    "rand",
 ];
 
 const FORBIDDEN_STD_PREFIXES: &[(&str, &str)] = &[("std", "fs"), ("std", "net"), ("std", "env")];
@@ -33,30 +49,133 @@ const FORBIDDEN_CLOCK_TYPES: &[&str] = &["SystemTime", "Instant"];
 
 const FORBIDDEN_PRODUCT_WORDS: &[&str] = &["sport", "bytron", "tproject"];
 
-pub fn verify_pure_core_sources(root: &Path) -> Result<(), String> {
-    for path in collect_library_rs_files(root)? {
-        let rel = path.strip_prefix(root).unwrap_or(&path);
-        if !is_pure_core_source_path(rel) {
+/// Protocol-specific symbols that `crates/foundation/core` must never expose publicly.
+const FORBIDDEN_CORE_PUBLIC_SYMBOLS: &[&str] = &[
+    "status_code",
+    "kind_status_code",
+    "resolve_status_code",
+    "with_status_override",
+    "with_problem_type",
+    "ProblemDetails",
+    "ProblemPolicy",
+    "ProblemAlias",
+    "ProblemInvalidParam",
+    "ProblemLegacyMirror",
+    "ProblemRenderOptions",
+    "render_problem",
+    "render_problem_with_options",
+    "sanitize_server_problem_fields",
+    "TraceIds",
+    "IdempotencyMismatchPolicy",
+    "classify_http_status",
+    "is_transient_http_status",
+    "classify_sqlstate",
+    "classify_sqlstate_in_phase",
+    "WebOrigin",
+    "OriginTlsPolicy",
+    "OriginValidationError",
+    "EntityTag",
+];
+
+const FORBIDDEN_DB_HTTP_CRATES: &[&str] = &["svrkit_http", "svrkit_axum", "axum"];
+
+const FORBIDDEN_DB_HTTP_IDENTS: &[&str] = &[
+    "IdempotencyMismatchPolicy",
+    "Conflict409",
+    "Rejected422",
+    "with_mismatch_policy",
+    "mismatch_policy",
+    "ProblemDetails",
+    "ProblemPolicy",
+    "ProblemRenderOptions",
+    "render_problem",
+];
+
+pub fn verify_pure_core_sources(root: &Path, files: &[PathBuf]) -> Result<(), String> {
+    audit_matching_sources(
+        "SK-AR-02 pure-core audit",
+        root,
+        files,
+        is_pure_core_source_path,
+        audit_pure_core_source,
+        read_source_file,
+    )
+}
+
+pub fn verify_core_protocol_purity(root: &Path, files: &[PathBuf]) -> Result<(), String> {
+    audit_matching_sources(
+        "core protocol-purity audit",
+        root,
+        files,
+        is_core_crate_source_path,
+        audit_core_protocol_purity_source,
+        read_source_file,
+    )
+}
+
+pub fn verify_db_http_isolation(root: &Path, files: &[PathBuf]) -> Result<(), String> {
+    audit_matching_sources(
+        "DB HTTP-isolation audit",
+        root,
+        files,
+        is_db_adapter_source_path,
+        audit_db_http_isolation_source,
+        read_source_file,
+    )
+}
+
+pub fn verify_prelude_budget(root: &Path) -> Result<(), String> {
+    let rel = Path::new("src/prelude.rs");
+    let raw = read_source_file(&root.join(rel), rel)?;
+    audit_prelude_budget_source(rel, &raw)?;
+    Ok(())
+}
+
+pub fn verify_product_neutrality(root: &Path, files: &[PathBuf]) -> Result<(), String> {
+    audit_matching_sources(
+        "SK-AR-07 product-neutrality audit",
+        root,
+        files,
+        |rel| !is_test_source_path(rel),
+        audit_product_neutrality_source,
+        read_source_file,
+    )
+}
+
+fn audit_matching_sources<M, A, R>(
+    label: &str,
+    root: &Path,
+    files: &[PathBuf],
+    matches_path: M,
+    audit_src: A,
+    mut read_src: R,
+) -> Result<(), String>
+where
+    M: Fn(&Path) -> bool,
+    A: Fn(&Path, &str) -> Result<(), String>,
+    R: FnMut(&Path, &Path) -> Result<String, String>,
+{
+    let mut scanned = 0usize;
+    for path in files {
+        let rel = strip_workspace_prefix(root, path);
+        if !matches_path(&rel) {
             continue;
         }
-        let raw = fs::read_to_string(&path)
-            .map_err(|err| format!("failed to read `{}`: {err}", rel.display()))?;
-        audit_pure_core_source(rel, &raw)?;
+        scanned += 1;
+        let raw = read_src(path, &rel)?;
+        audit_src(&rel, &raw)?;
+    }
+    if scanned == 0 {
+        return Err(format!(
+            "{label} matched 0 library source files under `{}`",
+            root.display()
+        ));
     }
     Ok(())
 }
 
-pub fn verify_product_neutrality(root: &Path) -> Result<(), String> {
-    for path in collect_library_rs_files(root)? {
-        let rel = path.strip_prefix(root).unwrap_or(&path);
-        if is_test_source_path(rel) {
-            continue;
-        }
-        let raw = fs::read_to_string(&path)
-            .map_err(|err| format!("failed to read `{}`: {err}", rel.display()))?;
-        audit_product_neutrality_source(rel, &raw)?;
-    }
-    Ok(())
+fn read_source_file(path: &Path, rel: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|err| format!("failed to read `{}`: {err}", rel.display()))
 }
 
 pub fn is_test_source_path(rel: &Path) -> bool {
@@ -71,23 +190,75 @@ pub fn is_test_source_path(rel: &Path) -> bool {
     })
 }
 
-pub fn is_pure_core_source_path(rel: &Path) -> bool {
-    if is_test_source_path(rel) {
-        return false;
-    }
-    let parts: Vec<&str> = rel
-        .components()
+fn path_components(rel: &Path) -> Vec<&str> {
+    rel.components()
         .filter_map(|c| match c {
             Component::Normal(s) => s.to_str(),
             _ => None,
         })
-        .collect();
+        .collect()
+}
 
-    match parts.as_slice() {
-        ["crates", "core" | "auth", "src", ..] => return true,
-        ["crates", "http", "src", "protocol", ..] => return true,
-        ["crates", "http", "src", "protocol.rs"] => return true,
-        _ => {}
+fn strip_workspace_prefix(root: &Path, path: &Path) -> PathBuf {
+    if let Ok(rel) = path.strip_prefix(root) {
+        return rel.to_path_buf();
+    }
+    if let (Ok(canon_root), Ok(canon_path)) = (fs::canonicalize(root), fs::canonicalize(path))
+        && let Ok(rel) = canon_path.strip_prefix(&canon_root)
+    {
+        return rel.to_path_buf();
+    }
+    path.to_path_buf()
+}
+
+/// Extracts `(crate_dir, src_rel)` from any `crates/.../<crate>/src/<src_rel...>` path.
+fn split_crate_src_path<'a>(parts: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
+    if parts.first() != Some(&"crates") {
+        return None;
+    }
+    let src_idx = parts
+        .iter()
+        .enumerate()
+        .skip(2)
+        .find_map(|(idx, &seg)| (seg == "src").then_some(idx))?;
+    let src_rel = parts.get(src_idx + 1..)?;
+    (!src_rel.is_empty()).then_some((parts[src_idx - 1], src_rel))
+}
+
+pub fn is_core_crate_source_path(rel: &Path) -> bool {
+    if is_test_source_path(rel) {
+        return false;
+    }
+    let parts = path_components(rel);
+    matches!(split_crate_src_path(&parts), Some(("core", _)))
+}
+
+pub fn is_db_adapter_source_path(rel: &Path) -> bool {
+    if is_test_source_path(rel) {
+        return false;
+    }
+    let parts = path_components(rel);
+    matches!(
+        split_crate_src_path(&parts),
+        Some(("sqlite" | "postgres", _))
+    )
+}
+
+pub fn is_pure_core_source_path(rel: &Path) -> bool {
+    if is_test_source_path(rel) {
+        return false;
+    }
+    let parts = path_components(rel);
+
+    if let Some((crate_dir, src_rel)) = split_crate_src_path(&parts) {
+        match (crate_dir, src_rel) {
+            ("core" | "auth" | "http" | "iam", _)
+            | ("http-client", ["url.rs" | "retry.rs"])
+            | ("llm", ["chat.rs" | "sse.rs" | "openai.rs" | "gemini.rs"])
+            | ("postgres", ["sqlstate.rs"])
+            | (_, ["protocol", ..] | ["protocol.rs"]) => return true,
+            _ => {}
+        }
     }
 
     matches!(
@@ -118,6 +289,147 @@ pub fn audit_pure_core_source(rel: &Path, src: &str) -> Result<(), String> {
     }
 }
 
+pub fn audit_core_protocol_purity_source(rel: &Path, src: &str) -> Result<(), String> {
+    let file = syn::parse_file(src)
+        .map_err(|err| format!("failed to parse `{}` as Rust AST: {err}", rel.display()))?;
+    if has_cfg_test(&file.attrs) {
+        return Ok(());
+    }
+    let mut visitor = CoreProtocolPurityVisitor {
+        rel,
+        violation: None,
+    };
+    visitor.visit_file(&file);
+    match visitor.violation {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+pub fn audit_db_http_isolation_source(rel: &Path, src: &str) -> Result<(), String> {
+    let file = syn::parse_file(src)
+        .map_err(|err| format!("failed to parse `{}` as Rust AST: {err}", rel.display()))?;
+    if has_cfg_test(&file.attrs) {
+        return Ok(());
+    }
+    let mut visitor = DbHttpIsolationVisitor {
+        rel,
+        violation: None,
+    };
+    visitor.visit_file(&file);
+    match visitor.violation {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+pub fn audit_prelude_budget_source(rel: &Path, src: &str) -> Result<usize, String> {
+    let file = syn::parse_file(src)
+        .map_err(|err| format!("failed to parse `{}` as Rust AST: {err}", rel.display()))?;
+    if has_cfg_test(&file.attrs) {
+        return Ok(0);
+    }
+
+    let mut exported = BTreeSet::new();
+    for item in &file.items {
+        if has_cfg_test(item_attrs(item)) {
+            continue;
+        }
+        match item {
+            Item::Use(item_use) if is_public(&item_use.vis) => {
+                collect_prelude_use_exports(rel, None, &item_use.tree, &mut exported)?;
+            }
+            Item::Struct(i) if is_public(&i.vis) => {
+                exported.insert(i.ident.to_string());
+            }
+            Item::Enum(i) if is_public(&i.vis) => {
+                exported.insert(i.ident.to_string());
+            }
+            Item::Trait(i) if is_public(&i.vis) => {
+                exported.insert(i.ident.to_string());
+            }
+            Item::TraitAlias(i) if is_public(&i.vis) => {
+                exported.insert(i.ident.to_string());
+            }
+            Item::Type(i) if is_public(&i.vis) => {
+                exported.insert(i.ident.to_string());
+            }
+            Item::Fn(i) if is_public(&i.vis) => {
+                exported.insert(i.sig.ident.to_string());
+            }
+            Item::Const(i) if is_public(&i.vis) => {
+                exported.insert(i.ident.to_string());
+            }
+            Item::Static(i) if is_public(&i.vis) => {
+                exported.insert(i.ident.to_string());
+            }
+            Item::Mod(i) if is_public(&i.vis) => {
+                exported.insert(i.ident.to_string());
+            }
+            Item::Union(i) if is_public(&i.vis) => {
+                exported.insert(i.ident.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    if exported.len() > MAX_PRELUDE_SYMBOLS {
+        let names: Vec<&str> = exported.iter().map(String::as_str).collect();
+        return Err(format!(
+            "prelude budget violation in `{}`: exports {} symbols (max {MAX_PRELUDE_SYMBOLS}): [{}]",
+            rel.display(),
+            exported.len(),
+            names.join(", ")
+        ));
+    }
+
+    Ok(exported.len())
+}
+
+fn collect_prelude_use_exports(
+    rel: &Path,
+    parent: Option<&str>,
+    tree: &UseTree,
+    exported: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    match tree {
+        UseTree::Path(p) => {
+            let seg = p.ident.to_string();
+            collect_prelude_use_exports(rel, Some(&seg), &p.tree, exported)
+        }
+        UseTree::Name(n) => {
+            let name = n.ident.to_string();
+            if name == "self" {
+                if let Some(parent_name) = parent {
+                    exported.insert(parent_name.to_owned());
+                }
+            } else {
+                exported.insert(name);
+            }
+            Ok(())
+        }
+        UseTree::Rename(r) => {
+            let alias = r.rename.to_string();
+            if alias == "_" {
+                exported.insert(format!("_({})", r.ident));
+            } else {
+                exported.insert(alias);
+            }
+            Ok(())
+        }
+        UseTree::Glob(_) => Err(format!(
+            "prelude budget violation in `{}`: glob `pub use ...::*` is forbidden in root prelude",
+            rel.display()
+        )),
+        UseTree::Group(g) => {
+            for item in &g.items {
+                collect_prelude_use_exports(rel, parent, item, exported)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 pub fn audit_product_neutrality_source(rel: &Path, src: &str) -> Result<(), String> {
     let file = syn::parse_file(src)
         .map_err(|err| format!("failed to parse `{}` as Rust AST: {err}", rel.display()))?;
@@ -135,25 +447,60 @@ pub fn audit_product_neutrality_source(rel: &Path, src: &str) -> Result<(), Stri
     }
 }
 
-fn collect_library_rs_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+pub fn collect_library_rs_files(
+    root: &Path,
+    metadata: &CargoMetadata,
+) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
-    let root_src = root.join("src");
-    if root_src.is_dir() {
-        collect_rs_recursive(&root_src, &mut files)?;
-    }
-    let crates_dir = root.join("crates");
-    if crates_dir.is_dir() {
-        let entries =
-            fs::read_dir(&crates_dir).map_err(|err| format!("failed to read `crates/`: {err}"))?;
-        for entry in entries {
-            let entry = entry.map_err(|err| format!("failed to inspect `crates/` entry: {err}"))?;
-            let crate_src = entry.path().join("src");
-            if crate_src.is_dir() {
-                collect_rs_recursive(&crate_src, &mut files)?;
+    let mut audited_members = 0usize;
+    for pkg in metadata.workspace_packages() {
+        if pkg.name == "xtask" {
+            continue;
+        }
+        let lib_targets: Vec<_> = pkg
+            .targets
+            .iter()
+            .filter(|t| t.has_kind("lib") || t.has_kind("rlib"))
+            .collect();
+        if lib_targets.is_empty() {
+            return Err(format!(
+                "workspace package `{}` has no library target to audit",
+                pkg.name
+            ));
+        }
+        let mut src_roots = BTreeSet::new();
+        for target in lib_targets {
+            if !target.src_path.as_os_str().is_empty()
+                && let Some(parent) = root.join(&target.src_path).parent()
+            {
+                src_roots.insert(parent.to_path_buf());
             }
         }
+        if src_roots.is_empty()
+            && !pkg.manifest_path.as_os_str().is_empty()
+            && let Some(parent) = root.join(&pkg.manifest_path).parent()
+        {
+            src_roots.insert(parent.join("src"));
+        }
+        let before = files.len();
+        for src_root in src_roots {
+            if src_root.is_dir() {
+                collect_rs_recursive(&src_root, &mut files)?;
+            }
+        }
+        if files.len() == before {
+            return Err(format!(
+                "workspace library package `{}` has no auditable `.rs` sources",
+                pkg.name
+            ));
+        }
+        audited_members += 1;
+    }
+    if audited_members == 0 {
+        return Err("cargo metadata yielded 0 auditable workspace library members".to_owned());
     }
     files.sort();
+    files.dedup();
     Ok(files)
 }
 
@@ -173,7 +520,11 @@ fn collect_rs_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String
     Ok(())
 }
 
-// ---------- Shared AST attribute helpers ----------
+// ---------- Shared AST attribute & visibility helpers ----------
+
+fn is_public(vis: &Visibility) -> bool {
+    matches!(vis, Visibility::Public(_))
+}
 
 fn is_doc_attr(attr: &Attribute) -> bool {
     attr.path().is_ident("doc")
@@ -315,6 +666,78 @@ fn expr_attrs(expr: &Expr) -> &[Attribute] {
     }
 }
 
+fn is_colon(tt: &TokenTree) -> bool {
+    matches!(tt, TokenTree::Punct(p) if p.as_char() == ':')
+}
+
+fn is_joint_colon(tt: &TokenTree) -> bool {
+    matches!(tt, TokenTree::Punct(p) if p.as_char() == ':' && p.spacing() == Spacing::Joint)
+}
+
+macro_rules! skip_cfg_test_and_doc {
+    () => {
+        fn visit_item(&mut self, node: &'ast Item) {
+            if self.violation.is_none() && !has_cfg_test(item_attrs(node)) {
+                visit::visit_item(self, node);
+            }
+        }
+
+        fn visit_impl_item(&mut self, node: &'ast ImplItem) {
+            if self.violation.is_none() && !has_cfg_test(impl_item_attrs(node)) {
+                visit::visit_impl_item(self, node);
+            }
+        }
+
+        fn visit_trait_item(&mut self, node: &'ast TraitItem) {
+            if self.violation.is_none() && !has_cfg_test(trait_item_attrs(node)) {
+                visit::visit_trait_item(self, node);
+            }
+        }
+
+        fn visit_foreign_item(&mut self, node: &'ast ForeignItem) {
+            if self.violation.is_none() && !has_cfg_test(foreign_item_attrs(node)) {
+                visit::visit_foreign_item(self, node);
+            }
+        }
+
+        fn visit_stmt(&mut self, node: &'ast Stmt) {
+            if self.violation.is_none() && !has_cfg_test(stmt_attrs(node)) {
+                visit::visit_stmt(self, node);
+            }
+        }
+
+        fn visit_expr(&mut self, node: &'ast Expr) {
+            if self.violation.is_none() && !has_cfg_test(expr_attrs(node)) {
+                visit::visit_expr(self, node);
+            }
+        }
+
+        fn visit_field(&mut self, node: &'ast Field) {
+            if self.violation.is_none() && !has_cfg_test(&node.attrs) {
+                visit::visit_field(self, node);
+            }
+        }
+
+        fn visit_variant(&mut self, node: &'ast Variant) {
+            if self.violation.is_none() && !has_cfg_test(&node.attrs) {
+                visit::visit_variant(self, node);
+            }
+        }
+
+        fn visit_arm(&mut self, node: &'ast Arm) {
+            if self.violation.is_none() && !has_cfg_test(&node.attrs) {
+                visit::visit_arm(self, node);
+            }
+        }
+
+        fn visit_attribute(&mut self, node: &'ast Attribute) {
+            if self.violation.is_none() && !is_doc_attr(node) {
+                visit::visit_attribute(self, node);
+            }
+        }
+    };
+}
+
 // ---------- SK-AR-02: Pure-core AST visitor ----------
 
 struct PureCoreVisitor<'a> {
@@ -441,78 +864,6 @@ impl PureCoreVisitor<'_> {
     }
 }
 
-fn is_colon(tt: &TokenTree) -> bool {
-    matches!(tt, TokenTree::Punct(p) if p.as_char() == ':')
-}
-
-fn is_joint_colon(tt: &TokenTree) -> bool {
-    matches!(tt, TokenTree::Punct(p) if p.as_char() == ':' && p.spacing() == Spacing::Joint)
-}
-
-macro_rules! skip_cfg_test_and_doc {
-    () => {
-        fn visit_item(&mut self, node: &'ast Item) {
-            if self.violation.is_none() && !has_cfg_test(item_attrs(node)) {
-                visit::visit_item(self, node);
-            }
-        }
-
-        fn visit_impl_item(&mut self, node: &'ast ImplItem) {
-            if self.violation.is_none() && !has_cfg_test(impl_item_attrs(node)) {
-                visit::visit_impl_item(self, node);
-            }
-        }
-
-        fn visit_trait_item(&mut self, node: &'ast TraitItem) {
-            if self.violation.is_none() && !has_cfg_test(trait_item_attrs(node)) {
-                visit::visit_trait_item(self, node);
-            }
-        }
-
-        fn visit_foreign_item(&mut self, node: &'ast ForeignItem) {
-            if self.violation.is_none() && !has_cfg_test(foreign_item_attrs(node)) {
-                visit::visit_foreign_item(self, node);
-            }
-        }
-
-        fn visit_stmt(&mut self, node: &'ast Stmt) {
-            if self.violation.is_none() && !has_cfg_test(stmt_attrs(node)) {
-                visit::visit_stmt(self, node);
-            }
-        }
-
-        fn visit_expr(&mut self, node: &'ast Expr) {
-            if self.violation.is_none() && !has_cfg_test(expr_attrs(node)) {
-                visit::visit_expr(self, node);
-            }
-        }
-
-        fn visit_field(&mut self, node: &'ast Field) {
-            if self.violation.is_none() && !has_cfg_test(&node.attrs) {
-                visit::visit_field(self, node);
-            }
-        }
-
-        fn visit_variant(&mut self, node: &'ast Variant) {
-            if self.violation.is_none() && !has_cfg_test(&node.attrs) {
-                visit::visit_variant(self, node);
-            }
-        }
-
-        fn visit_arm(&mut self, node: &'ast Arm) {
-            if self.violation.is_none() && !has_cfg_test(&node.attrs) {
-                visit::visit_arm(self, node);
-            }
-        }
-
-        fn visit_attribute(&mut self, node: &'ast Attribute) {
-            if self.violation.is_none() && !is_doc_attr(node) {
-                visit::visit_attribute(self, node);
-            }
-        }
-    };
-}
-
 impl<'ast> Visit<'ast> for PureCoreVisitor<'_> {
     skip_cfg_test_and_doc!();
 
@@ -562,6 +913,353 @@ impl<'ast> Visit<'ast> for PureCoreVisitor<'_> {
     fn visit_macro(&mut self, node: &'ast Macro) {
         self.visit_path(&node.path);
         self.scan_token_stream_paths(node.tokens.clone());
+    }
+}
+
+// ---------- Core protocol-purity AST visitor ----------
+
+struct CoreProtocolPurityVisitor<'a> {
+    rel: &'a Path,
+    violation: Option<String>,
+}
+
+impl CoreProtocolPurityVisitor<'_> {
+    fn check_public_symbol(&mut self, kind: &str, name: &str) {
+        if self.violation.is_some() {
+            return;
+        }
+        let is_sqlstate = name.to_ascii_lowercase().contains("sqlstate");
+        if is_sqlstate || FORBIDDEN_CORE_PUBLIC_SYMBOLS.contains(&name) {
+            self.violation = Some(format!(
+                "core protocol-purity violation in `{}`: `svrkit-core` must not publicly expose protocol-specific {kind} `{name}`",
+                self.rel.display()
+            ));
+        }
+    }
+
+    fn check_pub_use_tree(&mut self, tree: &UseTree) {
+        if self.violation.is_some() {
+            return;
+        }
+        match tree {
+            UseTree::Path(p) => {
+                let seg = p.ident.to_string();
+                self.check_public_symbol("re-export path", &seg);
+                self.check_pub_use_tree(&p.tree);
+            }
+            UseTree::Name(n) => {
+                let name = n.ident.to_string();
+                self.check_public_symbol("re-export", &name);
+            }
+            UseTree::Rename(r) => {
+                let original = r.ident.to_string();
+                let alias = r.rename.to_string();
+                self.check_public_symbol("re-export", &original);
+                self.check_public_symbol("re-export alias", &alias);
+            }
+            UseTree::Glob(_) => {}
+            UseTree::Group(g) => {
+                for item in &g.items {
+                    self.check_pub_use_tree(item);
+                }
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for CoreProtocolPurityVisitor<'_> {
+    skip_cfg_test_and_doc!();
+
+    fn visit_item_use(&mut self, node: &'ast ItemUse) {
+        if is_public(&node.vis) {
+            self.check_pub_use_tree(&node.tree);
+        }
+    }
+
+    fn visit_item_struct(&mut self, node: &'ast ItemStruct) {
+        if is_public(&node.vis) {
+            let name = node.ident.to_string();
+            self.check_public_symbol("struct", &name);
+            for field in &node.fields {
+                if !has_cfg_test(&field.attrs)
+                    && is_public(&field.vis)
+                    && let Some(ident) = &field.ident
+                {
+                    self.check_public_symbol("struct field", &ident.to_string());
+                }
+            }
+        }
+        visit::visit_item_struct(self, node);
+    }
+
+    fn visit_item_union(&mut self, node: &'ast ItemUnion) {
+        if is_public(&node.vis) {
+            let name = node.ident.to_string();
+            self.check_public_symbol("union", &name);
+            for field in &node.fields.named {
+                if !has_cfg_test(&field.attrs)
+                    && is_public(&field.vis)
+                    && let Some(ident) = &field.ident
+                {
+                    self.check_public_symbol("union field", &ident.to_string());
+                }
+            }
+        }
+        visit::visit_item_union(self, node);
+    }
+
+    fn visit_item_enum(&mut self, node: &'ast ItemEnum) {
+        if is_public(&node.vis) {
+            self.check_public_symbol("enum", &node.ident.to_string());
+        }
+        visit::visit_item_enum(self, node);
+    }
+
+    fn visit_item_trait(&mut self, node: &'ast ItemTrait) {
+        if is_public(&node.vis) {
+            self.check_public_symbol("trait", &node.ident.to_string());
+            for item in &node.items {
+                if has_cfg_test(trait_item_attrs(item)) {
+                    continue;
+                }
+                match item {
+                    TraitItem::Fn(f) => {
+                        self.check_public_symbol("trait method", &f.sig.ident.to_string());
+                    }
+                    TraitItem::Const(c) => {
+                        self.check_public_symbol("trait const", &c.ident.to_string());
+                    }
+                    TraitItem::Type(t) => {
+                        self.check_public_symbol("trait type", &t.ident.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        visit::visit_item_trait(self, node);
+    }
+
+    fn visit_item_trait_alias(&mut self, node: &'ast ItemTraitAlias) {
+        if is_public(&node.vis) {
+            self.check_public_symbol("trait alias", &node.ident.to_string());
+        }
+        visit::visit_item_trait_alias(self, node);
+    }
+
+    fn visit_item_type(&mut self, node: &'ast ItemType) {
+        if is_public(&node.vis) {
+            self.check_public_symbol("type alias", &node.ident.to_string());
+        }
+        visit::visit_item_type(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        if is_public(&node.vis) {
+            self.check_public_symbol("function", &node.sig.ident.to_string());
+        }
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_item_const(&mut self, node: &'ast ItemConst) {
+        if is_public(&node.vis) {
+            self.check_public_symbol("const", &node.ident.to_string());
+        }
+        visit::visit_item_const(self, node);
+    }
+
+    fn visit_item_static(&mut self, node: &'ast ItemStatic) {
+        if is_public(&node.vis) {
+            self.check_public_symbol("static", &node.ident.to_string());
+        }
+        visit::visit_item_static(self, node);
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if is_public(&node.vis) {
+            self.check_public_symbol("module", &node.ident.to_string());
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast ImplItemFn) {
+        if is_public(&node.vis) {
+            self.check_public_symbol("method", &node.sig.ident.to_string());
+        }
+        visit::visit_impl_item_fn(self, node);
+    }
+
+    fn visit_impl_item_const(&mut self, node: &'ast ImplItemConst) {
+        if is_public(&node.vis) {
+            self.check_public_symbol("associated const", &node.ident.to_string());
+        }
+        visit::visit_impl_item_const(self, node);
+    }
+
+    fn visit_impl_item_type(&mut self, node: &'ast ImplItemType) {
+        if is_public(&node.vis) {
+            self.check_public_symbol("associated type", &node.ident.to_string());
+        }
+        visit::visit_impl_item_type(self, node);
+    }
+}
+
+// ---------- Database HTTP-policy isolation AST visitor ----------
+
+struct DbHttpIsolationVisitor<'a> {
+    rel: &'a Path,
+    violation: Option<String>,
+}
+
+impl DbHttpIsolationVisitor<'_> {
+    fn fail(&mut self, detail: impl std::fmt::Display) {
+        if self.violation.is_none() {
+            self.violation = Some(format!(
+                "DB HTTP-isolation violation in `{}`: {detail}",
+                self.rel.display()
+            ));
+        }
+    }
+
+    fn check_ident_str(&mut self, name: &str) {
+        if self.violation.is_some() {
+            return;
+        }
+        if FORBIDDEN_DB_HTTP_IDENTS.contains(&name) {
+            self.fail(format!(
+                "database adapter must not reference HTTP/mismatch policy symbol `{name}`"
+            ));
+        }
+    }
+
+    fn check_crate_segments(&mut self, segs: &[String], allow_single_crate: bool) {
+        if self.violation.is_some() || segs.is_empty() {
+            return;
+        }
+        let first = segs[0].as_str();
+        if (allow_single_crate || segs.len() >= 2) && FORBIDDEN_DB_HTTP_CRATES.contains(&first) {
+            self.fail(format!(
+                "database adapter must not reference HTTP crate `{}`",
+                segs.join("::")
+            ));
+        }
+    }
+
+    fn check_use_tree(&mut self, prefix: &mut Vec<String>, tree: &UseTree) {
+        if self.violation.is_some() {
+            return;
+        }
+        match tree {
+            UseTree::Path(p) => {
+                let seg = p.ident.to_string();
+                self.check_ident_str(&seg);
+                prefix.push(seg);
+                self.check_use_tree(prefix, &p.tree);
+                prefix.pop();
+            }
+            UseTree::Name(n) => {
+                let name = n.ident.to_string();
+                self.check_ident_str(&name);
+                prefix.push(name);
+                self.check_crate_segments(prefix, true);
+                prefix.pop();
+            }
+            UseTree::Rename(r) => {
+                let original = r.ident.to_string();
+                let alias = r.rename.to_string();
+                self.check_ident_str(&original);
+                self.check_ident_str(&alias);
+                prefix.push(original);
+                self.check_crate_segments(prefix, true);
+                prefix.pop();
+            }
+            UseTree::Glob(_) => {
+                self.check_crate_segments(prefix, true);
+            }
+            UseTree::Group(g) => {
+                for item in &g.items {
+                    self.check_use_tree(prefix, item);
+                }
+            }
+        }
+    }
+
+    fn scan_token_stream(&mut self, tokens: TokenStream) {
+        let items: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut i = 0;
+        while i < items.len() && self.violation.is_none() {
+            match &items[i] {
+                TokenTree::Group(group) => {
+                    self.scan_token_stream(group.stream());
+                    i += 1;
+                }
+                TokenTree::Ident(ident) => {
+                    let leading_colon =
+                        i >= 2 && is_joint_colon(&items[i - 2]) && is_colon(&items[i - 1]);
+                    let first = ident.to_string();
+                    self.check_ident_str(&first);
+                    let mut chain = vec![first];
+                    i += 1;
+                    while i + 2 < items.len()
+                        && is_joint_colon(&items[i])
+                        && is_colon(&items[i + 1])
+                    {
+                        if let TokenTree::Ident(next) = &items[i + 2] {
+                            let seg = next.to_string();
+                            self.check_ident_str(&seg);
+                            chain.push(seg);
+                            i += 3;
+                        } else {
+                            break;
+                        }
+                    }
+                    self.check_crate_segments(&chain, leading_colon);
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for DbHttpIsolationVisitor<'_> {
+    skip_cfg_test_and_doc!();
+
+    fn visit_item_extern_crate(&mut self, node: &'ast ItemExternCrate) {
+        let name = node.ident.to_string();
+        if FORBIDDEN_DB_HTTP_CRATES.contains(&name.as_str()) {
+            self.fail(format!(
+                "database adapter must not declare `extern crate {name}`"
+            ));
+            return;
+        }
+        visit::visit_item_extern_crate(self, node);
+    }
+
+    fn visit_item_use(&mut self, node: &'ast ItemUse) {
+        for attr in &node.attrs {
+            self.visit_attribute(attr);
+        }
+        let mut prefix = Vec::new();
+        self.check_use_tree(&mut prefix, &node.tree);
+    }
+
+    fn visit_path(&mut self, node: &'ast SynPath) {
+        let segs: Vec<String> = node.segments.iter().map(|s| s.ident.to_string()).collect();
+        self.check_crate_segments(&segs, node.leading_colon.is_some());
+        for seg in &segs {
+            self.check_ident_str(seg);
+        }
+        visit::visit_path(self, node);
+    }
+
+    fn visit_ident(&mut self, node: &'ast Ident) {
+        self.check_ident_str(&node.to_string());
+    }
+
+    fn visit_macro(&mut self, node: &'ast Macro) {
+        self.visit_path(&node.path);
+        self.scan_token_stream(node.tokens.clone());
     }
 }
 
@@ -688,18 +1386,39 @@ pub fn split_identifier_words(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use super::*;
 
     #[test]
-    fn pure_core_path_matcher_covers_core_auth_protocol_pure_model_and_excludes_tests() {
+    fn pure_core_path_matcher_covers_core_auth_http_pure_parsers_and_excludes_tests() {
         for included in [
-            "crates/core/src/lib.rs",
-            "crates/auth/src/decision.rs",
-            "crates/http/src/protocol.rs",
-            "crates/http/src/protocol/mod.rs",
-            "crates/http/src/protocol/headers.rs",
-            "crates/storage/src/pure.rs",
-            "crates/client/src/model.rs",
+            "crates/foundation/core/src/lib.rs",
+            "crates/foundation/auth/src/decision.rs",
+            "crates/platform/iam/src/lib.rs",
+            "crates/platform/iam/src/access.rs",
+            "crates/platform/iam/src/password.rs",
+            "crates/web/http/src/lib.rs",
+            "crates/web/http/src/problem.rs",
+            "crates/web/http/src/etag.rs",
+            "crates/web/http/src/origin.rs",
+            "crates/web/http/src/idempotency.rs",
+            "crates/web/http/src/disposition.rs",
+            "crates/web/http-client/src/url.rs",
+            "crates/web/http-client/src/retry.rs",
+            "crates/platform/llm/src/chat.rs",
+            "crates/platform/llm/src/sse.rs",
+            "crates/platform/llm/src/openai.rs",
+            "crates/platform/llm/src/gemini.rs",
+            "crates/data/postgres/src/sqlstate.rs",
+            "crates/data/object-store/src/pure.rs",
+            "crates/web/openapi/src/pure.rs",
+            "crates/web/openapi/src/model.rs",
+            "crates/data/sqlite/src/pure.rs",
+            "crates/data/postgres/src/pure.rs",
+            "crates/platform/mcp-gateway/src/pure.rs",
+            "crates/platform/mcp-gateway/src/protocol.rs",
+            "crates/platform/mcp-gateway/src/protocol/codec.rs",
         ] {
             assert!(
                 is_pure_core_source_path(Path::new(included)),
@@ -708,19 +1427,157 @@ mod tests {
         }
 
         for excluded in [
-            "crates/http/src/lib.rs",
-            "crates/http/src/admission.rs",
-            "crates/http/src/protocol/tests.rs",
-            "crates/core/src/tests.rs",
-            "crates/core/src/tests/helpers.rs",
-            "crates/auth/src/jwt_test.rs",
-            "crates/testing/src/lib.rs",
+            "crates/web/axum/src/lib.rs",
+            "crates/web/axum/src/admission.rs",
+            "crates/web/http-client/src/transport.rs",
+            "crates/platform/llm/src/client.rs",
+            "crates/web/http/src/tests.rs",
+            "crates/foundation/core/src/tests.rs",
+            "crates/foundation/core/src/tests/helpers.rs",
+            "crates/foundation/core/tests/integration.rs",
+            "crates/foundation/auth/src/jwt_test.rs",
+            "crates/platform/iam/tests/contracts.rs",
+            "crates/web/testing/src/lib.rs",
         ] {
             assert!(
                 !is_pure_core_source_path(Path::new(excluded)),
                 "expected non-pure or test exclusion for `{excluded}`"
             );
         }
+    }
+
+    #[test]
+    fn workspace_metadata_collects_grouped_crates_and_catches_nested_violations() {
+        // Grouped path matcher checks for core & DB boundaries.
+        assert!(is_core_crate_source_path(Path::new(
+            "crates/foundation/core/src/error.rs"
+        )));
+        for non_core in [
+            "crates/foundation/core/tests/error.rs",
+            "crates/foundation/auth/src/lib.rs",
+            "src/lib.rs",
+        ] {
+            assert!(!is_core_crate_source_path(Path::new(non_core)));
+        }
+        assert!(is_db_adapter_source_path(Path::new(
+            "crates/data/sqlite/src/idempotency.rs"
+        )));
+        assert!(is_db_adapter_source_path(Path::new(
+            "crates/data/postgres/src/pool.rs"
+        )));
+        assert!(!is_db_adapter_source_path(Path::new(
+            "crates/data/postgres/tests/postgres.rs"
+        )));
+
+        // Real workspace cargo metadata discovery and clean aggregate gates.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let output = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+            .current_dir(root)
+            .args([
+                "metadata",
+                "--offline",
+                "--no-deps",
+                "--format-version",
+                "1",
+            ])
+            .output()
+            .expect("spawn cargo metadata");
+        assert!(output.status.success(), "cargo metadata failed");
+        let meta: CargoMetadata =
+            serde_json::from_slice(&output.stdout).expect("parse cargo metadata JSON");
+
+        let files = collect_library_rs_files(root, &meta).expect("collect workspace library rs");
+        let rels: BTreeSet<PathBuf> = files
+            .iter()
+            .map(|p| strip_workspace_prefix(root, p))
+            .collect();
+        for expected in [
+            "src/lib.rs",
+            "crates/foundation/core/src/error.rs",
+            "crates/web/http/src/problem.rs",
+            "crates/web/http-client/src/url.rs",
+            "crates/data/sqlite/src/idempotency.rs",
+            "crates/data/postgres/src/sqlstate.rs",
+            "crates/platform/iam/src/password.rs",
+            "crates/platform/llm/src/openai.rs",
+            "crates/platform/mcp-gateway/src/gateway.rs",
+        ] {
+            assert!(rels.contains(Path::new(expected)), "missing `{expected}`");
+        }
+        assert!(rels.iter().all(|rel| {
+            !rel.starts_with("xtask")
+                && !rel
+                    .components()
+                    .any(|c| matches!(c, Component::Normal(s) if s == "tests"))
+        }));
+
+        verify_pure_core_sources(root, &files).expect("pure-core passes");
+        verify_core_protocol_purity(root, &files).expect("core protocol purity passes");
+        verify_db_http_isolation(root, &files).expect("DB HTTP isolation passes");
+        verify_prelude_budget(root).expect("prelude budget passes");
+        verify_product_neutrality(root, &files).expect("product neutrality passes");
+
+        // In-memory bad samples prove each aggregate gate catches violations in 2-level crates.
+        let assert_catches = |matcher: fn(&Path) -> bool,
+                              auditor: fn(&Path, &str) -> Result<(), String>,
+                              target: &str,
+                              bad_src: &str| {
+            let err = audit_matching_sources("gate", root, &files, matcher, auditor, |p, rel| {
+                if rel == Path::new(target) {
+                    Ok(bad_src.to_owned())
+                } else {
+                    read_source_file(p, rel)
+                }
+            })
+            .expect_err("must catch nested violation");
+            assert!(err.contains(target), "error `{err}` should name `{target}`");
+        };
+        assert_catches(
+            is_pure_core_source_path,
+            audit_pure_core_source,
+            "crates/web/http/src/problem.rs",
+            "pub fn bad() { let _ = tokio::spawn(async {}); }",
+        );
+        assert_catches(
+            is_pure_core_source_path,
+            audit_pure_core_source,
+            "crates/data/postgres/src/sqlstate.rs",
+            "pub fn bad() { let _ = std::env::var(\"X\"); }",
+        );
+        assert_catches(
+            is_pure_core_source_path,
+            audit_pure_core_source,
+            "crates/platform/iam/src/password.rs",
+            "use getrandom::getrandom;",
+        );
+        assert_catches(
+            is_core_crate_source_path,
+            audit_core_protocol_purity_source,
+            "crates/foundation/core/src/error.rs",
+            "pub struct ProblemDetails { pub status: u16 }",
+        );
+        assert_catches(
+            is_db_adapter_source_path,
+            audit_db_http_isolation_source,
+            "crates/data/sqlite/src/idempotency.rs",
+            "use svrkit_http::IdempotencyMismatchPolicy;",
+        );
+        assert_catches(
+            |p| !is_test_source_path(p),
+            audit_product_neutrality_source,
+            "crates/platform/mcp-gateway/src/gateway.rs",
+            "pub const LEAK: &str = \"urn:bytron:mcp\";",
+        );
+
+        // Fail closed on missing library sources or zero matched files.
+        let missing: CargoMetadata = serde_json::from_str(
+            r#"{"workspace_members":["m"],"packages":[{"id":"m","name":"svrkit-missing","manifest_path":"crates/ghost/Cargo.toml","targets":[{"name":"m","kind":["lib"],"src_path":"crates/ghost/src/lib.rs"}]}]}"#,
+        )
+        .expect("parse fixture");
+        assert!(collect_library_rs_files(root, &missing).is_err());
+        assert!(verify_core_protocol_purity(root, &[]).is_err());
     }
 
     #[test]
@@ -751,7 +1608,8 @@ mod tests {
             }
         "#;
         assert!(
-            audit_product_neutrality_source(Path::new("crates/client/src/lib.rs"), clean).is_ok()
+            audit_product_neutrality_source(Path::new("crates/web/http-client/src/lib.rs"), clean)
+                .is_ok()
         );
 
         for leak in [
@@ -767,7 +1625,11 @@ mod tests {
             r#"const CSTR: &core::ffi::CStr = c"tproject";"#,
         ] {
             assert!(
-                audit_product_neutrality_source(Path::new("crates/core/src/lib.rs"), leak).is_err(),
+                audit_product_neutrality_source(
+                    Path::new("crates/foundation/core/src/lib.rs"),
+                    leak
+                )
+                .is_err(),
                 "expected product leak detection for `{leak}`"
             );
         }
@@ -808,7 +1670,7 @@ mod tests {
                 }
             }
         "#;
-        assert!(audit_pure_core_source(Path::new("crates/core/src/lib.rs"), clean).is_ok());
+        assert!(audit_pure_core_source(Path::new("crates/web/http/src/problem.rs"), clean).is_ok());
 
         // File-level `#![cfg(test)]` is skipped completely.
         let cfg_test_file = r#"
@@ -816,7 +1678,11 @@ mod tests {
             fn helper() { let _ = std::env::var("HOME"); }
         "#;
         assert!(
-            audit_pure_core_source(Path::new("crates/core/src/helper.rs"), cfg_test_file).is_ok()
+            audit_pure_core_source(
+                Path::new("crates/foundation/core/src/helper.rs"),
+                cfg_test_file
+            )
+            .is_ok()
         );
 
         // False-negative regressions: nested use groups, aliases, macros, attributes, cfg(not(test))
@@ -833,15 +1699,180 @@ mod tests {
             "use tokio::sync::Mutex;",
             "use tower_http::cors::CorsLayer;",
             "extern crate axum;",
+            "use rustls::ClientConfig;",
+            "use tracing_subscriber::EnvFilter;",
+            "use oauth2::basic::BasicClient;",
+            "use getrandom::getrandom;",
             "#[tokio::main] async fn main() {}",
             "#[cfg(not(test))] pub fn prod_clock() { let _ = std::time::Instant::now(); }",
             "#[cfg(any(test, feature = \"extra\"))] pub fn dual() { let _ = std::net::TcpListener::bind(\"0:0\"); }",
         ] {
             assert!(
-                audit_pure_core_source(Path::new("crates/http/src/protocol/check.rs"), violation)
+                audit_pure_core_source(Path::new("crates/web/http/src/problem.rs"), violation)
                     .is_err(),
                 "expected pure-core AST violation for `{violation}`"
             );
         }
+    }
+
+    #[test]
+    fn core_protocol_purity_allows_clean_core_and_rejects_protocol_leaks() {
+        let clean = r#"
+            //! Docs may explain that ProblemDetails, status_code, with_status_override,
+            //! SQLSTATE, and IdempotencyMismatchPolicy now live in adapter crates.
+            // Comments about status_code / ProblemDetails / IdempotencyMismatchPolicy are ignored.
+            pub enum ErrorKind {
+                BadRequest,
+                Internal,
+            }
+
+            pub struct ApplicationError {
+                kind: ErrorKind,
+            }
+
+            impl ApplicationError {
+                pub fn kind(&self) -> ErrorKind {
+                    self.kind
+                }
+            }
+
+            fn internal_helper() -> &'static str {
+                "status_code ProblemDetails SQLSTATE IdempotencyMismatchPolicy"
+            }
+
+            #[cfg(test)]
+            mod tests {
+                pub struct ProblemDetails;
+                pub fn status_code() -> u16 { 500 }
+                pub fn classify_sqlstate(_: &str) {}
+            }
+        "#;
+        assert!(
+            audit_core_protocol_purity_source(
+                Path::new("crates/foundation/core/src/error.rs"),
+                clean
+            )
+            .is_ok()
+        );
+
+        for leak in [
+            "impl ApplicationError { pub fn status_code(&self) -> u16 { 500 } }",
+            "impl ApplicationError { pub fn with_status_override(self, _s: u16) -> Self { self } }",
+            "pub struct ProblemDetails { pub status: u16 }",
+            "pub enum IdempotencyMismatchPolicy { Conflict409, Rejected422 }",
+            "pub fn classify_sqlstate(_code: &str) {}",
+            "pub fn classify_pg_sqlstate(_code: &str) {}",
+            "pub struct SqlStateCode;",
+            "pub use crate::internal::ProblemDetails;",
+            "pub use crate::internal::foo as with_status_override;",
+            "pub fn classify_http_status(_s: u16) {}",
+            "pub struct Wrapper { pub status_code: u16 }",
+            "pub trait ErrorExt { fn status_code(&self) -> u16; }",
+        ] {
+            assert!(
+                audit_core_protocol_purity_source(
+                    Path::new("crates/foundation/core/src/error.rs"),
+                    leak
+                )
+                .is_err(),
+                "expected core protocol-purity violation for `{leak}`"
+            );
+        }
+    }
+
+    #[test]
+    fn db_http_isolation_allows_pure_db_outcomes_and_rejects_http_mismatch_policy() {
+        let clean = r#"
+            //! Callers in the HTTP layer may map IdempotencyOutcome::Mismatch via
+            //! svrkit_http::IdempotencyMismatchPolicy (Conflict409 / Rejected422).
+            // Comment mentioning svrkit_http::IdempotencyMismatchPolicy is ignored.
+            use svrkit_core::{IdempotencyKey, IdempotencyOutcome};
+
+            pub enum StoreError {
+                Conflict,
+            }
+
+            pub fn describe() -> &'static str {
+                "map conflict via HTTP IdempotencyMismatchPolicy in handler"
+            }
+
+            #[cfg(test)]
+            mod tests {
+                use svrkit_http::IdempotencyMismatchPolicy;
+                fn map_test(p: IdempotencyMismatchPolicy) { let _ = p; }
+            }
+        "#;
+        assert!(
+            audit_db_http_isolation_source(
+                Path::new("crates/data/sqlite/src/idempotency.rs"),
+                clean
+            )
+            .is_ok()
+        );
+
+        for leak in [
+            "use svrkit_http::IdempotencyMismatchPolicy;",
+            "use svrkit_core::IdempotencyMismatchPolicy;",
+            "use svrkit_axum::response::ApiError;",
+            "extern crate axum;",
+            "pub struct Spec { pub mismatch_policy: u16 }",
+            "impl Spec { pub fn with_mismatch_policy(self) -> Self { self } }",
+            "pub fn map() { let _ = Conflict409; }",
+            "pub fn map() { let _ = Rejected422; }",
+            "pub fn map() { let _ = svrkit_http::problem::render_problem; }",
+            "pub fn macro_leak() -> String { format!(\"{:?}\", IdempotencyMismatchPolicy::Conflict409) }",
+        ] {
+            assert!(
+                audit_db_http_isolation_source(
+                    Path::new("crates/data/postgres/src/idempotency.rs"),
+                    leak
+                )
+                .is_err(),
+                "expected DB HTTP-isolation violation for `{leak}`"
+            );
+        }
+    }
+
+    #[test]
+    fn prelude_budget_enforces_max_15_symbols_and_forbids_globs() {
+        let exact_15 = r#"
+            //! Doc comments and regular comments do not count.
+            use std::fmt;
+            pub(crate) use crate::InternalOnly;
+
+            pub use crate::{
+                A, B, C, D, E,
+                F, G, H, I, J,
+            };
+
+            #[cfg(feature = "axum")]
+            pub use crate::{K, L, M};
+
+            #[cfg(feature = "server")]
+            pub use crate::nested::{self, N as AliasN};
+
+            #[cfg(test)]
+            mod tests {
+                pub use crate::{T1, T2, T3, T4, T5};
+            }
+        "#;
+        assert_eq!(
+            audit_prelude_budget_source(Path::new("src/prelude.rs"), exact_15)
+                .expect("15 exported symbols should pass"),
+            15
+        );
+
+        let over_16 = r#"
+            pub use crate::{
+                A, B, C, D, E, F, G, H,
+                I, J, K, L, M, N, O, P,
+            };
+        "#;
+        let err = audit_prelude_budget_source(Path::new("src/prelude.rs"), over_16)
+            .expect_err("16 exported symbols must exceed budget");
+        assert!(err.contains("16"));
+
+        let glob = "pub use crate::core::*;";
+        assert!(audit_prelude_budget_source(Path::new("src/prelude.rs"), glob).is_err());
     }
 }

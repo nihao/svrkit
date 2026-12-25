@@ -1,168 +1,71 @@
 #![forbid(unsafe_code)]
 //! `svrkit` — safe, lightweight Rust HTTP server foundation kit.
+//!
+//! Public APIs are organized strictly by namespaced module re-exports gated by Cargo features:
+//!
+//! - **Zero-Tokio core** (always enabled): [`core`] (semantic errors, idempotency, pagination,
+//!   crypto, retry classification, typed IDs/timestamps), [`config`] (settings validation,
+//!   `${ENV}` templates, redacted secrets, optional `toml`/`dotenv`), and [`runtime`]
+//!   (`EpochClock`, `CancellationToken`, pure readiness; enable `runtime` for Tokio lifecycle,
+//!   `ReadinessRegistry`, `TaskSupervisor`, and bounded blocking executors).
+//! - **Pure HTTP protocol** (`http`, zero Axum/Tokio): RFC 9457 Problem Details and HTTP status
+//!   projection, `409`/`422` idempotency mismatch mapping, origin/cookie rules, ETags, and safe
+//!   `Content-Disposition` formatting.
+//! - **Web & server composition**:
+//!   - `axum`: assemble routes with `svrkit::axum::routing::RouterBuilder::new()` (recommended
+//!     `HttpDefaults` security headers, limits, timeouts, and `404`/`405` Problem fallbacks) or
+//!     `RouterBuilder::bare()` (raw Axum), isolated `RouteGroup`s, `response::ApiError`, and
+//!     `health::health_router`.
+//!   - `server` (default): run any built router with `svrkit::server::Server`, `StartupContext`,
+//!     and `ServerParts` for graceful drain and supervised task cleanup (plus optional `telemetry`
+//!     and `rustls-ring`).
+//!   - `testing`: drive routers in-process with `svrkit::testing::{TestContext, TestClient}`
+//!     sharing one controllable clock, readiness registry, and metrics collector.
+//! - **Optional adapters**: `auth`, `iam` (composes `iam-access` + `iam-identity`; opt-in
+//!   `iam-password` for Argon2id and `iam-oidc` for bounded `oauth2` v5 `AsyncHttpClient` transport
+//!   at `http_client::oidc`), `http_client`, `llm`, `object_store` (available from `s3-presign`;
+//!   add `object-store` for async storage backends), `openapi`, `sqlite`, `postgres`, and
+//!   `mcp_gateway`.
+//! - **Selective prelude**: import [`prelude`] for the 15 highest-frequency names matching active
+//!   features without glob-exporting third-party crates.
 #![cfg_attr(
-    all(doctest, feature = "test-support"),
+    all(doctest, feature = "server", feature = "testing"),
     doc = include_str!("../README.md")
 )]
 
 pub mod prelude;
 
+pub use svrkit_config as config;
 pub use svrkit_core as core;
 pub use svrkit_runtime as runtime;
 
 #[cfg(feature = "auth")]
 pub use svrkit_auth as auth;
-
-pub use svrkit_config as config;
-pub use svrkit_core::crypto;
-pub use svrkit_core::error;
-pub use svrkit_core::idempotency;
-pub use svrkit_runtime::cancel;
-pub use svrkit_runtime::clock;
-
-#[cfg(feature = "client")]
-pub use svrkit_client as client;
-#[cfg(feature = "client")]
-pub use svrkit_client::ai_client;
-#[cfg(feature = "db-postgres")]
-pub use svrkit_db_postgres as db_postgres;
-#[cfg(feature = "db-sqlite")]
-pub use svrkit_db_sqlite as db_sqlite;
-#[cfg(feature = "host")]
-pub use svrkit_host as host;
+#[cfg(feature = "axum")]
+pub use svrkit_axum as axum;
 #[cfg(feature = "http")]
 pub use svrkit_http as http;
-#[cfg(feature = "mcp")]
-pub use svrkit_mcp as mcp;
+#[cfg(feature = "http-client")]
+pub use svrkit_http_client as http_client;
+#[cfg(any(
+    feature = "iam-access",
+    feature = "iam-identity",
+    feature = "iam-password"
+))]
+pub use svrkit_iam as iam;
+#[cfg(feature = "llm")]
+pub use svrkit_llm as llm;
+#[cfg(feature = "mcp-gateway")]
+pub use svrkit_mcp_gateway as mcp_gateway;
+#[cfg(feature = "s3-presign")]
+pub use svrkit_object_store as object_store;
 #[cfg(feature = "openapi")]
 pub use svrkit_openapi as openapi;
-#[cfg(feature = "s3-presign")]
-pub use svrkit_storage as storage;
-#[cfg(feature = "s3-presign")]
-pub use svrkit_storage::s3_presign;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "postgres")]
+pub use svrkit_postgres as postgres;
+#[cfg(feature = "server")]
+pub use svrkit_server as server;
+#[cfg(feature = "sqlite")]
+pub use svrkit_sqlite as sqlite;
+#[cfg(feature = "testing")]
 pub use svrkit_testing as testing;
-
-pub use cancel::{CancelOnDrop, CancelToken, CancelledError};
-pub use clock::EpochClock;
-#[cfg(feature = "dotenv")]
-pub use config::load_dotenv;
-pub use config::{
-    ConfigIssues, EnvError, RuntimeEnv, RuntimeEnvParseError, Secret, SecretString,
-    SecretTemplateError, TemplateError, deserialize_optional_secret, expand_env_template,
-    expand_env_template_os, parse_dotenv_entries, try_expand_env_template,
-    validate_dotenv_allowlist, validate_secret_env_template,
-};
-#[cfg(feature = "toml")]
-pub use config::{
-    ConfigLoadError, ConfigSource, TomlConfigLoader, interpolate_toml_value, parse_toml_str,
-    parse_toml_with_env, parse_toml_with_lookup, parse_toml_with_map, try_interpolate_toml_value,
-};
-pub use error::{
-    ApplicationError, CorruptFact, DiagnosticFormatter, DiagnosticRedactor, ErrorChain,
-    ErrorDefinition, ErrorKind, InvalidParameter, ProblemAlias, ProblemDocument,
-    ProblemInvalidParam, ProblemLegacyMirror, ProblemPolicy, SafeDiagnostic, TraceIds,
-    ValidationErrors, format_safe_diagnostic, render_problem, sanitize_server_problem_fields,
-};
-pub use idempotency::{
-    IdempotencyKey, IdempotencyKeyCharset, IdempotencyKeyError, IdempotencyMismatchPolicy,
-    IdempotencyOutcome, IdempotencyPolicy, IdempotencyScope, IdempotencyScopeError,
-    StoredIdempotencyError, StoredIdempotencyRecord, compute_payload_sha256,
-    compute_payload_sha256_bytes, evaluate_digest_binding, evaluate_idempotency_replay,
-    evaluate_stored_idempotency,
-};
-pub use svrkit_core::define_id_type;
-pub use svrkit_core::id::{IdFormatError, MAX_ID_LEN, TypedId};
-pub use svrkit_core::origin::PureOrigin;
-pub use svrkit_core::pagination::{
-    CursorError, GridPage, Page, PageLimit, PageLimitError, decode_bounded_json_cursor,
-    decode_optional_bounded_json_cursor, encode_bounded_json_cursor, encode_json_cursor,
-};
-pub use svrkit_core::retry::{
-    ClassifyRetry, CommitPhase, RetryClass, UnknownOutcomeError,
-    classify_application_error_in_phase, classify_error_chain, classify_error_chain_in_phase,
-    classify_http_status, classify_io_error, classify_io_error_in_phase, classify_sqlstate,
-    classify_sqlstate_in_phase, contains_corrupt_fact, is_transient_http_status,
-};
-pub use svrkit_core::time::{EpochMicros, EpochMs, EpochSecs};
-pub use svrkit_runtime::readiness::{
-    ProbeCheckResult, ProbeCriticality, ProbeDiagnostic, ProbeOutcome, ProbeSpec,
-    PublicReadinessSnapshot, ReadinessCode, ReadinessRegistrationError, ReadinessReport,
-    ReadinessState,
-};
-
-#[cfg(feature = "runtime")]
-pub use runtime::{
-    CpuControl, CpuError, CpuPool, CpuPoolConfig, CpuPoolStats, CpuRunOptions,
-    OneShotFailurePolicy, PeriodicTask, ReadinessRegistry, run_cpu, run_cpu_with, try_run_cpu,
-    try_run_cpu_with,
-};
-
-#[cfg(feature = "client")]
-pub use ai_client::{
-    AiCallError, AiClient, AiClientError, DEFAULT_AI_TIMEOUT, DEFAULT_MAX_RESPONSE_BYTES,
-    extract_first_choice_content, extract_first_choice_text, resolve_chat_completions_url,
-    strip_json_fence,
-};
-#[cfg(feature = "telemetry-tracing")]
-pub use host::telemetry::{
-    LogFormat, TracingConfig, TracingInitError, TracingInitOutcome, try_init_tracing,
-    try_init_tracing_for_env,
-};
-#[cfg(feature = "rustls-ring")]
-pub use host::telemetry::{
-    RustlsProviderStatus, ensure_rustls_ring_provider, is_rustls_ring_provider_installed,
-};
-#[cfg(feature = "host")]
-pub use host::{
-    DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, GRACEFUL_SHUTDOWN_TIMEOUT,
-    HealthInfo, HealthLiveResponse, HealthReadyResponse, HealthRoutes, HostBuild, HostContext,
-    HostError, Lifecycle, OriginTlsPolicy, OriginValidationError, Readiness, ReadinessMonitor,
-    ReadinessSnapshot, ReadinessSource, ServeError, ServerHost, ShutdownListener, ShutdownSignal,
-    TaskSupervisionError, TaskSupervisor, health_router, liveness_router, readiness_router,
-    serve_with_graceful_shutdown, validate_allowed_origins,
-};
-#[cfg(feature = "http")]
-pub use http::cors::{CorsConfigError, CorsPolicy};
-#[cfg(feature = "http")]
-pub use http::middleware::{
-    HttpMetricsCollector, HttpMetricsSnapshot, RateLimitConfig, RateLimiter, SecurityHeadersConfig,
-};
-#[cfg(feature = "http")]
-pub use http::module::{AppBuilder, ServerModule, validate_openapi_31_document};
-#[cfg(feature = "http")]
-pub use http::observation::{
-    CURRENT_OBSERVED_CONTEXT, CorrelationIdStrategy, ObservationConfig, ObservationHook,
-    ObservedContext, RequestCompletion, RequestOutcome, ResponseMetaSlot, current_correlation_id,
-    current_observed_context, current_request_id, scope_observed_context,
-    spawn_with_observed_context, with_observation,
-};
-#[cfg(feature = "http")]
-pub use http::problem::problem_json_response;
-#[cfg(feature = "http")]
-pub use http::request::{
-    IfMatchVersion, IfMatchVersionAllowZero, OptionalIdempotencyKey, ParsedJson,
-    PreconditionHeaders, RequiredIdempotencyKey,
-};
-#[cfg(feature = "http")]
-pub use http::response::{
-    ApiError, ManualSseClock, ProblemObservation, ProblemPolicyLayer, ReplyWithEtag,
-    SequencedSseFrame, SequencedSseHub, SequencedSseSubscription, SseBackpressure, SseClock,
-    SseConfig, SseFrame, SseSender, attachment_bytes_response, attachment_response,
-    conditional_immutable_response, spawn_sequenced_sse_response, spawn_sse_response,
-};
-#[cfg(feature = "http")]
-pub use http::routing::RouteGroup;
-#[cfg(feature = "http")]
-pub use http::stack::HttpStack;
-#[cfg(feature = "s3-presign")]
-pub use s3_presign::{
-    MAX_PRESIGN_EXPIRES_SECS, MAX_SAFE_SEGMENT_LEN, PresignError, PresignPutParams,
-    PresignPutUnixParams, format_amz_timestamps, format_amz_timestamps_unix, presign_put_url,
-    presign_put_url_unix, uri_encode_component, uri_encode_path, validate_safe_path_segment,
-};
-#[cfg(feature = "test-support")]
-pub use testing::{
-    CookieJar, SseReadLimits, TestContext, TestCsrfConfig, TestHost, TestRequestBuilder,
-    TestResponse, TestStreamResponse,
-};
