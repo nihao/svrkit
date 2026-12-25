@@ -7,10 +7,11 @@ publish = false
 description = "Workspace architecture invariant and verification runner for svrkit"
 
 [dependencies]
-proc-macro2 = "1"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
 serde.workspace = true
 serde_json.workspace = true
-syn = { version = "2", features = ["full", "visit"] }
+syn = { version = "2", features = ["full", "visit", "visit-mut"] }
 
 [lints]
 workspace = true

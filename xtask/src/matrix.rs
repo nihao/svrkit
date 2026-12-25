@@ -32,7 +32,9 @@ const EXTRA_ROOT_FEATURE_COMBOS: &[&str] = &[
     "iam,postgres",
     "iam-access,axum",
     "iam-identity,sqlite",
+    "iam-access,sqlite",
     "iam-access,postgres",
+    "llm,http-client-router",
 ];
 
 /// Zero-Tokio foundation crates verified together under `--no-default-features`.
@@ -66,6 +68,7 @@ pub const SUBCRATE_ISOLATED_FEATURES: &[(&str, &str)] = &[
     ("svrkit-iam", "identity"),
     ("svrkit-iam", "password"),
     ("svrkit-iam", "access,identity,password"),
+    ("svrkit-openapi", "fs"),
     ("svrkit-openapi", "axum"),
     ("svrkit-http-client", "router"),
     ("svrkit-http-client", "oidc"),
@@ -76,6 +79,8 @@ pub const SUBCRATE_ISOLATED_FEATURES: &[(&str, &str)] = &[
     ("svrkit-testing", "auth"),
     ("svrkit-server", "telemetry"),
     ("svrkit-server", "rustls-ring"),
+    ("svrkit-sqlite", "iam-identity"),
+    ("svrkit-sqlite", "iam-access"),
     ("svrkit-sqlite", "iam"),
     ("svrkit-postgres", "iam-identity"),
     ("svrkit-postgres", "iam-access"),
@@ -348,7 +353,6 @@ pub const LLM_FORBIDDEN: &[&str] = &[
     "svrkit-iam",
     "argon2",
     "axum",
-    "svrkit-http",
     "svrkit-axum",
     "svrkit-server",
     "svrkit-testing",
@@ -537,7 +541,7 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
         .with_required(&["svrkit-core", "svrkit-auth"]),
     TreeCheck::single_feature("svrkit-iam", "password", NO_TOKIO_OR_IO)
         .with_extra_forbidden(IAM_NO_AUTH_OR_RNG)
-        .with_required(&["argon2", "secrecy"]),
+        .with_required(&["argon2", "svrkit-core", "secrecy"]),
     TreeCheck::single_feature("svrkit-iam", "access,identity,password", NO_TOKIO_OR_IO)
         .with_extra_forbidden(IAM_NO_RNG)
         .with_required(&["svrkit-core", "svrkit-auth", "argon2"]),
@@ -603,6 +607,9 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
         "svrkit-iam",
         "svrkit-auth",
     ]),
+    TreeCheck::single_feature("svrkit", "iam-access,sqlite", SQLITE_FORBIDDEN)
+        .with_extra_forbidden(&["svrkit-auth"])
+        .with_required(&["svrkit-sqlite", "svrkit-iam"]),
     TreeCheck::default_of("svrkit-postgres", POSTGRES_FORBIDDEN)
         .with_extra_forbidden(&["svrkit-iam", "svrkit-auth"]),
     TreeCheck::single_feature("svrkit", "postgres", POSTGRES_FORBIDDEN)

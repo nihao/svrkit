@@ -1,223 +1,473 @@
-//! Production Rust SLOC counter excluding comments, doc comments, blank lines, and
-//! `#[cfg(test)]` modules/items.
+//! Exact `syn` + `proc_macro2` AST-based production Rust SLOC counter excluding comments, doc
+//! comments (`///`, `//!`, `#[doc = ...]`), blank lines, and `#[cfg(test)]` / `#[cfg(all(test, ...))]`
+//! / `#[cfg(any(test))]` subtrees at any AST level.
 
-/// Counts non-empty, non-comment production Rust source lines while excluding `#[cfg(test)]`
-/// modules/items. Handles line comments, nested block comments, normal strings, and raw strings.
+use std::collections::BTreeSet;
+
+use proc_macro2::{Span, TokenStream, TokenTree};
+use quote::ToTokens as _;
+use syn::punctuated::{Pair, Punctuated};
+use syn::visit_mut::{self, VisitMut};
+use syn::{
+    Arm, Attribute, BareFnArg, Block, ConstParam, Expr, ExprArray, ExprCall, ExprMatch,
+    ExprMethodCall, ExprStruct, ExprTuple, Field, FieldPat, FieldValue, FieldsNamed, FieldsUnnamed,
+    File, FnArg, ForeignItem, ImplItem, Item, ItemEnum, ItemForeignMod, ItemImpl, ItemMod,
+    ItemTrait, LifetimeParam, PatType, Receiver, Signature, Stmt, TraitItem, TypeParam, Variadic,
+    Variant,
+};
+
+use crate::audit::{
+    expr_attrs, foreign_item_attrs, has_cfg_test, impl_item_attrs, is_doc_attr, item_attrs,
+    stmt_attrs, trait_item_attrs,
+};
+
+/// Counts exact production Rust source lines covered by non-test, non-doc AST tokens.
+///
+/// Returns `0` if the entire file is gated by a test-only `#[cfg(...)]` attribute or cannot be
+/// parsed as valid Rust.
 pub fn count_production_rs_sloc(src: &str) -> usize {
-    let stripped = strip_rust_comments_preserving_lines(src);
-    let mut count = 0usize;
-    let mut pending_cfg_test = false;
-    let mut skipping_braced_depth: Option<usize> = None;
-
-    for raw_line in stripped.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-
-        let (opens, closes) = count_code_braces(line);
-
-        if let Some(depth) = skipping_braced_depth {
-            let next_depth = depth.saturating_add(opens).saturating_sub(closes);
-            skipping_braced_depth = (next_depth > 0).then_some(next_depth);
-            continue;
-        }
-
-        if is_cfg_test_line(line) {
-            pending_cfg_test = true;
-            if opens > 0 {
-                let net = opens.saturating_sub(closes);
-                if net > 0 {
-                    skipping_braced_depth = Some(net);
-                }
-                pending_cfg_test = false;
-            }
-            continue;
-        }
-
-        if pending_cfg_test {
-            if line.starts_with("#[") {
-                continue;
-            }
-            if opens > 0 {
-                let net = opens.saturating_sub(closes);
-                if net > 0 {
-                    skipping_braced_depth = Some(net);
-                }
-                pending_cfg_test = false;
-                continue;
-            }
-            if line.ends_with(';') || line.ends_with(',') {
-                pending_cfg_test = false;
-            }
-            continue;
-        }
-
-        count += 1;
-    }
-
-    count
-}
-
-fn is_cfg_test_line(trimmed: &str) -> bool {
-    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.starts_with("#[cfg(test)]")
-}
-
-/// Strips `//` and nested `/* ... */` comments outside string/char literals while preserving
-/// newline count so line structure stays intact.
-fn strip_rust_comments_preserving_lines(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0usize;
-    let mut block_comment_depth = 0usize;
-
-    while i < len {
-        if block_comment_depth > 0 {
-            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                block_comment_depth += 1;
-                i += 2;
-            } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                block_comment_depth -= 1;
-                i += 2;
-            } else {
-                if bytes[i] == b'\n' {
-                    out.push('\n');
-                }
-                i += 1;
-            }
-            continue;
-        }
-
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            block_comment_depth = 1;
-            i += 2;
-            continue;
-        }
-
-        if let Some((hashes, quote_idx)) = raw_string_start(bytes, i) {
-            out.push_str(&src[i..=quote_idx]);
-            i = quote_idx + 1;
-            while i < len {
-                let ch = src[i..].chars().next().unwrap_or('\0');
-                out.push(ch);
-                i += ch.len_utf8();
-                if ch == '"' && has_n_hashes(bytes, i, hashes) {
-                    for _ in 0..hashes {
-                        out.push('#');
-                    }
-                    i += hashes;
-                    break;
-                }
-            }
-            continue;
-        }
-
-        if bytes[i] == b'"' {
-            out.push('"');
-            i += 1;
-            while i < len {
-                let ch = src[i..].chars().next().unwrap_or('\0');
-                out.push(ch);
-                i += ch.len_utf8();
-                if ch == '\\' && i < len {
-                    let esc = src[i..].chars().next().unwrap_or('\0');
-                    out.push(esc);
-                    i += esc.len_utf8();
-                } else if ch == '"' {
-                    break;
-                }
-            }
-            continue;
-        }
-
-        let ch = src[i..].chars().next().unwrap_or('\0');
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    out
-}
-
-fn raw_string_start(bytes: &[u8], idx: usize) -> Option<(usize, usize)> {
-    let r_idx = if bytes[idx] == b'r' {
-        idx
-    } else if (bytes[idx] == b'b' || bytes[idx] == b'c')
-        && idx + 1 < bytes.len()
-        && bytes[idx + 1] == b'r'
-    {
-        idx + 1
-    } else {
-        return None;
+    let Ok(mut file) = syn::parse_file(src) else {
+        return 0;
     };
-    if idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_') {
-        return None;
+    if has_cfg_test(&file.attrs) {
+        return 0;
     }
-    let mut j = r_idx + 1;
-    let mut hashes = 0usize;
-    while j < bytes.len() && bytes[j] == b'#' {
-        hashes += 1;
-        j += 1;
-    }
-    if j < bytes.len() && bytes[j] == b'"' {
-        Some((hashes, j))
-    } else {
-        None
-    }
+
+    let mut pruner = StripTestAndDoc;
+    pruner.visit_file_mut(&mut file);
+
+    let mut lines = BTreeSet::new();
+    collect_token_lines(file.to_token_stream(), &mut lines);
+    lines.len()
 }
 
-fn has_n_hashes(bytes: &[u8], idx: usize, n: usize) -> bool {
-    idx + n <= bytes.len() && bytes[idx..idx + n].iter().all(|&b| b == b'#')
+fn strip_doc_attrs(attrs: &mut Vec<Attribute>) {
+    attrs.retain(|attr| !is_doc_attr(attr));
 }
 
-/// Counts `{` and `}` outside string/char literals on a single comment-stripped line.
-fn count_code_braces(line: &str) -> (usize, usize) {
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut opens = 0usize;
-    let mut closes = 0usize;
-
-    while i < len {
-        if bytes[i] == b'"' {
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(len);
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
+fn filter_punctuated<T, P>(punct: &mut Punctuated<T, P>, keep: impl Fn(&T) -> bool) {
+    let pairs = std::mem::take(punct).into_pairs();
+    for pair in pairs {
+        if keep(pair.value()) {
+            match pair {
+                Pair::Punctuated(value, separator) => {
+                    punct.push_value(value);
+                    punct.push_punct(separator);
                 }
-            }
-            continue;
-        }
-        if bytes[i] == b'\'' {
-            if i + 2 < len && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
-                i += 3;
-                continue;
-            }
-            if i + 3 < len && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
-                i += 4;
-                continue;
+                Pair::End(value) => punct.push_value(value),
             }
         }
-        match bytes[i] {
-            b'{' => opens += 1,
-            b'}' => closes += 1,
-            _ => {}
-        }
-        i += 1;
+    }
+}
+
+fn fn_arg_attrs(arg: &FnArg) -> &[Attribute] {
+    match arg {
+        FnArg::Receiver(r) => &r.attrs,
+        FnArg::Typed(t) => &t.attrs,
+    }
+}
+
+fn strip_item_doc_attrs(item: &mut Item) {
+    match item {
+        Item::Const(i) => strip_doc_attrs(&mut i.attrs),
+        Item::Enum(i) => strip_doc_attrs(&mut i.attrs),
+        Item::ExternCrate(i) => strip_doc_attrs(&mut i.attrs),
+        Item::Fn(i) => strip_doc_attrs(&mut i.attrs),
+        Item::ForeignMod(i) => strip_doc_attrs(&mut i.attrs),
+        Item::Impl(i) => strip_doc_attrs(&mut i.attrs),
+        Item::Macro(i) => strip_doc_attrs(&mut i.attrs),
+        Item::Mod(i) => strip_doc_attrs(&mut i.attrs),
+        Item::Static(i) => strip_doc_attrs(&mut i.attrs),
+        Item::Struct(i) => strip_doc_attrs(&mut i.attrs),
+        Item::Trait(i) => strip_doc_attrs(&mut i.attrs),
+        Item::TraitAlias(i) => strip_doc_attrs(&mut i.attrs),
+        Item::Type(i) => strip_doc_attrs(&mut i.attrs),
+        Item::Union(i) => strip_doc_attrs(&mut i.attrs),
+        Item::Use(i) => strip_doc_attrs(&mut i.attrs),
+        _ => {}
+    }
+}
+
+fn strip_impl_item_doc_attrs(item: &mut ImplItem) {
+    match item {
+        ImplItem::Const(i) => strip_doc_attrs(&mut i.attrs),
+        ImplItem::Fn(i) => strip_doc_attrs(&mut i.attrs),
+        ImplItem::Type(i) => strip_doc_attrs(&mut i.attrs),
+        ImplItem::Macro(i) => strip_doc_attrs(&mut i.attrs),
+        _ => {}
+    }
+}
+
+fn strip_trait_item_doc_attrs(item: &mut TraitItem) {
+    match item {
+        TraitItem::Const(i) => strip_doc_attrs(&mut i.attrs),
+        TraitItem::Fn(i) => strip_doc_attrs(&mut i.attrs),
+        TraitItem::Type(i) => strip_doc_attrs(&mut i.attrs),
+        TraitItem::Macro(i) => strip_doc_attrs(&mut i.attrs),
+        _ => {}
+    }
+}
+
+fn strip_foreign_item_doc_attrs(item: &mut ForeignItem) {
+    match item {
+        ForeignItem::Fn(i) => strip_doc_attrs(&mut i.attrs),
+        ForeignItem::Static(i) => strip_doc_attrs(&mut i.attrs),
+        ForeignItem::Type(i) => strip_doc_attrs(&mut i.attrs),
+        ForeignItem::Macro(i) => strip_doc_attrs(&mut i.attrs),
+        _ => {}
+    }
+}
+
+fn strip_expr_doc_attrs(expr: &mut Expr) {
+    match expr {
+        Expr::Array(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Assign(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Async(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Await(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Binary(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Block(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Break(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Call(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Cast(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Closure(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Const(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Continue(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Field(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::ForLoop(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Group(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::If(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Index(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Infer(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Let(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Lit(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Loop(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Macro(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Match(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::MethodCall(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Paren(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Path(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Range(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::RawAddr(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Reference(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Repeat(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Return(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Struct(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Try(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::TryBlock(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Tuple(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Unary(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Unsafe(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::While(e) => strip_doc_attrs(&mut e.attrs),
+        Expr::Yield(e) => strip_doc_attrs(&mut e.attrs),
+        _ => {}
+    }
+}
+
+struct StripTestAndDoc;
+
+impl VisitMut for StripTestAndDoc {
+    fn visit_file_mut(&mut self, node: &mut File) {
+        strip_doc_attrs(&mut node.attrs);
+        node.items.retain(|item| !has_cfg_test(item_attrs(item)));
+        visit_mut::visit_file_mut(self, node);
     }
 
-    (opens, closes)
+    fn visit_item_mut(&mut self, node: &mut Item) {
+        strip_item_doc_attrs(node);
+        visit_mut::visit_item_mut(self, node);
+    }
+
+    fn visit_item_mod_mut(&mut self, node: &mut ItemMod) {
+        if let Some((_, items)) = &mut node.content {
+            items.retain(|item| !has_cfg_test(item_attrs(item)));
+        }
+        visit_mut::visit_item_mod_mut(self, node);
+    }
+
+    fn visit_item_impl_mut(&mut self, node: &mut ItemImpl) {
+        node.items
+            .retain(|item| !has_cfg_test(impl_item_attrs(item)));
+        visit_mut::visit_item_impl_mut(self, node);
+    }
+
+    fn visit_item_trait_mut(&mut self, node: &mut ItemTrait) {
+        node.items
+            .retain(|item| !has_cfg_test(trait_item_attrs(item)));
+        visit_mut::visit_item_trait_mut(self, node);
+    }
+
+    fn visit_item_foreign_mod_mut(&mut self, node: &mut ItemForeignMod) {
+        node.items
+            .retain(|item| !has_cfg_test(foreign_item_attrs(item)));
+        visit_mut::visit_item_foreign_mod_mut(self, node);
+    }
+
+    fn visit_impl_item_mut(&mut self, node: &mut ImplItem) {
+        strip_impl_item_doc_attrs(node);
+        visit_mut::visit_impl_item_mut(self, node);
+    }
+
+    fn visit_trait_item_mut(&mut self, node: &mut TraitItem) {
+        strip_trait_item_doc_attrs(node);
+        visit_mut::visit_trait_item_mut(self, node);
+    }
+
+    fn visit_foreign_item_mut(&mut self, node: &mut ForeignItem) {
+        strip_foreign_item_doc_attrs(node);
+        visit_mut::visit_foreign_item_mut(self, node);
+    }
+
+    fn visit_block_mut(&mut self, node: &mut Block) {
+        node.stmts.retain(|stmt| !has_cfg_test(stmt_attrs(stmt)));
+        visit_mut::visit_block_mut(self, node);
+    }
+
+    fn visit_stmt_mut(&mut self, node: &mut Stmt) {
+        match node {
+            Stmt::Local(local) => strip_doc_attrs(&mut local.attrs),
+            Stmt::Macro(mac) => strip_doc_attrs(&mut mac.attrs),
+            Stmt::Item(_) | Stmt::Expr(_, _) => {}
+        }
+        visit_mut::visit_stmt_mut(self, node);
+    }
+
+    fn visit_fields_named_mut(&mut self, node: &mut FieldsNamed) {
+        filter_punctuated(&mut node.named, |field| !has_cfg_test(&field.attrs));
+        visit_mut::visit_fields_named_mut(self, node);
+    }
+
+    fn visit_fields_unnamed_mut(&mut self, node: &mut FieldsUnnamed) {
+        filter_punctuated(&mut node.unnamed, |field| !has_cfg_test(&field.attrs));
+        visit_mut::visit_fields_unnamed_mut(self, node);
+    }
+
+    fn visit_field_mut(&mut self, node: &mut Field) {
+        strip_doc_attrs(&mut node.attrs);
+        visit_mut::visit_field_mut(self, node);
+    }
+
+    fn visit_item_enum_mut(&mut self, node: &mut ItemEnum) {
+        filter_punctuated(&mut node.variants, |variant| !has_cfg_test(&variant.attrs));
+        visit_mut::visit_item_enum_mut(self, node);
+    }
+
+    fn visit_variant_mut(&mut self, node: &mut Variant) {
+        strip_doc_attrs(&mut node.attrs);
+        visit_mut::visit_variant_mut(self, node);
+    }
+
+    fn visit_expr_match_mut(&mut self, node: &mut ExprMatch) {
+        node.arms.retain(|arm| !has_cfg_test(&arm.attrs));
+        visit_mut::visit_expr_match_mut(self, node);
+    }
+
+    fn visit_arm_mut(&mut self, node: &mut Arm) {
+        strip_doc_attrs(&mut node.attrs);
+        visit_mut::visit_arm_mut(self, node);
+    }
+
+    fn visit_expr_array_mut(&mut self, node: &mut ExprArray) {
+        filter_punctuated(&mut node.elems, |expr| !has_cfg_test(expr_attrs(expr)));
+        visit_mut::visit_expr_array_mut(self, node);
+    }
+
+    fn visit_expr_tuple_mut(&mut self, node: &mut ExprTuple) {
+        filter_punctuated(&mut node.elems, |expr| !has_cfg_test(expr_attrs(expr)));
+        visit_mut::visit_expr_tuple_mut(self, node);
+    }
+
+    fn visit_expr_call_mut(&mut self, node: &mut ExprCall) {
+        filter_punctuated(&mut node.args, |expr| !has_cfg_test(expr_attrs(expr)));
+        visit_mut::visit_expr_call_mut(self, node);
+    }
+
+    fn visit_expr_method_call_mut(&mut self, node: &mut ExprMethodCall) {
+        filter_punctuated(&mut node.args, |expr| !has_cfg_test(expr_attrs(expr)));
+        visit_mut::visit_expr_method_call_mut(self, node);
+    }
+
+    fn visit_expr_struct_mut(&mut self, node: &mut ExprStruct) {
+        filter_punctuated(&mut node.fields, |fv| !has_cfg_test(&fv.attrs));
+        visit_mut::visit_expr_struct_mut(self, node);
+    }
+
+    fn visit_field_value_mut(&mut self, node: &mut FieldValue) {
+        strip_doc_attrs(&mut node.attrs);
+        visit_mut::visit_field_value_mut(self, node);
+    }
+
+    fn visit_field_pat_mut(&mut self, node: &mut FieldPat) {
+        strip_doc_attrs(&mut node.attrs);
+        visit_mut::visit_field_pat_mut(self, node);
+    }
+
+    fn visit_signature_mut(&mut self, node: &mut Signature) {
+        filter_punctuated(&mut node.inputs, |arg| !has_cfg_test(fn_arg_attrs(arg)));
+        visit_mut::visit_signature_mut(self, node);
+    }
+
+    fn visit_receiver_mut(&mut self, node: &mut Receiver) {
+        strip_doc_attrs(&mut node.attrs);
+        visit_mut::visit_receiver_mut(self, node);
+    }
+
+    fn visit_pat_type_mut(&mut self, node: &mut PatType) {
+        strip_doc_attrs(&mut node.attrs);
+        visit_mut::visit_pat_type_mut(self, node);
+    }
+
+    fn visit_bare_fn_arg_mut(&mut self, node: &mut BareFnArg) {
+        strip_doc_attrs(&mut node.attrs);
+        visit_mut::visit_bare_fn_arg_mut(self, node);
+    }
+
+    fn visit_type_param_mut(&mut self, node: &mut TypeParam) {
+        strip_doc_attrs(&mut node.attrs);
+        visit_mut::visit_type_param_mut(self, node);
+    }
+
+    fn visit_lifetime_param_mut(&mut self, node: &mut LifetimeParam) {
+        strip_doc_attrs(&mut node.attrs);
+        visit_mut::visit_lifetime_param_mut(self, node);
+    }
+
+    fn visit_const_param_mut(&mut self, node: &mut ConstParam) {
+        strip_doc_attrs(&mut node.attrs);
+        visit_mut::visit_const_param_mut(self, node);
+    }
+
+    fn visit_variadic_mut(&mut self, node: &mut Variadic) {
+        strip_doc_attrs(&mut node.attrs);
+        visit_mut::visit_variadic_mut(self, node);
+    }
+
+    fn visit_expr_mut(&mut self, node: &mut Expr) {
+        if has_cfg_test(expr_attrs(node)) {
+            *node = Expr::Verbatim(TokenStream::new());
+            return;
+        }
+        strip_expr_doc_attrs(node);
+        visit_mut::visit_expr_mut(self, node);
+    }
+}
+
+fn record_span_lines(span: Span, lines: &mut BTreeSet<usize>) {
+    let start = span.start().line;
+    let end = span.end().line;
+    if start > 0 && end >= start {
+        lines.extend(start..=end);
+    }
+}
+
+fn collect_token_lines(stream: TokenStream, lines: &mut BTreeSet<usize>) {
+    for tt in stream {
+        match tt {
+            TokenTree::Group(group) => {
+                record_span_lines(group.span_open(), lines);
+                record_span_lines(group.span_close(), lines);
+                collect_token_lines(group.stream(), lines);
+            }
+            TokenTree::Ident(ident) => record_span_lines(ident.span(), lines),
+            TokenTree::Punct(punct) => record_span_lines(punct.span(), lines),
+            TokenTree::Literal(lit) => record_span_lines(lit.span(), lines),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_production_ast_lines_excluding_comments_docs_and_cfg_test_variants() {
+        let src = r###"
+//! Module doc comment
+#![allow(unused)]
+
+/* Nested /* block
+   comment */ spanning lines */
+
+/// Doc comment on const
+#[doc = "explicit doc attribute"]
+pub const SQL: &str = r#"
+SELECT 1
+FROM orders
+"#;
+
+// Line comment
+pub enum Mode {
+    Prod,
+    #[cfg(test)]
+    TestOnly,
+    #[cfg(all(test, feature = "testing"))]
+    TestingCombo,
+}
+
+pub struct Config {
+    pub limit: usize,
+    #[cfg(any(test))]
+    pub hook: Option<usize>,
+}
+
+pub fn eval(mode: Mode) -> usize {
+    #[cfg(test)]
+    let _unused = 1;
+    #[cfg(all(test, feature = "testing"))]
+    {
+        let _extra = 2;
+    }
+    match mode {
+        Mode::Prod => 1,
+        #[cfg(test)]
+        Mode::TestOnly => 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ignored() {
+        let _ = "not counted";
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+fn test_helper() {}
+"###;
+
+        // Counted production lines:
+        // 1: #![allow(unused)]
+        // 2-5: pub const SQL: &str = r#"\nSELECT 1\nFROM orders\n"#; (4 lines)
+        // 6: pub enum Mode {
+        // 7:     Prod,
+        // 8: }
+        // 9: pub struct Config {
+        // 10:    pub limit: usize,
+        // 11: }
+        // 12: pub fn eval(mode: Mode) -> usize {
+        // 13:    match mode {
+        // 14:        Mode::Prod => 1,
+        // 15:    }
+        // 16: }
+        assert_eq!(count_production_rs_sloc(src), 16);
+    }
+
+    #[test]
+    fn skips_file_gated_with_cfg_test_and_keeps_cfg_not_test() {
+        let test_only_file = r#"
+#![cfg(all(test, feature = "testing"))]
+pub fn helper() -> usize {
+    42
+}
+"#;
+        assert_eq!(count_production_rs_sloc(test_only_file), 0);
+
+        let prod_not_test = r#"
+#[cfg(not(test))]
+pub fn prod_only() -> usize {
+    1
+}
+"#;
+        assert_eq!(count_production_rs_sloc(prod_not_test), 4);
+    }
 }

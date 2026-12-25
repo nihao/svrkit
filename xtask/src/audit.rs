@@ -265,6 +265,7 @@ pub fn is_pure_core_source_path(rel: &Path) -> bool {
     if let Some((crate_dir, src_rel)) = split_crate_src_path(&parts) {
         match (crate_dir, src_rel) {
             ("core" | "auth" | "http" | "iam", _)
+            | ("config", ["template.rs"])
             | ("http-client", ["url.rs" | "retry.rs"])
             | ("llm", ["chat.rs" | "sse.rs" | "openai.rs" | "gemini.rs"])
             | ("postgres", ["sqlstate.rs"])
@@ -569,11 +570,11 @@ fn is_public(vis: &Visibility) -> bool {
     matches!(vis, Visibility::Public(_))
 }
 
-fn is_doc_attr(attr: &Attribute) -> bool {
+pub(crate) fn is_doc_attr(attr: &Attribute) -> bool {
     attr.path().is_ident("doc")
 }
 
-fn has_cfg_test(attrs: &[Attribute]) -> bool {
+pub(crate) fn has_cfg_test(attrs: &[Attribute]) -> bool {
     attrs.iter().any(is_cfg_test_attr)
 }
 
@@ -604,7 +605,7 @@ fn meta_requires_test(meta: &Meta) -> bool {
     }
 }
 
-fn item_attrs(item: &Item) -> &[Attribute] {
+pub(crate) fn item_attrs(item: &Item) -> &[Attribute] {
     match item {
         Item::Const(i) => &i.attrs,
         Item::Enum(i) => &i.attrs,
@@ -625,7 +626,7 @@ fn item_attrs(item: &Item) -> &[Attribute] {
     }
 }
 
-fn impl_item_attrs(item: &ImplItem) -> &[Attribute] {
+pub(crate) fn impl_item_attrs(item: &ImplItem) -> &[Attribute] {
     match item {
         ImplItem::Const(i) => &i.attrs,
         ImplItem::Fn(i) => &i.attrs,
@@ -635,7 +636,7 @@ fn impl_item_attrs(item: &ImplItem) -> &[Attribute] {
     }
 }
 
-fn trait_item_attrs(item: &TraitItem) -> &[Attribute] {
+pub(crate) fn trait_item_attrs(item: &TraitItem) -> &[Attribute] {
     match item {
         TraitItem::Const(i) => &i.attrs,
         TraitItem::Fn(i) => &i.attrs,
@@ -645,7 +646,7 @@ fn trait_item_attrs(item: &TraitItem) -> &[Attribute] {
     }
 }
 
-fn foreign_item_attrs(item: &ForeignItem) -> &[Attribute] {
+pub(crate) fn foreign_item_attrs(item: &ForeignItem) -> &[Attribute] {
     match item {
         ForeignItem::Fn(i) => &i.attrs,
         ForeignItem::Static(i) => &i.attrs,
@@ -655,7 +656,7 @@ fn foreign_item_attrs(item: &ForeignItem) -> &[Attribute] {
     }
 }
 
-fn stmt_attrs(stmt: &Stmt) -> &[Attribute] {
+pub(crate) fn stmt_attrs(stmt: &Stmt) -> &[Attribute] {
     match stmt {
         Stmt::Local(l) => &l.attrs,
         Stmt::Item(i) => item_attrs(i),
@@ -664,7 +665,7 @@ fn stmt_attrs(stmt: &Stmt) -> &[Attribute] {
     }
 }
 
-fn expr_attrs(expr: &Expr) -> &[Attribute] {
+pub(crate) fn expr_attrs(expr: &Expr) -> &[Attribute] {
     match expr {
         Expr::Array(e) => &e.attrs,
         Expr::Assign(e) => &e.attrs,
@@ -1438,9 +1439,9 @@ mod tests {
         for included in [
             "crates/foundation/core/src/lib.rs",
             "crates/foundation/auth/src/decision.rs",
-            "crates/platform/iam/src/lib.rs",
-            "crates/platform/iam/src/access.rs",
-            "crates/platform/iam/src/password.rs",
+            "crates/foundation/iam/src/lib.rs",
+            "crates/foundation/iam/src/access.rs",
+            "crates/foundation/iam/src/password.rs",
             "crates/web/http/src/lib.rs",
             "crates/web/http/src/problem.rs",
             "crates/web/http/src/etag.rs",
@@ -1484,7 +1485,7 @@ mod tests {
             "crates/foundation/core/src/tests/helpers.rs",
             "crates/foundation/core/tests/integration.rs",
             "crates/foundation/auth/src/jwt_test.rs",
-            "crates/platform/iam/tests/contracts.rs",
+            "crates/foundation/iam/tests/contracts.rs",
             "crates/web/testing/src/lib.rs",
         ] {
             assert!(
@@ -1548,7 +1549,7 @@ mod tests {
             "crates/web/http-client/src/url.rs",
             "crates/data/sqlite/src/idempotency.rs",
             "crates/data/postgres/src/sqlstate.rs",
-            "crates/platform/iam/src/password.rs",
+            "crates/foundation/iam/src/password.rs",
             "crates/platform/llm/src/openai.rs",
             "crates/platform/mcp-gateway/src/gateway.rs",
         ] {
@@ -1598,7 +1599,7 @@ mod tests {
         assert_catches(
             is_pure_core_source_path,
             audit_pure_core_source,
-            "crates/platform/iam/src/password.rs",
+            "crates/foundation/iam/src/password.rs",
             "use getrandom::getrandom;",
         );
         assert_catches(

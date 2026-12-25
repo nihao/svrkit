@@ -10,8 +10,8 @@ use serde::Deserialize;
 const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
     ("svrkit-core", &[]),
     ("svrkit-auth", &["svrkit-core"]),
-    ("svrkit-config", &[]),
-    ("svrkit-runtime", &[]),
+    ("svrkit-config", &["svrkit-core"]),
+    ("svrkit-runtime", &["svrkit-core"]),
     ("svrkit-http", &["svrkit-core"]),
     (
         "svrkit-axum",
@@ -28,15 +28,20 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
         "svrkit-testing",
         &["svrkit-axum", "svrkit-http", "svrkit-runtime"],
     ),
-    (
-        "svrkit-http-client",
-        &["svrkit-core", "svrkit-runtime", "svrkit-config"],
-    ),
+    ("svrkit-http-client", &["svrkit-core", "svrkit-runtime"]),
     (
         "svrkit-llm",
-        &["svrkit-config", "svrkit-http-client", "svrkit-runtime"],
+        &[
+            "svrkit-core",
+            "svrkit-http",
+            "svrkit-http-client",
+            "svrkit-runtime",
+        ],
     ),
-    ("svrkit-object-store", &["svrkit-core", "svrkit-runtime"]),
+    (
+        "svrkit-object-store",
+        &["svrkit-core", "svrkit-runtime", "svrkit-http-client"],
+    ),
     ("svrkit-openapi", &["svrkit-core"]),
     (
         "svrkit-sqlite",
@@ -148,10 +153,12 @@ const FORBIDDEN_DEFAULT_FACADE_TARGETS: &[&str] = &[
     "dep:svrkit-object-store",
     "svrkit-object-store",
     "openapi",
+    "openapi-export",
     "openapi-axum",
     "openapi-utoipa",
     "openapi-schemars",
     "openapi-scalar",
+    "svrkit-openapi/fs",
     "dep:svrkit-openapi",
     "svrkit-openapi",
     "sqlite",
@@ -187,7 +194,11 @@ const FORBIDDEN_DEFAULT_FACADE_TARGETS: &[&str] = &[
     "svrkit-axum?/iam-access",
     "svrkit-axum?/iam-identity",
     "svrkit-sqlite/iam",
+    "svrkit-sqlite/iam-identity",
+    "svrkit-sqlite/iam-access",
     "svrkit-sqlite?/iam",
+    "svrkit-sqlite?/iam-identity",
+    "svrkit-sqlite?/iam-access",
     "svrkit-postgres/iam",
     "svrkit-postgres/iam-identity",
     "svrkit-postgres/iam-access",
@@ -204,6 +215,7 @@ const ROOT_IAM_EXACT_FEATURES: &[(&str, &[&str])] = &[
             "svrkit-iam/access",
             "svrkit-axum?/iam-access",
             "svrkit-postgres?/iam-access",
+            "svrkit-sqlite?/iam-access",
         ],
     ),
     (
@@ -213,7 +225,7 @@ const ROOT_IAM_EXACT_FEATURES: &[(&str, &[&str])] = &[
             "svrkit-iam/identity",
             "svrkit-axum?/iam-identity",
             "svrkit-postgres?/iam-identity",
-            "svrkit-sqlite?/iam",
+            "svrkit-sqlite?/iam-identity",
         ],
     ),
     ("iam", &["iam-access", "iam-identity"]),
@@ -228,7 +240,7 @@ const IAM_EXACT_FEATURES: &[(&str, &[&str])] = &[
     ("default", &[]),
     ("access", &["dep:svrkit-core"]),
     ("identity", &["dep:svrkit-auth", "dep:svrkit-core"]),
-    ("password", &["dep:argon2", "dep:secrecy"]),
+    ("password", &["dep:argon2", "dep:svrkit-core"]),
 ];
 
 /// Required executable examples registered in Cargo metadata.
@@ -663,6 +675,7 @@ fn verify_openapi_features(pkg: &Package) -> Result<(), String> {
         &pkg.features,
         "default",
         &[
+            "fs",
             "axum",
             "utoipa",
             "schemars",
@@ -673,7 +686,7 @@ fn verify_openapi_features(pkg: &Package) -> Result<(), String> {
         ],
     ) {
         return Err(
-            "`svrkit-openapi` default features must not enable axum/utoipa/schemars/scalar"
+            "`svrkit-openapi` default features must not enable fs/axum/utoipa/schemars/scalar"
                 .to_owned(),
         );
     }
@@ -776,7 +789,13 @@ fn verify_object_store_features(pkg: &Package) -> Result<(), String> {
     for dep in pkg.dependencies.iter().filter(|d| d.is_normal()) {
         if matches!(
             dep.name.as_str(),
-            "tokio" | "reqwest" | "rustls" | "svrkit-runtime" | "bytes" | "webpki-roots"
+            "tokio"
+                | "reqwest"
+                | "rustls"
+                | "svrkit-http-client"
+                | "svrkit-runtime"
+                | "bytes"
+                | "webpki-roots"
         ) && !dep.optional
         {
             return Err(format!(
@@ -796,6 +815,8 @@ fn verify_object_store_features(pkg: &Package) -> Result<(), String> {
             "reqwest",
             "dep:rustls",
             "rustls",
+            "dep:svrkit-http-client",
+            "svrkit-http-client",
             "dep:svrkit-runtime",
             "svrkit-runtime",
         ],
@@ -873,6 +894,8 @@ fn verify_sqlite_features(pkg: &Package) -> Result<(), String> {
         "default",
         &[
             "iam",
+            "iam-identity",
+            "iam-access",
             "dep:svrkit-iam",
             "svrkit-iam",
             "dep:svrkit-auth",
@@ -884,13 +907,20 @@ fn verify_sqlite_features(pkg: &Package) -> Result<(), String> {
                 .to_owned(),
         );
     }
-    if pkg.features.contains_key("iam") {
+    if pkg.features.contains_key("iam")
+        || pkg.features.contains_key("iam-identity")
+        || pkg.features.contains_key("iam-access")
+    {
         require_exact_features(
             pkg,
-            &[(
-                "iam",
-                &["dep:svrkit-auth", "dep:svrkit-iam", "svrkit-iam/identity"],
-            )],
+            &[
+                (
+                    "iam-identity",
+                    &["dep:svrkit-auth", "dep:svrkit-iam", "svrkit-iam/identity"],
+                ),
+                ("iam-access", &["dep:svrkit-iam", "svrkit-iam/access"]),
+                ("iam", &["iam-identity", "iam-access"]),
+            ],
         )?;
     }
     Ok(())
@@ -1198,8 +1228,8 @@ mod tests {
                 "workspace_members": ["id-core", "id-cfg", "id-rt", "id-http", "id-axum", "id-test", "id-client", "id-llm"],
                 "packages": [
                     { "id": "id-core", "name": "svrkit-core", "dependencies": [] },
-                    { "id": "id-cfg", "name": "svrkit-config", "dependencies": [] },
-                    { "id": "id-rt", "name": "svrkit-runtime", "dependencies": [] },
+                    { "id": "id-cfg", "name": "svrkit-config", "dependencies": [{ "name": "svrkit-core" }] },
+                    { "id": "id-rt", "name": "svrkit-runtime", "dependencies": [{ "name": "svrkit-core" }] },
                     { "id": "id-http", "name": "svrkit-http", "dependencies": [{ "name": "svrkit-core" }] },
                     {
                         "id": "id-axum",
@@ -1226,7 +1256,6 @@ mod tests {
                         "features": { "default": [], "router": ["dep:axum"], "oidc": ["dep:oauth2"] },
                         "dependencies": [
                             { "name": "svrkit-core" },
-                            { "name": "svrkit-config" },
                             { "name": "svrkit-runtime" },
                             { "name": "axum", "optional": true },
                             { "name": "oauth2", "optional": true }
@@ -1236,7 +1265,7 @@ mod tests {
                         "id": "id-llm",
                         "name": "svrkit-llm",
                         "dependencies": [
-                            { "name": "svrkit-config" },
+                            { "name": "svrkit-core" },
                             { "name": "svrkit-http-client" },
                             { "name": "svrkit-runtime" }
                         ]
@@ -1361,8 +1390,8 @@ mod tests {
                             "runtime": ["svrkit-runtime/tokio"],
                             "http": ["dep:svrkit-http"],
                             "auth": ["dep:svrkit-auth", "svrkit-axum?/auth", "svrkit-testing?/auth"],
-                            "iam-access": ["dep:svrkit-iam", "svrkit-iam/access", "svrkit-axum?/iam-access", "svrkit-postgres?/iam-access"],
-                            "iam-identity": ["dep:svrkit-iam", "svrkit-iam/identity", "svrkit-axum?/iam-identity", "svrkit-postgres?/iam-identity", "svrkit-sqlite?/iam"],
+                            "iam-access": ["dep:svrkit-iam", "svrkit-iam/access", "svrkit-axum?/iam-access", "svrkit-postgres?/iam-access", "svrkit-sqlite?/iam-access"],
+                            "iam-identity": ["dep:svrkit-iam", "svrkit-iam/identity", "svrkit-axum?/iam-identity", "svrkit-postgres?/iam-identity", "svrkit-sqlite?/iam-identity"],
                             "iam": ["iam-access", "iam-identity"],
                             "iam-password": ["dep:svrkit-iam", "svrkit-iam/password"],
                             "iam-oidc": ["iam-identity", "http-client", "svrkit-http-client/oidc"],
@@ -1376,6 +1405,7 @@ mod tests {
                             "http-client-router": ["http-client", "svrkit-http-client/router"],
                             "llm": ["http-client", "dep:svrkit-llm"],
                             "openapi": ["dep:svrkit-openapi"],
+                            "openapi-export": ["openapi", "svrkit-openapi/fs"],
                             "openapi-axum": ["openapi", "svrkit-openapi/axum"],
                             "openapi-utoipa": ["openapi", "svrkit-openapi/utoipa"],
                             "openapi-schemars": ["openapi", "svrkit-openapi/schemars"],

@@ -25,15 +25,16 @@
 +-----------------------------------------------------------------------------+
 |  根门面 crate: `svrkit` (src/lib.rs 命名空间重导出 + 15 符号 src/prelude.rs)   |
 +-----------------------------------------------------------------------------+
-| crates/web/        | `http` (零 Tokio 协议) | `axum` (RouterBuilder/health)  |
+| crates/web/        | `http` (零 Tokio 协议/SSE) | `axum` (RouterBuilder/health)  |
 | (6 个子包)         | `server` (宿主/停机) | `testing` (零 server 内存测试)    |
-|                    | `openapi` (3.1 审计) | `http-client` (含 opt `oidc`)    |
-| crates/platform/   | `iam` (零 Tokio 纯决策: access/identity/password)       |
-| (3 个子包)         | `llm` (零 Axum 多协议流式) | `mcp-gateway` (安全网关)    |
-| crates/data/       | `postgres` (sqlx 0.8) | `sqlite` (rusqlite WAL)        |
-| (3 个子包)         | `object-store` (默认零 Tokio SigV4; opt `backend`)     |
-| crates/foundation/ | `core` (L0 协议无关纯核) | `auth` (零 Tokio 认证纯核)    |
-| (4 个子包)         | `config` (TOML/${ENV}/Secret) | `runtime` (opt `tokio`) |
+|                    | `openapi` (3.1 审计/导出) | `http-client` (含 opt `oidc`) |
+| crates/platform/   | `llm` (零 Axum 多协议流式) | `mcp-gateway` (安全网关)       |
+| (2 个子包)         |                                                           |
+| crates/data/       | `postgres` (sqlx 0.8) | `sqlite` (rusqlite WAL)           |
+| (3 个子包)         | `object-store` (默认零 Tokio SigV4; opt `backend`)        |
+| crates/foundation/ | `core` (L0 协议无关纯核/Secret) | `auth` (零 Tokio 认证纯核) |
+| (5 个子包)         | `config` (TOML/${ENV}) | `runtime` (opt `tokio`)          |
+|                    | `iam` (零 Tokio 纯决策: access/identity/password)          |
 +-----------------------------------------------------------------------------+
 ```
 
@@ -45,34 +46,35 @@
 
 | Feature | 默认启用 | 启用内容与内部包 | 零 Tokio | 适用场景 |
 | :--- | :---: | :--- | :---: | :--- |
-| `--no-default-features` | — | `core` + `config`（基础）+ `runtime`（仅同步 `EpochClock`/`CancellationToken`/`ReadinessState`） | 是 | 纯业务域库、CLI、共享契约 |
+| `--no-default-features` | — | `core`（含统一 `Secret`/`SecretString`、`EpochMs`）+ `config`（基础）+ `runtime`（仅同步 `EpochClock::now() -> EpochMs`/`CancellationToken`/`ReadinessState`） | 是 | 纯业务域库、CLI、共享契约 |
 | `runtime` | 间接 | `svrkit-runtime/tokio`（`Lifecycle`、`ReadinessRegistry`、`TaskSupervisor`、`BlockingExecutor`） | 否 | 后台监督与阻塞计算舱壁 |
-| `http` | 间接 | `svrkit-http`（RFC 9457 Problem 投影、`IdempotencyMismatchPolicy`、`WebOrigin`/`__Host-` Cookie、RFC 9110 ETag、RFC 5987 附件头） | 是 | 零 Axum/零 Tokio 纯 HTTP 协议决策 |
-| `axum` | 间接 | `http` + `runtime` + `svrkit-axum`（`RouterBuilder`、`HttpDefaults`、`RouteGroup`、`ApiError`、`health_router`、提取器、有界 SSE、安全中间件） | 否 | 仅构建 Axum `Router`（无宿主监听） |
+| `http` | 间接 | `svrkit-http`（RFC 9457 Problem 投影、`IdempotencyMismatchPolicy`、`WebOrigin`/`__Host-` Cookie、RFC 9110 ETag、RFC 5987 附件头、零 I/O `sse` 协议解码） | 是 | 零 Axum/零 Tokio 纯 HTTP 协议与 SSE 决策 |
+| `axum` | 间接 | `http` + `runtime` + `svrkit-axum`（`RouterBuilder`、`HttpDefaults`、`RouteGroup`、`ApiError`、`health_router`、提取器、有界 SSE、零分配快路径安全中间件、`AsyncIdentityAuthenticator`） | 否 | 仅构建 Axum `Router`（无宿主监听） |
 | `server` | **是** | `axum` + `svrkit-server`（`Server`、`StartupContext`、`ServerParts`、自动探针首刷/轮询、双阶段优雅停机） | 否 | 标准 HTTP 服务端（`default = ["server"]`） |
 | `telemetry` | 否 | `server` + `svrkit-server/telemetry`（`try_init_tracing`，仅日志订阅器，**不含 TLS**） | 否 | 二进制 `main` 显式初始化日志 |
 | `rustls-ring` | 否 | `server` + `svrkit-server/rustls-ring`（`ensure_rustls_ring_provider`，**独立于 `telemetry`**） | 否 | 二进制 `main` 显式安装 Ring TLS Provider |
 | `auth` | 否 | `svrkit-auth` + 联动 `svrkit-axum?/auth`、`svrkit-testing?/auth`（双提交 CSRF、HMAC 令牌、RFC 9700 刷新吊销） | 单独是 | Web 会话与 CSRF/签名令牌鉴权 |
-| `iam-access` | 否 | `svrkit-iam/access`（`Scope` 精确匹配、非提权委托交集、有限期任务执行租约 `execution`、无敏感审计记录 `audit`、OAuth action 上限；组合启用 `axum`/`postgres` 时自动联动 `svrkit-axum?/iam-access` 与 `svrkit-postgres?/iam-access`，**单独启用不含 `svrkit-auth`/`argon2`**） | 单独是 | 纯授权决策核与任务执行租约 |
-| `iam-identity` | 否 | `svrkit-iam/identity`（`(issuer, application, environment)` 三元组 `IdentityBinding`、账户生命周期与外部身份关联状态机 `account`、复用 `svrkit-auth` 会话与撤销水位；组合启用 `axum`/`sqlite`/`postgres` 时自动联动对应 IAM 适配器，**单独启用不含 `argon2`/`oauth2`**） | 单独是 | 身份绑定、账户生命周期与会话决策 |
+| `iam-access` | 否 | `svrkit-iam/access`（`Scope` 精确匹配、非提权委托交集、有限期任务执行租约 `execution`、无敏感审计记录 `audit`、OAuth action 上限；组合启用 `axum`/`sqlite`/`postgres` 时对称联动 `svrkit-axum?/iam-access`、`svrkit-sqlite?/iam-access` 与 `svrkit-postgres?/iam-access`，**单独启用不含 `svrkit-auth`/`argon2`**） | 单独是 | 纯授权决策核与任务执行租约 |
+| `iam-identity` | 否 | `svrkit-iam/identity`（`(issuer, application, environment)` 三元组 `IdentityBinding`、账户生命周期与外部身份关联状态机 `account`、复用 `svrkit-auth` 会话与撤销水位；组合启用 `axum`/`sqlite`/`postgres` 时对称联动 `svrkit-axum?/iam-identity`、`svrkit-sqlite?/iam-identity` 与 `svrkit-postgres?/iam-identity`，**单独启用不含 `argon2`/`oauth2`**） | 单独是 | 身份绑定、账户生命周期与会话决策 |
 | `iam` | 否 | 组合 `iam-access` + `iam-identity`（**不含 `iam-password` 与 `iam-oidc`**） | 单独是 | 标准零 Tokio 纯 IAM 决策套件 |
-| `iam-password` | 否 | `svrkit-iam/password`（同步 Argon2id `v=19` PHC 哈希与有界验证、`secrecy::SecretString`，禁隐式 RNG，**不含 `svrkit-auth`**） | 是 | 显式安全盐密码哈希（异步须卸载至阻塞舱壁） |
+| `iam-password` | 否 | `svrkit-iam/password`（同步 Argon2id `v=19` PHC 哈希与有界验证、`SecretString`，禁隐式 RNG，**不含 `svrkit-auth`**） | 是 | 显式安全盐密码哈希（异步须卸载至阻塞舱壁） |
 | `iam-oidc` | 否 | `iam-identity` + `http-client` + `svrkit-http-client/oidc`（`svrkit::http_client::oidc::OidcHttpClient` 实现 `oauth2` 5 `AsyncHttpClient`，**不含 `server`/`axum`/`db`/`llm`/`iam-password`**） | 否 | 为上游 `openidconnect` / `oauth2` 提供有界出站传输（**绝非 IdP**） |
 | `toml` | 否 | `svrkit-config/toml`（`TomlConfigLoader`、AST `${ENV}` 插值） | 是 | Config-first TOML 配置加载 |
 | `dotenv` | 否 | `svrkit-config/dotenv`（`load_dotenv`） | 是 | 本地开发加载密钥专用 `.env` |
 | `s3-presign` | 否 | `svrkit-object-store` 纯同步 SigV4（`GET`/`PUT`/`HEAD`/`DELETE`）、`ObjectKey`/`Sha256Digest`/`ByteRange` | 是 | 仅生成 S3/R2 预签名或请求头签名 |
-| `object-store` | 否 | `s3-presign` + `svrkit-object-store/backend`（`ObjectStorage`、`LocalFsStorage`、`S3Storage`） | 否 | 本地或 S3 异步对象存储与 Range 读 |
+| `object-store` | 否 | `s3-presign` + `svrkit-object-store/backend`（`ObjectStorage`、Rust 2024 `AsyncObjectStorage`、`LocalFsStorage`、`S3Storage`） | 否 | 本地或 S3 异步对象存储与 Range 读 |
 | `http-client` | 否 | `svrkit-http-client`（`HttpBaseUrl`、`JsonTransport`、三级超时、`classify_http_status`，**不拉入 `llm`**） | 否 | 出站 S2S 有界 HTTP/JSON 与流式调用 |
-| `http-client-router` | 否 | `http-client` + `svrkit-http-client/router`（`JsonTransport::from_router`） | 否 | 零端口内存 Axum 路由替身测试 |
-| `llm` | 否 | `http-client` + `svrkit-llm`（`LlmClient`、`LlmProvider`、`LlmError`、OpenAI/Gemini 纯编解码与 SSE 流，零 Axum） | 否 | 多协议流式大模型调用 |
+| `http-client-router` | 否 | `http-client` + `svrkit-http-client/router`（`JsonTransport::from_router` 驱动真实 `axum::Router`） | 否 | 零端口内存 Axum 路由契约测试 |
+| `llm` | 否 | `http-client` + `svrkit-llm`（`LlmClient`、`LlmProvider`、`LlmError`、OpenAI/Gemini 纯编解码与复用 `svrkit-http::sse` 流，零 Axum） | 否 | 多协议流式大模型调用 |
 | `openapi` | 否 | `svrkit-openapi` JSON-AST OpenAPI 3.1 审计、安全闭合校验与 Canonical JSON | 是 | OpenAPI 契约治理与防漂移校验 |
+| `openapi-export` | 否 | `openapi` + `svrkit-openapi/fs`（`verify_or_export_openapi` 快照文件导出/漂移检查） | 是 | CI / 本地 OpenAPI 快照落盘与比对 |
 | `openapi-axum` | 否 | `openapi` + `svrkit-openapi/axum`（`openapi_router` 装配期审计 JSON 路由，不依赖 `server`） | 否 | 挂载经审计的 OpenAPI 3.1 JSON 端点 |
 | `openapi-utoipa` | 否 | `openapi` + `svrkit-openapi/utoipa`（`UtoipaMerger` 失败关闭合并） | 是 | `utoipa` 6 文档聚合 |
 | `openapi-schemars` | 否 | `openapi` + `svrkit-openapi/schemars`（`schemars` 0.8 → 3.1 归一化） | 是 | `schemars` Schema 生成 |
 | `openapi-scalar` | 否 | `openapi-axum` + `svrkit-openapi/scalar`（Scalar UI 文档页与组合路由，不依赖 `server`） | 否 | 挂载交互式 API 参考页 |
-| `sqlite` | 否 | `svrkit-sqlite`（1 写 N 读 WAL 池、SHA-256 迁移器、事务幂等外壳，零 HTTP 依赖） | 否 | 嵌入式或单节点 SQLite 持久化 |
+| `sqlite` | 否 | `svrkit-sqlite`（1 写 N 读 WAL 池、SHA-256 迁移器、`SqliteIdempotencyStore`、对称 `iam-access`/`iam-identity` `SqliteIamStore`，零 HTTP 依赖） | 否 | 嵌入式或单节点 SQLite 持久化 |
 | `postgres` | 否 | `svrkit-postgres`（硬化 `PgPool`、角色/迁移校验、`assert_unnest_bounds!`、`advisory_lock` 幂等、`sqlstate` 与事务重试，零 HTTP 依赖） | 否 | 生产级 PostgreSQL 持久化 |
-| `mcp-gateway` | 否 | `axum` + `svrkit-mcp-gateway`（无状态 Streamable HTTP 安全网关、RFC 9728 元数据、`rmcp::ErrorData` 脱敏映射） | 否 | 无状态 MCP HTTP 接入网关 |
+| `mcp-gateway` | 否 | `axum` + `svrkit-mcp-gateway`（无状态 Streamable HTTP 安全网关、零分配拒绝快路径、`AsyncBearerVerifier`、RFC 9728 元数据、`rmcp::ErrorData` 脱敏映射） | 否 | 无状态 MCP HTTP 接入网关 |
 | `testing` | 否 | `axum` + `svrkit-testing`（`TestContext`、`TestClient`、`CookieJar`、SSE/Problem 断言，**不含 `server`**） | 否 | 仅建议加入 `[dev-dependencies]` |
 
 > **按需隔离提示**：上表各可选 Feature 的独立依赖与零 Tokio 边界均以关闭默认特性（`default-features = false`）为前提；未关闭时会自动启用 `default = ["server"]`。
