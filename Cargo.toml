@@ -4,6 +4,7 @@ members = [
     "crates/base/core",
     "crates/base/config",
     "crates/base/runtime",
+    "crates/base/workflow",
     "crates/security/auth",
     "crates/security/iam",
     "crates/web/http",

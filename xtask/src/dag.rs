@@ -12,6 +12,7 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
     ("svrkit-auth", &["svrkit-core"]),
     ("svrkit-config", &["svrkit-core"]),
     ("svrkit-runtime", &["svrkit-core"]),
+    ("svrkit-workflow", &["svrkit-core"]),
     ("svrkit-http", &["svrkit-core"]),
     (
         "svrkit-axum",
@@ -81,7 +82,13 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
 ];
 
 /// Pure L0 crates whose normal dependencies are audited under `SK-AR-02`.
-const PURE_CORE_CRATES: &[&str] = &["svrkit-core", "svrkit-auth", "svrkit-http", "svrkit-iam"];
+const PURE_CORE_CRATES: &[&str] = &[
+    "svrkit-core",
+    "svrkit-auth",
+    "svrkit-http",
+    "svrkit-iam",
+    "svrkit-workflow",
+];
 
 const FORBIDDEN_PURE_DEPS: &[&str] = &[
     "tokio",

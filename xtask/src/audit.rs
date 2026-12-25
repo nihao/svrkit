@@ -264,7 +264,7 @@ pub fn is_pure_core_source_path(rel: &Path) -> bool {
 
     if let Some((crate_dir, src_rel)) = split_crate_src_path(&parts) {
         match (crate_dir, src_rel) {
-            ("core" | "auth" | "http" | "iam", _)
+            ("core" | "auth" | "http" | "iam" | "workflow", _)
             | ("config", ["template.rs"])
             | ("http-client", ["url.rs" | "retry.rs"])
             | ("llm", ["chat.rs" | "sse.rs"])

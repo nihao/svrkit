@@ -2428,6 +2428,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "svrkit-workflow"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "svrkit-core",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
