@@ -17,22 +17,21 @@
 - **纯 IAM 决策、任务执行授权与弱依赖适配器边界**：零 Tokio 纯决策包 `svrkit-iam`（`default = []`，可选 `access` 含 `execution`/`audit`、`identity` 含 `account`、`password`）提供账户生命周期状态机、有限期任务执行租约与无敏感审计记录；根包 5 个非默认 Feature 通过 Cargo 弱依赖按需联动 `svrkit-axum::iam`（`IamErrorPolicy`/提取器/`IdentityAuthLayer`）、`svrkit-sqlite::iam`（显式 DDL/CAS/RFC 9700 刷新轮换）与 `svrkit-postgres::iam`（`PgIamStore`、`pg_catalog` 安全 SQL 与 `iam_authz_audit_events`），单独启用 `iam` 仍零 Tokio/SQL，默认 `server` 仍零 IAM；`iam-oidc` 仅实现 `oauth2` 5 `AsyncHttpClient` 供上游 `openidconnect` 使用，**绝非 IdP**。`mcp-gateway` 明确认证/审计后端故障 `500`/`503` Fail-Closed 脱敏且 `SecurityAuditSink` 仅用于观测（强一致持久化审计不归 sink）。
 - **适配器拆包、选型纪律与 Feature 净化**：拆分为 `svrkit-http-client`（`http-client`/`http-client-router`/`oidc`）与 `svrkit-llm`（`llm`）、`svrkit-object-store`（`s3-presign`/`object-store`）、`svrkit-mcp-gateway`（`mcp-gateway`），新增 `openapi-axum` 装配期审计路由；`telemetry` 与 `rustls-ring` 彻底分离；禁用 10 个 `0.2` 旧 Feature 别名；根 [src/prelude.rs](../src/prelude.rs) 受 `<= 15` 符号预算机械门禁约束。依赖策略遵循成熟库优先（`uuid`/`secrecy`/`zeroize`/`tokio-util`/`jiff`/`argon2`/`oauth2`）与模块/Feature 优先，保留 S3 SigV4 与有界限流以满足零 Tokio/可控时钟/RFC 9457 契约，暂不引入 Cedar（`tproject` 规范已明确退役）与 Apalis（SQLx `0.9` 与当前 PG `0.8` + `rusqlite` 不兼容）。
 
-### 0.2 `0.3.0` 历史基线验收记录（2026-12-25，IAM / OIDC 增量合入前）
+### 0.2 `0.3.0` 本仓实时验收记录（2026-12-25，16 子包 + 架构与安全重构后）
 
 - **关联现行 `0.3` 文档**：[README.md](../README.md)｜[架构设计规范](architecture.md)｜[DOP / FCIS 工程指南](dop-fcis-guide.md)｜[`sport` 迁移指南](migration/sport.md)｜[`tproject` 迁移指南](migration/tproject.md)
-- **验收范围与时效界定**：下表数据仅记录 **2026-12-25 主会话在合入 `svrkit-iam` 与 `svrkit-http-client/oidc` 之前** 的 15 子包基线验收结果，**不代表当前 16 子包增量状态下的最终测试计数**，也不代表外部业务仓已完成真实迁移或现网端到端验收；该次运行未配置专用一次性 PostgreSQL 实例，真实 PG 集成测试为 `skipped`，**不视为真实 PostgreSQL 数据库已验收**。
-- **当前增量复验说明**：本工作区已合入 `crates/platform/iam`、`svrkit-http-client/oidc`、`tests/iam_contracts.rs` 以及扩展后的根/子包隔离与矩阵检查（见 [xtask/src/dag.rs](../xtask/src/dag.rs)、[xtask/src/matrix.rs](../xtask/src/matrix.rs)），请使用下方第 `0.3` 节命令执行实时全量复验，本文不预填未验收的静态总数。
+- **验收范围与边界界定**：下表记录当前 **16 子包** 在完成 IAM/OIDC 集成及 Wave 0–4 安全/并发/结构加固（`PgIamStore` 锁内 `check_session_standing` 与 `accounts -> sessions` 确定性锁序、`RateLimiter` $O(1)$ LRU、`LocalFsStorage`/`S3Storage` 阻塞卸载与就绪舱壁隔离、`retry.rs` 去白盒复制、`xtask` `pure/**`/`model/**` 纯度及 `<= 1400` 生产 SLOC 棘轮门禁）后的实时执行结果；本机无本地 PostgreSQL/Docker 实例，6 项真实 PG 集成测试为 `skipped`，**不视为真实 PostgreSQL 数据库已验收**，仍须在含一次性 PG 的 CI/开发环境中执行第 `0.3` 节第 5 条命令。
 
-| 检查项（历史基线，IAM/OIDC 合入前） | 执行命令 / 条件 | 结果 | 历史统计说明 |
+| 检查项（16 子包最新实测） | 执行命令 / 条件 | 结果 | 统计说明 |
 | :--- | :--- | :--- | :--- |
-| **一键架构与全矩阵门禁** | `cargo run --frozen -p xtask -- verify` | **exit 0** | 架构 DAG、纯核/边界 AST、依赖隔离、`fmt`、`clippy -D warnings`、全特性 `--lib` check 均通过 |
-| **工作区全特性测试** | `workspace --all-features`（`libs`/`bins`/`tests`） | **355 passed / 5 ignored** | 历史 15 子包基线数；5 个 ignored 为真实 PG 集成测试（`SVRKIT_TEST_PG_URL unset`，显式 `skipped`） |
-| **文档测试（doctests）** | `--doc --workspace --all-features` | **24 passed** | 含 `README.md` 示例校验 |
+| **一键架构与全矩阵门禁** | `cargo run --frozen -p xtask -- verify` | **exit 0** | 架构 DAG、纯核/子目录 AST、`<= 1400` SLOC 棘轮、依赖隔离、`fmt`、`clippy -D warnings`、全特性 `--lib` check 均通过 |
+| **工作区全特性测试** | `workspace --all-features`（`libs`/`bins`/`tests`） | **417 passed / 6 ignored** | 6 个 ignored 为真实 PG 集成测试（`SVRKIT_TEST_PG_URL unset`，显式 `skipped`） |
+| **文档测试（doctests）** | `--doc --workspace --all-features` | **26 passed** | 含 `README.md` 示例校验 |
 | **示例内置测试** | 3 个可编译示例 | **12 passed** | `minimal` **3**、`modular-fcis-api` **6**、`streaming-sse` **3** |
-| **独立复跑契约套件** | `integration` / `compatibility`（`--all-features`） | **14 / 26 passed** | `compatibility` 为 `sport=11`、`tproject=15`；均属上述 `workspace` 子集，**非新增数量，不与 355 重复合计** |
-| **独立 Feature 矩阵** | `xtask verify` 逐项先 `check --lib` 后 `test` | **全绿** | 历史基线根 Feature 矩阵 **31 组** + 子包矩阵 **14 组**（增量后已随元数据动态扩展） |
+| **独立复跑契约套件** | `integration` / `compatibility` / `iam_contracts`（`--all-features`） | **14 / 26 / 7 passed** | `compatibility` 为 `sport=11`、`tproject=15`；`iam_contracts` 覆盖全部 7 个 IAM 契约套件（属上述 `workspace` 子集） |
+| **独立 Feature 矩阵** | `xtask verify` 逐项先 `check --lib` 后 `test` | **全绿** | 根 Feature 矩阵 **43 组** + 子包矩阵 **29 组**全通过 |
 | **Rustdoc 零警告检查** | `RUSTDOCFLAGS='-D warnings' cargo doc --frozen --no-deps --workspace --all-features` | **exit 0** | 全工作区公开文档与链接零警告 |
-| **文本卫生检查** | `git diff --check` | **exit 0** | 无尾部空白或冲突标记 |
+| **文本卫生与棘轮检查** | `git diff --check` & `review_scan.py ratchet` | **exit 0** | 无尾部空白/冲突标记；`sloc_over_limit = 0`、`bare_suppression_comments = 0` |
 
 ### 0.3 可复验标准命令
 

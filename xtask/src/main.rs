@@ -7,6 +7,7 @@
 mod audit;
 mod dag;
 mod matrix;
+mod sloc;
 
 use std::env;
 use std::io::{self, Write as _};
@@ -196,11 +197,12 @@ fn run_verify() -> Result<(), String> {
     audit::verify_pure_core_sources(&root, &library_files)?;
 
     log_stdout(
-        "==> [Boundaries] Auditing core protocol-purity, DB HTTP-isolation & prelude budget",
+        "==> [Boundaries] Auditing core protocol-purity, DB HTTP-isolation, prelude & SLOC budgets",
     );
     audit::verify_core_protocol_purity(&root, &library_files)?;
     audit::verify_db_http_isolation(&root, &library_files)?;
     audit::verify_prelude_budget(&root)?;
+    audit::verify_production_sloc_budget(&root, &library_files)?;
 
     log_stdout("==> [SK-AR-07] Auditing library production AST for product-neutrality");
     audit::verify_product_neutrality(&root, &library_files)?;

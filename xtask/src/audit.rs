@@ -25,6 +25,7 @@ use syn::{
 use crate::dag::CargoMetadata;
 
 pub const MAX_PRELUDE_SYMBOLS: usize = 15;
+pub const MAX_PRODUCTION_RS_SLOC: usize = 1_400;
 
 const FORBIDDEN_PURE_CRATES: &[&str] = &[
     "tokio",
@@ -138,6 +139,17 @@ pub fn verify_product_neutrality(root: &Path, files: &[PathBuf]) -> Result<(), S
         files,
         |rel| !is_test_source_path(rel),
         audit_product_neutrality_source,
+        read_source_file,
+    )
+}
+
+pub fn verify_production_sloc_budget(root: &Path, files: &[PathBuf]) -> Result<(), String> {
+    audit_matching_sources(
+        "production SLOC ratchet audit",
+        root,
+        files,
+        |rel| !is_test_source_path(rel),
+        |rel, src| audit_production_sloc_source(rel, src).map(|_| ()),
         read_source_file,
     )
 }
@@ -256,8 +268,23 @@ pub fn is_pure_core_source_path(rel: &Path) -> bool {
             | ("http-client", ["url.rs" | "retry.rs"])
             | ("llm", ["chat.rs" | "sse.rs" | "openai.rs" | "gemini.rs"])
             | ("postgres", ["sqlstate.rs"])
-            | (_, ["protocol", ..] | ["protocol.rs"]) => return true,
+            | (
+                _,
+                ["protocol", ..]
+                | ["protocol.rs"]
+                | ["pure", ..]
+                | ["pure.rs"]
+                | ["model", ..]
+                | ["model.rs"],
+            ) => return true,
             _ => {}
+        }
+        if src_rel
+            .iter()
+            .take(src_rel.len().saturating_sub(1))
+            .any(|&seg| matches!(seg, "protocol" | "pure" | "model"))
+        {
+            return true;
         }
     }
 
@@ -445,6 +472,22 @@ pub fn audit_product_neutrality_source(rel: &Path, src: &str) -> Result<(), Stri
         Some(err) => Err(err),
         None => Ok(()),
     }
+}
+
+pub fn audit_production_sloc_source(rel: &Path, src: &str) -> Result<usize, String> {
+    let file = syn::parse_file(src)
+        .map_err(|err| format!("failed to parse `{}` as Rust AST: {err}", rel.display()))?;
+    if has_cfg_test(&file.attrs) {
+        return Ok(0);
+    }
+    let sloc = crate::sloc::count_production_rs_sloc(src);
+    if sloc > MAX_PRODUCTION_RS_SLOC {
+        return Err(format!(
+            "production SLOC budget violation in `{}`: {sloc} SLOC exceeds maximum {MAX_PRODUCTION_RS_SLOC} (split along cohesive sub-responsibilities)",
+            rel.display()
+        ));
+    }
+    Ok(sloc)
 }
 
 pub fn collect_library_rs_files(
@@ -1412,8 +1455,12 @@ mod tests {
             "crates/platform/llm/src/gemini.rs",
             "crates/data/postgres/src/sqlstate.rs",
             "crates/data/object-store/src/pure.rs",
+            "crates/data/object-store/src/pure/mod.rs",
+            "crates/data/object-store/src/pure/sigv4.rs",
             "crates/web/openapi/src/pure.rs",
+            "crates/web/openapi/src/pure/audit.rs",
             "crates/web/openapi/src/model.rs",
+            "crates/web/openapi/src/model/types.rs",
             "crates/data/sqlite/src/pure.rs",
             "crates/data/postgres/src/pure.rs",
             "crates/platform/mcp-gateway/src/pure.rs",
@@ -1431,6 +1478,7 @@ mod tests {
             "crates/web/axum/src/admission.rs",
             "crates/web/http-client/src/transport.rs",
             "crates/platform/llm/src/client.rs",
+            "crates/data/object-store/src/pure/tests.rs",
             "crates/web/http/src/tests.rs",
             "crates/foundation/core/src/tests.rs",
             "crates/foundation/core/src/tests/helpers.rs",
@@ -1517,6 +1565,7 @@ mod tests {
         verify_core_protocol_purity(root, &files).expect("core protocol purity passes");
         verify_db_http_isolation(root, &files).expect("DB HTTP isolation passes");
         verify_prelude_budget(root).expect("prelude budget passes");
+        verify_production_sloc_budget(root, &files).expect("production SLOC budget passes");
         verify_product_neutrality(root, &files).expect("product neutrality passes");
 
         // In-memory bad samples prove each aggregate gate catches violations in 2-level crates.
@@ -1874,5 +1923,52 @@ mod tests {
 
         let glob = "pub use crate::core::*;";
         assert!(audit_prelude_budget_source(Path::new("src/prelude.rs"), glob).is_err());
+    }
+
+    #[test]
+    fn production_sloc_audit_strips_comments_and_cfg_test_and_enforces_ratchet() {
+        let sample = r#"
+            //! Module doc comment
+            /* Nested /* block */ comment */
+            pub const URL: &str = "https://example.com//not-a-comment";
+            pub struct S {
+                pub x: u32,
+                #[cfg(test)]
+                pub hook: Option<u32>,
+            }
+            // Line comment
+            pub fn f() -> u32 {
+                1
+            }
+
+            #[cfg(test)]
+            mod tests {
+                use super::*;
+                #[test]
+                fn t() {
+                    let s = "{ not unbalanced";
+                    assert!(!s.is_empty());
+                }
+            }
+        "#;
+        // Counted lines: URL, struct S {, pub x: u32,, }, pub fn f() -> u32 {, 1, } => 7 lines.
+        assert_eq!(
+            audit_production_sloc_source(Path::new("crates/foo/src/lib.rs"), sample).unwrap(),
+            7
+        );
+
+        let exact = (0..MAX_PRODUCTION_RS_SLOC)
+            .map(|i| format!("pub const C_{i}: usize = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            audit_production_sloc_source(Path::new("crates/foo/src/exact.rs"), &exact).unwrap(),
+            MAX_PRODUCTION_RS_SLOC
+        );
+
+        let over = format!("{exact}\npub const OVERFLOW: usize = 1;\n");
+        let err = audit_production_sloc_source(Path::new("crates/foo/src/over.rs"), &over)
+            .expect_err("exceeding MAX_PRODUCTION_RS_SLOC must fail");
+        assert!(err.contains("1401"));
     }
 }
