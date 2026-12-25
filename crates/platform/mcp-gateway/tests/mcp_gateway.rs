@@ -1,4 +1,3 @@
-use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,9 +17,9 @@ use svrkit_axum::security::{SecurityAuditEvent, SecurityAuditKind, SecurityAudit
 use svrkit_core::{ApplicationError, DataIntegrityError, ErrorKind};
 use svrkit_http::{OriginTlsPolicy, ProblemAlias, ProblemPolicy};
 use svrkit_mcp_gateway::{
-    BearerAuthError, BearerAuthPolicy, BearerVerificationRequest, BearerVerifier,
-    DEFAULT_MAX_BODY_BYTES, ErrorCode, McpErrorPolicy, McpGatewayConfig, McpGatewayLayer,
-    OriginPolicy, ProtectedResourceMetadata, VerifiedBearerPrincipal,
+    AsyncBearerVerifier, BearerAuthError, BearerAuthPolicy, BearerVerificationRequest,
+    BearerVerifier, DEFAULT_MAX_BODY_BYTES, ErrorCode, McpErrorPolicy, McpGatewayConfig,
+    McpGatewayLayer, OriginPolicy, ProtectedResourceMetadata, VerifiedBearerPrincipal,
     map_application_error_to_jsonrpc, map_application_error_to_jsonrpc_with_policy,
     protected_resource_metadata_router, with_mcp_gateway,
 };
@@ -52,46 +51,39 @@ impl MockBearerVerifier {
     }
 }
 
-impl BearerVerifier for MockBearerVerifier {
-    fn verify<'a>(
-        &'a self,
-        req: BearerVerificationRequest<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<VerifiedBearerPrincipal, BearerAuthError>> + Send + 'a>>
-    {
+impl AsyncBearerVerifier for MockBearerVerifier {
+    async fn verify(
+        &self,
+        req: BearerVerificationRequest<'_>,
+    ) -> Result<VerifiedBearerPrincipal, BearerAuthError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let token = req.token.to_owned();
-        let resource = req.resource.to_owned();
-        let expected_resource = self.expected_resource.clone();
-
-        Box::pin(async move {
-            if resource != expected_resource {
-                return Err(BearerAuthError::invalid_token("token audience mismatch"));
-            }
-            match token.as_str() {
-                "valid-read-token" => Ok(VerifiedBearerPrincipal::new("user-reader")
-                    .with_scopes(["mcp:read"])
-                    .with_extra(TenantClaims {
-                        tenant_id: "tenant-alpha".to_owned(),
-                        can_write: false,
-                    })),
-                "valid-admin-token" => Ok(VerifiedBearerPrincipal::new("user-admin")
-                    .with_scopes(["mcp:read", "mcp:write"])
-                    .with_extra(TenantClaims {
-                        tenant_id: "tenant-alpha".to_owned(),
-                        can_write: true,
-                    })),
-                "low-scope-token" => Err(BearerAuthError::insufficient_scope("mcp:read mcp:write")),
-                "unsafe-scope-token" => Err(BearerAuthError::insufficient_scope(
-                    "mcp:read\"\r\nX-Injected: 1",
-                )),
-                "forbidden-user-token" => Err(BearerAuthError::forbidden("account suspended")),
-                "sk-live-unavailable-503" => Err(BearerAuthError::ServiceUnavailable),
-                "sk-live-internal-500" => Err(BearerAuthError::Internal),
-                _ => Err(BearerAuthError::invalid_token(
-                    "token signature verification failed",
-                )),
-            }
-        })
+        if req.resource != self.expected_resource {
+            return Err(BearerAuthError::invalid_token("token audience mismatch"));
+        }
+        match req.token {
+            "valid-read-token" => Ok(VerifiedBearerPrincipal::new("user-reader")
+                .with_scopes(["mcp:read"])
+                .with_extra(TenantClaims {
+                    tenant_id: "tenant-alpha".to_owned(),
+                    can_write: false,
+                })),
+            "valid-admin-token" => Ok(VerifiedBearerPrincipal::new("user-admin")
+                .with_scopes(["mcp:read", "mcp:write"])
+                .with_extra(TenantClaims {
+                    tenant_id: "tenant-alpha".to_owned(),
+                    can_write: true,
+                })),
+            "low-scope-token" => Err(BearerAuthError::insufficient_scope("mcp:read mcp:write")),
+            "unsafe-scope-token" => Err(BearerAuthError::insufficient_scope(
+                "mcp:read\"\r\nX-Injected: 1",
+            )),
+            "forbidden-user-token" => Err(BearerAuthError::forbidden("account suspended")),
+            "sk-live-unavailable-503" => Err(BearerAuthError::ServiceUnavailable),
+            "sk-live-internal-500" => Err(BearerAuthError::Internal),
+            _ => Err(BearerAuthError::invalid_token(
+                "token signature verification failed",
+            )),
+        }
     }
 }
 

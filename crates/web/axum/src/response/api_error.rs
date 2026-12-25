@@ -426,11 +426,8 @@ where
         req.extensions_mut().insert(self.policy.clone());
         let policy = self.policy.clone();
         let redactor = self.redactor;
-        let mut inner = self.inner.clone();
-        std::mem::swap(&mut self.inner, &mut inner);
-        Box::pin(scope_problem_policy(policy, redactor, async move {
-            inner.call(req).await
-        }))
+        let fut = self.inner.call(req);
+        Box::pin(scope_problem_policy(policy, redactor, fut))
     }
 }
 

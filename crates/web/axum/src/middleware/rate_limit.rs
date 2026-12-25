@@ -2,8 +2,6 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -15,6 +13,7 @@ use svrkit_core::ApplicationError;
 use svrkit_runtime::clock::EpochClock;
 use tower::{Layer, Service};
 
+use crate::middleware::ResponseFuture;
 use crate::response::ApiError;
 
 /// Default maximum number of distinct rate-limit keys retained in memory.
@@ -441,7 +440,7 @@ where
 {
     type Response = Response;
     type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    type Future = ResponseFuture<Self::Response, Self::Error>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
@@ -474,13 +473,13 @@ where
                         HeaderValue::from_static("0"),
                     );
                 }
-                let extensions = parts.extensions;
-                Box::pin(async move { Ok(err.into_response_for_extensions(&extensions)) })
+                let response = err.into_response_for_extensions(&parts.extensions);
+                ResponseFuture::immediate(Ok(response))
             }
             RateLimitDecision::Allowed { remaining, limit } => {
                 let req = axum::http::Request::from_parts(parts, body);
                 let fut = self.inner.call(req);
-                Box::pin(async move {
+                ResponseFuture::boxed(async move {
                     let mut response = fut.await?;
                     if include_headers {
                         if let Ok(val) = HeaderValue::from_str(&limit.to_string()) {

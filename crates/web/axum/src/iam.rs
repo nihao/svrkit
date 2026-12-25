@@ -462,6 +462,31 @@ pub trait IdentityAuthenticator: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = AuthLookupOutcome> + Send + 'a>>;
 }
 
+/// Rust 2024 native `async fn` / RPITIT counterpart to [`IdentityAuthenticator`].
+///
+/// Implement this trait with plain `async fn authenticate(...)` without manual `Box::pin`
+/// boilerplate; a blanket implementation automatically provides [`IdentityAuthenticator`] for
+/// dyn-compatible storage in [`IdentityAuthLayer`].
+#[cfg(feature = "iam-identity")]
+pub trait AsyncIdentityAuthenticator: Send + Sync + 'static {
+    /// Inspects `headers` and loads the authoritative identity/session fact from upstream stores
+    /// or cryptographic verification.
+    fn authenticate<'a>(
+        &'a self,
+        headers: &'a HeaderMap,
+    ) -> impl Future<Output = AuthLookupOutcome> + Send + 'a;
+}
+
+#[cfg(feature = "iam-identity")]
+impl<T: AsyncIdentityAuthenticator> IdentityAuthenticator for T {
+    fn authenticate<'a>(
+        &'a self,
+        headers: &'a HeaderMap,
+    ) -> Pin<Box<dyn Future<Output = AuthLookupOutcome> + Send + 'a>> {
+        Box::pin(AsyncIdentityAuthenticator::authenticate(self, headers))
+    }
+}
+
 /// Configuration for [`IdentityAuthLayer`] and [`IdentityAuthService`].
 #[cfg(feature = "iam-identity")]
 #[derive(Debug, Clone)]

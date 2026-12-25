@@ -207,8 +207,6 @@ mod access_error_mapping_tests {
 
 #[cfg(feature = "iam-identity")]
 mod identity_and_middleware_tests {
-    use std::future::Future;
-    use std::pin::Pin;
     use std::sync::Arc;
 
     use axum::Router;
@@ -218,10 +216,11 @@ mod identity_and_middleware_tests {
     use axum::routing::get;
     use svrkit_axum::headers::PROBLEM_JSON_CONTENT_TYPE;
     use svrkit_axum::iam::{
-        AuthLookupOutcome, AuthenticatedIdentity, AuthenticatedPrincipal, IamErrorPolicy,
-        IdentityAuthConfig, IdentityAuthLayer, IdentityAuthenticator, OwnedIdentityBinding,
-        OwnedIdentityFact, account_error_to_api_error, account_error_to_error,
-        identity_reject_to_api_error, identity_reject_to_error, with_identity_auth,
+        AsyncIdentityAuthenticator, AuthLookupOutcome, AuthenticatedIdentity,
+        AuthenticatedPrincipal, IamErrorPolicy, IdentityAuthConfig, IdentityAuthLayer,
+        OwnedIdentityBinding, OwnedIdentityFact, account_error_to_api_error,
+        account_error_to_error, identity_reject_to_api_error, identity_reject_to_error,
+        with_identity_auth,
     };
     use svrkit_core::{EpochMs, ErrorKind};
     use svrkit_http::ProblemPolicy;
@@ -282,50 +281,41 @@ mod identity_and_middleware_tests {
 
     struct HeaderDrivenAuthenticator;
 
-    impl IdentityAuthenticator for HeaderDrivenAuthenticator {
-        fn authenticate<'a>(
-            &'a self,
-            headers: &'a HeaderMap,
-        ) -> Pin<Box<dyn Future<Output = AuthLookupOutcome> + Send + 'a>> {
-            let mode = headers
-                .get("x-test-auth")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            Box::pin(async move {
-                match mode.as_deref() {
-                    Some("valid") => AuthLookupOutcome::Verified(valid_fact()),
-                    Some("bad-issuer") => {
-                        let mut fact = valid_fact();
-                        fact.binding.issuer = "https://other.example".to_owned();
-                        AuthLookupOutcome::Verified(fact)
-                    }
-                    Some("bad-app") => {
-                        let mut fact = valid_fact();
-                        fact.binding.application = "other-api".to_owned();
-                        AuthLookupOutcome::Verified(fact)
-                    }
-                    Some("bad-env") => {
-                        let mut fact = valid_fact();
-                        fact.binding.environment = "staging".to_owned();
-                        AuthLookupOutcome::Verified(fact)
-                    }
-                    Some("revoked-watermark") => {
-                        let mut fact = valid_fact();
-                        fact.revocation_watermark = Some(EpochMs(10_001));
-                        AuthLookupOutcome::Verified(fact)
-                    }
-                    Some("disabled-account") => {
-                        let mut fact = valid_fact();
-                        if let Some(session) = fact.session.as_mut() {
-                            session.subject_active = false;
-                        }
-                        AuthLookupOutcome::Verified(fact)
-                    }
-                    Some("unavailable") => AuthLookupOutcome::ServiceUnavailable,
-                    Some("internal") => AuthLookupOutcome::Internal,
-                    _ => AuthLookupOutcome::Unauthenticated,
+    impl AsyncIdentityAuthenticator for HeaderDrivenAuthenticator {
+        async fn authenticate(&self, headers: &HeaderMap) -> AuthLookupOutcome {
+            match headers.get("x-test-auth").and_then(|v| v.to_str().ok()) {
+                Some("valid") => AuthLookupOutcome::Verified(valid_fact()),
+                Some("bad-issuer") => {
+                    let mut fact = valid_fact();
+                    fact.binding.issuer = "https://other.example".to_owned();
+                    AuthLookupOutcome::Verified(fact)
                 }
-            })
+                Some("bad-app") => {
+                    let mut fact = valid_fact();
+                    fact.binding.application = "other-api".to_owned();
+                    AuthLookupOutcome::Verified(fact)
+                }
+                Some("bad-env") => {
+                    let mut fact = valid_fact();
+                    fact.binding.environment = "staging".to_owned();
+                    AuthLookupOutcome::Verified(fact)
+                }
+                Some("revoked-watermark") => {
+                    let mut fact = valid_fact();
+                    fact.revocation_watermark = Some(EpochMs(10_001));
+                    AuthLookupOutcome::Verified(fact)
+                }
+                Some("disabled-account") => {
+                    let mut fact = valid_fact();
+                    if let Some(session) = fact.session.as_mut() {
+                        session.subject_active = false;
+                    }
+                    AuthLookupOutcome::Verified(fact)
+                }
+                Some("unavailable") => AuthLookupOutcome::ServiceUnavailable,
+                Some("internal") => AuthLookupOutcome::Internal,
+                _ => AuthLookupOutcome::Unauthenticated,
+            }
         }
     }
 

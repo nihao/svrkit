@@ -9,7 +9,7 @@
 //! - [`audit`]: OpenAPI 3.1 structural audit, security closure verification, policies, and errors.
 //! - [`canonical`]: Deterministic canonical JSON serialization, SHA-256 hashing, and RFC 6901
 //!   JSON Pointer token helpers.
-//! - [`export`]: Filesystem snapshot verification and canonical export shell.
+//! - `export` (feature `fs`): Filesystem snapshot verification and canonical export shell.
 //! - `axum` (feature `axum`): Assembly-time audited OpenAPI 3.1 JSON route (`openapi_router`).
 //! - `scalar` (feature `scalar`, implies `axum`): Scalar API Reference UI and combined docs routes.
 //! - `schemars` (feature `schemars`): `schemars` 0.8 to OpenAPI 3.1 schema normalization.
@@ -100,10 +100,12 @@ pub mod audit {
 pub mod canonical {
     pub use crate::pure::{
         CanonicalJson, canonical_openapi_sha256, canonicalize_value, decode_json_pointer_token,
-        encode_json_pointer_token, to_canonical_json, to_canonical_json_pretty,
+        encode_json_pointer_token, evaluate_openapi_snapshot_drift, to_canonical_json,
+        to_canonical_json_pretty,
     };
 }
 
+#[cfg(feature = "fs")]
 pub mod export;
 
 /// Optional Axum router for serving assembly-time audited OpenAPI 3.1 JSON documents.
@@ -138,8 +140,10 @@ pub use audit::{
 };
 pub use canonical::{
     CanonicalJson, canonical_openapi_sha256, canonicalize_value, decode_json_pointer_token,
-    encode_json_pointer_token, to_canonical_json, to_canonical_json_pretty,
+    encode_json_pointer_token, evaluate_openapi_snapshot_drift, to_canonical_json,
+    to_canonical_json_pretty,
 };
+#[cfg(feature = "fs")]
 pub use export::{
     OpenApiExportError, OpenApiExportMode, OpenApiSnapshotOutcome, verify_or_export_openapi,
 };

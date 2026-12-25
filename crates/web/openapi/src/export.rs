@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::pure::to_canonical_json_pretty;
+use crate::pure::{
+    evaluate_openapi_snapshot_drift, first_differing_line, to_canonical_json_pretty,
+};
 
 /// Mode for [`verify_or_export_openapi`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +90,9 @@ pub fn verify_or_export_openapi(
             None => Err(OpenApiExportError::MissingSnapshot {
                 path: target.to_path_buf(),
             }),
-            Some(actual) if actual == expected => Ok(OpenApiSnapshotOutcome::UpToDate),
+            Some(actual) if !evaluate_openapi_snapshot_drift(&expected, Some(&actual)) => {
+                Ok(OpenApiSnapshotOutcome::UpToDate)
+            }
             Some(actual) => Err(OpenApiExportError::SnapshotDrift {
                 path: target.to_path_buf(),
                 expected_bytes: expected.len(),
@@ -97,7 +101,7 @@ pub fn verify_or_export_openapi(
             }),
         },
         OpenApiExportMode::Export => {
-            if existing.as_deref() == Some(expected.as_str()) {
+            if !evaluate_openapi_snapshot_drift(&expected, existing.as_deref()) {
                 return Ok(OpenApiSnapshotOutcome::UpToDate);
             }
             if let Some(parent) = target.parent()
@@ -113,21 +117,6 @@ pub fn verify_or_export_openapi(
                 source,
             })?;
             Ok(OpenApiSnapshotOutcome::Written)
-        }
-    }
-}
-
-fn first_differing_line(expected: &str, actual: &str) -> Option<usize> {
-    let mut exp_lines = expected.lines();
-    let mut act_lines = actual.lines();
-    let mut line_no = 1usize;
-    loop {
-        match (exp_lines.next(), act_lines.next()) {
-            (Some(a), Some(b)) if a == b => {
-                line_no += 1;
-            }
-            (None, None) => return None,
-            _ => return Some(line_no),
         }
     }
 }

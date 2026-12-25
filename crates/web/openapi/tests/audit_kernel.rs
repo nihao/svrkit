@@ -1,16 +1,23 @@
+#[cfg(feature = "fs")]
 use std::env;
+#[cfg(feature = "fs")]
 use std::fs;
+#[cfg(feature = "fs")]
 use std::path::PathBuf;
+#[cfg(feature = "fs")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
 use svrkit_openapi::{
-    AnonymousAccessReason, OpenApiAuditIssue, OpenApiAuditPolicy, OpenApiExportError,
-    OpenApiExportMode, OpenApiHttpMethod, OpenApiSnapshotOutcome, PublicOpenApiPath,
-    PublicPathError, SecurityAuditIssue, SecurityScope, audit_openapi_31,
+    AnonymousAccessReason, OpenApiAuditIssue, OpenApiAuditPolicy, OpenApiHttpMethod,
+    PublicOpenApiPath, PublicPathError, SecurityAuditIssue, SecurityScope, audit_openapi_31,
     audit_openapi_31_with_policy, audit_security_closure, canonical_openapi_sha256,
     decode_json_pointer_token, encode_json_pointer_token, to_canonical_json,
-    to_canonical_json_pretty, verify_or_export_openapi,
+    to_canonical_json_pretty,
+};
+#[cfg(feature = "fs")]
+use svrkit_openapi::{
+    OpenApiExportError, OpenApiExportMode, OpenApiSnapshotOutcome, verify_or_export_openapi,
 };
 
 fn minimal_valid_doc() -> Value {
@@ -76,6 +83,7 @@ fn minimal_valid_doc() -> Value {
     })
 }
 
+#[cfg(feature = "fs")]
 fn temp_test_dir(prefix: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -884,6 +892,7 @@ fn canonical_json_is_insertion_order_independent_at_all_nesting_levels() {
     );
 }
 
+#[cfg(feature = "fs")]
 #[test]
 fn verify_or_export_openapi_detects_missing_and_drift_and_writes_canonically() {
     let dir = temp_test_dir("snapshot");
@@ -940,17 +949,20 @@ fn semantic_module_exports_match_root_reexports() {
         to_canonical_json(&doc).expect("root canonical matches")
     );
 
-    let dir = temp_test_dir("semantic-export");
-    let snapshot = dir.join("openapi.json");
-    let outcome = svrkit_openapi::export::verify_or_export_openapi(
-        &doc,
-        &snapshot,
-        svrkit_openapi::export::OpenApiExportMode::Export,
-    )
-    .expect("semantic export module works");
-    assert_eq!(
-        outcome,
-        svrkit_openapi::export::OpenApiSnapshotOutcome::Written
-    );
-    let _ = fs::remove_dir_all(&dir);
+    #[cfg(feature = "fs")]
+    {
+        let dir = temp_test_dir("semantic-export");
+        let snapshot = dir.join("openapi.json");
+        let outcome = svrkit_openapi::export::verify_or_export_openapi(
+            &doc,
+            &snapshot,
+            svrkit_openapi::export::OpenApiExportMode::Export,
+        )
+        .expect("semantic export module works");
+        assert_eq!(
+            outcome,
+            svrkit_openapi::export::OpenApiSnapshotOutcome::Written
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -32,7 +32,7 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::{LengthLimitError, Limited};
 use serde_json::json;
 use svrkit_axum::headers::{SingleHeaderError, extract_optional_bearer_str, single_header};
-use svrkit_axum::middleware::apply_body_limit_layer;
+use svrkit_axum::middleware::{ResponseFuture, apply_body_limit_layer};
 use svrkit_axum::observation::{ObservedContext, current_correlation_id};
 use svrkit_axum::response::ApiError;
 use svrkit_axum::security::{SecurityAuditEvent, SecurityAuditKind, SecurityAuditSink};
@@ -185,6 +185,28 @@ pub trait BearerVerifier: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<VerifiedBearerPrincipal, BearerAuthError>> + Send + 'a>>;
 }
 
+/// Rust 2024 native `async fn` / RPITIT counterpart to [`BearerVerifier`].
+///
+/// Implement this trait with plain `async fn verify(...)` without manual `Box::pin` boilerplate;
+/// a blanket implementation automatically provides [`BearerVerifier`] for dyn-compatible storage
+/// in [`BearerAuthPolicy::Verified`].
+pub trait AsyncBearerVerifier: Send + Sync + 'static {
+    fn verify<'a>(
+        &'a self,
+        request: BearerVerificationRequest<'a>,
+    ) -> impl Future<Output = Result<VerifiedBearerPrincipal, BearerAuthError>> + Send + 'a;
+}
+
+impl<T: AsyncBearerVerifier> BearerVerifier for T {
+    fn verify<'a>(
+        &'a self,
+        request: BearerVerificationRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<VerifiedBearerPrincipal, BearerAuthError>> + Send + 'a>>
+    {
+        Box::pin(AsyncBearerVerifier::verify(self, request))
+    }
+}
+
 /// Explicit Bearer authentication responsibility boundary for [`McpGatewayConfig`].
 #[derive(Clone)]
 pub enum BearerAuthPolicy {
@@ -201,6 +223,15 @@ pub enum BearerAuthPolicy {
     /// `Authorization` headers, never fabricates [`VerifiedBearerPrincipal`], and forwards both
     /// unauthenticated and `Authorization`-bearing requests directly to the inner service.
     DelegatedToUpstream,
+}
+
+impl BearerAuthPolicy {
+    /// Wraps any [`BearerVerifier`] (including [`AsyncBearerVerifier`] implementors via the
+    /// blanket implementation) in [`Self::Verified`].
+    #[must_use]
+    pub fn verified(verifier: impl BearerVerifier) -> Self {
+        Self::Verified(Arc::new(verifier))
+    }
 }
 
 impl fmt::Debug for BearerAuthPolicy {
@@ -418,221 +449,240 @@ where
 {
     type Response = Response;
     type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    type Future = ResponseFuture<Self::Response, Self::Error>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, mut req: Request<Body>) -> Self::Future {
+    fn call(&mut self, req: Request<Body>) -> Self::Future {
+        // 1. Strict Host / HTTP/2 :authority allowlist (DNS rebinding protection).
+        let validated_host = match verify_request_host(&req, &self.config) {
+            Ok(host) => host,
+            Err(resp) => return ResponseFuture::immediate(Ok(enforce_no_store(resp))),
+        };
+
+        // 2. Strict Origin allowlist with explicit missing-Origin behavior.
+        if let Err(resp) = verify_request_origin(&req, &self.config) {
+            return ResponseFuture::immediate(Ok(enforce_no_store(resp)));
+        }
+
+        let method = req.method().clone();
+        let path = req.uri().path().to_owned();
+
+        // 3. Unconditionally reject ambient Cookie headers with 401 + WWW-Authenticate.
+        if req.headers().contains_key(header::COOKIE) {
+            emit_audit(
+                self.config.audit_sink.as_ref(),
+                SecurityAuditKind::ConflictingCredentials,
+                &method,
+                &path,
+                "ambient Cookie header rejected on MCP endpoint",
+            );
+            return ResponseFuture::immediate(Ok(enforce_no_store(cookie_rejection_response(
+                &self.config,
+                req.extensions(),
+            ))));
+        }
+
+        // 4. Synchronous Bearer header syntax check when an explicit verifier is configured.
+        let pending_bearer = if let BearerAuthPolicy::Verified(verifier) = &self.config.auth_policy
+        {
+            match extract_optional_bearer_str(req.headers()) {
+                Ok(Some(tok)) => Some((Arc::clone(verifier), tok.to_owned())),
+                Ok(None) => {
+                    emit_audit(
+                        self.config.audit_sink.as_ref(),
+                        SecurityAuditKind::Custom("mcp_bearer_missing"),
+                        &method,
+                        &path,
+                        "missing Authorization Bearer token",
+                    );
+                    return ResponseFuture::immediate(Ok(enforce_no_store(
+                        ApiError::new(ApplicationError::unauthenticated(
+                            "BEARER_TOKEN_REQUIRED",
+                            "Bearer authentication is required",
+                        ))
+                        .with_no_store()
+                        .with_header(
+                            header::WWW_AUTHENTICATE,
+                            self.config.base_www_authenticate.clone(),
+                        )
+                        .into_response_for_extensions(req.extensions()),
+                    )));
+                }
+                Err(_) => {
+                    emit_audit(
+                        self.config.audit_sink.as_ref(),
+                        SecurityAuditKind::Custom("mcp_bearer_malformed"),
+                        &method,
+                        &path,
+                        "malformed or duplicate Authorization header",
+                    );
+                    return ResponseFuture::immediate(Ok(enforce_no_store(
+                        ApiError::new(ApplicationError::unauthenticated(
+                            "INVALID_BEARER_TOKEN",
+                            "Authorization header is malformed or duplicate",
+                        ))
+                        .with_no_store()
+                        .with_header(
+                            header::WWW_AUTHENTICATE,
+                            self.config.invalid_token_www_authenticate.clone(),
+                        )
+                        .into_response_for_extensions(req.extensions()),
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
+        // 5. Synchronous Content-Length validity and declared size limit check (default 64 KiB).
+        if let Err(resp) =
+            verify_content_length(req.headers(), req.extensions(), self.config.max_body_bytes)
+        {
+            emit_audit(
+                self.config.audit_sink.as_ref(),
+                SecurityAuditKind::Custom("mcp_body_rejected"),
+                &method,
+                &path,
+                "request Content-Length invalid or exceeds MCP body limit",
+            );
+            return ResponseFuture::immediate(Ok(enforce_no_store(resp)));
+        }
+
         let config = Arc::clone(&self.config);
+        let problem_extensions = snapshot_problem_extensions(req.extensions());
+        let exceeded = Arc::new(AtomicBool::new(false));
+        let (parts, body) = req.into_parts();
+        let limited_body = TrackedLimitedBody {
+            inner: Limited::new(body, config.max_body_bytes),
+            exceeded: Arc::clone(&exceeded),
+        };
+        let mut limited_req = Request::from_parts(parts, Body::new(limited_body));
+
+        let Some((verifier, token)) = pending_bearer else {
+            let fut = self.inner.call(limited_req);
+            return ResponseFuture::boxed(async move {
+                let mut response = fut.await?;
+                if exceeded.load(Ordering::Acquire) {
+                    emit_audit(
+                        config.audit_sink.as_ref(),
+                        SecurityAuditKind::Custom("mcp_payload_too_large"),
+                        &method,
+                        &path,
+                        "streaming/chunked request body exceeded MCP limit",
+                    );
+                    response =
+                        payload_too_large_response(config.max_body_bytes, &problem_extensions);
+                }
+                Ok(enforce_no_store(response))
+            });
+        };
+
         let mut inner = self.inner.clone();
         std::mem::swap(&mut self.inner, &mut inner);
 
-        Box::pin(async move {
-            let method = req.method().clone();
-            let path = req.uri().path().to_owned();
-
-            // 1. Strict Host / HTTP/2 :authority allowlist (DNS rebinding protection).
-            let validated_host = match verify_request_host(&req, &config) {
-                Ok(host) => host,
-                Err(resp) => return Ok(enforce_no_store(resp)),
+        ResponseFuture::boxed(async move {
+            let verify_req = BearerVerificationRequest {
+                token: &token,
+                method: &method,
+                path: &path,
+                host: &validated_host,
+                resource: config.metadata.resource(),
             };
 
-            // 2. Strict Origin allowlist with explicit missing-Origin behavior.
-            if let Err(resp) = verify_request_origin(&req, &config) {
-                return Ok(enforce_no_store(resp));
-            }
-
-            // 3. Unconditionally reject ambient Cookie headers with 401 + WWW-Authenticate.
-            if req.headers().contains_key(header::COOKIE) {
-                emit_audit(
-                    config.audit_sink.as_ref(),
-                    SecurityAuditKind::ConflictingCredentials,
-                    &method,
-                    &path,
-                    "ambient Cookie header rejected on MCP endpoint",
-                );
-                return Ok(enforce_no_store(cookie_rejection_response(
-                    &config,
-                    req.extensions(),
-                )));
-            }
-
-            // 4. Explicit Bearer authentication boundary (injected verifier vs upstream delegation).
-            if let BearerAuthPolicy::Verified(verifier) = &config.auth_policy {
-                let token = match extract_optional_bearer_str(req.headers()) {
-                    Ok(Some(tok)) => tok.to_owned(),
-                    Ok(None) => {
-                        emit_audit(
-                            config.audit_sink.as_ref(),
-                            SecurityAuditKind::Custom("mcp_bearer_missing"),
-                            &method,
-                            &path,
-                            "missing Authorization Bearer token",
-                        );
-                        return Ok(enforce_no_store(
-                            ApiError::new(ApplicationError::unauthenticated(
-                                "BEARER_TOKEN_REQUIRED",
-                                "Bearer authentication is required",
-                            ))
-                            .with_no_store()
-                            .with_header(
-                                header::WWW_AUTHENTICATE,
-                                config.base_www_authenticate.clone(),
-                            )
-                            .into_response_for_extensions(req.extensions()),
-                        ));
+            match verifier.verify(verify_req).await {
+                Ok(principal) => {
+                    limited_req.extensions_mut().insert(principal);
+                }
+                Err(BearerAuthError::InvalidToken { detail }) => {
+                    emit_audit(
+                        config.audit_sink.as_ref(),
+                        SecurityAuditKind::Custom("mcp_bearer_invalid"),
+                        &method,
+                        &path,
+                        "bearer token rejected by verifier",
+                    );
+                    let mut app_err = ApplicationError::unauthenticated(
+                        "INVALID_BEARER_TOKEN",
+                        "Bearer token is invalid or expired",
+                    );
+                    if let Some(d) = detail {
+                        app_err = app_err.with_detail(d);
                     }
-                    Err(_) => {
-                        emit_audit(
-                            config.audit_sink.as_ref(),
-                            SecurityAuditKind::Custom("mcp_bearer_malformed"),
-                            &method,
-                            &path,
-                            "malformed or duplicate Authorization header",
-                        );
-                        return Ok(enforce_no_store(
-                            ApiError::new(ApplicationError::unauthenticated(
-                                "INVALID_BEARER_TOKEN",
-                                "Authorization header is malformed or duplicate",
-                            ))
+                    return Ok(enforce_no_store(
+                        ApiError::new(app_err)
                             .with_no_store()
                             .with_header(
                                 header::WWW_AUTHENTICATE,
                                 config.invalid_token_www_authenticate.clone(),
                             )
-                            .into_response_for_extensions(req.extensions()),
-                        ));
+                            .into_response_for_extensions(limited_req.extensions()),
+                    ));
+                }
+                Err(BearerAuthError::InsufficientScope { required_scope }) => {
+                    emit_audit(
+                        config.audit_sink.as_ref(),
+                        SecurityAuditKind::Custom("mcp_insufficient_scope"),
+                        &method,
+                        &path,
+                        "bearer token lacks required scope",
+                    );
+                    let www_auth =
+                        config.insufficient_scope_www_authenticate(required_scope.as_deref());
+                    return Ok(enforce_no_store(
+                        ApiError::new(ApplicationError::forbidden(
+                            "INSUFFICIENT_SCOPE",
+                            "Bearer token lacks required scope",
+                        ))
+                        .with_no_store()
+                        .with_header(header::WWW_AUTHENTICATE, www_auth)
+                        .into_response_for_extensions(limited_req.extensions()),
+                    ));
+                }
+                Err(BearerAuthError::Forbidden { detail }) => {
+                    emit_audit(
+                        config.audit_sink.as_ref(),
+                        SecurityAuditKind::Custom("mcp_forbidden"),
+                        &method,
+                        &path,
+                        "authenticated principal forbidden",
+                    );
+                    let mut app_err =
+                        ApplicationError::forbidden("FORBIDDEN", "Access is forbidden");
+                    if let Some(d) = detail {
+                        app_err = app_err.with_detail(d);
                     }
-                };
-
-                let verify_req = BearerVerificationRequest {
-                    token: &token,
-                    method: &method,
-                    path: &path,
-                    host: &validated_host,
-                    resource: config.metadata.resource(),
-                };
-
-                match verifier.verify(verify_req).await {
-                    Ok(principal) => {
-                        req.extensions_mut().insert(principal);
-                    }
-                    Err(BearerAuthError::InvalidToken { detail }) => {
-                        emit_audit(
-                            config.audit_sink.as_ref(),
-                            SecurityAuditKind::Custom("mcp_bearer_invalid"),
-                            &method,
-                            &path,
-                            "bearer token rejected by verifier",
-                        );
-                        let mut app_err = ApplicationError::unauthenticated(
-                            "INVALID_BEARER_TOKEN",
-                            "Bearer token is invalid or expired",
-                        );
-                        if let Some(d) = detail {
-                            app_err = app_err.with_detail(d);
-                        }
-                        return Ok(enforce_no_store(
-                            ApiError::new(app_err)
-                                .with_no_store()
-                                .with_header(
-                                    header::WWW_AUTHENTICATE,
-                                    config.invalid_token_www_authenticate.clone(),
-                                )
-                                .into_response_for_extensions(req.extensions()),
-                        ));
-                    }
-                    Err(BearerAuthError::InsufficientScope { required_scope }) => {
-                        emit_audit(
-                            config.audit_sink.as_ref(),
-                            SecurityAuditKind::Custom("mcp_insufficient_scope"),
-                            &method,
-                            &path,
-                            "bearer token lacks required scope",
-                        );
-                        let www_auth =
-                            config.insufficient_scope_www_authenticate(required_scope.as_deref());
-                        return Ok(enforce_no_store(
-                            ApiError::new(ApplicationError::forbidden(
-                                "INSUFFICIENT_SCOPE",
-                                "Bearer token lacks required scope",
-                            ))
+                    return Ok(enforce_no_store(
+                        ApiError::new(app_err)
                             .with_no_store()
-                            .with_header(header::WWW_AUTHENTICATE, www_auth)
-                            .into_response_for_extensions(req.extensions()),
-                        ));
-                    }
-                    Err(BearerAuthError::Forbidden { detail }) => {
-                        emit_audit(
-                            config.audit_sink.as_ref(),
-                            SecurityAuditKind::Custom("mcp_forbidden"),
-                            &method,
-                            &path,
-                            "authenticated principal forbidden",
-                        );
-                        let mut app_err =
-                            ApplicationError::forbidden("FORBIDDEN", "Access is forbidden");
-                        if let Some(d) = detail {
-                            app_err = app_err.with_detail(d);
-                        }
-                        return Ok(enforce_no_store(
-                            ApiError::new(app_err)
-                                .with_no_store()
-                                .into_response_for_extensions(req.extensions()),
-                        ));
-                    }
-                    Err(BearerAuthError::ServiceUnavailable) => {
-                        return Ok(bearer_5xx_rejection_response(
-                            &config,
-                            req.extensions(),
-                            &method,
-                            &path,
-                            "mcp_bearer_unavailable",
-                            "bearer verifier service unavailable",
-                            ApplicationError::unavailable(
-                                "SERVICE_UNAVAILABLE",
-                                "Service Unavailable",
-                            ),
-                        ));
-                    }
-                    Err(BearerAuthError::Internal) => {
-                        return Ok(bearer_5xx_rejection_response(
-                            &config,
-                            req.extensions(),
-                            &method,
-                            &path,
-                            "mcp_bearer_internal_error",
-                            "bearer verifier internal error",
-                            ApplicationError::internal("INTERNAL_ERROR", "Internal Server Error"),
-                        ));
-                    }
+                            .into_response_for_extensions(limited_req.extensions()),
+                    ));
+                }
+                Err(BearerAuthError::ServiceUnavailable) => {
+                    return Ok(bearer_5xx_rejection_response(
+                        &config,
+                        limited_req.extensions(),
+                        &method,
+                        &path,
+                        "mcp_bearer_unavailable",
+                        "bearer verifier service unavailable",
+                        ApplicationError::unavailable("SERVICE_UNAVAILABLE", "Service Unavailable"),
+                    ));
+                }
+                Err(BearerAuthError::Internal) => {
+                    return Ok(bearer_5xx_rejection_response(
+                        &config,
+                        limited_req.extensions(),
+                        &method,
+                        &path,
+                        "mcp_bearer_internal_error",
+                        "bearer verifier internal error",
+                        ApplicationError::internal("INTERNAL_ERROR", "Internal Server Error"),
+                    ));
                 }
             }
-
-            // 5. Enforce Content-Length validity and streaming/chunked body limit (default 64 KiB).
-            if let Err(resp) =
-                verify_content_length(req.headers(), req.extensions(), config.max_body_bytes)
-            {
-                emit_audit(
-                    config.audit_sink.as_ref(),
-                    SecurityAuditKind::Custom("mcp_body_rejected"),
-                    &method,
-                    &path,
-                    "request Content-Length invalid or exceeds MCP body limit",
-                );
-                return Ok(enforce_no_store(resp));
-            }
-
-            let problem_extensions = snapshot_problem_extensions(req.extensions());
-            let exceeded = Arc::new(AtomicBool::new(false));
-            let (parts, body) = req.into_parts();
-            let limited_body = TrackedLimitedBody {
-                inner: Limited::new(body, config.max_body_bytes),
-                exceeded: Arc::clone(&exceeded),
-            };
-            let limited_req = Request::from_parts(parts, Body::new(limited_body));
 
             // 6. Invoke inner MCP service and enforce Cache-Control: no-store + 413 normalization.
             let mut response = inner.call(limited_req).await?;

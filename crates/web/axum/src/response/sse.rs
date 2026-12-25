@@ -16,9 +16,10 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::Response;
-use bytes::{BufMut as _, Bytes, BytesMut};
+use bytes::Bytes;
 use http_body::{Body as HttpBody, Frame};
 use serde::Serialize;
+pub use svrkit_http::sse::SseFrame;
 use svrkit_runtime::cancel::{CancelOnDrop, CancellationToken};
 use svrkit_runtime::clock::EpochClock;
 use thiserror::Error;
@@ -220,115 +221,8 @@ impl SseConfig {
     }
 }
 
-/// Server-Sent Event frame with optional `id`, `event`, `retry`, and `data` payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SseFrame {
-    pub id: Option<String>,
-    pub event: Option<String>,
-    pub data: String,
-    pub retry_ms: Option<u64>,
-}
-
-impl SseFrame {
-    /// Creates a data-only SSE frame.
-    #[must_use]
-    pub fn data(data: impl Into<String>) -> Self {
-        Self {
-            id: None,
-            event: None,
-            data: data.into(),
-            retry_ms: None,
-        }
-    }
-
-    /// Creates a named-event SSE frame.
-    #[must_use]
-    pub fn event(event: impl Into<String>, data: impl Into<String>) -> Self {
-        Self {
-            id: None,
-            event: Some(event.into()),
-            data: data.into(),
-            retry_ms: None,
-        }
-    }
-
-    /// Creates a JSON-encoded SSE frame with an optional `event` name.
-    pub fn json<T: Serialize>(event: Option<&str>, payload: &T) -> Result<Self, serde_json::Error> {
-        let data = serde_json::to_string(payload)?;
-        Ok(Self {
-            id: None,
-            event: event.map(str::to_owned),
-            data,
-            retry_ms: None,
-        })
-    }
-
-    /// Attaches an `id:` field to this frame.
-    #[must_use]
-    pub fn with_id(mut self, id: impl Into<String>) -> Self {
-        self.id = Some(id.into());
-        self
-    }
-
-    /// Attaches a `retry:` millisecond hint to this frame.
-    #[must_use]
-    pub const fn with_retry_ms(mut self, retry_ms: u64) -> Self {
-        self.retry_ms = Some(retry_ms);
-        self
-    }
-
-    /// Encodes this frame into WHATWG Server-Sent Events wire bytes (`\n\n`-terminated).
-    ///
-    /// Strips `\r` and `\n` from `id` and `event` to prevent frame injection, and prefixes every
-    /// line of `data` with `data: `.
-    #[must_use]
-    pub fn encode(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(self.data.len() + 32);
-        if let Some(id) = &self.id {
-            buf.put_slice(b"id: ");
-            write_single_line(&mut buf, id);
-            buf.put_u8(b'\n');
-        }
-        if let Some(event) = &self.event {
-            buf.put_slice(b"event: ");
-            write_single_line(&mut buf, event);
-            buf.put_u8(b'\n');
-        }
-        if let Some(retry_ms) = self.retry_ms {
-            buf.put_slice(b"retry: ");
-            buf.put_slice(retry_ms.to_string().as_bytes());
-            buf.put_u8(b'\n');
-        }
-
-        if self.data.is_empty() {
-            buf.put_slice(b"data: \n");
-        } else {
-            let normalized = self.data.replace("\r\n", "\n");
-            for line in normalized.split(['\n', '\r']) {
-                buf.put_slice(b"data: ");
-                buf.put_slice(line.as_bytes());
-                buf.put_u8(b'\n');
-            }
-        }
-        buf.put_u8(b'\n');
-        buf.freeze()
-    }
-}
-
 fn encode_comment_frame(comment: &str) -> Bytes {
-    let mut buf = BytesMut::with_capacity(comment.len() + 4);
-    buf.put_slice(b": ");
-    write_single_line(&mut buf, comment);
-    buf.put_slice(b"\n\n");
-    buf.freeze()
-}
-
-fn write_single_line(buf: &mut BytesMut, value: &str) {
-    for b in value.bytes() {
-        if b != b'\r' && b != b'\n' && b != 0 {
-            buf.put_u8(b);
-        }
-    }
+    Bytes::from(svrkit_http::sse::encode_sse_comment(comment))
 }
 
 /// Sequenced SSE frame whose wire `id:` field is always formatted from its monotonic `seq`.
@@ -645,11 +539,11 @@ fn build_sse_response<T: Send + Unpin + 'static>(body: SseBody<T>) -> Response {
 }
 
 fn encode_sse_frame(frame: SseFrame) -> Bytes {
-    frame.encode()
+    Bytes::from(frame.encode())
 }
 
 fn encode_sequenced_frame(frame: SequencedSseFrame) -> Bytes {
-    frame.into_sse_frame().encode()
+    Bytes::from(frame.into_sse_frame().encode())
 }
 
 /// Spawns a request-scoped SSE producer task propagating [`crate::observation::ObservedContext`]

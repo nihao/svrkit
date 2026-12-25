@@ -42,9 +42,9 @@ pub mod policy {
 }
 
 pub use gateway::{
-    BearerAuthError, BearerAuthPolicy, BearerVerificationRequest, BearerVerifier, McpConfigError,
-    McpGatewayConfig, McpGatewayLayer, McpGatewayService, VerifiedBearerPrincipal,
-    with_mcp_gateway,
+    AsyncBearerVerifier, BearerAuthError, BearerAuthPolicy, BearerVerificationRequest,
+    BearerVerifier, McpConfigError, McpGatewayConfig, McpGatewayLayer, McpGatewayService,
+    VerifiedBearerPrincipal, with_mcp_gateway,
 };
 pub use jsonrpc::{
     DEFAULT_INTERNAL_JSONRPC_MESSAGE, ErrorCode, ErrorData, map_application_error_to_jsonrpc,

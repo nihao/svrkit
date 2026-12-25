@@ -37,8 +37,6 @@
 //!     .build();
 //! ```
 
-pub mod admission;
-pub mod cors;
 pub mod headers;
 pub mod health;
 #[cfg(any(feature = "iam-access", feature = "iam-identity"))]
@@ -51,3 +49,6 @@ pub mod response;
 pub mod routing;
 pub mod security;
 pub mod stack;
+
+pub use middleware::admission;
+pub use security::cors;
