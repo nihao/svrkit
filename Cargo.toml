@@ -13,6 +13,7 @@ members = [
     "crates/web/openapi",
     "crates/web/testing",
     "crates/web/http-client",
+    "crates/web/notify",
     "crates/storage/postgres",
     "crates/storage/sqlite",
     "crates/storage/object-store",

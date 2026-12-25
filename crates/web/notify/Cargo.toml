@@ -1,0 +1,31 @@
+[package]
+name = "svrkit-notify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Zero-Tokio multi-channel notification core, bounded templates, HMAC webhook signing, and optional HTTP channel providers for svrkit"
+
+[features]
+default = []
+http = [
+    "dep:svrkit-http-client",
+    "dep:svrkit-runtime",
+    "svrkit-runtime/tokio",
+]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+svrkit-core.workspace = true
+thiserror.workspace = true
+
+svrkit-http-client = { workspace = true, optional = true }
+svrkit-runtime = { workspace = true, optional = true }
+
+[dev-dependencies]
+axum.workspace = true
+svrkit-http-client = { workspace = true, features = ["router"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

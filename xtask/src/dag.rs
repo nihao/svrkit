@@ -31,6 +31,10 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
     ),
     ("svrkit-http-client", &["svrkit-core", "svrkit-runtime"]),
     (
+        "svrkit-notify",
+        &["svrkit-core", "svrkit-http-client", "svrkit-runtime"],
+    ),
+    (
         "svrkit-llm",
         &[
             "svrkit-core",
@@ -422,6 +426,7 @@ pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
             "svrkit-testing" => verify_testing_features(pkg)?,
             "svrkit-openapi" => verify_openapi_features(pkg)?,
             "svrkit-http-client" => verify_http_client_features(pkg)?,
+            "svrkit-notify" => verify_notify_features(pkg)?,
             "svrkit-iam" => verify_iam_features(pkg)?,
             "svrkit-object-store" => verify_object_store_features(pkg)?,
             "svrkit-sqlite" => verify_sqlite_features(pkg)?,
@@ -738,6 +743,27 @@ fn verify_http_client_features(pkg: &Package) -> Result<(), String> {
         );
     }
     require_exact_features(pkg, &[("oidc", &["dep:oauth2"])])
+}
+
+fn verify_notify_features(pkg: &Package) -> Result<(), String> {
+    require_optional_deps(pkg, &["svrkit-http-client", "svrkit-runtime"])?;
+    if feature_enables_any(
+        &pkg.features,
+        "default",
+        &[
+            "http",
+            "dep:svrkit-http-client",
+            "svrkit-http-client",
+            "dep:svrkit-runtime",
+            "svrkit-runtime",
+        ],
+    ) {
+        return Err(
+            "SK-AR-01 violation: `svrkit-notify` default features must not enable `http` / async runtime"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn verify_iam_features(pkg: &Package) -> Result<(), String> {

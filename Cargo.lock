@@ -2316,6 +2316,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "svrkit-notify"
+version = "0.3.0"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "svrkit-core",
+ "svrkit-http-client",
+ "svrkit-runtime",
+ "thiserror 2.0.24",
+ "tokio",
+]
+
+[[package]]
 name = "svrkit-object-store"
 version = "0.3.0"
 dependencies = [
