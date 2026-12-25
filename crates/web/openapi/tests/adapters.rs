@@ -330,6 +330,323 @@ mod schemars_tests {
     }
 }
 
+#[cfg(feature = "axum")]
+mod axum_tests {
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use http_body_util::BodyExt as _;
+    use serde_json::{Map, Value, json};
+    use svrkit_openapi::{
+        OpenApiAuditIssue, OpenApiAuditPolicy, OpenApiHttpMethod, OpenApiRouteError,
+        openapi_router, openapi_router_with_policy, to_canonical_json,
+    };
+    use tower::ServiceExt as _;
+
+    fn compliant_doc() -> Value {
+        json!({
+            "paths": {
+                "/items/{item_id}": {
+                    "parameters": [
+                        {
+                            "name": "item_id",
+                            "in": "path",
+                            "required": true,
+                            "schema": { "type": "string" }
+                        }
+                    ],
+                    "get": {
+                        "operationId": "getItem",
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "$ref": "#/components/schemas/Item" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "Item": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "id": { "type": "string" }
+                        }
+                    }
+                }
+            },
+            "info": { "version": "1.0.0", "title": "Items API" },
+            "openapi": "3.1.0"
+        })
+    }
+
+    #[test]
+    fn openapi_router_rejects_surface_valid_31_doc_with_dangling_ref_at_assembly_time() {
+        // Surface-valid OpenAPI 3.1 shape (`openapi: "3.1.0"`, `info`, `paths`),
+        // but contains a dangling `$ref`.
+        let dangling_ref_doc = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Broken Ref API", "version": "1.0.0" },
+            "paths": {
+                "/widgets": {
+                    "get": {
+                        "operationId": "listWidgets",
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "$ref": "#/components/schemas/MissingWidget" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let err = openapi_router::<()>("/openapi.json", &dangling_ref_doc)
+            .expect_err("dangling $ref must be rejected at assembly time");
+        let OpenApiRouteError::InvalidDocument(audit_err) = err else {
+            panic!("expected InvalidDocument error, got {err:?}");
+        };
+        assert!(audit_err.issues().iter().any(|issue| matches!(
+            issue,
+            OpenApiAuditIssue::DanglingRef { reference, .. }
+                if reference == "#/components/schemas/MissingWidget"
+        )));
+    }
+
+    #[test]
+    fn openapi_router_rejects_surface_valid_31_doc_with_operation_id_violations_at_assembly_time() {
+        // Surface-valid OpenAPI 3.1 shape (`openapi: "3.1.0"`, `info`, `paths`),
+        // but violates `operationId` non-empty and global uniqueness invariants.
+        let bad_op_id_doc = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Broken OpId API", "version": "1.0.0" },
+            "paths": {
+                "/orders": {
+                    "get": {
+                        "operationId": "dupOp",
+                        "responses": { "200": { "description": "ok" } }
+                    },
+                    "post": {
+                        "responses": { "201": { "description": "created" } }
+                    }
+                },
+                "/invoices": {
+                    "get": {
+                        "operationId": "dupOp",
+                        "responses": { "200": { "description": "ok" } }
+                    }
+                }
+            }
+        });
+
+        let err = openapi_router::<()>("/openapi.json", &bad_op_id_doc)
+            .expect_err("missing/duplicate operationId must be rejected at assembly time");
+        let OpenApiRouteError::InvalidDocument(audit_err) = err else {
+            panic!("expected InvalidDocument error, got {err:?}");
+        };
+        assert!(
+            audit_err
+                .issues()
+                .contains(&OpenApiAuditIssue::MissingOrEmptyOperationId {
+                    path: "/orders".to_owned(),
+                    method: OpenApiHttpMethod::Post,
+                })
+        );
+        assert!(
+            audit_err
+                .issues()
+                .contains(&OpenApiAuditIssue::DuplicateOperationId {
+                    operation_id: "dupOp".to_owned(),
+                    first_path: "/invoices".to_owned(),
+                    first_method: OpenApiHttpMethod::Get,
+                    duplicate_path: "/orders".to_owned(),
+                    duplicate_method: OpenApiHttpMethod::Get,
+                })
+        );
+    }
+
+    #[test]
+    fn openapi_router_rejects_malformed_mount_paths() {
+        let doc = compliant_doc();
+        for bad_path in [
+            "",
+            "openapi.json",
+            "/openapi .json",
+            "/openapi.json?v=1",
+            "/openapi.json#frag",
+            "/api//openapi.json",
+            "/api/{version}/openapi.json",
+        ] {
+            let err = openapi_router::<()>(bad_path, &doc)
+                .expect_err("malformed mount path must be rejected");
+            assert!(
+                matches!(err, OpenApiRouteError::InvalidPath { .. }),
+                "expected InvalidPath for `{bad_path}`, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn openapi_router_serves_stable_canonical_json_for_compliant_doc_and_stateful_merge() {
+        #[derive(Clone)]
+        struct AppState;
+
+        let doc_a = compliant_doc();
+
+        // Build semantically identical document with reversed top-level key insertion order.
+        let mut info_b = Map::new();
+        info_b.insert("title".to_owned(), json!("Items API"));
+        info_b.insert("version".to_owned(), json!("1.0.0"));
+
+        let mut doc_b_map = Map::new();
+        doc_b_map.insert("openapi".to_owned(), json!("3.1.0"));
+        doc_b_map.insert("info".to_owned(), Value::Object(info_b));
+        doc_b_map.insert("components".to_owned(), doc_a["components"].clone());
+        doc_b_map.insert("paths".to_owned(), doc_a["paths"].clone());
+        let doc_b = Value::Object(doc_b_map);
+
+        let app_a: Router = Router::<AppState>::new()
+            .merge(
+                svrkit_openapi::axum::openapi_router::<AppState>("/openapi.json", &doc_a)
+                    .expect("compliant doc_a mounts cleanly"),
+            )
+            .with_state(AppState);
+        let app_b: Router =
+            openapi_router("/openapi.json", &doc_b).expect("compliant doc_b mounts cleanly");
+
+        let resp_a = app_a
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/openapi.json")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(resp_a.status(), StatusCode::OK);
+        assert_eq!(
+            resp_a.headers().get("content-type").expect("ct"),
+            "application/json; charset=utf-8"
+        );
+        assert_eq!(
+            resp_a.headers().get("cache-control").expect("cc"),
+            "no-store"
+        );
+        assert_eq!(
+            resp_a
+                .headers()
+                .get("x-content-type-options")
+                .expect("nosniff"),
+            "nosniff"
+        );
+        let body_a = resp_a.into_body().collect().await.expect("body").to_bytes();
+
+        let resp_b = app_b
+            .oneshot(
+                Request::builder()
+                    .uri("/openapi.json")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        let body_b = resp_b.into_body().collect().await.expect("body").to_bytes();
+
+        let text_a = String::from_utf8(body_a.to_vec()).expect("utf8");
+        let text_b = String::from_utf8(body_b.to_vec()).expect("utf8");
+        assert_eq!(text_a, text_b);
+        assert_eq!(text_a, to_canonical_json(&doc_a).expect("canonical"));
+        let parsed: Value = serde_json::from_str(&text_a).expect("valid json");
+        assert_eq!(parsed, doc_a);
+
+        // Non-GET methods are rejected with 405 Method Not Allowed.
+        let post_resp = app_a
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/openapi.json")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(post_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn openapi_router_with_policy_supports_custom_audit_policy() {
+        let doc = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Policy API", "version": "1.0.0" },
+            "components": {
+                "schemas": {
+                    "UnusedSchema": { "type": "string" }
+                }
+            },
+            "paths": {
+                "/v1/userOrders": {
+                    "get": {
+                        "operationId": "listUserOrders",
+                        "responses": { "200": { "description": "ok" } }
+                    }
+                }
+            }
+        });
+
+        // Default policy rejects orphan schema.
+        let default_err = openapi_router::<()>("/openapi.json", &doc)
+            .expect_err("default policy must reject orphan schema");
+        assert!(matches!(
+            default_err,
+            OpenApiRouteError::InvalidDocument(ref e)
+                if e.issues().contains(&OpenApiAuditIssue::OrphanSchema {
+                    name: "UnusedSchema".to_owned(),
+                })
+        ));
+
+        // Strict policy without orphan check rejects non-kebab path segment.
+        let strict_no_orphan = OpenApiAuditPolicy::strict().with_orphan_schema_check(false);
+        let strict_err = openapi_router_with_policy::<()>("/openapi.json", &doc, &strict_no_orphan)
+            .expect_err("strict policy must reject camelCase path");
+        assert!(matches!(
+            strict_err,
+            OpenApiRouteError::InvalidDocument(ref e)
+                if e.issues().contains(&OpenApiAuditIssue::NonKebabCasePathSegment {
+                    path: "/v1/userOrders".to_owned(),
+                    segment: "userOrders".to_owned(),
+                })
+        ));
+
+        // Relaxed policy allows mounting and serving.
+        let relaxed = OpenApiAuditPolicy::default().with_orphan_schema_check(false);
+        let app: Router = openapi_router_with_policy("/openapi.json", &doc, &relaxed)
+            .expect("relaxed policy allows doc");
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/openapi.json")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+}
+
 #[cfg(feature = "scalar")]
 mod scalar_tests {
     use axum::Router;
@@ -338,7 +655,8 @@ mod scalar_tests {
     use http_body_util::BodyExt as _;
     use serde_json::json;
     use svrkit_openapi::{
-        ScalarConfig, ScalarConfigError, render_scalar_html, scalar_docs_router, scalar_ui_router,
+        OpenApiAuditIssue, OpenApiAuditPolicy, ScalarConfig, ScalarConfigError, render_scalar_html,
+        scalar_docs_router, scalar_docs_router_with_policy, scalar_ui_router,
     };
     use tower::ServiceExt as _;
 
@@ -453,6 +771,17 @@ mod scalar_tests {
             spec_resp.headers().get("content-type").expect("ct"),
             "application/json; charset=utf-8"
         );
+        assert_eq!(
+            spec_resp.headers().get("cache-control").expect("cc"),
+            "no-store"
+        );
+        assert_eq!(
+            spec_resp
+                .headers()
+                .get("x-content-type-options")
+                .expect("nosniff"),
+            "nosniff"
+        );
         let spec_body = spec_resp
             .into_body()
             .collect()
@@ -463,5 +792,97 @@ mod scalar_tests {
             String::from_utf8(spec_body.to_vec()).expect("utf8"),
             r#"{"info":{"title":"Scalar Demo","version":"1.0.0"},"openapi":"3.1.0","paths":{}}"#
         );
+    }
+
+    #[tokio::test]
+    async fn scalar_docs_router_shares_assembly_time_audit_and_supports_custom_policy() {
+        let invalid_doc = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Invalid Scalar Spec", "version": "1.0.0" },
+            "paths": {
+                "/a": {
+                    "get": {
+                        "operationId": "sameOp",
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "$ref": "#/components/schemas/Missing" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "/b": {
+                    "get": {
+                        "operationId": "sameOp",
+                        "responses": { "200": { "description": "ok" } }
+                    }
+                }
+            }
+        });
+
+        let config = ScalarConfig::new("/openapi.json").expect("valid");
+        let err = scalar_docs_router::<()>("/docs", "/openapi.json", &invalid_doc, config.clone())
+            .expect_err("invalid doc must be rejected by scalar_docs_router");
+        let ScalarConfigError::InvalidDocument(audit_err) = err else {
+            panic!("expected InvalidDocument, got {err:?}");
+        };
+        assert!(audit_err.issues().iter().any(|i| matches!(
+            i,
+            OpenApiAuditIssue::DanglingRef { reference, .. }
+                if reference == "#/components/schemas/Missing"
+        )));
+        assert!(
+            audit_err
+                .issues()
+                .iter()
+                .any(|i| matches!(i, OpenApiAuditIssue::DuplicateOperationId { .. }))
+        );
+
+        // Policy-aware Scalar docs route.
+        let camel_doc = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Policy Scalar", "version": "1.0.0" },
+            "paths": {
+                "/v1/userOrders": {
+                    "get": {
+                        "operationId": "listOrders",
+                        "responses": { "200": { "description": "ok" } }
+                    }
+                }
+            }
+        });
+        assert!(matches!(
+            scalar_docs_router_with_policy::<()>(
+                "/docs",
+                "/openapi.json",
+                &camel_doc,
+                &OpenApiAuditPolicy::strict(),
+                config.clone()
+            ),
+            Err(ScalarConfigError::InvalidDocument(_))
+        ));
+
+        let app: Router = scalar_docs_router_with_policy(
+            "/docs",
+            "/openapi.json",
+            &camel_doc,
+            &OpenApiAuditPolicy::default(),
+            config,
+        )
+        .expect("default policy allows non-kebab path");
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/openapi.json")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

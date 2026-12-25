@@ -7,9 +7,10 @@ description = "OpenAPI 3.1 JSON-AST audit kernel and optional framework adapters
 
 [features]
 default = []
+axum = ["dep:axum"]
 utoipa = ["dep:utoipa"]
 schemars = ["dep:schemars"]
-scalar = ["dep:axum"]
+scalar = ["axum"]
 
 [dependencies]
 axum = { workspace = true, optional = true }

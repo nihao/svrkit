@@ -432,30 +432,7 @@ impl JsonTransport {
     /// Never installs a process-global `CryptoProvider`, disables HTTP redirects and automatic
     /// retries, and honors `config.no_proxy`.
     pub fn new(config: TransportConfig) -> Result<Self, TransportError> {
-        #[expect(
-            deprecated,
-            reason = "ring provider is explicitly used for portable cmake-free TLS without global CryptoProvider installation"
-        )]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let root_store = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        let tls_config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|_| TransportError::TlsConfig)?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-
-        let mut builder = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls_config)
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never());
-
-        if config.no_proxy {
-            builder = builder.no_proxy();
-        }
-
-        let client = builder.build().map_err(|_| TransportError::TlsConfig)?;
+        let client = build_reqwest_client(config.no_proxy, None, None)?;
         Ok(Self {
             backend: TransportBackend::Reqwest(client),
             config,
@@ -1085,8 +1062,45 @@ fn is_sensitive_header_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case("set-cookie")
 }
 
-fn classify_reqwest_error(err: reqwest::Error) -> TransportError {
-    let kind = if err.is_timeout() {
+pub(crate) fn build_reqwest_client(
+    no_proxy: bool,
+    connect_timeout: Option<Duration>,
+    total_timeout: Option<Duration>,
+) -> Result<reqwest::Client, TransportError> {
+    #[expect(
+        deprecated,
+        reason = "ring provider is explicitly used for portable cmake-free TLS without global CryptoProvider installation"
+    )]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let root_store = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| TransportError::TlsConfig)?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+
+    let mut builder = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls_config)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never());
+
+    if let Some(timeout) = connect_timeout {
+        builder = builder.connect_timeout(timeout);
+    }
+    if let Some(timeout) = total_timeout {
+        builder = builder.timeout(timeout);
+    }
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+
+    builder.build().map_err(|_| TransportError::TlsConfig)
+}
+
+pub(crate) fn classify_reqwest_failure_kind(err: &reqwest::Error) -> TransportFailureKind {
+    if err.is_timeout() {
         TransportFailureKind::Timeout
     } else if err.is_redirect() {
         TransportFailureKind::Redirect
@@ -1100,8 +1114,13 @@ fn classify_reqwest_error(err: reqwest::Error) -> TransportError {
         TransportFailureKind::Request
     } else {
         TransportFailureKind::Other
-    };
-    TransportError::Transport { kind }
+    }
+}
+
+fn classify_reqwest_error(err: reqwest::Error) -> TransportError {
+    TransportError::Transport {
+        kind: classify_reqwest_failure_kind(&err),
+    }
 }
 
 #[cfg(test)]

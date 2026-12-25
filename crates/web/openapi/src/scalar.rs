@@ -1,15 +1,18 @@
-//! Optional Axum Scalar API Reference UI routes (zero dependency on `svrkit-host`).
-
-use std::sync::Arc;
+//! Optional Axum Scalar API Reference UI routes (zero dependency on `svrkit-server`).
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::http::StatusCode;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+use crate::axum_route::{
+    HEADER_NOSNIFF, OpenApiRouteError, openapi_router_with_policy, validate_static_route_path,
+};
+use crate::model::{OpenApiAuditError, OpenApiAuditPolicy};
 use crate::pure::to_canonical_json;
 
 /// Default Scalar browser bundle CDN URL.
@@ -17,8 +20,6 @@ pub const DEFAULT_SCALAR_CDN_URL: &str = "https://cdn.jsdelivr.net/npm/@scalar/a
 
 /// Default HTML document title for Scalar API Reference pages.
 pub const DEFAULT_SCALAR_TITLE: &str = "API Reference";
-
-const HEADER_NOSNIFF: HeaderName = HeaderName::from_static("x-content-type-options");
 
 /// Configuration or route mounting error for Scalar UI endpoints.
 #[derive(Debug, Error)]
@@ -36,6 +37,9 @@ pub enum ScalarConfigError {
     /// Custom configuration must be a JSON object.
     #[error("Scalar custom configuration must be a JSON object")]
     CustomConfigNotObject,
+    /// OpenAPI document failed structural audit at assembly time.
+    #[error(transparent)]
+    InvalidDocument(#[from] OpenApiAuditError),
     /// Failed to serialize JSON configuration or canonical OpenAPI document.
     #[error("failed to serialize Scalar JSON payload: {0}")]
     Serialize(#[from] serde_json::Error),
@@ -160,7 +164,7 @@ pub fn render_scalar_html(config: &ScalarConfig) -> Result<String, ScalarConfigE
 /// Creates an Axum [`Router`] serving only the Scalar UI HTML page at `docs_path`.
 ///
 /// Generic over application state `S` so it merges directly into stateful or stateless Axum routers
-/// without depending on `svrkit-host`.
+/// without depending on `svrkit-server`.
 pub fn scalar_ui_router<S>(
     docs_path: &str,
     config: ScalarConfig,
@@ -169,23 +173,45 @@ where
     S: Clone + Send + Sync + 'static,
 {
     validate_route_path("docs_path", docs_path)?;
-    let html: Arc<str> = Arc::from(render_scalar_html(&config)?);
+    let html = Bytes::from(render_scalar_html(&config)?);
     Ok(Router::new().route(
         docs_path,
         get(move || {
-            let html = Arc::clone(&html);
+            let html = html.clone();
             async move { html_response(html) }
         }),
     ))
 }
 
 /// Creates an Axum [`Router`] serving BOTH:
-/// - `GET {spec_path}` returning deterministic canonical OpenAPI JSON (`application/json`)
+/// - `GET {spec_path}` returning deterministic canonical OpenAPI JSON (`application/json`),
+///   audited once at assembly time with [`crate::audit_openapi_31`]
 /// - `GET {docs_path}` returning the Scalar UI HTML page (`text/html`)
 pub fn scalar_docs_router<S>(
     docs_path: &str,
     spec_path: &str,
     doc: &Value,
+    config: ScalarConfig,
+) -> Result<Router<S>, ScalarConfigError>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    scalar_docs_router_with_policy(
+        docs_path,
+        spec_path,
+        doc,
+        &OpenApiAuditPolicy::default(),
+        config,
+    )
+}
+
+/// Creates an Axum [`Router`] serving both the Scalar UI HTML page at `docs_path` and an
+/// assembly-time audited OpenAPI 3.1 JSON endpoint at `spec_path` governed by `policy`.
+pub fn scalar_docs_router_with_policy<S>(
+    docs_path: &str,
+    spec_path: &str,
+    doc: &Value,
+    policy: &OpenApiAuditPolicy,
     config: ScalarConfig,
 ) -> Result<Router<S>, ScalarConfigError>
 where
@@ -199,27 +225,22 @@ where
         });
     }
 
-    let html: Arc<str> = Arc::from(render_scalar_html(&config)?);
-    let spec_json: Arc<str> = Arc::from(to_canonical_json(doc)?);
+    let ui_router = scalar_ui_router::<S>(docs_path, config)?;
+    let spec_router =
+        openapi_router_with_policy::<S>(spec_path, doc, policy).map_err(|err| match err {
+            OpenApiRouteError::InvalidPath { path, reason } => ScalarConfigError::InvalidSetting {
+                field: "spec_path",
+                value: path,
+                reason,
+            },
+            OpenApiRouteError::InvalidDocument(audit) => ScalarConfigError::InvalidDocument(audit),
+            OpenApiRouteError::Serialize(ser) => ScalarConfigError::Serialize(ser),
+        })?;
 
-    Ok(Router::new()
-        .route(
-            docs_path,
-            get(move || {
-                let html = Arc::clone(&html);
-                async move { html_response(html) }
-            }),
-        )
-        .route(
-            spec_path,
-            get(move || {
-                let spec_json = Arc::clone(&spec_json);
-                async move { json_response(spec_json) }
-            }),
-        ))
+    Ok(ui_router.merge(spec_router))
 }
 
-fn html_response(body: Arc<str>) -> impl IntoResponse {
+fn html_response(body: Bytes) -> impl IntoResponse {
     (
         StatusCode::OK,
         [
@@ -230,44 +251,16 @@ fn html_response(body: Arc<str>) -> impl IntoResponse {
             (CACHE_CONTROL, HeaderValue::from_static("no-store")),
             (HEADER_NOSNIFF, HeaderValue::from_static("nosniff")),
         ],
-        body.to_string(),
-    )
-}
-
-fn json_response(body: Arc<str>) -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        [
-            (
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/json; charset=utf-8"),
-            ),
-            (CACHE_CONTROL, HeaderValue::from_static("no-store")),
-            (HEADER_NOSNIFF, HeaderValue::from_static("nosniff")),
-        ],
-        body.to_string(),
+        body,
     )
 }
 
 fn validate_route_path(field: &'static str, path: &str) -> Result<(), ScalarConfigError> {
-    if !path.starts_with('/') {
-        return Err(ScalarConfigError::InvalidSetting {
-            field,
-            value: path.to_owned(),
-            reason: "route path must start with `/`",
-        });
-    }
-    if path
-        .chars()
-        .any(|c| c.is_ascii_whitespace() || c.is_control())
-    {
-        return Err(ScalarConfigError::InvalidSetting {
-            field,
-            value: path.to_owned(),
-            reason: "route path must not contain whitespace or control characters",
-        });
-    }
-    Ok(())
+    validate_static_route_path(path).map_err(|reason| ScalarConfigError::InvalidSetting {
+        field,
+        value: path.to_owned(),
+        reason,
+    })
 }
 
 fn validate_safe_url_or_path(field: &'static str, value: &str) -> Result<(), ScalarConfigError> {

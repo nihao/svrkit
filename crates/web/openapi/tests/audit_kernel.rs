@@ -928,3 +928,29 @@ fn verify_or_export_openapi_detects_missing_and_drift_and_writes_canonically() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn semantic_module_exports_match_root_reexports() {
+    let doc = minimal_valid_doc();
+    svrkit_openapi::audit::audit_openapi_31(&doc).expect("semantic audit module works");
+    let canonical = svrkit_openapi::canonical::to_canonical_json(&doc)
+        .expect("semantic canonical module works");
+    assert_eq!(
+        canonical,
+        to_canonical_json(&doc).expect("root canonical matches")
+    );
+
+    let dir = temp_test_dir("semantic-export");
+    let snapshot = dir.join("openapi.json");
+    let outcome = svrkit_openapi::export::verify_or_export_openapi(
+        &doc,
+        &snapshot,
+        svrkit_openapi::export::OpenApiExportMode::Export,
+    )
+    .expect("semantic export module works");
+    assert_eq!(
+        outcome,
+        svrkit_openapi::export::OpenApiSnapshotOutcome::Written
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

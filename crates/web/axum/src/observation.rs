@@ -1,11 +1,9 @@
-//! Correlation ID generation (RFC 9562 UUIDv7, zero external crates), HTTP route inspection,
+//! Correlation ID generation (RFC 9562 UUIDv7 via `uuid`), HTTP route inspection,
 //! `tokio::task_local!` request observation context, and drop-safe completion hooks.
 
 use std::any::Any;
-use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::future::Future;
-use std::hash::{BuildHasher as _, Hasher as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -17,10 +15,10 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use svrkit_core::DiagnosticRedactor;
-use svrkit_core::crypto::hex_lower;
 use svrkit_http::ProblemPolicy;
 use svrkit_runtime::clock::EpochClock;
 use tracing::Instrument as _;
+use uuid::{Timestamp, Uuid};
 
 use crate::headers::single_header;
 use crate::response::scope_problem_policy;
@@ -34,48 +32,25 @@ pub const MAX_CORRELATION_ID_LEN: usize = 128;
 
 static UUID_V7_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+fn generate_uuid_v7(now_ms: i64) -> Uuid {
+    let ts_ms = u64::try_from(now_ms).unwrap_or(0);
+    let secs = ts_ms / 1_000;
+    let subsec_nanos = u32::try_from((ts_ms % 1_000) * 1_000_000).unwrap_or(0);
+    let seq = u128::from(UUID_V7_COUNTER.fetch_add(1, Ordering::Relaxed) & 0x0fff);
+    Uuid::new_v7(Timestamp::from_unix_time(secs, subsec_nanos, seq, 12))
+}
+
 /// Generates a 16-byte RFC 9562 UUIDv7 using `now_ms` (48-bit big-endian UNIX milliseconds),
-/// a 12-bit monotonic counter in `rand_a`, and OS-seeded [`RandomState`] entropy in `rand_b`.
+/// a 12-bit monotonic counter in `rand_a`, and OS CSPRNG entropy in `rand_b`.
 #[must_use]
 pub fn generate_uuid_v7_bytes(now_ms: i64) -> [u8; 16] {
-    let ts_ms = u64::try_from(now_ms).unwrap_or(0) & 0x0000_ffff_ffff_ffff;
-    let ts_bytes = ts_ms.to_be_bytes();
-
-    let seq = UUID_V7_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let rand_a = (seq & 0x0fff) as u16;
-
-    let mut hasher = RandomState::new().build_hasher();
-    hasher.write_i64(now_ms);
-    hasher.write_u64(seq);
-    let rand_b = hasher.finish().to_be_bytes();
-
-    let mut bytes = [0_u8; 16];
-    bytes[0..6].copy_from_slice(&ts_bytes[2..8]);
-    // Version 7 (0111) in high nibble + top 4 bits of 12-bit rand_a
-    bytes[6] = 0x70 | (((rand_a >> 8) as u8) & 0x0f);
-    bytes[7] = (rand_a & 0xff) as u8;
-    // Variant RFC 4122/9562 (10xx) in top 2 bits + 62 bits of entropy
-    bytes[8] = 0x80 | (rand_b[0] & 0x3f);
-    bytes[9..16].copy_from_slice(&rand_b[1..8]);
-    bytes
+    *generate_uuid_v7(now_ms).as_bytes()
 }
 
 /// Formats an RFC 9562 UUIDv7 correlation ID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
 #[must_use]
 pub fn generate_correlation_id(now_ms: i64) -> String {
-    let bytes = generate_uuid_v7_bytes(now_ms);
-    let hex = hex_lower(&bytes);
-    let mut out = String::with_capacity(36);
-    out.push_str(&hex[0..8]);
-    out.push('-');
-    out.push_str(&hex[8..12]);
-    out.push('-');
-    out.push_str(&hex[12..16]);
-    out.push('-');
-    out.push_str(&hex[16..20]);
-    out.push('-');
-    out.push_str(&hex[20..32]);
-    out
+    generate_uuid_v7(now_ms).hyphenated().to_string()
 }
 
 /// Returns the matched Axum route template (e.g. `/users/{id}`), falling back to the raw URI path.
@@ -124,24 +99,16 @@ pub fn extract_sanitized_header(headers: &HeaderMap, name: &HeaderName) -> Optio
     sanitize_request_id(raw)
 }
 
+fn parse_canonical_uuid(raw: &str) -> Option<Uuid> {
+    (raw.len() == uuid::fmt::Hyphenated::LENGTH)
+        .then(|| Uuid::try_parse(raw).ok())
+        .flatten()
+}
+
 /// Returns `true` if `raw` is a canonical 36-character `8-4-4-4-12` ASCII hexadecimal UUID.
 #[must_use]
 pub fn is_canonical_uuid(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    if bytes.len() != 36 {
-        return false;
-    }
-    for (idx, &b) in bytes.iter().enumerate() {
-        let is_hyphen = matches!(idx, 8 | 13 | 18 | 23);
-        if is_hyphen {
-            if b != b'-' {
-                return false;
-            }
-        } else if !b.is_ascii_hexdigit() {
-            return false;
-        }
-    }
-    true
+    parse_canonical_uuid(raw).is_some()
 }
 
 /// Per-request observation metadata stored in request extensions and [`CURRENT_OBSERVED_CONTEXT`].
@@ -263,10 +230,13 @@ impl CorrelationIdStrategy {
             Self::PreferCorrelationThenRequestId => extract_sanitized_header(headers, &corr_header)
                 .or_else(|| external_request_id.clone())
                 .unwrap_or_else(|| generate_correlation_id(started_at_ms)),
-            Self::RequestIdUuidOrV7 => match external_request_id.as_deref() {
-                Some(id) if is_canonical_uuid(id) => id.to_ascii_lowercase(),
-                _ => generate_correlation_id(started_at_ms),
-            },
+            Self::RequestIdUuidOrV7 => external_request_id
+                .as_deref()
+                .and_then(parse_canonical_uuid)
+                .map_or_else(
+                    || generate_correlation_id(started_at_ms),
+                    |uuid| uuid.hyphenated().to_string(),
+                ),
         };
 
         let request_id = external_request_id
@@ -676,12 +646,52 @@ mod tests {
         assert_eq!(b1[6] >> 4, 0x07);
         assert_eq!(b1[8] >> 6, 0b10);
 
+        let parsed_b1 = Uuid::from_bytes(b1);
+        assert_eq!(parsed_b1.get_version(), Some(uuid::Version::SortRand));
+        assert_eq!(parsed_b1.get_variant(), uuid::Variant::RFC4122);
+        assert_eq!(
+            parsed_b1.get_timestamp().expect("v7 timestamp").to_unix(),
+            (1_709_251_199, 123_000_000)
+        );
+
         let id = generate_correlation_id(ts_ms);
         assert_eq!(id.len(), 36);
         assert!(is_canonical_uuid(&id));
         assert_eq!(&id[14..15], "7");
         let variant_nibble = u8::from_str_radix(&id[19..20], 16).expect("valid hex nibble");
         assert!((0x8..=0xb).contains(&variant_nibble));
+        let parsed_id = Uuid::try_parse(&id).expect("valid uuid");
+        assert_eq!(parsed_id.get_version(), Some(uuid::Version::SortRand));
+        assert_eq!(parsed_id.get_variant(), uuid::Variant::RFC4122);
+        assert_eq!(
+            parsed_id.get_timestamp().expect("v7 timestamp").to_unix(),
+            (1_709_251_199, 123_000_000)
+        );
+
+        // Explicit now_ms is never clamped by prior future timestamps, and negative values clamp to 0.
+        let future = Uuid::from_bytes(generate_uuid_v7_bytes(2_000_000_000_999));
+        let earlier = Uuid::from_bytes(generate_uuid_v7_bytes(1_700_000_000_042));
+        let negative = Uuid::from_bytes(generate_uuid_v7_bytes(-500));
+        assert_eq!(
+            future.get_timestamp().expect("future ts").to_unix(),
+            (2_000_000_000, 999_000_000)
+        );
+        assert_eq!(
+            earlier.get_timestamp().expect("earlier ts").to_unix(),
+            (1_700_000_000, 42_000_000)
+        );
+        assert_eq!(
+            negative.get_timestamp().expect("clamped ts").to_unix(),
+            (0, 0)
+        );
+
+        // High-volume same-millisecond uniqueness (including across 12-bit counter wraparound).
+        let mut seen = std::collections::HashSet::with_capacity(5_000);
+        for _ in 0..5_000 {
+            let generated = generate_correlation_id(ts_ms);
+            assert!(is_canonical_uuid(&generated));
+            assert!(seen.insert(generated));
+        }
     }
 
     #[test]
@@ -719,6 +729,12 @@ mod tests {
         assert!(!is_canonical_uuid("550e8400-e29b-41d4-a716-44665544000"));
         assert!(!is_canonical_uuid("550e8400_e29b_41d4_a716_446655440000"));
         assert!(!is_canonical_uuid("550e8400-e29b-41d4-a716-44665544000g"));
+        // Reject non-canonical UUID encodings accepted by general parsers (simple, braced, URN).
+        assert!(!is_canonical_uuid("550e8400e29b41d4a716446655440000"));
+        assert!(!is_canonical_uuid("{550e8400-e29b-41d4-a716-446655440000}"));
+        assert!(!is_canonical_uuid(
+            "urn:uuid:550e8400-e29b-41d4-a716-446655440000"
+        ));
 
         let mut headers = HeaderMap::new();
         let name = HeaderName::from_static(HEADER_REQUEST_ID);
@@ -922,6 +938,7 @@ mod tests {
 
         // Non-UUID request_id -> generates UUIDv7 for correlation_id, keeps external request_id
         let resp_non_uuid = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/ping")
@@ -939,9 +956,52 @@ mod tests {
         assert!(is_canonical_uuid(corr));
         assert_eq!(&corr[14..15], "7");
         assert_eq!(
+            Uuid::try_parse(corr)
+                .expect("valid v7")
+                .get_timestamp()
+                .expect("v7 timestamp")
+                .to_unix(),
+            (1_760_000_001, 0)
+        );
+        assert_eq!(
             resp_non_uuid.headers().get(HEADER_REQUEST_ID),
             Some(&HeaderValue::from_static("ext-req-99"))
         );
+
+        // Non-36-char UUID variants (32-char simple / URN) are rejected as non-canonical and get UUIDv7.
+        for non_canonical in [
+            "550e8400e29b41d4a716446655440000",
+            "urn:uuid:550e8400-e29b-41d4-a716-446655440000",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/ping")
+                        .header(HEADER_REQUEST_ID, non_canonical)
+                        .body(Body::empty())
+                        .expect("valid request"),
+                )
+                .await
+                .expect("oneshot");
+            let generated = resp
+                .headers()
+                .get(HEADER_CORRELATION_ID)
+                .and_then(|v| v.to_str().ok())
+                .expect("correlation header");
+            assert!(is_canonical_uuid(generated));
+            assert_ne!(generated, non_canonical);
+            assert_eq!(
+                Uuid::try_parse(generated).expect("valid v7").get_version(),
+                Some(uuid::Version::SortRand)
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(HEADER_REQUEST_ID)
+                    .and_then(|v| v.to_str().ok()),
+                Some(non_canonical)
+            );
+        }
     }
 
     #[tokio::test]

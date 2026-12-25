@@ -7,12 +7,14 @@ description = "Outbound bounded HTTP/JSON transport, strict syntactic URL hygien
 
 [features]
 default = []
+oidc = ["dep:oauth2"]
 router = ["dep:axum", "dep:http-body-util", "dep:tower"]
 
 [dependencies]
 axum = { workspace = true, optional = true }
 bytes.workspace = true
 http-body-util = { workspace = true, optional = true }
+oauth2 = { version = "5", default-features = false, optional = true }
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true

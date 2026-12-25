@@ -28,6 +28,8 @@
 //! # });
 //! ```
 
+#[cfg(feature = "oidc")]
+pub mod oidc;
 pub mod retry;
 pub mod transport;
 pub mod url;
