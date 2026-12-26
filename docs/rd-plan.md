@@ -1,8 +1,20 @@
 # `svrkit` 研发实施计划与交付验收记录
 
 > **【版本与归档说明】**
-> 本文第 0 节记录 **`0.4.0`（四级角色拓扑 `kernel / infra / mech / host`、`R1–R5` 角色门禁、机制端口化与 S0–S10 交付验收记录）**；`0.3.0 → 0.4.0` 迁移对照见 [docs/migration/0.3-to-0.4.md](migration/0.3-to-0.4.md)。
-> 第 1 节至第 4 节完整保留 **`0.2` 阶段（2026-12-24 验收）** 的历史实施计划与交付明细，仅供追溯参考。现行 `0.4.0` 使用与架构规范请以 [README.md](../README.md) 与 [docs/architecture.md](architecture.md) 为准。
+> 本文第 0 节记录 **`0.5.0`（Wave 0–4 全仓目录薄门面同构、编译期领域状态不变量闭合、`<Port>`/`Dyn<Port>` 双轨范式统一与 `xtask check-arch` 秒级门禁）** 及 **`0.4.0`（S0–S10）** 交付验收记录；升级对照见 [docs/migration/0.4-to-0.5.md](migration/0.4-to-0.5.md) 与 [docs/migration/0.3-to-0.4.md](migration/0.3-to-0.4.md)。
+> 第 1 节至第 4 节完整保留 **`0.2` 阶段（2026-12-24 验收）** 的历史实施计划与交付明细，仅供追溯参考。现行 `0.5.0` 使用与架构规范请以 [README.md](../README.md) 与 [docs/architecture.md](architecture.md) 为准。
+
+---
+
+## 0A. `0.5.0` 研发重构计划与交付验收记录（Wave 0–4）
+
+| 波次 | 范围 | 核心交付 | 状态 |
+| :--- | :--- | :--- | :---: |
+| **Wave 0** | `xtask/**` + 全部 20 个 `Cargo.toml` | 新增 `< 2s` `xtask check-arch` 与 `verify --skip-matrix`；`xtask/src/audit.rs` 拆为 `audit/{mod,common,purity,boundaries,neutrality,docs}.rs`；`SK-AR-02` 改为 Fail-Closed `[package.metadata.svrkit]` 元数据声明驱动；`G2` 扩展覆盖全部 `src/lib.rs` 与 `src/**/mod.rs` 并禁止 `<topic>.rs` + `<topic>/` 并存；新增 `G7`（禁 `pure`/`proto`/`protocol` 模块名）与 Markdown 文档链接/路径/Feature 审计。 | 已完成 |
+| **Wave 1** | `crates/kernel/{core,config,runtime,http}/**` | 私有化 `EpochSecs`/`EpochMicros` 并新增零 I/O `svrkit_core::Clock` Trait；`EpochClock` 实现 `Clock` 并反转 `OutboxStore`（RPITIT）+ `DynOutboxStore`；`readiness/pure.rs` → `readiness/state.rs`；解散 `config/src/pure.rs` 为 `env_policy.rs` + `validation.rs`；`svrkit-http::auth_header` 下沉纯 Basic/Bearer/ASCII 头解析并统一字符集。 | 已完成 |
+| **Wave 2** | `crates/infra/{sqlite,postgres,object-store,http-client,openapi,axum}/**` | 溶解 `sqlite`/`postgres` `pure.rs` 与 `openapi/src/pure/`；重命名 `SqliteOutboxPoolStore` / `PgOutboxPoolStore`；排空 5 处重型 `mod.rs` 为纯薄门面；移除 `http-client` 中 `pub use reqwest` 与 `pub use transport::client`；`object-store` SigV4 改接 `EpochSecs` 并统一 `ObjectStorage` + `DynObjectStorage`；补齐 `svrkit-axum` 包根扁平重导出及 `ReplyWithEtag::from_idempotent` / `project_idempotent_execution`。 | 已完成 |
+| **Wave 3** | `crates/mech/{iam,ledger,payment,workflow,notify,llm,mcp-gateway}/**` | 全仓消除 `pure/`、`proto/`、`protocol/` 目录并排空 9 处非薄 `mod.rs`（`G2`/`G7` 棘轮归零）；`iam` 删除 `IamClock` 切换 `core::Clock`；`ledger`/`payment` 私有化 `LedgerAccount`/`LedgerHold`/`PostedJournal`/`PaymentIntent`/`RefundIntent` 字段并经 `try_from_persisted` + `#[serde(try_from = "...")]` 收口，SQL 适配器拆分为 `{sqlite,postgres}/{mod,ddl,codec,store,pool,tests}.rs`（具名行结构体，移除冗余 `*_schema_migration`）；统一 `NotificationChannel`/`PaymentGateway`/`BearerVerifier`/`IdentityAuthenticator` + `Dyn*` 双轨范式。 | 已完成 |
+| **Wave 4** | `Cargo.toml`、`src/**`、`examples/**`、`tests/**`、`compat/**`、`README.md`、`docs/**` | 升级至 `0.5.0`；更新 `examples/modular-fcis-api/commands.rs` 采用 `ReplyWithEtag::from_idempotent`；适配 `tests/integration.rs` 与 `compat/`；校准 `README.md`、`docs/architecture.md`、`docs/dop-fcis-guide.md`、`docs/downstream/{sport,tproject}.md`、新增 `docs/migration/0.4-to-0.5.md`，清零 `DOCS_AUDIT_ALLOWLIST`。 | 已完成 |
 
 ---
 
@@ -68,7 +80,7 @@ SVRKIT_TEST_PG_URL="postgres://postgres:postgres@127.0.0.1:5432/svrkit_disposabl
   - 概览与 Feature 选型：[README](../README.md)
   - 依赖 DAG、`SK-AR-01..08`、洋葱层与安全默认：[架构设计规范](architecture.md)
   - L1/L2/L3 弹性 FCIS 与 `3+1` 切片示例：[DOP / FCIS 工程指南](dop-fcis-guide.md)
-  - 下游渐进替换对照表：[`sport` 迁移指南](migration/sport.md)｜[`tproject` 迁移指南](migration/tproject.md)
+  - 下游渐进替换对照表：[`sport` 迁移指南](downstream/sport.md)｜[`tproject` 迁移指南](downstream/tproject.md)
 
 ---
 

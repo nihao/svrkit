@@ -1,8 +1,8 @@
-# `svrkit` (`0.4.0`)
+# `svrkit` (`0.5.0`)
 
 安全、轻量、可渐进组合的 Rust HTTP 服务端基础套件（Edition 2024，MSRV `1.101`，`#![forbid(unsafe_code)]`）。
 
-> **Breaking Release（`0.4.0`）**：`0.4.0` 为一次性破坏性版本，不保留任何 `#[deprecated]` 过渡别名。升级映射与 SQLite 幂等表迁移 SQL 见 [docs/migration/0.3-to-0.4.md](docs/migration/0.3-to-0.4.md)。
+> **Breaking Release（`0.5.0`）**：`0.5.0` 一次性完成全仓目录薄门面同构、编译期领域状态不变量闭合、`<Port>`/`Dyn<Port>` 异步端口统一与 `xtask check-arch` 秒级静态门禁，不保留 `#[deprecated]` 过渡别名。升级映射见 [docs/migration/0.4-to-0.5.md](docs/migration/0.4-to-0.5.md)（历史 `0.3 → 0.4` 见 [docs/migration/0.3-to-0.4.md](docs/migration/0.3-to-0.4.md)）。
 
 `svrkit` 采用 **四级角色分层（`kernel / infra / mech / host`）+ 机制内聚端口与参考适配器** 拓扑，工作区包含 **19 个库子包**（按 `crates/{kernel,infra,mech,host}/<pkg>` 分组，另根保留门面 `svrkit`、验证工具 `xtask` 与不发布下游契约包 `compat/`）：
 
@@ -29,9 +29,9 @@
 |  `server` (宿主/双阶段停机) | `testing` (零 server 内存夹具)                 |
 +-----------------------------------------------------------------------------+
 |  crates/mech/ (7 个机制包，默认空特性、同层零耦合，适配器与端口归机制自身)      |
-|  `iam` (proto/port/engine + opt testing/sqlite/postgres/tower/axum)         |
+| `iam` (access/identity/credential/port/engine + opt testing/sqlite/pg/tower/axum) |
 |  `ledger` | `payment` | `workflow` (纯核 + port + opt testing/sqlite/pg)    |
-|  `notify` (opt http) | `llm` (opt http-client) | `mcp-gateway` (opt axum)   |
+|  `notify` (opt http) | `llm` (codec + opt http-client) | `mcp-gateway` (opt axum) |
 +-----------------------------------------------------------------------------+
 |  crates/infra/ (6 个基础设施包，零领域依赖，驱动包仅含基础设施表)             |
 |  `axum` | `http-client` (opt router/oidc) | `openapi` (opt fs/axum/...)     |
@@ -51,12 +51,12 @@
 
 | Feature | 默认启用 | 启用内容与内部包 | 零 Tokio | 适用场景 |
 | :--- | :---: | :--- | :---: | :--- |
-| `--no-default-features` | — | `core`（`Secret`/`SecretString`、`EpochMs`、`ApplicationError`、`Idempotency`）+ `config` + 同步 `runtime` | 是 | 纯业务域库、CLI、共享契约 |
+| `--no-default-features` | — | `core`（`Secret`/`SecretString`、`EpochMs`/`EpochSecs`/`EpochMicros`、零 I/O `Clock`、`ApplicationError`、`Idempotency`）+ `config` + 同步 `runtime` | 是 | 纯业务域库、CLI、共享契约 |
 | `runtime` | 间接 | `svrkit-runtime/tokio`（`Lifecycle`、`ReadinessRegistry`、`TaskSupervisor`、`BlockingExecutor`） | 否 | 后台监督与阻塞计算舱壁 |
 | `money` | 否 | `svrkit-core/money`（ISO 4217 最小货币单位算术与 100% 守恒分摊） | 是 | 零 Tokio 精确货币计算 |
 | `outbox` | 否 | `runtime` + `svrkit-core/outbox` + `svrkit-runtime/outbox` + `svrkit-sqlite?/outbox` + `svrkit-postgres?/outbox` | 否 | 事务发件箱模型、Worker 与 SQL 存储 |
-| `http` | 间接 | `svrkit-http`（RFC 9457 Problem、`IdempotencyMismatchPolicy`、`WebOrigin`/`__Host-` Cookie、`csrf`、`HttpBaseUrl`、`OutboundUrlPolicy`、ETag、`Content-Disposition`、Webhook HMAC、`sse`） | 是 | 零 Axum/零 Tokio 纯 HTTP 协议层 |
-| `axum` | 间接 | `http` + `runtime` + `svrkit-axum`（`RouterBuilder`、`HttpDefaults` 含 `512` 默认并发上限、`RouteGroup`、`ApiError`、`health_router`、提取器、有界 SSE、限流、安全头、Webhook） | 否 | 构建 Axum 0.8 `Router`（无宿主监听） |
+| `http` | 间接 | `svrkit-http`（RFC 9457 Problem、`IdempotencyMismatchPolicy`、`auth_header`、`WebOrigin`/`__Host-` Cookie、`csrf`、`HttpBaseUrl`、`OutboundUrlPolicy`、ETag、`Content-Disposition`、Webhook HMAC、`sse`） | 是 | 零 Axum/零 Tokio 纯 HTTP 协议层 |
+| `axum` | 间接 | `http` + `runtime` + `svrkit-axum`（包根扁平重导出 `RouterBuilder`/`HttpDefaults`/`RouteGroup`/`ApiError`/`ReplyWithEtag`/`ParsedJson`/`health_router`，含 `512` 默认并发上限、`ReplyWithEtag::from_idempotent`、有界 SSE、限流、安全头、Webhook） | 否 | 构建 Axum 0.8 `Router`（无宿主监听） |
 | `server` | **是** | `axum` + `svrkit-server`（`Server`、`StartupContext`、`ServerParts`、自动探针首刷/轮询、双阶段优雅停机） | 否 | 标准 HTTP 服务端（`default = ["server"]`） |
 | `telemetry` | 否 | `svrkit-runtime/telemetry`（`svrkit::runtime::telemetry::try_init_tracing`，**不含 `server`/`axum`/`config`/`TLS`**） | 是 | 任意二进制 `main` 显式初始化日志 |
 | `rustls-ring` | 否 | `svrkit-runtime/rustls-ring`（`svrkit::runtime::tls::ensure_rustls_ring_provider`，**独立于 `telemetry`/`server`/`axum`**） | 是 | 任意二进制 `main` 显式安装 Ring TLS Provider |
@@ -67,7 +67,7 @@
 | `toml` | 否 | `svrkit-config/toml`（`TomlConfigLoader`、AST `${ENV}` 插值） | 是 | Config-first TOML 配置加载 |
 | `dotenv` | 否 | `svrkit-config/dotenv`（`load_dotenv`） | 是 | 本地开发加载密钥专用 `.env` |
 | `s3-presign` | 否 | `svrkit-object-store`（导出模块名 `svrkit::object_store`）纯同步 SigV4（`GET`/`PUT`/`HEAD`/`DELETE`）、`ObjectKey`/`Sha256Digest`/`ByteRange` | 是 | 仅生成 S3/R2 预签名或请求头签名 |
-| `object-store` | 否 | `s3-presign` + `svrkit-object-store/backend`（`ObjectStorage`、`AsyncObjectStorage`、`LocalFsStorage`、`S3Storage`） | 否 | 本地或 S3 异步对象存储与 Range 读 |
+| `object-store` | 否 | `s3-presign` + `svrkit-object-store/backend`（`ObjectStorage`、`DynObjectStorage`、`LocalFsStorage`、`S3Storage`） | 否 | 本地或 S3 异步对象存储与 Range 读 |
 | `http-client` | 否 | `svrkit-http-client`（`JsonTransport`、原生 `OutboundUrlPolicy`、三级超时、`classify_http_status`，重导出 `HttpBaseUrl`，**不拉入 `llm`**） | 否 | 出站 S2S 有界 HTTP/JSON 与流式调用 |
 | `http-client-router` | 否 | `http-client` + `svrkit-http-client/router`（`JsonTransport::from_router` 驱动真实 `axum::Router`） | 否 | 零端口内存 Axum 路由契约测试 |
 | `http-client-oidc` | 否 | `http-client` + `svrkit-http-client/oidc`（`svrkit::http_client::oidc::OidcHttpClient` 实现 `oauth2` 5 `AsyncHttpClient`，**不含 `iam`/`server`/`axum`**） | 否 | 为上游 `openidconnect` / `oauth2` 提供有界出站传输（**绝非 IdP**） |
@@ -80,7 +80,7 @@
 | `openapi-scalar` | 否 | `openapi-axum` + `svrkit-openapi/scalar`（Scalar UI 文档页与组合路由，不依赖 `server`） | 否 | 挂载交互式 API 参考页 |
 | `sqlite` | 否 | `svrkit-sqlite`（1 写 N 读 WAL 池、SHA-256 迁移器、`SqliteIdempotencyStore`；与机制/outbox 组合时联动对应 SQLite 参考适配器） | 否 | 嵌入式或单节点 SQLite 持久化 |
 | `postgres` | 否 | `svrkit-postgres`（硬化 `PgPool`、角色/迁移校验、`assert_unnest_bounds!`、`PgIdempotencyStore`、`sqlstate` 与事务重试；联动机制/outbox PG 参考适配器） | 否 | 生产级 PostgreSQL 持久化 |
-| `mcp-gateway` | 否 | `axum` + `svrkit-mcp-gateway`（无状态 Streamable HTTP 安全网关、静态泛型 `McpGatewayLayer<V>`、`AsyncBearerVerifier`、RFC 9728 元数据、`rmcp::ErrorData` 脱敏映射） | 否 | 无状态 MCP HTTP 接入网关 |
+| `mcp-gateway` | 否 | `axum` + `svrkit-mcp-gateway`（无状态 Streamable HTTP 安全网关、静态泛型 `McpGatewayLayer<V>`、`BearerVerifier`/`DynBearerVerifier`、RFC 9728 元数据、`rmcp::ErrorData` 脱敏映射） | 否 | 无状态 MCP HTTP 接入网关 |
 | `ledger` | 否 | `money` + `svrkit-ledger`（复式分录守恒/冲正/Hold + `port`；与 `sqlite`/`postgres` 组合自动启用参考适配器） | 单独是 | 零 Tokio 复式记账与余额冻结 |
 | `notify` | 否 | `svrkit-notify`（校验消息、上下文转义模板、飞书/钉钉签名、`port`、`ChannelRouter`） | 是 | 零 Tokio 多通道通知核心 |
 | `notify-http` | 否 | `notify` + `http-client` + `svrkit-notify/http`（`WebhookChannel`、`ImWebhookChannel`、`HttpEmailChannel`） | 否 | Webhook / IM / HTTP 邮件外发 |
@@ -162,7 +162,7 @@ async fn main() -> Result<(), ServerError<String>> {
             let router = RouterBuilder::new()
                 .with_problem_policy(ProblemPolicy::new("urn:demo:problem:"))
                 .with_defaults(HttpDefaults::default().with_trace(true))
-                .merge_stateless(health_router("demo-api", "0.4.0", ctx.readiness.clone()))
+                .merge_stateless(health_router("demo-api", "0.5.0", ctx.readiness.clone()))
                 .group(
                     RouteGroup::new("/api")
                         .with_max_body_bytes(Some(256 * 1024))
@@ -207,7 +207,7 @@ async fn main() {
         let clock = ctx.clock().clone();
         let app = app
             .with_problem_policy(ProblemPolicy::new("urn:demo:problem:"))
-            .merge_stateless(health_router("demo-api", "0.4.0", ctx.readiness().clone()))
+            .merge_stateless(health_router("demo-api", "0.5.0", ctx.readiness().clone()))
             .route(
                 "/now",
                 get(|State(clock): State<EpochClock>| async move {
@@ -321,7 +321,10 @@ cargo test --example streaming-sse --features server,testing
 ### 架构门禁与测试矩阵
 
 ```bash
-# 一键运行 R1-R5 角色门禁、依赖树隔离、fmt、clippy、全特性测试与精选 Feature 矩阵
+# 秒级静态架构门禁（< 2s：R1-R5、声明式 SK-AR-02、G1-G7 薄门面、SLOC 与文档死链审计）
+cargo run --locked -p xtask -- check-arch
+
+# 一键运行全量架构门禁、依赖树隔离、fmt、clippy、全特性测试与精选 Feature 矩阵
 cargo run --locked -p xtask -- verify
 
 # 单独校验 --no-default-features 零 Tokio、纯 http、IAM、OIDC 与 telemetry 依赖边界
@@ -364,7 +367,7 @@ SVRKIT_TEST_PG_URL="postgres://postgres:postgres@127.0.0.1:5432/svrkit_disposabl
 ## 深入阅读
 
 - [架构设计、四级角色 DAG、门禁与生命周期规范](docs/architecture.md)
-- [`0.3.0` → `0.4.0` 完整迁移指南](docs/migration/0.3-to-0.4.md)
+- [`0.4.0` → `0.5.0` 完整迁移指南](docs/migration/0.4-to-0.5.md)（历史 [`0.3.0` → `0.4.0`](docs/migration/0.3-to-0.4.md)）
 - [研发交付计划与验收记录](docs/rd-plan.md)
 - [DOP / FCIS 弹性分层与 `3+1` 切片工程指南](docs/dop-fcis-guide.md)
 - [`sport` 下游迁移指南](docs/downstream/sport.md)｜[`tproject` 下游迁移指南](docs/downstream/tproject.md)

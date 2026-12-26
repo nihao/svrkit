@@ -1,6 +1,6 @@
 # DOP / FCIS 弹性分层与 `3+1` 切片指南
 
-`svrkit` 0.3 推荐下游业务采用 **面向数据编程（DOP）+ 函数式核心 / 命令式外壳（FCIS）** 作为工程实践，目标是让状态决策可零 I/O 秒级穷举测试、让副作用边界清晰可控。**按复杂度弹性选用，不搞一刀切，不为简单 CRUD 强造空心样板层。** 完整架构不变量（`SK-AR-01..08`）见 [`docs/architecture.md`](./architecture.md)。
+`svrkit` 0.5 推荐下游业务采用 **面向数据编程（DOP）+ 函数式核心 / 命令式外壳（FCIS）** 作为工程实践，目标是让状态决策可零 I/O 秒级穷举测试、让副作用边界清晰可控。**按复杂度弹性选用，不搞一刀切，不为简单 CRUD 强造空心样板层。** 完整架构不变量（`SK-AR-01..08`）见 [`docs/architecture.md`](./architecture.md)。
 
 ---
 
@@ -9,7 +9,7 @@
 | 级别 | 定位 | 允许依赖 | 适用场景 | 测试策略 |
 | :--- | :--- | :--- | :--- | :--- |
 | **L1 Checked CRUD** | 外壳直接强类型解析 + 鉴权 + 单事务读写 | `svrkit::axum` / `svrkit::http` / `svrkit::sqlite` 或 `svrkit::postgres` / `serde` | 简单增删改查、只读投影、配置项覆盖、状态无多分支流转 | `svrkit::testing::{TestContext, TestClient}` / `:memory:` SQLite 集成测试即可，**禁止强造空心 `*Facts`/`Service` 包装** |
-| **L2 Pure State Decision** | 将多分支状态流转抽成纯函数 `decide_*(facts, cmd, now) -> Result<Decision, RuleError>` | 仅 `std` / `serde` / `svrkit::core`（按需 `svrkit::auth`；零 Tokio、零 HTTP 状态码、零 DB 对象） | 审批流、订单/报名状态机、乐观锁版本变更、配额与冲突裁决 | 表驱动单元测试覆盖所有状态分支与非法转换 + 外壳薄集成测试 |
+| **L2 Pure State Decision** | 将多分支状态流转抽成纯函数 `decide_*(facts, cmd, now) -> Result<Decision, RuleError>` | 仅 `std` / `serde` / `svrkit::core`（按需 `svrkit::iam`；零 Tokio、零 HTTP 状态码、零 DB 对象） | 审批流、订单/报名状态机、乐观锁版本变更、配额与冲突裁决 | 表驱动单元测试覆盖所有状态分支与非法转换 + 外壳薄集成测试 |
 | **L3 Pure Kernel** | 独立确定性算法与协议核 | 仅 `std` / `serde` / `svrkit::core`（零隐式时钟、零 I/O） | 资金分账守恒、排名/计分、签名编解码、RFC 9700 刷新重放、AST 审计 | 属性测试（守恒/单调/幂等不变量）+ 黄金标准测试向量 |
 
 ---
@@ -29,7 +29,7 @@ modules/<feature>/
 
 ### 切片协作铁律
 
-1. **入口即解析（`SK-AR-04`）**：HTTP 原始 DTO 在 `TryFrom<CreateOrderSpec> for CreateOrderCmd` 一次性聚合全部字段错误至 `svrkit::core::ValidationErrors`，经 `svrkit::axum::request::ParsedJson<CreateOrderSpec, CreateOrderCmd>` 自动区分语法错误（`400`）与域校验错误（`422`）；跨端语义差异（如历史 `last-valid-second` 有效期字段转 `svrkit::auth::ExpiringClaims` 的 `first-invalid-second`）同样在消费端 DTO 边界转换，不削弱纯核默认安全检查。
+1. **入口即解析（`SK-AR-04`）**：HTTP 原始 DTO 在 `TryFrom<CreateOrderSpec> for CreateOrderCmd` 一次性聚合全部字段错误至 `svrkit::core::ValidationErrors`，经 `svrkit::axum::request::ParsedJson<CreateOrderSpec, CreateOrderCmd>` 自动区分语法错误（`400`）与域校验错误（`422`）；跨端语义差异（如历史 `last-valid-second` 有效期字段转 `svrkit::iam::credential::ExpiringClaims` 的 `first-invalid-second`）同样在消费端 DTO 边界转换，不削弱纯核默认安全检查。
 2. **Core 错误协议无关，策略投影留在边缘**：纯核 `model.rs` 只使用协议无关的 `svrkit::core::{ApplicationError, ErrorKind, DataIntegrityError}`，**严禁在纯决策模型中引入 HTTP 状态码或数据库行/连接对象**。RFC 9457 `ProblemDetails`、`ProblemPolicy::with_aliases` 与 `IdempotencyMismatchPolicy` 统一由 `svrkit::http` 投影；路由组装、推荐默认管线（`RouterBuilder::new()` + `HttpDefaults`）与请求提取器统一由 `svrkit::axum` 承担。
 3. **存储层只存取并返回决策**：`svrkit::sqlite` 与 `svrkit::postgres` 仅负责事务内读写、加锁与返回协议无关结果（如 `IdempotentExecution::{Executed, Replayed, Mismatch}`、`PgIdempotencyError::Mismatch`、`DataIntegrityError`），不强加 HTTP 409/422 语义；由边缘外壳显式投影。
 4. **读写分离**：`commands.rs` 只调用 `load.rs` 与 `model.rs`，不反向依赖 `queries.rs` 的展示视图模型，避免写事务被读投影逻辑污染。
@@ -38,7 +38,7 @@ modules/<feature>/
 
 ---
 
-## 3. 正例代码（0.3 严格命名空间）
+## 3. 正例代码（0.5 严格命名空间）
 
 ### 3.1 Parse, Don't Validate + L2 纯状态决策（`model.rs`）
 
@@ -225,18 +225,10 @@ pub async fn create_order_handler(
         .await
         .map_err(ApiError::new)?;
 
-    // 边缘层按 svrkit::http::IdempotencyMismatchPolicy 将 Mismatch 投影为 422（或兼容 409）
-    let (receipt, replayed) = match exec {
-        IdempotentExecution::Executed(r) => (r, false),
-        IdempotentExecution::Replayed(r) => (r, true),
-        IdempotentExecution::Mismatch => {
-            return Err(ApiError::new(
-                IdempotencyMismatchPolicy::Rejected422.to_application_error(),
-            ));
-        }
-    };
-
-    Ok(ReplyWithEtag::created_version(receipt.payload, 1).with_idempotency_replayed(replayed))
+    // 边缘层按 svrkit::http::IdempotencyMismatchPolicy 自动投影 Mismatch 并附加 Idempotency-Replayed
+    ReplyWithEtag::from_idempotent(exec, IdempotencyMismatchPolicy::Rejected422, |receipt| {
+        ReplyWithEtag::created_version(receipt.payload, 1)
+    })
 }
 ```
 
@@ -294,12 +286,12 @@ pub fn is_expired(expires_at: svrkit::core::EpochMs, now: svrkit::core::EpochMs)
 
 ---
 
-## 5. 与 `svrkit` 0.3 能力的对应速查
+## 5. 与 `svrkit` 0.5 能力的对应速查
 
-| FCIS 层次 | 推荐使用的 `svrkit` 0.3 原语 |
+| FCIS 层次 | 推荐使用的 `svrkit` 0.5 原语 |
 | :--- | :--- |
 | **入口解析（`svrkit::axum::request` + `svrkit::core`）** | `ParsedJson<Raw, Domain>`、`Json`、`Query`、`Path`、`IfMatchVersion`、`OptionalIdempotencyKey` / `RequiredIdempotencyKey`、`ValidationErrors`、`define_id_type!`、`TypedId` |
-| **纯决策核（`model.rs`）** | `svrkit::core::{EpochMs, EpochMicros, EpochSecs, Secret, SecretString, ApplicationError, ErrorKind, DataIntegrityError, evaluate_idempotency_replay, PageLimit, CursorPage, NumberedPage}`、`svrkit::auth`、`svrkit::iam` 纯决策函数 |
-| **协议投影（`svrkit::http`）** | `ProblemDetails`、`ProblemPolicy::with_aliases`、`render_problem`、`status_code`、`IdempotencyMismatchPolicy`、`etag::{evaluate_if_match, format_version_etag}`、`origin::{WebOrigin, HostCookieAttributes}`、`sse::{SseDataDecoder, SseDataFrame}` |
-| **读/写与外部 I/O 外壳** | `svrkit::sqlite::{SqlitePool, SqliteIdempotencyStore, SqliteIamStore, execute_idempotent, IdempotentExecution}`、`svrkit::postgres::{PgIdempotencyStore, retry_idempotent_tx, retry_read_only_tx}`、`svrkit::runtime::{EpochClock, BlockingExecutor, CancellationToken}`、`svrkit::http_client::JsonTransport`（测试用 `JsonTransport::from_router`）、`svrkit::llm::LlmClient`、`svrkit::object_store::{ObjectStorage, AsyncObjectStorage}` |
-| **Axum 路由、Server 宿主与测试** | `svrkit::axum::routing::{RouteModule, RouteGroup, RouterBuilder}`、`svrkit::axum::stack::HttpDefaults`、`svrkit::axum::health::health_router`、`svrkit::axum::iam::AsyncIdentityAuthenticator`、`svrkit::axum::response::{ApiError, ReplyWithEtag, conditional_cookie_response}`、`svrkit::server::{Server, StartupContext, ServerParts}`（自动管理 `ctx.readiness`）、`svrkit::mcp_gateway::{with_mcp_gateway, AsyncBearerVerifier}`、`svrkit::core::SafeDiagnostic`、`svrkit::testing::{TestContext, TestClient}` |
+| **纯决策核（`model.rs`）** | `svrkit::core::{EpochMs, EpochMicros, EpochSecs, Clock, Secret, SecretString, ApplicationError, ErrorKind, DataIntegrityError, evaluate_idempotency_replay, PageLimit, CursorPage, NumberedPage}`、`svrkit::iam` 纯决策函数 |
+| **协议投影（`svrkit::http`）** | `ProblemDetails`、`ProblemPolicy::with_aliases`、`render_problem`、`status_code`、`IdempotencyMismatchPolicy`、`auth_header`、`csrf`、`etag::{evaluate_if_match, format_version_etag}`、`origin::{WebOrigin, HostCookieAttributes}`、`sse::{SseDataDecoder, SseDataFrame}` |
+| **读/写与外部 I/O 外壳** | `svrkit::sqlite::{SqlitePool, SqliteIdempotencyStore, SqliteOutboxPoolStore, IdempotentExecution}`、`svrkit::iam::sqlite::SqliteIamStore`、`svrkit::postgres::{PgIdempotencyStore, retry_idempotent_tx, retry_read_only_tx}`、`svrkit::runtime::{EpochClock, BlockingExecutor, CancellationToken}`、`svrkit::http_client::JsonTransport`（测试用 `JsonTransport::from_router`）、`svrkit::llm::LlmClient`、`svrkit::object_store::{ObjectStorage, DynObjectStorage}` |
+| **Axum 路由、Server 宿主与测试** | `svrkit::axum::{RouteModule, RouteGroup, RouterBuilder, HttpDefaults, health_router, ApiError, ReplyWithEtag}`（含 `ReplyWithEtag::from_idempotent`）、`svrkit::iam::tower::{IdentityAuthenticator, DynIdentityAuthenticator, AuthenticateLayer}`、`svrkit::server::{Server, StartupContext, ServerParts}`（自动管理 `ctx.readiness`）、`svrkit::mcp_gateway::{with_mcp_gateway, BearerVerifier, DynBearerVerifier}`、`svrkit::core::SafeDiagnostic`、`svrkit::testing::{TestContext, TestClient}` |
