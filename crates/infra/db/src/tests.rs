@@ -18,8 +18,8 @@ mod sqlite_tests {
     };
 
     use crate::{
-        Db, DbConfig, DbError, DbIdempotencyStore, DbRow, DbText, FromDbRow, Migration,
-        SqlitePoolConfig, query,
+        Db, DbConfig, DbError, DbIdempotencyStore, DbRow, DbSequenceStore, DbText, FromDbRow,
+        Migration, SqlitePoolConfig, query,
     };
 
     define_id_type!(pub DemoItemId, DemoItemTag);
@@ -328,5 +328,55 @@ mod sqlite_tests {
         let summary = worker.run_once().await.expect("run_once");
         assert!(summary.claimed <= 1);
         assert_eq!(summary.acked, summary.claimed);
+    }
+
+    #[tokio::test]
+    async fn sqlite_sequence_store_is_monotonic_transactional_and_fails_closed_on_corrupt_rows() {
+        let db = Db::open_in_memory().await.expect("open in memory");
+        let seq = DbSequenceStore::new();
+        db.migrate(&[seq.migration(1)]).await.expect("migrate");
+
+        let mut tx = db.begin().await.expect("begin");
+        assert_eq!(seq.current(&mut tx, "order_no").await.expect("cur0"), None);
+        assert_eq!(seq.next(&mut tx, "order_no").await.expect("next1"), 1);
+        assert_eq!(seq.next(&mut tx, "order_no").await.expect("next2"), 2);
+        assert_eq!(
+            seq.current(&mut tx, "order_no").await.expect("cur2"),
+            Some(2)
+        );
+        tx.commit().await.expect("commit");
+
+        // Rolled-back transaction must not advance persisted sequence.
+        let mut tx_abort = db.begin().await.expect("begin abort");
+        assert_eq!(seq.next(&mut tx_abort, "order_no").await.expect("next3"), 3);
+        tx_abort.rollback().await.expect("rollback");
+
+        let mut tx_after = db.begin().await.expect("begin after");
+        assert_eq!(
+            seq.next(&mut tx_after, "order_no")
+                .await
+                .expect("next3 again"),
+            3
+        );
+        // Blank or untrimmed name rejected.
+        assert!(matches!(
+            seq.next(&mut tx_after, "  ").await,
+            Err(DbError::InvalidConfig(_))
+        ));
+        tx_after.commit().await.expect("commit after");
+
+        // Corrupt negative value escalates to CorruptFact.
+        let mut tx_corrupt = db.begin().await.expect("begin corrupt");
+        query("INSERT INTO db_sequences (seq_name, last_value) VALUES ($1, $2)")
+            .bind("bad_seq")
+            .bind(-5_i64)
+            .execute(&mut tx_corrupt)
+            .await
+            .expect("insert corrupt");
+        let err = seq
+            .current(&mut tx_corrupt, "bad_seq")
+            .await
+            .expect_err("corrupt seq must fail closed");
+        assert!(matches!(err, DbError::Corrupt(_)));
     }
 }

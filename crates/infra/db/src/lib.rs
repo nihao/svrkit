@@ -22,6 +22,7 @@ pub mod outbox;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 pub mod retry;
+pub mod sequence;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 pub mod sqlstate;
@@ -64,6 +65,7 @@ pub use retry::{
     TxIsolation, TxReplayability, TxRetryDecision, TxRetryError, TxRetryPolicy,
     compute_retry_backoff, decide_tx_retry, retry_idempotent_tx, retry_read_only_tx, retry_tx,
 };
+pub use sequence::{DB_SEQUENCES_DDL, DB_SEQUENCES_TABLE, DbSequenceStore, MAX_SEQUENCE_NAME_LEN};
 pub use sqlstate::{classify_sqlite_code_in_phase, classify_sqlstate, classify_sqlstate_in_phase};
 pub use svrkit_core::{IdempotencyReceipt, IdempotentExecution};
 pub use types::{
