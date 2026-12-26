@@ -64,9 +64,9 @@
 | `iam-oidc` | 否 | `iam-identity` + `http-client` + `svrkit-http-client/oidc`（`svrkit::http_client::oidc::OidcHttpClient` 实现 `oauth2` 5 `AsyncHttpClient`，**不含 `server`/`axum`/`db`/`llm`/`iam-password`**） | 否 | 为上游 `openidconnect` / `oauth2` 提供有界出站传输（**绝非 IdP**） |
 | `toml` | 否 | `svrkit-config/toml`（`TomlConfigLoader`、AST `${ENV}` 插值） | 是 | Config-first TOML 配置加载 |
 | `dotenv` | 否 | `svrkit-config/dotenv`（`load_dotenv`） | 是 | 本地开发加载密钥专用 `.env` |
-| `s3-presign` | 否 | `svrkit-object-store` 纯同步 SigV4（`GET`/`PUT`/`HEAD`/`DELETE`）、`ObjectKey`/`Sha256Digest`/`ByteRange` | 是 | 仅生成 S3/R2 预签名或请求头签名 |
+| `s3-presign` | 否 | `svrkit-object-store`（导出模块名 `svrkit::object_store`）纯同步 SigV4（`GET`/`PUT`/`HEAD`/`DELETE`）、`ObjectKey`/`Sha256Digest`/`ByteRange` | 是 | 仅生成 S3/R2 预签名或请求头签名 |
 | `object-store` | 否 | `s3-presign` + `svrkit-object-store/backend`（`ObjectStorage`、Rust 2024 `AsyncObjectStorage`、`LocalFsStorage`、`S3Storage`） | 否 | 本地或 S3 异步对象存储与 Range 读 |
-| `http-client` | 否 | `svrkit-http-client`（`HttpBaseUrl`、`JsonTransport`、三级超时、`classify_http_status`，**不拉入 `llm`**） | 否 | 出站 S2S 有界 HTTP/JSON 与流式调用 |
+| `http-client` | 否 | `svrkit-http-client`（`HttpBaseUrl`、`JsonTransport`、原生 `OutboundUrlPolicy`、三级超时、`classify_http_status`，**不拉入 `llm`**） | 否 | 出站 S2S 有界 HTTP/JSON 与流式调用 |
 | `http-client-router` | 否 | `http-client` + `svrkit-http-client/router`（`JsonTransport::from_router` 驱动真实 `axum::Router`） | 否 | 零端口内存 Axum 路由契约测试 |
 | `llm` | 否 | `http-client` + `svrkit-llm`（`LlmClient`、`LlmProvider`、`LlmError`、OpenAI/Gemini 纯编解码与复用 `svrkit-http::sse` 流，零 Axum） | 否 | 多协议流式大模型调用 |
 | `openapi` | 否 | `svrkit-openapi` JSON-AST OpenAPI 3.1 审计、安全闭合校验与 Canonical JSON | 是 | OpenAPI 契约治理与防漂移校验 |
@@ -78,7 +78,14 @@
 | `sqlite` | 否 | `svrkit-sqlite`（1 写 N 读 WAL 池、SHA-256 迁移器、`SqliteIdempotencyStore`、对称 `iam-access`/`iam-identity` `SqliteIamStore`，零 HTTP 依赖） | 否 | 嵌入式或单节点 SQLite 持久化 |
 | `postgres` | 否 | `svrkit-postgres`（硬化 `PgPool`、角色/迁移校验、`assert_unnest_bounds!`、`advisory_lock` 幂等、`sqlstate` 与事务重试，零 HTTP 依赖） | 否 | 生产级 PostgreSQL 持久化 |
 | `mcp-gateway` | 否 | `axum` + `svrkit-mcp-gateway`（无状态 Streamable HTTP 安全网关、零分配拒绝快路径、`AsyncBearerVerifier`、RFC 9728 元数据、`rmcp::ErrorData` 脱敏映射） | 否 | 无状态 MCP HTTP 接入网关 |
+| `ledger` | 否 | `svrkit-ledger`（复式分录守恒/冲正/Hold-Capture-Release；与 `sqlite`/`postgres` 组合时自动启用 `SqliteLedgerStore`/`PgLedgerStore`） | 单独是 | 零 Tokio 复式记账与余额冻结 |
+| `notify` | 否 | `svrkit-notify`（校验消息、上下文转义模板、飞书/钉钉签名、`ChannelRouter`，复用 `svrkit-http` 出站策略） | 是 | 零 Tokio 多通道通知核心 |
+| `notify-http` | 否 | `notify` + `http-client` + `svrkit-notify/http`（`WebhookChannel`、`ImWebhookChannel`、`HttpEmailChannel`） | 否 | Webhook / IM / HTTP 邮件外发 |
+| `payment` | 否 | `svrkit-payment`（支付/退款意图状态机、乱序收敛、结算对账、`AsyncPaymentGateway`；与 `sqlite`/`postgres` 组合时自动启用 SQL 适配器） | 单独是 | 渠道中立支付/退款编排与持久化 |
+| `workflow` | 否 | `svrkit-workflow`（通用 FSM 与多模式审批引擎；与 `sqlite`/`postgres` 组合时自动启用 SQL 适配器） | 单独是 | 零 Tokio 状态机与审批流编排 |
 | `testing` | 否 | `axum` + `svrkit-testing`（`TestContext`、`TestClient`、`CookieJar`、SSE/Problem 断言，**不含 `server`**） | 否 | 仅建议加入 `[dev-dependencies]` |
+
+> **版本迁移提示**：从 `0.3.0` 升级至 `0.4.0` 的破坏性变更与弃用过渡清单见 [docs/migration/0.3-to-0.4.md](docs/migration/0.3-to-0.4.md)。
 
 > **按需隔离提示**：上表各可选 Feature 的独立依赖与零 Tokio 边界均以关闭默认特性（`default-features = false`）为前提；未关闭时会自动启用 `default = ["server"]`。
 >

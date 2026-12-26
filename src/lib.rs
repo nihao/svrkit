@@ -23,14 +23,16 @@
 //!     sharing one controllable clock, readiness registry, and metrics collector.
 //! - **Optional adapters**: `auth`, `iam` (composes `iam-access` + `iam-identity`; opt-in
 //!   `iam-password` for Argon2id and `iam-oidc` for bounded `oauth2` v5 `AsyncHttpClient` transport
-//!   at `http_client::oidc`), `http_client`, `notify` (zero-Tokio multi-channel core; enable
-//!   `notify-http` for Webhook/IM/HTTP-Email providers), `workflow` (zero-Tokio FSM & approval
-//!   engine; automatically enables `svrkit::workflow::{sqlite,postgres}` when combined with
-//!   `sqlite`/`postgres`), `ledger` (zero-Tokio double-entry ledger & holds with weak-dep
-//!   `sqlite`/`postgres`), `payment` (zero-Tokio channel-neutral payment/refund FSM, gateway port
-//!   & reconciliation with weak-dep `sqlite`/`postgres`), `llm`, `object_store` (available from
-//!   `s3-presign`; add `object-store` for async storage backends), `openapi`, `sqlite`, `postgres`,
-//!   and `mcp_gateway`.
+//!   at `http_client::oidc`), `http-client` (exposes `http_client` with `OutboundUrlPolicy`; add
+//!   `http-client-router` for zero-port in-memory `axum::Router` transport), `notify` (zero-Tokio
+//!   multi-channel core; enable `notify-http` for Webhook/IM/HTTP-Email providers), `workflow`
+//!   (zero-Tokio FSM & approval engine; automatically enables `svrkit::workflow::{sqlite,postgres}`
+//!   when combined with `sqlite`/`postgres`), `ledger` (zero-Tokio double-entry ledger & holds with
+//!   weak-dep `sqlite`/`postgres`), `payment` (zero-Tokio channel-neutral payment/refund FSM,
+//!   gateway port & reconciliation with weak-dep `sqlite`/`postgres`), `llm`, `s3-presign`
+//!   (exposes `object_store` with zero-Tokio SigV4; add `object-store` for async storage backends),
+//!   `openapi` (plus `openapi-export`, `openapi-axum`, `openapi-utoipa`, `openapi-schemars`,
+//!   `openapi-scalar`), `sqlite`, `postgres`, and `mcp-gateway` (exposes `mcp_gateway`).
 //! - **Selective prelude**: import [`prelude`] for the 15 highest-frequency names matching active
 //!   features without glob-exporting third-party crates.
 #![cfg_attr(

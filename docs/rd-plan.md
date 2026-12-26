@@ -1,19 +1,25 @@
 # `svrkit` 研发实施计划与交付验收记录
 
 > **【版本与归档说明】**
-> 本文第 0 节记录 **`0.3.0`（Breaking Version）** 的架构边界与 **2026-12-25** 本仓验证结果；`0.3.0` 为破坏性版本，不保留 `0.2` 旧模块路径、类型名或 Feature 别名。
-> 第 1 节至第 4 节完整保留 **`0.2` 阶段（2026-12-24 验收）** 的研发实施计划、工作包交付明细与历史验收记录，仅供追溯参考。现行 `0.3` 使用与架构规范请以 [README.md](../README.md) 与 [docs/architecture.md](architecture.md) 为准。
+> 本文第 0 节记录 **`0.4.0`（20 子包 + 认知人体工程学收敛与 G1–G6 机械门禁）** 及 `0.3.0` 的架构边界与验收记录；`0.3.0 → 0.4.0` 迁移对照见 [docs/migration/0.3-to-0.4.md](migration/0.3-to-0.4.md)。
+> 第 1 节至第 4 节完整保留 **`0.2` 阶段（2026-12-24 验收）** 的研发实施计划、工作包交付明细与历史验收记录，仅供追溯参考。现行 `0.4` 使用与架构规范请以 [README.md](../README.md) 与 [docs/architecture.md](architecture.md) 为准。
 
 ---
 
-## 0. `0.3.0` 架构边界与本仓验证记录
+## 0. `0.4.0` 架构边界与认知人体工程学里程碑
 
-### 0.1 `0.3.0` 架构边界
+### 0.1 `0.4.0` 架构与认知收敛边界
+
+- **工作区分组目录（20 个子包）**：子包按严格层号偏序 `L0 base < L1 security < L2 {web, storage} < L3 {ai, ext}` 归入 `crates/base/{core,config,runtime}`、`crates/security/{auth,iam}`、`crates/web/{http,axum,server,openapi,testing,http-client}`、`crates/storage/{postgres,sqlite,object-store}`、`crates/ai/{llm,mcp-gateway}` 与 `crates/ext/{ledger,notify,payment,workflow}`（分组目录下不设 `Cargo.toml`，根保留门面 `svrkit` 与 `xtask`）。
+- **`0.4.0` 认知人体工程学收敛（W0–W4）**：
+  - **W0 结构门禁（`xtask/src/ergonomics.rs`）**：新增 `G1`（禁 `pub mod pure`）、`G2`（`lib.rs` 薄门面）、`G3`（跨包同名公开类型拦截）、`G4`（Feature 与 README/`src/lib.rs` 文档同步）、`G5`（SQLite/PG Store 方法对称）、`G6`（错误向 `ApplicationError` 收敛覆盖），6 项 allowlist 均已清零。
+  - **W1 安全与正确性**：`svrkit-http-client` 引入零 Tokio 的 `svrkit-http` 原生支持 `TransportConfig::with_outbound_policy(OutboundUrlPolicy)` 与 `OidcHttpClient::with_outbound_url_policy`；上提共享 `svrkit_core::IdempotentExecution<R>`，PostgreSQL 幂等 `Mismatch` 从 `Err` 统一收敛为非错误 `Ok(IdempotencyOutcome::Mismatch)` 并移除 `PgIdempotencyError::Mismatch`；补齐全部 22 个存储/扩展/AI/客户端错误的 `From<E> for ApplicationError`。
+  - **W2 门面净化与去重**：4 个 `ext` 包私有化 `mod pure;`；`config`/`runtime`/`auth`/`iam`/`server`/`testing` 完成 `lib.rs` 薄门面化；`svrkit-core` 根去除 `money`/`outbox` 与低频常量平铺；统一 `svrkit_core::BoxFuture<'a, T>`；移除 `notify` 重复 Webhook 验签封装与 `llm` 重复 SSE 常量导出；消除 `TemplateError` / `IdempotencyReceipt` / `AppliedMigration` 跨包重名。
+  - **W3 双后端对称**：补齐 `PgPaymentStore::{load_payment_by_trade_no, load_refund_by_no}` 与 `PgLedgerStore::load_hold`；所有 SQLite/PG Store 统一 `schema_ddl(&self)`；`SqliteConfig` 规范为 `SqlitePoolConfig`。
 
 - **协议层、框架集成与运行宿主三分**：`svrkit-http`（`http`）为零 Tokio / 零 Axum 纯同步 HTTP 协议层；Axum 0.8 集成归 `svrkit-axum`（`axum`，提供 `RouterBuilder::new`/`bare`、`HttpDefaults`、`RouteGroup` 与 `health_router`）；运行宿主收敛为 `svrkit-server`（`server`，`default = ["server"]`，提供 `Server::serve`/`run`、绑定 listener 后接收请求前自动首刷与周期调度、双阶段停机），且不反向依赖 `svrkit-axum`。
 - **测试与宿主、鉴权解耦**：`svrkit-testing`（`testing`）不依赖 `svrkit-server`，默认不启用 `auth`（仅在显式 `auth` 特性下联动 `svrkit-axum/auth`），提供共享可控时钟的 `TestContext`（含 `TestContext::readiness()`）与 `TestClient`。
 - **协议纯洁性与持久化隔离**：`svrkit-core` 移除 HTTP 状态码、Problem Details、`IdempotencyMismatchPolicy` 与 `SQLSTATE`；HTTP 错误与 `409`/`422` 幂等冲突投影归 `svrkit-http` / `svrkit-axum`；`svrkit-sqlite`（`sqlite`）与 `svrkit-postgres`（`postgres`，含 `sqlstate`）只负责持久化契约并机械禁止引入 HTTP 策略。
-- **工作区分组目录（16 个子包）**：子包按职责归入 `crates/base/{core,config,runtime}`、`crates/security/{auth,iam}`、`crates/web/{http,axum,server,openapi,testing,http-client}`、`crates/storage/{postgres,sqlite,object-store}` 与 `crates/ai/{llm,mcp-gateway}`（分组目录下不设 `Cargo.toml`，根保留门面 `svrkit` 与 `xtask`）。
 - **纯 IAM 决策、任务执行授权与弱依赖适配器边界**：零 Tokio 纯决策包 `svrkit-iam`（`default = []`，可选 `access` 含 `execution`/`audit`、`identity` 含 `account`、`password`）提供账户生命周期状态机、有限期任务执行租约与无敏感审计记录；根包 5 个非默认 Feature 通过 Cargo 弱依赖按需联动 `svrkit-axum::iam`（`IamErrorPolicy`/提取器/`IdentityAuthLayer`）、`svrkit-sqlite::iam`（显式 DDL/CAS/RFC 9700 刷新轮换）与 `svrkit-postgres::iam`（`PgIamStore`、`pg_catalog` 安全 SQL 与 `iam_authz_audit_events`），单独启用 `iam` 仍零 Tokio/SQL，默认 `server` 仍零 IAM；`iam-oidc` 仅实现 `oauth2` 5 `AsyncHttpClient` 供上游 `openidconnect` 使用，**绝非 IdP**。`mcp-gateway` 明确认证/审计后端故障 `500`/`503` Fail-Closed 脱敏且 `SecurityAuditSink` 仅用于观测（强一致持久化审计不归 sink）。
 - **适配器拆包、选型纪律与 Feature 净化**：拆分为 `svrkit-http-client`（`http-client`/`http-client-router`/`oidc`）与 `svrkit-llm`（`llm`）、`svrkit-object-store`（`s3-presign`/`object-store`）、`svrkit-mcp-gateway`（`mcp-gateway`），新增 `openapi-axum` 装配期审计路由；`telemetry` 与 `rustls-ring` 彻底分离；禁用 10 个 `0.2` 旧 Feature 别名；根 [src/prelude.rs](../src/prelude.rs) 受 `<= 15` 符号预算机械门禁约束。依赖策略遵循成熟库优先（`uuid`/`secrecy`/`zeroize`/`tokio-util`/`jiff`/`argon2`/`oauth2`）与模块/Feature 优先，保留 S3 SigV4 与有界限流以满足零 Tokio/可控时钟/RFC 9457 契约，暂不引入 Cedar（`tproject` 规范已明确退役）与 Apalis（SQLx `0.9` 与当前 PG `0.8` + `rusqlite` 不兼容）。
 

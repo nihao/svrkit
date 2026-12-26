@@ -1,8 +1,8 @@
-# `svrkit` (`0.3.0`) 架构设计规范
+# `svrkit` (`0.4.0`) 架构设计规范
 
-本文档定义 `svrkit` `0.3.0` 工作区的实际直接依赖图、架构不变量（`SK-AR-01..08` 及 0.3 新增边界门禁）、机制与策略边界、HTTP 请求与服务宿主生命周期、超时/取消与资源所有权语义、真实安全保证及验证边界。
+本文档定义 `svrkit` `0.4.0` 工作区的实际直接依赖图、架构不变量（`SK-AR-01..08` 与 `G1–G6` 认知结构门禁）、能力归属规则（`R0–R4`）、机制与策略边界、HTTP 请求与服务宿主生命周期、超时/取消与资源所有权语义、真实安全保证及验证边界。
 
-> **Breaking Version（`0.3.0`）**：`0.3.0` 为破坏性架构版本，不保留 `0.2` 旧模块路径、类型名或 Feature 别名；旧 → 新迁移速查见 [README.md](../README.md#02--03-用户迁移速查)。
+> **Version Migration（`0.3.0 → 0.4.0`）**：`0.4.0` 收敛了出站授权策略、双后端幂等/Store 对称性、错误向 `ApplicationError` 的统一转换及门面卫生；完整破坏性变更与弃用对照见 [docs/migration/0.3-to-0.4.md](migration/0.3-to-0.4.md)。
 
 ---
 
@@ -26,7 +26,7 @@ svrkit-axum        (crates/web/axum)               → svrkit-core, svrkit-http,
 svrkit-server      (crates/web/server)             → svrkit-runtime[tokio], svrkit-config (opt: telemetry)（不依赖 svrkit-axum）
 svrkit-testing     (crates/web/testing)            → svrkit-axum, svrkit-http, svrkit-runtime[tokio]（不依赖 svrkit-server）
 svrkit-openapi     (crates/web/openapi)            → svrkit-core（opt: fs/axum/scalar/utoipa/schemars）
-svrkit-http-client (crates/web/http-client)        → svrkit-core, svrkit-runtime[tokio]（无 svrkit-config；opt: router → axum/tower; opt: oidc → oauth2 5）
+svrkit-http-client (crates/web/http-client)        → svrkit-core, svrkit-http, svrkit-runtime[tokio]（原生支持 OutboundUrlPolicy；无 svrkit-config；opt: router → axum/tower; opt: oidc → oauth2 5）
 
 # L2 crates/storage/（3 个子包：SQL 持久化与对象存储，全部零 HTTP/Axum/server 及零领域扩展依赖）
 svrkit-postgres    (crates/storage/postgres)       → svrkit-core, svrkit-runtime[tokio], svrkit-auth/svrkit-iam (opt: iam-*)（sqlx 0.8；含 Outbox `SKIP LOCKED`）
@@ -106,6 +106,29 @@ svrkit             → svrkit-core, svrkit-config, svrkit-runtime (default-featu
 | **`SK-AR-06`** | **指针大小错误与 Fail-Closed 损坏短路**：`size_of::<ApplicationError>() == size_of::<usize>()` 且 `size_of::<Result<(), ApplicationError>>() == size_of::<usize>()`；任何链上携带 `DataIntegrityError` 的错误强制归类 `ErrorExposure::CorruptFact`，重试首行短路 `RetryClass::Permanent`，对外映射为脱敏 `500 corrupt_fact` 且不可降级。 | 机械门禁 | [crates/base/core/src/error.rs](../crates/base/core/src/error.rs) 编译期 `const assert!` + 单测 |
 | **`SK-AR-07`** | **库源码领域中立**：`src/**` 与 `crates/**/src/**` 生产源码（跳过 `#[cfg(test)]` 与文档注释）禁止出现下游产品词；`docs/**` 与 `tests/compatibility/**` 不受此限。 | 机械门禁 | [xtask/src/audit.rs](../xtask/src/audit.rs)（`verify_product_neutrality`） |
 | **`SK-AR-08`** | **零 Unsafe 与严苛静态门禁**：全工作区 `#![forbid(unsafe_code)]`，Clippy `deny` `allow_attributes`、`unwrap_used`、`print_stdout`、`print_stderr`、`dbg_macro`、`todo`、`unimplemented`（见根 [Cargo.toml](../Cargo.toml)）。 | 机械门禁 | `cargo clippy --workspace --all-targets --all-features -- -D warnings` |
+| **`G1–G6` 认知结构门禁** | **统一门面与双端对称机械约束**：`G1` 禁止 `pub mod pure` 外泄；`G2` 强制各库 `src/lib.rs` 纯门面化（零函数/类型实现，测试外置 `mod tests;`）；`G3` 禁止跨包非弃用同名公开类型定义；`G4` 强制根 `[features]` 与 `README.md` 选型表及 `src/lib.rs` 文档同步；`G5` 强制 `Sqlite<Domain>Store` / `Pg<Domain>Store` 公开方法对称；`G6` 强制 `storage`/`ext`/`ai`/`http-client` 业务错误实现 `From<E> for ApplicationError`。 | 机械门禁 | [xtask/src/ergonomics.rs](../xtask/src/ergonomics.rs)（allowlist 均已清零） |
+
+---
+
+## 2.1 认知人体工程学统一规范（`R0–R4`）与能力归属地图
+
+- **`R0` 单一适配器归属规则**：持久化/协议适配器置于**能合法同时可见纯核与驱动的最低层 crate**——L3 扩展（`ledger`/`payment`/`workflow`）通过可选 `sqlite`/`postgres` Feature 向下集成存储；L0/L1 纯核（`iam`/`outbox`/`idempotency`）的存储适配器保留在 L2 存储包 `<domain>` 模块中，严禁 L1 反向依赖 L2。
+- **`R1` 能力归属地图**：
+
+| 能力 | 纯核（零 Tokio） | 异步运行时 | HTTP / 协议适配 | SQLite 适配器 | PostgreSQL 适配器 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Idempotency** | `svrkit::core::idempotency` | — | `svrkit::http::idempotency` / `axum::request` | `svrkit::sqlite::SqliteIdempotencyStore` | `svrkit::postgres::PgIdempotencyStore` |
+| **Outbox** | `svrkit::core::outbox` | `svrkit::runtime::outbox::OutboxWorker` | — | `svrkit::sqlite::SqliteOutboxStore` | `svrkit::postgres::PgOutboxStore` |
+| **IAM** | `svrkit::iam` | — | `svrkit::axum::iam` / `http_client::oidc` | `svrkit::sqlite::SqliteIamStore` | `svrkit::postgres::PgIamStore` |
+| **Ledger** | `svrkit::ledger` | — | — | `svrkit::ledger::SqliteLedgerStore` | `svrkit::ledger::PgLedgerStore` |
+| **Payment** | `svrkit::payment` | — | `svrkit::payment::gateway` | `svrkit::payment::SqlitePaymentStore` | `svrkit::payment::PgPaymentStore` |
+| **Workflow** | `svrkit::workflow::{fsm,approval}` | — | — | `svrkit::workflow::SqliteWorkflowStore` | `svrkit::workflow::PgWorkflowStore` |
+| **Webhook** | `svrkit::http::webhook` | — | `svrkit::axum::webhook` | — | — |
+| **SSE** | `svrkit::http::sse` | — | `svrkit::axum::response` / `svrkit::llm::sse` | — | — |
+
+- **`R2` 命名分类学（约束新代码与重名清理）**：`*Policy`（纯值裁决规则）、`*Config`（组件初始化装配，如 `SqlitePoolConfig`/`PgPoolConfig`）、`*Options`（单次调用覆盖）、`*Request`（动作入参）、`*Outcome`/`*Execution`（多业务分支正常结果）；跨包同名公开类型必须带领域前缀；SQL 适配器统一 `Sqlite<Domain>Store` / `Pg<Domain>Store`。
+- **`R3` 一等错误收敛**：面向外壳的领域/存储/客户端 `*Error` 统一实现 `From<E> for ApplicationError`（校验→`BadRequest`/`Validation`、冲突→`Conflict`、`DataIntegrityError`→`CorruptFact`、上游超时/不可用→`GatewayTimeout`/`Unavailable`/`BadGateway`、其余→`Internal` Fail-Closed）。
+- **`R4` Store 对称契约**：所有 `Sqlite*Store` / `Pg*Store` 统一暴露实例方法 `schema_ddl(&self)`；业务分支（如幂等 `Mismatch`）统一走 `Ok(Outcome)`，`Err` 仅表示系统故障或数据损坏。
 
 ---
 
