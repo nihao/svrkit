@@ -28,12 +28,12 @@ pub mod credential;
 pub mod engine;
 #[cfg(feature = "identity")]
 pub mod identity;
+#[cfg(all(feature = "password", feature = "runtime"))]
+pub mod password_service;
 pub mod port;
-#[cfg(feature = "postgres")]
-pub mod postgres;
 pub mod principal;
-#[cfg(feature = "sqlite")]
-pub mod sqlite;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub mod sql;
 #[cfg(feature = "testing")]
 pub mod testing;
 #[cfg(feature = "tower")]
@@ -48,9 +48,17 @@ pub use credential::{
     SignedTokenConfigError, SignedTokenError, constant_time_eq, hash_opaque_token, signed_token,
 };
 #[cfg(feature = "identity")]
+pub use engine::IdentityEngine;
+#[cfg(feature = "access")]
+pub use engine::{AccessDecision, AccessEngine, AccessRequireError};
+#[cfg(feature = "identity")]
 pub use identity::{account, session};
+#[cfg(all(feature = "password", feature = "runtime"))]
+pub use password_service::{PasswordService, PasswordServiceError};
 #[cfg(any(feature = "access", feature = "identity"))]
 pub(crate) use principal::is_valid_token;
 pub use principal::{
     MAX_PRINCIPAL_ID_LEN, Principal, PrincipalId, PrincipalIdError, PrincipalKind, PrincipalSource,
 };
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub use sql::{SqlIamError, SqlIamPoolStore, SqlIamStore};

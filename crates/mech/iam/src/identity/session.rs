@@ -35,6 +35,12 @@ pub enum SessionPolicyError {
     NonPositiveRefreshTtl,
 }
 
+impl From<SessionPolicyError> for svrkit_core::ApplicationError {
+    fn from(err: SessionPolicyError) -> Self {
+        Self::internal_with_source(err)
+    }
+}
+
 /// Validated lifetime policy (in milliseconds) applied when rotating a refresh session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RefreshRotationPolicy {

@@ -8,17 +8,18 @@ description = "Zero-I/O pure identity, credential, access decision, optional pas
 [package.metadata.svrkit]
 role = "mechanism"
 pure_default = true
-io_modules = ["axum", "postgres", "sqlite", "testing", "tower"]
+io_modules = ["axum", "password_service", "sql", "testing", "tower"]
 
 [features]
 default = []
 access = []
 identity = []
 password = ["dep:argon2"]
+runtime = ["dep:svrkit-runtime", "svrkit-runtime/tokio"]
 testing = []
-sqlite = ["dep:svrkit-sqlite"]
-postgres = ["dep:svrkit-postgres", "dep:uuid"]
-tower = ["dep:http", "dep:tower", "dep:svrkit-runtime"]
+sqlite = ["dep:svrkit-db", "svrkit-db/sqlite"]
+postgres = ["dep:svrkit-db", "svrkit-db/postgres"]
+tower = ["dep:http", "dep:tower", "dep:svrkit-runtime", "dep:svrkit-http"]
 axum = ["tower", "dep:svrkit-axum", "dep:svrkit-http", "dep:axum"]
 
 [dependencies]
@@ -29,20 +30,18 @@ serde.workspace = true
 serde_json.workspace = true
 svrkit-axum = { workspace = true, optional = true }
 svrkit-core.workspace = true
+svrkit-db = { workspace = true, optional = true }
 svrkit-http = { workspace = true, optional = true }
-svrkit-postgres = { workspace = true, optional = true }
 svrkit-runtime = { workspace = true, optional = true }
-svrkit-sqlite = { workspace = true, optional = true }
 thiserror.workspace = true
 tower = { workspace = true, optional = true }
-uuid = { version = "1", features = ["serde"], optional = true }
 zeroize = "1"
 
 [dev-dependencies]
 http-body-util.workspace = true
+tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tower = { workspace = true, features = ["util"] }
-uuid = { version = "1", features = ["v4", "v7"] }
 
 [lints]
 workspace = true

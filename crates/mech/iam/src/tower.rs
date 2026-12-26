@@ -8,6 +8,8 @@
 //! extensions on success, and delegates rejections to `F` without depending on Axum.
 
 #[cfg(feature = "identity")]
+use std::borrow::Cow;
+#[cfg(feature = "identity")]
 use std::fmt;
 #[cfg(feature = "identity")]
 use std::future::Future;
@@ -28,9 +30,13 @@ use svrkit_runtime::clock::EpochClock;
 use tower::{Layer, Service};
 
 #[cfg(feature = "identity")]
+use crate::credential::{ExpiringClaims, SignedTokenCodec, hash_opaque_token};
+#[cfg(feature = "identity")]
 use crate::identity::{
     AccessSessionRecord, IdentityBinding, IdentityFact, IdentityRejectReason, evaluate_identity,
 };
+#[cfg(feature = "identity")]
+use crate::port::{IamStoreError, SessionStore};
 #[cfg(feature = "identity")]
 use crate::principal::{PrincipalKind, PrincipalSource};
 
@@ -178,6 +184,296 @@ impl IdentityAuthenticator for ErasedAuthenticator {
         headers: &'a HeaderMap,
     ) -> impl Future<Output = AuthLookupOutcome> + Send + 'a {
         self.0.authenticate(headers)
+    }
+}
+
+/// Explicit credential extraction strategy for [`OpaqueSessionAuthenticator`] and
+/// [`SignedTokenAuthenticator`].
+///
+/// # CSRF Security Notice
+///
+/// When using [`Self::CookieOnly`] or [`Self::BearerOrCookie`] on state-changing HTTP routes,
+/// you **MUST** also enable CSRF / Origin protection (such as `svrkit_http::csrf` or
+/// `svrkit_axum::csrf`) because browsers attach cookies automatically on cross-site requests.
+#[cfg(feature = "identity")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenExtractionStrategy {
+    /// Extract strictly from `Authorization: Bearer <token>` (CSRF-safe for API clients).
+    BearerOnly,
+    /// Extract strictly from the named cookie (e.g. `"__Host-session"`). Pair with CSRF guards on
+    /// state-changing endpoints.
+    CookieOnly { cookie_name: Cow<'static, str> },
+    /// Check `Authorization: Bearer <token>` first; if absent, fall back to the named cookie.
+    /// Pair with CSRF guards on state-changing endpoints.
+    BearerOrCookie { cookie_name: Cow<'static, str> },
+}
+
+#[cfg(feature = "identity")]
+impl TokenExtractionStrategy {
+    /// Extracts credentials only from `Authorization: Bearer <token>`.
+    #[must_use]
+    pub const fn bearer_only() -> Self {
+        Self::BearerOnly
+    }
+
+    /// Extracts credentials only from cookie `cookie_name`.
+    #[must_use]
+    pub fn cookie_only(cookie_name: impl Into<Cow<'static, str>>) -> Self {
+        Self::CookieOnly {
+            cookie_name: cookie_name.into(),
+        }
+    }
+
+    /// Checks `Authorization: Bearer <token>` first, falling back to cookie `cookie_name`.
+    #[must_use]
+    pub fn bearer_or_cookie(cookie_name: impl Into<Cow<'static, str>>) -> Self {
+        Self::BearerOrCookie {
+            cookie_name: cookie_name.into(),
+        }
+    }
+}
+
+#[cfg(feature = "identity")]
+fn extract_cookie_token(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
+    let mut found: Option<&str> = None;
+    for value in headers.get_all(http::header::COOKIE) {
+        let Ok(raw) = value.to_str() else {
+            return None;
+        };
+        for pair in raw.split(';') {
+            let trimmed = pair.trim();
+            let Some((name, val)) = trimmed.split_once('=') else {
+                continue;
+            };
+            if name.trim() == cookie_name {
+                // Fail closed on duplicate cookies with the same name.
+                if found.is_some() {
+                    return None;
+                }
+                let token = val.trim();
+                if token.is_empty() {
+                    return None;
+                }
+                found = Some(token);
+            }
+        }
+    }
+    found.map(str::to_owned)
+}
+
+#[cfg(feature = "identity")]
+fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+    let mut values = headers.get_all(http::header::AUTHORIZATION).iter();
+    let first = values.next()?;
+    // Reject duplicate Authorization headers fail-closed.
+    if values.next().is_some() {
+        return None;
+    }
+    let raw = first.to_str().ok()?;
+    svrkit_http::parse_bearer_authorization(raw)
+        .ok()
+        .map(str::to_owned)
+}
+
+#[cfg(feature = "identity")]
+fn extract_token(headers: &HeaderMap, strategy: &TokenExtractionStrategy) -> Option<String> {
+    match strategy {
+        TokenExtractionStrategy::BearerOnly => extract_bearer_token(headers),
+        TokenExtractionStrategy::CookieOnly { cookie_name } => {
+            extract_cookie_token(headers, cookie_name)
+        }
+        TokenExtractionStrategy::BearerOrCookie { cookie_name } => {
+            if headers.contains_key(http::header::AUTHORIZATION) {
+                extract_bearer_token(headers)
+            } else {
+                extract_cookie_token(headers, cookie_name)
+            }
+        }
+    }
+}
+
+/// Built-in [`IdentityAuthenticator`] bridging any [`SessionStore`] (such as `SqlIamPoolStore` or
+/// `MemoryIamStore`) with [`AuthenticateLayer`] / `IdentityAuthLayer`.
+#[cfg(feature = "identity")]
+#[derive(Clone)]
+pub struct OpaqueSessionAuthenticator<S> {
+    store: S,
+    expected_binding: Arc<OwnedIdentityBinding>,
+    clock: EpochClock,
+    strategy: TokenExtractionStrategy,
+}
+
+#[cfg(feature = "identity")]
+impl<S> fmt::Debug for OpaqueSessionAuthenticator<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpaqueSessionAuthenticator")
+            .field("expected_binding", &self.expected_binding)
+            .field("strategy", &self.strategy)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "identity")]
+impl<S> OpaqueSessionAuthenticator<S> {
+    /// Creates an [`OpaqueSessionAuthenticator`] backed by `store`.
+    #[must_use]
+    pub fn new(
+        store: S,
+        expected_binding: OwnedIdentityBinding,
+        clock: EpochClock,
+        strategy: TokenExtractionStrategy,
+    ) -> Self {
+        Self {
+            store,
+            expected_binding: Arc::new(expected_binding),
+            clock,
+            strategy,
+        }
+    }
+}
+
+#[cfg(feature = "identity")]
+impl<S> IdentityAuthenticator for OpaqueSessionAuthenticator<S>
+where
+    S: SessionStore + Send + Sync + 'static,
+{
+    async fn authenticate(&self, headers: &HeaderMap) -> AuthLookupOutcome {
+        let Some(raw_token) = extract_token(headers, &self.strategy) else {
+            return AuthLookupOutcome::Unauthenticated;
+        };
+        let digest = hash_opaque_token(&raw_token);
+        let now = EpochMs::from_millis(self.clock.now_millis());
+        match self
+            .store
+            .verify_access_token_hash(
+                &digest,
+                self.expected_binding.as_binding(),
+                PrincipalSource::OpaqueSession,
+                now,
+            )
+            .await
+        {
+            Ok(verified) => {
+                let issued_at = now.min(verified.effective_expires_at());
+                let Ok(session) = AccessSessionRecord::try_new(
+                    verified.session_id(),
+                    verified.principal().id.as_str(),
+                    issued_at,
+                    verified.effective_expires_at(),
+                ) else {
+                    return AuthLookupOutcome::Internal;
+                };
+                let b = verified.binding();
+                AuthLookupOutcome::Verified(OwnedIdentityFact {
+                    session: Some(session),
+                    binding: OwnedIdentityBinding::new(b.issuer, b.application, b.environment),
+                    principal_kind: verified.principal().kind,
+                    source: verified.principal().source,
+                    revocation_watermark: None,
+                })
+            }
+            Err(
+                IamStoreError::Identity(_)
+                | IamStoreError::Session(_)
+                | IamStoreError::NotFound { .. }
+                | IamStoreError::InvalidInput { .. },
+            ) => AuthLookupOutcome::Unauthenticated,
+            Err(IamStoreError::Unavailable { .. }) => AuthLookupOutcome::ServiceUnavailable,
+            Err(
+                IamStoreError::Account(_)
+                | IamStoreError::AlreadyExists { .. }
+                | IamStoreError::Corrupt(_)
+                | IamStoreError::Internal { .. },
+            ) => AuthLookupOutcome::Internal,
+        }
+    }
+}
+
+/// Standard JSON claims payload verified by [`SignedTokenAuthenticator`].
+#[cfg(feature = "identity")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SignedTokenClaims {
+    pub sub: String,
+    pub sid: String,
+    pub kind: PrincipalKind,
+    pub iss: String,
+    pub app: String,
+    pub env: String,
+    pub iat_ms: i64,
+    pub exp_secs: i64,
+}
+
+#[cfg(feature = "identity")]
+impl ExpiringClaims for SignedTokenClaims {
+    fn exp_epoch_secs(&self) -> i64 {
+        self.exp_secs
+    }
+}
+
+/// Built-in stateless [`IdentityAuthenticator`] verifying HMAC-SHA256 tokens via
+/// [`SignedTokenCodec`].
+#[cfg(feature = "identity")]
+#[derive(Clone)]
+pub struct SignedTokenAuthenticator {
+    codec: Arc<SignedTokenCodec>,
+    clock: EpochClock,
+    strategy: TokenExtractionStrategy,
+}
+
+#[cfg(feature = "identity")]
+impl fmt::Debug for SignedTokenAuthenticator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignedTokenAuthenticator")
+            .field("prefix", &self.codec.prefix())
+            .field("strategy", &self.strategy)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "identity")]
+impl SignedTokenAuthenticator {
+    /// Creates a [`SignedTokenAuthenticator`] verifying [`SignedTokenClaims`] via `codec`.
+    #[must_use]
+    pub fn new(
+        codec: SignedTokenCodec,
+        clock: EpochClock,
+        strategy: TokenExtractionStrategy,
+    ) -> Self {
+        Self {
+            codec: Arc::new(codec),
+            clock,
+            strategy,
+        }
+    }
+}
+
+#[cfg(feature = "identity")]
+impl IdentityAuthenticator for SignedTokenAuthenticator {
+    async fn authenticate(&self, headers: &HeaderMap) -> AuthLookupOutcome {
+        let Some(raw_token) = extract_token(headers, &self.strategy) else {
+            return AuthLookupOutcome::Unauthenticated;
+        };
+        let now_secs = svrkit_core::EpochSecs::from_secs(self.clock.now_secs());
+        let Ok(claims) = self
+            .codec
+            .decode_at::<SignedTokenClaims>(&raw_token, now_secs)
+        else {
+            return AuthLookupOutcome::Unauthenticated;
+        };
+        let issued_at = EpochMs::from_millis(claims.iat_ms);
+        let expires_at = svrkit_core::EpochSecs::from_secs(claims.exp_secs).to_ms();
+        let Ok(session) =
+            AccessSessionRecord::try_new(claims.sid, claims.sub, issued_at, expires_at)
+        else {
+            return AuthLookupOutcome::Unauthenticated;
+        };
+        AuthLookupOutcome::Verified(OwnedIdentityFact {
+            session: Some(session),
+            binding: OwnedIdentityBinding::new(claims.iss, claims.app, claims.env),
+            principal_kind: claims.kind,
+            source: PrincipalSource::SignedToken,
+            revocation_watermark: None,
+        })
     }
 }
 

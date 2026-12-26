@@ -2306,14 +2306,13 @@ dependencies = [
  "serde_json",
  "svrkit-axum",
  "svrkit-core",
+ "svrkit-db",
  "svrkit-http",
- "svrkit-postgres",
  "svrkit-runtime",
- "svrkit-sqlite",
+ "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "tower",
- "uuid",
  "zeroize",
 ]
 

@@ -103,6 +103,18 @@ pub enum PasswordError {
     HashFailed,
 }
 
+impl From<PasswordError> for svrkit_core::ApplicationError {
+    fn from(err: PasswordError) -> Self {
+        match err {
+            PasswordError::EmptyPassword | PasswordError::PasswordTooLong { .. } => {
+                Self::bad_request("INVALID_PASSWORD", "Invalid password")
+                    .with_detail(err.to_string())
+            }
+            other => Self::internal_with_source(other),
+        }
+    }
+}
+
 /// OWASP baseline Argon2id `v=19` [`Params`] (`m = 19 MiB`, `t = 2`, `p = 1`, 32-byte tag).
 #[must_use]
 pub fn owasp_argon2id_params() -> Params {

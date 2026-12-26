@@ -26,6 +26,13 @@ pub enum PrincipalIdError {
     InvalidCharacters,
 }
 
+impl From<PrincipalIdError> for svrkit_core::ApplicationError {
+    fn from(err: PrincipalIdError) -> Self {
+        Self::bad_request("INVALID_PRINCIPAL_ID", "Invalid principal identifier")
+            .with_detail(err.to_string())
+    }
+}
+
 /// Exact validated principal identifier (rejects surrounding whitespace rather than trimming).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrincipalId(String);

@@ -1,6 +1,7 @@
 //! Runtime-agnostic IAM orchestration engines composing pure IAM decisions with
 //! [`crate::port`] adapters and explicit caller-injected [`svrkit_core::Clock`]s.
 
+#[cfg(any(feature = "access", feature = "identity"))]
 use svrkit_core::Clock;
 
 #[cfg(feature = "access")]
@@ -177,6 +178,42 @@ pub enum AccessDecision {
     },
 }
 
+/// Protocol-agnostic error returned by [`AccessEngine::require_access`].
+#[cfg(feature = "access")]
+#[derive(Debug, thiserror::Error)]
+pub enum AccessRequireError {
+    /// Access was denied and audited.
+    #[error("access denied: {reason}")]
+    Denied {
+        reason: DenyReason,
+        audit_record: Box<AuthzAuditRecord>,
+    },
+    /// Backing grant or audit store failed.
+    #[error(transparent)]
+    Store(#[from] IamStoreError),
+}
+
+#[cfg(feature = "access")]
+impl From<AccessRequireError> for svrkit_core::ApplicationError {
+    fn from(err: AccessRequireError) -> Self {
+        match err {
+            AccessRequireError::Denied { reason, .. } => match reason {
+                DenyReason::InvalidRequest => {
+                    Self::bad_request(reason.reason_code(), "Invalid access request")
+                }
+                DenyReason::SnapshotPrincipalMismatch => {
+                    Self::internal("INTERNAL_ERROR", "Internal Server Error")
+                }
+                DenyReason::ActorDisabled | DenyReason::ActorRevoked => {
+                    Self::unauthenticated("UNAUTHENTICATED", "Authentication required")
+                }
+                _ => Self::forbidden("FORBIDDEN", "Access denied"),
+            },
+            AccessRequireError::Store(err) => Self::from(err),
+        }
+    }
+}
+
 /// Runtime-agnostic authorization orchestration loading grants from [`GrantStore`], evaluating
 /// [`evaluate_access`] at an injected [`Clock`], and appending audit records to [`AuditSink`].
 #[cfg(feature = "access")]
@@ -261,5 +298,38 @@ where
             .record_authz_event(event_id, audit_record)
             .await?;
         Ok(decision)
+    }
+
+    /// Evaluates access, persists the audit event, and returns `Ok(audit_record)` on allow or
+    /// `Err(AccessRequireError::Denied { .. })` on deny.
+    pub async fn require_access(
+        &self,
+        event_id: &str,
+        actor: &Principal,
+        target: Scope<'_>,
+        action: &str,
+        oauth_allowed_actions: Option<&[&str]>,
+        correlation_id: Option<&str>,
+    ) -> Result<AuthzAuditRecord, AccessRequireError> {
+        match self
+            .authorize(
+                event_id,
+                actor,
+                target,
+                action,
+                oauth_allowed_actions,
+                correlation_id,
+            )
+            .await?
+        {
+            AccessDecision::Allowed { audit_record } => Ok(audit_record),
+            AccessDecision::Denied {
+                reason,
+                audit_record,
+            } => Err(AccessRequireError::Denied {
+                reason,
+                audit_record: Box::new(audit_record),
+            }),
+        }
     }
 }

@@ -16,9 +16,24 @@ use svrkit_core::ApplicationError;
 use svrkit_axum::response::ApiError;
 
 #[cfg(feature = "access")]
-use crate::access::DenyReason;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(feature = "access")]
+use crate::access::{DenyReason, Scope};
+#[cfg(feature = "access")]
+use crate::audit::AuthzAuditRecord;
+#[cfg(feature = "access")]
+use crate::engine::{AccessEngine, AccessRequireError};
 #[cfg(feature = "access")]
 use crate::execution::TaskDenyReason;
+#[cfg(feature = "access")]
+use crate::port::{AuditSink, GrantStore};
+#[cfg(any(feature = "access", feature = "identity"))]
+use crate::principal::Principal;
+#[cfg(feature = "access")]
+use svrkit_axum::observation::current_correlation_id;
+#[cfg(feature = "access")]
+use svrkit_core::Clock;
 
 #[cfg(feature = "identity")]
 use std::fmt;
@@ -38,12 +53,11 @@ use crate::account::AccountError;
 #[cfg(feature = "identity")]
 use crate::identity::{IdentityRejectReason, VerifiedIdentity, evaluate_identity};
 #[cfg(feature = "identity")]
-use crate::principal::Principal;
-#[cfg(feature = "identity")]
 pub use crate::tower::{
     AuthLookupOutcome, AuthRejection, AuthenticateLayer, AuthenticateService,
-    DynIdentityAuthenticator, ErasedAuthenticator, IdentityAuthenticator, OwnedIdentityBinding,
-    OwnedIdentityFact,
+    DynIdentityAuthenticator, ErasedAuthenticator, IdentityAuthenticator,
+    OpaqueSessionAuthenticator, OwnedIdentityBinding, OwnedIdentityFact, SignedTokenAuthenticator,
+    SignedTokenClaims, TokenExtractionStrategy,
 };
 #[cfg(feature = "identity")]
 use ::axum::Router;
@@ -182,6 +196,50 @@ pub fn task_deny_reason_to_error(
 #[must_use]
 pub fn task_deny_reason_to_api_error(reason: TaskDenyReason, policy: IamErrorPolicy) -> ApiError {
     ApiError::new(task_deny_reason_to_error(reason, policy)).with_no_store()
+}
+
+/// Evaluates authorization via [`AccessEngine::require_access`], automatically reading the active
+/// [`svrkit_axum::observation::current_correlation_id`] (if inside an observed request), generating
+/// a monotonic audit event identifier, persisting the audit record, and mapping denials into a
+/// `Cache-Control: no-store` [`ApiError`] governed by `policy`.
+#[cfg(feature = "access")]
+pub async fn require_access_for_request<G, Au, C>(
+    engine: &AccessEngine<G, Au, C>,
+    actor: &Principal,
+    target: Scope<'_>,
+    action: &str,
+    oauth_allowed_actions: Option<&[&str]>,
+    policy: IamErrorPolicy,
+) -> Result<AuthzAuditRecord, ApiError>
+where
+    G: GrantStore,
+    Au: AuditSink,
+    C: Clock,
+{
+    static EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let corr = current_correlation_id();
+    let event_id = match corr.as_deref() {
+        Some(c) => format!("authz-{c}-{seq}"),
+        None => format!("authz-{seq}"),
+    };
+    match engine
+        .require_access(
+            &event_id,
+            actor,
+            target,
+            action,
+            oauth_allowed_actions,
+            corr.as_deref(),
+        )
+        .await
+    {
+        Ok(record) => Ok(record),
+        Err(AccessRequireError::Denied { reason, .. }) => {
+            Err(deny_reason_to_api_error(reason, policy))
+        }
+        Err(AccessRequireError::Store(err)) => Err(ApiError::new(err.into()).with_no_store()),
+    }
 }
 
 // ---------- Identity Error Mapping, Extractors & Auth Middleware (`iam-identity`) ----------
@@ -481,6 +539,16 @@ impl IdentityAuthLayer {
             authenticator,
             config: Arc::new(config),
         }
+    }
+
+    /// Creates a new [`IdentityAuthLayer`] from any concrete [`IdentityAuthenticator`] (such as
+    /// [`OpaqueSessionAuthenticator`] or [`SignedTokenAuthenticator`]).
+    #[must_use]
+    pub fn from_authenticator<A: IdentityAuthenticator + 'static>(
+        authenticator: A,
+        config: IdentityAuthConfig,
+    ) -> Self {
+        Self::new(Arc::new(authenticator), config)
     }
 }
 

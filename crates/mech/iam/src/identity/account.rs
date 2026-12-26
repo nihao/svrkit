@@ -198,6 +198,30 @@ pub enum AccountError {
     },
 }
 
+impl From<AccountError> for svrkit_core::ApplicationError {
+    fn from(err: AccountError) -> Self {
+        match err {
+            AccountError::InvalidField { field } => {
+                Self::bad_request(err.reason_code(), "Invalid account field")
+                    .with_detail(format!("field `{field}` is invalid"))
+            }
+            AccountError::NonMonotonicWatermark { .. } => Self::bad_request(
+                err.reason_code(),
+                "Revocation watermark must not move backward",
+            ),
+            AccountError::VersionConflict { .. } => {
+                Self::conflict(err.reason_code(), "Account version conflict")
+            }
+            AccountError::VersionOverflow => Self::internal_with_source(err),
+            AccountError::AccountInactive { .. }
+            | AccountError::AuthVersionMismatch { .. }
+            | AccountError::RevokedByWatermark { .. } => {
+                Self::unauthenticated("UNAUTHENTICATED", "Authentication required").with_source(err)
+            }
+        }
+    }
+}
+
 impl AccountError {
     /// Returns a stable, machine-readable `UPPER_SNAKE_CASE` code for this account error.
     #[must_use]

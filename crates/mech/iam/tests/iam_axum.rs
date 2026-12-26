@@ -688,3 +688,250 @@ mod identity_and_middleware_tests {
         assert_eq!(json_exp_detailed["code"], "SESSION_EXPIRED");
     }
 }
+
+#[cfg(all(feature = "identity", feature = "access", feature = "testing"))]
+mod builtin_authenticators_and_require_access_tests {
+    use std::sync::Arc;
+
+    use axum::Router;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{HeaderValue, Request, StatusCode, header};
+    use axum::routing::get;
+    use svrkit_axum::headers::PROBLEM_JSON_CONTENT_TYPE;
+    use svrkit_axum::observation::{ObservationConfig, with_observation};
+    use svrkit_core::EpochMs;
+    use svrkit_iam::access::{Scope, ValidityWindow};
+    use svrkit_iam::axum::{
+        AuthenticatedPrincipal, IamErrorPolicy, IdentityAuthConfig, IdentityAuthLayer,
+        OpaqueSessionAuthenticator, OwnedIdentityBinding, SignedTokenAuthenticator,
+        SignedTokenClaims, TokenExtractionStrategy, require_access_for_request,
+    };
+    use svrkit_iam::credential::{SignedTokenCodec, hash_opaque_token};
+    use svrkit_iam::engine::AccessEngine;
+    use svrkit_iam::port::{
+        AccountStore as _, AuditSink as _, GrantStore as _, NewSession, OwnedGrant,
+        OwnedGrantSource, OwnedPrincipalSnapshot, OwnedScope, SessionStore as _,
+    };
+    use svrkit_iam::principal::{PrincipalId, PrincipalKind};
+    use svrkit_iam::testing::MemoryIamStore;
+    use svrkit_runtime::clock::EpochClock;
+    use tower::ServiceExt as _;
+
+    #[tokio::test]
+    async fn opaque_session_and_signed_token_authenticators_and_require_access_work_end_to_end() {
+        let clock = EpochClock::fixed_millis(20_000);
+        let binding = OwnedIdentityBinding::new("https://id.example", "orders-api", "prod");
+        let store = Arc::new(MemoryIamStore::new());
+        let pid = PrincipalId::parse("user-e2e-1").expect("pid");
+
+        store
+            .create_account(
+                pid.clone(),
+                PrincipalKind::User,
+                EpochMs::from_millis(10_000),
+            )
+            .await
+            .expect("create account");
+        let raw_opaque = "opaque-secret-token-value-12345";
+        store
+            .insert_session(&NewSession {
+                session_id: "sess-e2e-1".to_owned(),
+                principal_id: pid.clone(),
+                issuer: "https://id.example".to_owned(),
+                application: "orders-api".to_owned(),
+                environment: "prod".to_owned(),
+                auth_version: 1,
+                access_token_hash: hash_opaque_token(raw_opaque),
+                refresh_token_hash: None,
+                issued_at: EpochMs::from_millis(15_000),
+                access_expires_at: EpochMs::from_millis(60_000),
+                refresh_expires_at: None,
+                absolute_expires_at: None,
+            })
+            .await
+            .expect("insert session");
+
+        store
+            .replace_principal_grants(OwnedPrincipalSnapshot {
+                principal: pid.clone(),
+                active: true,
+                revoked: false,
+                grants: vec![OwnedGrant {
+                    source: OwnedGrantSource::Role("orders_reader".to_owned()),
+                    scope: OwnedScope::Resource {
+                        kind: "tenant".to_owned(),
+                        id: "acme".to_owned(),
+                    },
+                    actions: vec!["orders:read".to_owned()],
+                    revoked: false,
+                    validity: ValidityWindow::always(),
+                }],
+            })
+            .await
+            .expect("seed grants");
+
+        let engine = Arc::new(AccessEngine::new(
+            Arc::clone(&store),
+            Arc::clone(&store),
+            clock.clone(),
+        ));
+
+        let opaque_auth = OpaqueSessionAuthenticator::new(
+            Arc::clone(&store),
+            binding.clone(),
+            clock.clone(),
+            TokenExtractionStrategy::bearer_or_cookie("__Host-session"),
+        );
+
+        let engine_read = Arc::clone(&engine);
+        let engine_write = Arc::clone(&engine);
+        let app = with_observation(
+            Router::new()
+                .route(
+                    "/orders/read",
+                    get(
+                        move |AuthenticatedPrincipal(actor): AuthenticatedPrincipal| {
+                            let engine = Arc::clone(&engine_read);
+                            async move {
+                                require_access_for_request(
+                                    engine.as_ref(),
+                                    &actor,
+                                    Scope::Resource {
+                                        kind: "tenant",
+                                        id: "acme",
+                                    },
+                                    "orders:read",
+                                    None,
+                                    IamErrorPolicy::concealed(),
+                                )
+                                .await?;
+                                Ok::<_, svrkit_axum::ApiError>("ok-read")
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/orders/write",
+                    get(
+                        move |AuthenticatedPrincipal(actor): AuthenticatedPrincipal| {
+                            let engine = Arc::clone(&engine_write);
+                            async move {
+                                require_access_for_request(
+                                    engine.as_ref(),
+                                    &actor,
+                                    Scope::Resource {
+                                        kind: "tenant",
+                                        id: "acme",
+                                    },
+                                    "orders:write",
+                                    None,
+                                    IamErrorPolicy::concealed(),
+                                )
+                                .await?;
+                                Ok::<_, svrkit_axum::ApiError>("ok-write")
+                            }
+                        },
+                    ),
+                )
+                .layer(IdentityAuthLayer::from_authenticator(
+                    opaque_auth,
+                    IdentityAuthConfig::new(binding.clone()).with_clock(clock.clone()),
+                )),
+            ObservationConfig::default(),
+        );
+
+        // 1. Bearer opaque session allowed on orders:read
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/orders/read")
+                    .header("x-correlation-id", "corr-read-1")
+                    .header(header::AUTHORIZATION, format!("Bearer {raw_opaque}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // 2. Cookie opaque session denied on orders:write with 403 no-store & audited correlation_id
+        let deny_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/orders/write")
+                    .header("x-correlation-id", "corr-write-1")
+                    .header(header::COOKIE, format!("__Host-session={raw_opaque}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(deny_resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            deny_resp.headers().get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static(PROBLEM_JSON_CONTENT_TYPE))
+        );
+        assert_eq!(
+            deny_resp.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store"))
+        );
+        let events = store
+            .list_authz_events_for_actor("user-e2e-1", 10)
+            .await
+            .expect("audit events");
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .any(|(_, e)| e.correlation_id.as_deref() == Some("corr-write-1"))
+        );
+
+        // 3. SignedTokenAuthenticator verifies stateless HMAC token via Bearer
+        let codec = SignedTokenCodec::new("svk", b"super-secret-signing-key-32bytes!".to_vec())
+            .expect("codec");
+        let signed_token = codec
+            .encode(&SignedTokenClaims {
+                sub: "user-e2e-1".to_owned(),
+                sid: "signed-sid-1".to_owned(),
+                kind: PrincipalKind::User,
+                iss: "https://id.example".to_owned(),
+                app: "orders-api".to_owned(),
+                env: "prod".to_owned(),
+                iat_ms: 15_000,
+                exp_secs: 60,
+            })
+            .expect("encode signed token");
+        let signed_auth = SignedTokenAuthenticator::new(
+            codec,
+            clock.clone(),
+            TokenExtractionStrategy::bearer_only(),
+        );
+        let signed_app = Router::new()
+            .route(
+                "/me",
+                get(
+                    |AuthenticatedPrincipal(actor): AuthenticatedPrincipal| async move {
+                        actor.id.as_str().to_owned()
+                    },
+                ),
+            )
+            .layer(IdentityAuthLayer::from_authenticator(
+                signed_auth,
+                IdentityAuthConfig::new(binding).with_clock(clock),
+            ));
+        let me_resp = signed_app
+            .oneshot(
+                Request::builder()
+                    .uri("/me")
+                    .header(header::AUTHORIZATION, format!("Bearer {signed_token}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(me_resp.status(), StatusCode::OK);
+        let body = to_bytes(me_resp.into_body(), 1024).await.expect("body");
+        assert_eq!(body.as_ref(), b"user-e2e-1");
+    }
+}

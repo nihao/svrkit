@@ -360,6 +360,60 @@ impl<T: AccountStore + ?Sized> AccountStore for &T {
     }
 }
 
+#[cfg(feature = "identity")]
+impl<T: AccountStore + ?Sized> AccountStore for std::sync::Arc<T> {
+    fn create_account(
+        &self,
+        principal_id: PrincipalId,
+        kind: PrincipalKind,
+        now: EpochMs,
+    ) -> impl Future<Output = Result<AccountTransition, IamStoreError>> + Send {
+        (**self).create_account(principal_id, kind, now)
+    }
+
+    fn load_account(
+        &self,
+        principal_id: &PrincipalId,
+    ) -> impl Future<Output = Result<Option<AccountRecord>, IamStoreError>> + Send {
+        (**self).load_account(principal_id)
+    }
+
+    fn update_account_status(
+        &self,
+        principal_id: &PrincipalId,
+        expected_version: u64,
+        next: AccountStatus,
+        now: EpochMs,
+    ) -> impl Future<Output = Result<AccountTransition, IamStoreError>> + Send {
+        (**self).update_account_status(principal_id, expected_version, next, now)
+    }
+
+    fn invalidate_account_credentials(
+        &self,
+        principal_id: &PrincipalId,
+        expected_version: u64,
+        now: EpochMs,
+    ) -> impl Future<Output = Result<AccountTransition, IamStoreError>> + Send {
+        (**self).invalidate_account_credentials(principal_id, expected_version, now)
+    }
+
+    fn bind_external_identity(
+        &self,
+        principal_id: &PrincipalId,
+        link: &ExternalIdentityLink,
+        now: EpochMs,
+    ) -> impl Future<Output = Result<(), IamStoreError>> + Send {
+        (**self).bind_external_identity(principal_id, link, now)
+    }
+
+    fn resolve_external_identity(
+        &self,
+        link: &ExternalIdentityLink,
+    ) -> impl Future<Output = Result<Option<AccountRecord>, IamStoreError>> + Send {
+        (**self).resolve_external_identity(link)
+    }
+}
+
 /// Atomic persistence port for opaque access sessions and RFC 9700 refresh token rotation.
 #[cfg(feature = "identity")]
 pub trait SessionStore: Send + Sync {
@@ -402,6 +456,49 @@ pub trait SessionStore: Send + Sync {
 
 #[cfg(feature = "identity")]
 impl<T: SessionStore + ?Sized> SessionStore for &T {
+    fn insert_session(
+        &self,
+        session: &NewSession,
+    ) -> impl Future<Output = Result<(), IamStoreError>> + Send {
+        (**self).insert_session(session)
+    }
+
+    fn verify_access_token_hash(
+        &self,
+        access_token_hash: &str,
+        expected_binding: IdentityBinding<'_>,
+        source: PrincipalSource,
+        now: EpochMs,
+    ) -> impl Future<Output = Result<VerifiedIdentity, IamStoreError>> + Send {
+        (**self).verify_access_token_hash(access_token_hash, expected_binding, source, now)
+    }
+
+    fn rotate_refresh_token_hash(
+        &self,
+        cmd: &RotateRefreshCommand<'_>,
+    ) -> impl Future<Output = Result<RefreshRotationOutcome, IamStoreError>> + Send {
+        (**self).rotate_refresh_token_hash(cmd)
+    }
+
+    fn revoke_session(
+        &self,
+        session_id: &str,
+        revoked_at: EpochMs,
+    ) -> impl Future<Output = Result<bool, IamStoreError>> + Send {
+        (**self).revoke_session(session_id, revoked_at)
+    }
+
+    fn revoke_all_account_sessions(
+        &self,
+        principal_id: &PrincipalId,
+        revoked_at: EpochMs,
+    ) -> impl Future<Output = Result<u64, IamStoreError>> + Send {
+        (**self).revoke_all_account_sessions(principal_id, revoked_at)
+    }
+}
+
+#[cfg(feature = "identity")]
+impl<T: SessionStore + ?Sized> SessionStore for std::sync::Arc<T> {
     fn insert_session(
         &self,
         session: &NewSession,
@@ -568,6 +665,23 @@ impl<T: GrantStore + ?Sized> GrantStore for &T {
     }
 }
 
+#[cfg(feature = "access")]
+impl<T: GrantStore + ?Sized> GrantStore for std::sync::Arc<T> {
+    fn load_principal_snapshot(
+        &self,
+        principal_id: &PrincipalId,
+    ) -> impl Future<Output = Result<Option<OwnedPrincipalSnapshot>, IamStoreError>> + Send {
+        (**self).load_principal_snapshot(principal_id)
+    }
+
+    fn replace_principal_grants(
+        &self,
+        snapshot: OwnedPrincipalSnapshot,
+    ) -> impl Future<Output = Result<(), IamStoreError>> + Send {
+        (**self).replace_principal_grants(snapshot)
+    }
+}
+
 /// Append-only persistence port for secret-free authorization audit records.
 #[cfg(feature = "access")]
 pub trait AuditSink: Send + Sync {
@@ -589,6 +703,25 @@ pub trait AuditSink: Send + Sync {
 
 #[cfg(feature = "access")]
 impl<T: AuditSink + ?Sized> AuditSink for &T {
+    fn record_authz_event(
+        &self,
+        event_id: &str,
+        record: &AuthzAuditRecord,
+    ) -> impl Future<Output = Result<(), IamStoreError>> + Send {
+        (**self).record_authz_event(event_id, record)
+    }
+
+    fn list_authz_events_for_actor(
+        &self,
+        actor_id: &str,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<(String, AuthzAuditRecord)>, IamStoreError>> + Send {
+        (**self).list_authz_events_for_actor(actor_id, limit)
+    }
+}
+
+#[cfg(feature = "access")]
+impl<T: AuditSink + ?Sized> AuditSink for std::sync::Arc<T> {
     fn record_authz_event(
         &self,
         event_id: &str,

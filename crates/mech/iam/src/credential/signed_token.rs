@@ -50,6 +50,12 @@ pub enum SignedTokenConfigError {
     InvalidMaxPayloadBytes,
 }
 
+impl From<SignedTokenConfigError> for svrkit_core::ApplicationError {
+    fn from(err: SignedTokenConfigError) -> Self {
+        Self::internal_with_source(err)
+    }
+}
+
 /// Error returned when encoding or decoding a signed token.
 ///
 /// Error variants and formatted messages never include the signing secret, raw token text, or
@@ -86,6 +92,12 @@ pub enum SignedTokenError {
     /// Token expiration timestamp has been reached (`now_epoch_secs >= exp_epoch_secs`).
     #[error("signed token has expired")]
     Expired,
+}
+
+impl From<SignedTokenError> for svrkit_core::ApplicationError {
+    fn from(err: SignedTokenError) -> Self {
+        Self::unauthenticated("UNAUTHENTICATED", "Authentication required").with_source(err)
+    }
 }
 
 /// Configurable-prefix HMAC-SHA256 codec for stateless signed JSON tokens.
