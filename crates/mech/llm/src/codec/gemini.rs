@@ -5,9 +5,9 @@ use serde_json::{Map, Value, json};
 use svrkit_http::HttpBaseUrl;
 
 use crate::chat::{
-    ChatCompletionRequest, ChatCompletionResponse, ChatRole, GeminiSchemaField, JsonSchemaSpec,
-    LlmProvider, ProtocolError, StreamDelta, StreamEvent, TokenUsage, ToolCall, ToolCallDelta,
-    ToolChoice,
+    ChatCompletionRequest, ChatCompletionResponse, ChatRole, ContentPart, GeminiSchemaField,
+    JsonSchemaSpec, LlmProvider, ProtocolError, StreamDelta, StreamEvent, TokenUsage, ToolCall,
+    ToolCallDelta, ToolChoice,
 };
 use crate::codec::{LlmWireCodec, PreparedProviderRequest, ProviderAuthScheme};
 use crate::sse::SseDataFrame;
@@ -203,9 +203,30 @@ pub fn build_gemini_generate_content_request(req: &ChatCompletionRequest) -> Val
                 }
             }
             ChatRole::User => {
+                let mut parts = Vec::new();
+                if !msg.content.is_empty() || msg.parts.is_empty() {
+                    parts.push(json!({ "text": msg.content }));
+                }
+                for part in &msg.parts {
+                    parts.push(match part {
+                        ContentPart::Text { text } => json!({ "text": text }),
+                        ContentPart::ImageUrl { url, .. } => {
+                            json!({ "fileData": { "fileUri": url } })
+                        }
+                        ContentPart::InlineData {
+                            mime_type,
+                            data_base64,
+                        } => json!({
+                            "inlineData": {
+                                "mimeType": mime_type,
+                                "data": data_base64,
+                            }
+                        }),
+                    });
+                }
                 contents.push(json!({
                     "role": "user",
-                    "parts": [{ "text": msg.content }],
+                    "parts": parts,
                 }));
             }
             ChatRole::Assistant => {

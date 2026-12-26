@@ -61,10 +61,10 @@ pub use codec::gemini;
 pub use codec::openai;
 
 pub use chat::{
-    ChatCompletionRequest, ChatCompletionResponse, ChatMessage, ChatRole, GeminiSchemaField,
-    JsonSchemaSpec, LlmProvider, ProtocolError, ReasoningEffort, StreamDelta, StreamEvent,
-    ThinkingConfig, ThinkingLevel, TokenUsage, ToolCall, ToolCallAccumulator, ToolCallDelta,
-    ToolChoice, ToolDefinition, strip_json_fence,
+    ChatCompletionRequest, ChatCompletionResponse, ChatMessage, ChatRole, ContentPart,
+    GeminiSchemaField, JsonSchemaSpec, LlmProvider, ProtocolError, ReasoningEffort, StreamDelta,
+    StreamEvent, ThinkingConfig, ThinkingLevel, TokenUsage, ToolCall, ToolCallAccumulator,
+    ToolCallDelta, ToolChoice, ToolDefinition, strip_json_fence,
 };
 #[cfg(feature = "http-client")]
 pub use client::{

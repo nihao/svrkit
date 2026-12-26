@@ -4,8 +4,9 @@ use serde_json::{Map, Value, json};
 use svrkit_http::{HttpBaseUrl, HttpBaseUrlError};
 
 use crate::chat::{
-    ChatCompletionRequest, ChatCompletionResponse, ChatRole, JsonSchemaSpec, LlmProvider,
-    ProtocolError, StreamDelta, StreamEvent, TokenUsage, ToolCall, ToolCallDelta, ToolChoice,
+    ChatCompletionRequest, ChatCompletionResponse, ChatRole, ContentPart, JsonSchemaSpec,
+    LlmProvider, ProtocolError, StreamDelta, StreamEvent, TokenUsage, ToolCall, ToolCallDelta,
+    ToolChoice,
 };
 use crate::codec::{LlmWireCodec, PreparedProviderRequest, ProviderAuthScheme};
 use crate::sse::SseDataFrame;
@@ -126,7 +127,33 @@ pub fn build_openai_chat_request(req: &ChatCompletionRequest) -> Value {
             };
             obj.insert("role".to_owned(), Value::String(role.to_owned()));
 
-            if msg.role == ChatRole::Assistant
+            if !msg.parts.is_empty() {
+                let mut encoded_parts = Vec::with_capacity(msg.parts.len() + 1);
+                if !msg.content.is_empty() {
+                    encoded_parts.push(json!({ "type": "text", "text": msg.content }));
+                }
+                for part in &msg.parts {
+                    encoded_parts.push(match part {
+                        ContentPart::Text { text } => json!({ "type": "text", "text": text }),
+                        ContentPart::ImageUrl { url, detail } => {
+                            let mut img = Map::new();
+                            img.insert("url".to_owned(), Value::String(url.clone()));
+                            if let Some(d) = detail {
+                                img.insert("detail".to_owned(), Value::String(d.clone()));
+                            }
+                            json!({ "type": "image_url", "image_url": Value::Object(img) })
+                        }
+                        ContentPart::InlineData {
+                            mime_type,
+                            data_base64,
+                        } => {
+                            let data_uri = format!("data:{mime_type};base64,{data_base64}");
+                            json!({ "type": "image_url", "image_url": { "url": data_uri } })
+                        }
+                    });
+                }
+                obj.insert("content".to_owned(), Value::Array(encoded_parts));
+            } else if msg.role == ChatRole::Assistant
                 && msg.content.is_empty()
                 && !msg.tool_calls.is_empty()
             {

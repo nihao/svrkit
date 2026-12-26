@@ -274,11 +274,67 @@ impl JsonSchemaSpec {
     }
 }
 
+/// Multimodal content part carried inside [`ChatMessage::parts`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    /// Plain text segment.
+    Text { text: String },
+    /// Remote or `data:` image URL (OpenAI `image_url` / Gemini `fileData`).
+    ImageUrl {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// Base64-encoded inline binary payload (Gemini `inlineData` / OpenAI `data:` URI).
+    InlineData {
+        mime_type: String,
+        data_base64: String,
+    },
+}
+
+impl ContentPart {
+    /// Creates a plain-text content part.
+    #[must_use]
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text { text: text.into() }
+    }
+
+    /// Creates an image-URL content part.
+    #[must_use]
+    pub fn image_url(url: impl Into<String>) -> Self {
+        Self::ImageUrl {
+            url: url.into(),
+            detail: None,
+        }
+    }
+
+    /// Creates an image-URL content part with explicit detail hint (e.g. `"low"` / `"high"`).
+    #[must_use]
+    pub fn image_url_with_detail(url: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::ImageUrl {
+            url: url.into(),
+            detail: Some(detail.into()),
+        }
+    }
+
+    /// Creates an inline Base64 multimodal data part (e.g. `"image/jpeg"`).
+    #[must_use]
+    pub fn inline_data(mime_type: impl Into<String>, data_base64: impl Into<String>) -> Self {
+        Self::InlineData {
+            mime_type: mime_type.into(),
+            data_base64: data_base64.into(),
+        }
+    }
+}
+
 /// Provider-neutral conversation message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: ChatRole,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<ContentPart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -294,6 +350,7 @@ impl ChatMessage {
         Self {
             role: ChatRole::System,
             content: content.into(),
+            parts: Vec::new(),
             tool_call_id: None,
             tool_name: None,
             tool_calls: Vec::new(),
@@ -306,10 +363,31 @@ impl ChatMessage {
         Self {
             role: ChatRole::User,
             content: content.into(),
+            parts: Vec::new(),
             tool_call_id: None,
             tool_name: None,
             tool_calls: Vec::new(),
         }
+    }
+
+    /// Creates a multimodal user message carrying explicit [`ContentPart`] items.
+    #[must_use]
+    pub fn user_parts(parts: Vec<ContentPart>) -> Self {
+        Self {
+            role: ChatRole::User,
+            content: String::new(),
+            parts,
+            tool_call_id: None,
+            tool_name: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    /// Attaches multimodal [`ContentPart`] items to this message.
+    #[must_use]
+    pub fn with_parts(mut self, parts: Vec<ContentPart>) -> Self {
+        self.parts = parts;
+        self
     }
 
     /// Creates an assistant text message.
@@ -318,6 +396,7 @@ impl ChatMessage {
         Self {
             role: ChatRole::Assistant,
             content: content.into(),
+            parts: Vec::new(),
             tool_call_id: None,
             tool_name: None,
             tool_calls: Vec::new(),
@@ -330,6 +409,7 @@ impl ChatMessage {
         Self {
             role: ChatRole::Assistant,
             content: content.into(),
+            parts: Vec::new(),
             tool_call_id: None,
             tool_name: None,
             tool_calls,
@@ -346,6 +426,7 @@ impl ChatMessage {
         Self {
             role: ChatRole::Tool,
             content: content.into(),
+            parts: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
             tool_name: Some(tool_name.into()),
             tool_calls: Vec::new(),
