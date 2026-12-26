@@ -7,6 +7,8 @@ description = "Zero-I/O pure identity, credential, access decision, optional pas
 
 [package.metadata.svrkit]
 role = "mechanism"
+pure_default = true
+io_modules = ["axum", "postgres", "sqlite", "testing", "tower"]
 
 [features]
 default = []

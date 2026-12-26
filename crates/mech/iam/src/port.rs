@@ -20,11 +20,11 @@ use thiserror::Error;
 use svrkit_core::EpochMs;
 
 #[cfg(feature = "access")]
-use crate::proto::access::{Grant, GrantSource, PrincipalSnapshot, Scope, ValidityWindow};
+use crate::access::{Grant, GrantSource, PrincipalSnapshot, Scope, ValidityWindow};
 #[cfg(feature = "access")]
-use crate::proto::audit::AuthzAuditRecord;
+use crate::audit::AuthzAuditRecord;
 #[cfg(feature = "identity")]
-use crate::proto::identity::{
+use crate::identity::{
     IdentityBinding, IdentityRejectReason, RefreshRotationPolicy, SessionRejectReason,
     VerifiedIdentity,
     account::{
@@ -32,9 +32,9 @@ use crate::proto::identity::{
     },
 };
 #[cfg(any(feature = "identity", feature = "access"))]
-use crate::proto::principal::PrincipalId;
+use crate::principal::PrincipalId;
 #[cfg(feature = "identity")]
-use crate::proto::principal::{PrincipalKind, PrincipalSource};
+use crate::principal::{PrincipalKind, PrincipalSource};
 
 /// Maximum bounded page size permitted by [`AuditSink::list_authz_events_for_actor`].
 #[cfg(feature = "access")]

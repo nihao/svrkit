@@ -22,7 +22,7 @@ use svrkit_core::EpochMs;
 use svrkit_core::crypto::constant_time_eq;
 use thiserror::Error;
 
-pub use crate::proto::credential::hash_opaque_token;
+pub use crate::credential::hash_opaque_token;
 
 /// Configuration error returned when constructing a [`RefreshRotationPolicy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]

@@ -10,20 +10,20 @@ use svrkit_postgres::sqlx::PgPool;
 use crate::port::IamStoreError;
 
 #[cfg(feature = "access")]
+use crate::audit::AuthzAuditRecord;
+#[cfg(feature = "identity")]
+use crate::identity::{
+    IdentityBinding, VerifiedIdentity,
+    account::{AccountRecord, AccountStatus, AccountTransition, ExternalIdentityLink},
+};
+#[cfg(feature = "access")]
 use crate::port::AuditSink;
 #[cfg(feature = "identity")]
 use crate::port::{
     AccountStore, NewSession, RefreshRotationOutcome, RotateRefreshCommand, SessionStore,
 };
-#[cfg(feature = "access")]
-use crate::proto::audit::AuthzAuditRecord;
 #[cfg(feature = "identity")]
-use crate::proto::identity::{
-    IdentityBinding, VerifiedIdentity,
-    account::{AccountRecord, AccountStatus, AccountTransition, ExternalIdentityLink},
-};
-#[cfg(feature = "identity")]
-use crate::proto::principal::{PrincipalId, PrincipalKind, PrincipalSource};
+use crate::principal::{PrincipalId, PrincipalKind, PrincipalSource};
 #[cfg(feature = "identity")]
 use svrkit_core::EpochMs;
 #[cfg(feature = "access")]

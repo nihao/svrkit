@@ -41,8 +41,8 @@ use crate::identity::{IdentityRejectReason, VerifiedIdentity, evaluate_identity}
 use crate::principal::Principal;
 #[cfg(feature = "identity")]
 pub use crate::tower::{
-    AsyncIdentityAuthenticator, AuthLookupOutcome, AuthRejection, AuthenticateLayer,
-    AuthenticateService, ErasedAuthenticator, IdentityAuthenticator, OwnedIdentityBinding,
+    AuthLookupOutcome, AuthRejection, AuthenticateLayer, AuthenticateService,
+    DynIdentityAuthenticator, ErasedAuthenticator, IdentityAuthenticator, OwnedIdentityBinding,
     OwnedIdentityFact,
 };
 #[cfg(feature = "identity")]
@@ -456,7 +456,7 @@ impl IdentityAuthConfig {
 #[cfg(feature = "identity")]
 #[derive(Clone)]
 pub struct IdentityAuthLayer {
-    authenticator: Arc<dyn IdentityAuthenticator>,
+    authenticator: Arc<dyn DynIdentityAuthenticator>,
     config: Arc<IdentityAuthConfig>,
 }
 
@@ -473,7 +473,10 @@ impl fmt::Debug for IdentityAuthLayer {
 impl IdentityAuthLayer {
     /// Creates a new [`IdentityAuthLayer`] from `authenticator` and `config`.
     #[must_use]
-    pub fn new(authenticator: Arc<dyn IdentityAuthenticator>, config: IdentityAuthConfig) -> Self {
+    pub fn new(
+        authenticator: Arc<dyn DynIdentityAuthenticator>,
+        config: IdentityAuthConfig,
+    ) -> Self {
         Self {
             authenticator,
             config: Arc::new(config),
@@ -499,7 +502,7 @@ impl<S> Layer<S> for IdentityAuthLayer {
 #[derive(Clone)]
 pub struct IdentityAuthService<S> {
     inner: S,
-    authenticator: Arc<dyn IdentityAuthenticator>,
+    authenticator: Arc<dyn DynIdentityAuthenticator>,
     config: Arc<IdentityAuthConfig>,
 }
 
@@ -601,7 +604,7 @@ where
 #[cfg(feature = "identity")]
 pub fn with_identity_auth<S>(
     router: Router<S>,
-    authenticator: Arc<dyn IdentityAuthenticator>,
+    authenticator: Arc<dyn DynIdentityAuthenticator>,
     config: IdentityAuthConfig,
 ) -> Router<S>
 where
@@ -610,7 +613,7 @@ where
     router.layer(IdentityAuthLayer::new(authenticator, config))
 }
 
-/// Wraps `router` with static-generic [`AuthenticateLayer`] backed by `A: AsyncIdentityAuthenticator`
+/// Wraps `router` with static-generic [`AuthenticateLayer`] backed by `A: IdentityAuthenticator`
 /// without per-request vtable dispatch on the authenticator.
 #[cfg(feature = "identity")]
 pub fn with_static_identity_auth<S, A>(
@@ -620,7 +623,7 @@ pub fn with_static_identity_auth<S, A>(
 ) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
-    A: AsyncIdentityAuthenticator + Clone,
+    A: IdentityAuthenticator + Clone,
 {
     let binding = config.expected_binding.clone();
     let clock = config.clock.clone();

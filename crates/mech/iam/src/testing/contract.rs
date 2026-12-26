@@ -8,7 +8,18 @@ use core::fmt;
 use svrkit_core::EpochMs;
 
 #[cfg(feature = "access")]
+use crate::access::{DenyReason, GrantRejectCause, Scope, ValidityWindow};
+#[cfg(feature = "access")]
+use crate::audit::{AuthzAuditRecord, AuthzOutcome};
+#[cfg(feature = "identity")]
+use crate::credential::hash_opaque_token;
+#[cfg(feature = "access")]
 use crate::engine::{AccessDecision, AccessEngine};
+#[cfg(feature = "identity")]
+use crate::identity::{
+    IdentityBinding, IdentityRejectReason, RefreshRotationPolicy, SessionRejectReason,
+    account::{AccountError, AccountStatus, ExternalIdentityLink},
+};
 #[cfg(all(feature = "identity", not(feature = "access")))]
 use crate::port::IamStoreError;
 #[cfg(feature = "identity")]
@@ -21,19 +32,8 @@ use crate::port::{
     OwnedPrincipalSnapshot, OwnedScope,
 };
 #[cfg(feature = "access")]
-use crate::proto::access::{DenyReason, GrantRejectCause, Scope, ValidityWindow};
-#[cfg(feature = "access")]
-use crate::proto::audit::{AuthzAuditRecord, AuthzOutcome};
-#[cfg(feature = "identity")]
-use crate::proto::credential::hash_opaque_token;
-#[cfg(feature = "identity")]
-use crate::proto::identity::{
-    IdentityBinding, IdentityRejectReason, RefreshRotationPolicy, SessionRejectReason,
-    account::{AccountError, AccountStatus, ExternalIdentityLink},
-};
-#[cfg(feature = "access")]
-use crate::proto::principal::Principal;
-use crate::proto::principal::{PrincipalId, PrincipalKind, PrincipalSource};
+use crate::principal::Principal;
+use crate::principal::{PrincipalId, PrincipalKind, PrincipalSource};
 
 fn check(cond: bool, msg: impl Into<String>) -> Result<(), String> {
     if cond { Ok(()) } else { Err(msg.into()) }

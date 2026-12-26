@@ -5,6 +5,15 @@ use std::collections::BTreeMap;
 #[cfg(any(feature = "identity", feature = "access"))]
 use std::sync::Mutex;
 
+#[cfg(feature = "access")]
+use crate::audit::{AuthzAuditRecord, AuthzOutcome};
+#[cfg(feature = "identity")]
+use crate::identity::{
+    AccessSessionRecord, IdentityBinding, IdentityFact, IdentityRejectReason, RefreshDecision,
+    RefreshSessionRecord, SessionRejectReason, VerifiedIdentity,
+    account::{AccountRecord, AccountStatus, AccountTransition, ExternalIdentityLink},
+    decide_refresh_rotation, evaluate_identity,
+};
 #[cfg(any(feature = "identity", feature = "access"))]
 use crate::is_valid_token;
 #[cfg(any(feature = "identity", feature = "access"))]
@@ -15,19 +24,10 @@ use crate::port::{
 };
 #[cfg(feature = "access")]
 use crate::port::{AuditSink, GrantStore, MAX_AUTHZ_AUDIT_LIST_LIMIT, OwnedPrincipalSnapshot};
-#[cfg(feature = "access")]
-use crate::proto::audit::{AuthzAuditRecord, AuthzOutcome};
 #[cfg(feature = "identity")]
-use crate::proto::identity::{
-    AccessSessionRecord, IdentityBinding, IdentityFact, IdentityRejectReason, RefreshDecision,
-    RefreshSessionRecord, SessionRejectReason, VerifiedIdentity,
-    account::{AccountRecord, AccountStatus, AccountTransition, ExternalIdentityLink},
-    decide_refresh_rotation, evaluate_identity,
-};
-#[cfg(feature = "identity")]
-use crate::proto::principal::{PrincipalId, PrincipalKind, PrincipalSource};
+use crate::principal::{PrincipalId, PrincipalKind, PrincipalSource};
 #[cfg(all(feature = "access", not(feature = "identity")))]
-use crate::proto::principal::{PrincipalId, PrincipalSource};
+use crate::principal::{PrincipalId, PrincipalSource};
 #[cfg(feature = "identity")]
 use svrkit_core::EpochMs;
 

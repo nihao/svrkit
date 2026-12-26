@@ -448,9 +448,9 @@ mod iam_axum_contracts {
     use svrkit::core::EpochMs;
     use svrkit::iam::access::DenyReason;
     use svrkit::iam::axum::{
-        AsyncIdentityAuthenticator, AuthLookupOutcome, AuthenticatedIdentity,
-        AuthenticatedPrincipal, IamErrorPolicy, IdentityAuthConfig, OwnedIdentityBinding,
-        OwnedIdentityFact, deny_reason_to_error, with_identity_auth,
+        AuthLookupOutcome, AuthenticatedIdentity, AuthenticatedPrincipal, IamErrorPolicy,
+        IdentityAuthConfig, IdentityAuthenticator, OwnedIdentityBinding, OwnedIdentityFact,
+        deny_reason_to_error, with_identity_auth,
     };
     use svrkit::iam::{PrincipalKind, PrincipalSource};
     use svrkit::runtime::EpochClock;
@@ -460,7 +460,7 @@ mod iam_axum_contracts {
 
     struct StaticAuth;
 
-    impl AsyncIdentityAuthenticator for StaticAuth {
+    impl IdentityAuthenticator for StaticAuth {
         async fn authenticate(&self, headers: &HeaderMap) -> AuthLookupOutcome {
             match headers
                 .get(header::AUTHORIZATION)

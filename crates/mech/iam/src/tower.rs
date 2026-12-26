@@ -1,10 +1,10 @@
 //! Framework-agnostic, static-generic Tower authentication middleware for `svrkit-iam`.
 //!
 //! [`AuthenticateLayer<A, F>`] authenticates incoming `http::Request`s using a statically
-//! dispatched [`AsyncIdentityAuthenticator`] `A` (zero per-request heap allocation or vtable
+//! dispatched [`IdentityAuthenticator`] `A` (zero per-request heap allocation or vtable
 //! dispatch for the authenticator), evaluates the returned fact via
-//! [`crate::proto::identity::evaluate_identity`], injects
-//! [`crate::proto::identity::VerifiedIdentity`] into request
+//! [`crate::identity::evaluate_identity`], injects
+//! [`crate::identity::VerifiedIdentity`] into request
 //! extensions on success, and delegates rejections to `F` without depending on Axum.
 
 #[cfg(feature = "identity")]
@@ -28,11 +28,11 @@ use svrkit_runtime::clock::EpochClock;
 use tower::{Layer, Service};
 
 #[cfg(feature = "identity")]
-use crate::proto::identity::{
+use crate::identity::{
     AccessSessionRecord, IdentityBinding, IdentityFact, IdentityRejectReason, evaluate_identity,
 };
 #[cfg(feature = "identity")]
-use crate::proto::principal::{PrincipalKind, PrincipalSource};
+use crate::principal::{PrincipalKind, PrincipalSource};
 
 /// Owned deployment context binding `(issuer, application, environment)` for middleware
 /// configuration and async authenticator outputs.
@@ -68,7 +68,7 @@ impl OwnedIdentityBinding {
 }
 
 /// Owned upstream-verified identity and session snapshot returned by an
-/// [`AsyncIdentityAuthenticator`] and evaluated by [`evaluate_identity`].
+/// [`IdentityAuthenticator`] and evaluated by [`evaluate_identity`].
 #[cfg(feature = "identity")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedIdentityFact {
@@ -94,7 +94,7 @@ impl OwnedIdentityFact {
     }
 }
 
-/// Outcome returned by [`AsyncIdentityAuthenticator::authenticate`].
+/// Outcome returned by [`IdentityAuthenticator::authenticate`].
 #[cfg(feature = "identity")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthLookupOutcome {
@@ -123,10 +123,10 @@ pub enum AuthRejection {
     Internal,
 }
 
-/// Rust 2024 native RPITIT authenticator trait for zero-allocation static dispatch in
+/// Primary zero-allocation RPITIT authenticator trait for static dispatch in
 /// [`AuthenticateLayer<A, F>`].
 #[cfg(feature = "identity")]
-pub trait AsyncIdentityAuthenticator: Send + Sync + 'static {
+pub trait IdentityAuthenticator: Send + Sync + 'static {
     /// Inspects `headers` and loads the authoritative identity/session fact from upstream stores
     /// or cryptographic verification.
     fn authenticate<'a>(
@@ -135,9 +135,10 @@ pub trait AsyncIdentityAuthenticator: Send + Sync + 'static {
     ) -> impl Future<Output = AuthLookupOutcome> + Send + 'a;
 }
 
-/// Dyn-compatible object-safe counterpart to [`AsyncIdentityAuthenticator`].
+/// Object-safe dynamic-dispatch wrapper for [`IdentityAuthenticator`]
+/// (`Arc<dyn DynIdentityAuthenticator>`).
 #[cfg(feature = "identity")]
-pub trait IdentityAuthenticator: Send + Sync + 'static {
+pub trait DynIdentityAuthenticator: Send + Sync + 'static {
     /// Inspects `headers` and loads the authoritative identity/session fact from upstream stores
     /// or cryptographic verification.
     fn authenticate<'a>(
@@ -147,20 +148,20 @@ pub trait IdentityAuthenticator: Send + Sync + 'static {
 }
 
 #[cfg(feature = "identity")]
-impl<T: AsyncIdentityAuthenticator> IdentityAuthenticator for T {
+impl<T: IdentityAuthenticator> DynIdentityAuthenticator for T {
     fn authenticate<'a>(
         &'a self,
         headers: &'a HeaderMap,
     ) -> Pin<Box<dyn Future<Output = AuthLookupOutcome> + Send + 'a>> {
-        Box::pin(AsyncIdentityAuthenticator::authenticate(self, headers))
+        Box::pin(IdentityAuthenticator::authenticate(self, headers))
     }
 }
 
-/// Wrapper letting an `Arc<dyn IdentityAuthenticator>` satisfy [`AsyncIdentityAuthenticator`] for
+/// Wrapper letting an `Arc<dyn DynIdentityAuthenticator>` satisfy [`IdentityAuthenticator`] for
 /// callers who opt into type erasure.
 #[cfg(feature = "identity")]
 #[derive(Clone)]
-pub struct ErasedAuthenticator(pub Arc<dyn IdentityAuthenticator>);
+pub struct ErasedAuthenticator(pub Arc<dyn DynIdentityAuthenticator>);
 
 #[cfg(feature = "identity")]
 impl fmt::Debug for ErasedAuthenticator {
@@ -171,7 +172,7 @@ impl fmt::Debug for ErasedAuthenticator {
 }
 
 #[cfg(feature = "identity")]
-impl AsyncIdentityAuthenticator for ErasedAuthenticator {
+impl IdentityAuthenticator for ErasedAuthenticator {
     fn authenticate<'a>(
         &'a self,
         headers: &'a HeaderMap,
@@ -180,9 +181,9 @@ impl AsyncIdentityAuthenticator for ErasedAuthenticator {
     }
 }
 
-/// Static-generic Tower [`Layer`] authenticating requests via `A: AsyncIdentityAuthenticator`,
+/// Static-generic Tower [`Layer`] authenticating requests via `A: IdentityAuthenticator`,
 /// evaluating [`evaluate_identity`] against `expected_binding` + `clock`, inserting
-/// [`crate::proto::identity::VerifiedIdentity`] into request extensions, and rendering failures
+/// [`crate::identity::VerifiedIdentity`] into request extensions, and rendering failures
 /// via `on_reject`.
 #[cfg(feature = "identity")]
 #[derive(Clone)]
@@ -268,7 +269,7 @@ impl<S, A, F, ReqBody, Resp> Service<Request<ReqBody>> for AuthenticateService<S
 where
     S: Service<Request<ReqBody>, Response = Resp> + Clone + Send + 'static,
     S::Future: Send + 'static,
-    A: AsyncIdentityAuthenticator + Clone,
+    A: IdentityAuthenticator + Clone,
     F: Fn(AuthRejection, &Extensions) -> Resp + Clone + Send + Sync + 'static,
     ReqBody: Send + 'static,
     Resp: Send + 'static,
@@ -339,7 +340,7 @@ mod tests {
     #[derive(Clone)]
     struct StaticTestAuth;
 
-    impl AsyncIdentityAuthenticator for StaticTestAuth {
+    impl IdentityAuthenticator for StaticTestAuth {
         async fn authenticate(&self, headers: &HeaderMap) -> AuthLookupOutcome {
             if headers.get("x-token").and_then(|v| v.to_str().ok()) == Some("ok") {
                 let session = AccessSessionRecord::try_new(

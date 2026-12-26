@@ -1,8 +1,19 @@
-//! Runtime-agnostic IAM orchestration engines composing [`crate::proto`] decisions with
-//! [`crate::port`] adapters and explicit caller-injected clocks.
+//! Runtime-agnostic IAM orchestration engines composing pure IAM decisions with
+//! [`crate::port`] adapters and explicit caller-injected [`svrkit_core::Clock`]s.
 
-use svrkit_core::EpochMs;
+use svrkit_core::Clock;
 
+#[cfg(feature = "access")]
+use crate::access::{AccessRequest, DenyReason, Scope, evaluate_access};
+#[cfg(feature = "access")]
+use crate::audit::AuthzAuditRecord;
+#[cfg(feature = "identity")]
+use crate::credential::hash_opaque_token;
+#[cfg(feature = "identity")]
+use crate::identity::{
+    IdentityBinding, RefreshRotationPolicy, VerifiedIdentity,
+    account::{AccountRecord, AccountStatus, AccountTransition, ExternalIdentityLink},
+};
 #[cfg(all(feature = "identity", not(feature = "access")))]
 use crate::port::IamStoreError;
 #[cfg(feature = "identity")]
@@ -12,39 +23,12 @@ use crate::port::{
 #[cfg(feature = "access")]
 use crate::port::{AuditSink, GrantStore, IamStoreError};
 #[cfg(feature = "access")]
-use crate::proto::access::{AccessRequest, DenyReason, Scope, evaluate_access};
-#[cfg(feature = "access")]
-use crate::proto::audit::AuthzAuditRecord;
+use crate::principal::Principal;
 #[cfg(feature = "identity")]
-use crate::proto::credential::hash_opaque_token;
-#[cfg(feature = "identity")]
-use crate::proto::identity::{
-    IdentityBinding, RefreshRotationPolicy, VerifiedIdentity,
-    account::{AccountRecord, AccountStatus, AccountTransition, ExternalIdentityLink},
-};
-#[cfg(feature = "access")]
-use crate::proto::principal::Principal;
-#[cfg(feature = "identity")]
-use crate::proto::principal::{PrincipalId, PrincipalKind, PrincipalSource};
-
-/// Pure clock abstraction injected into IAM orchestration engines so execution remains runtime-
-/// and wall-clock-independent.
-pub trait IamClock: Send + Sync {
-    /// Returns the current Unix epoch timestamp in milliseconds.
-    fn now_ms(&self) -> EpochMs;
-}
-
-impl<F> IamClock for F
-where
-    F: Fn() -> EpochMs + Send + Sync,
-{
-    fn now_ms(&self) -> EpochMs {
-        self()
-    }
-}
+use crate::principal::{PrincipalId, PrincipalKind, PrincipalSource};
 
 /// Runtime-agnostic identity orchestration composing [`AccountStore`], [`SessionStore`], and an
-/// injected [`IamClock`].
+/// injected [`Clock`].
 #[cfg(feature = "identity")]
 #[derive(Debug, Clone)]
 pub struct IdentityEngine<A, S, C> {
@@ -83,7 +67,7 @@ impl<A, S, C> IdentityEngine<A, S, C>
 where
     A: AccountStore,
     S: SessionStore,
-    C: IamClock,
+    C: Clock,
 {
     /// Creates a new active account timestamped by the injected clock.
     pub async fn create_account(
@@ -194,7 +178,7 @@ pub enum AccessDecision {
 }
 
 /// Runtime-agnostic authorization orchestration loading grants from [`GrantStore`], evaluating
-/// [`evaluate_access`] at an injected [`IamClock`], and appending audit records to [`AuditSink`].
+/// [`evaluate_access`] at an injected [`Clock`], and appending audit records to [`AuditSink`].
 #[cfg(feature = "access")]
 #[derive(Debug, Clone)]
 pub struct AccessEngine<G, Au, C> {
@@ -221,7 +205,7 @@ impl<G, Au, C> AccessEngine<G, Au, C>
 where
     G: GrantStore,
     Au: AuditSink,
-    C: IamClock,
+    C: Clock,
 {
     /// Loads `actor`'s snapshot, evaluates access against `(target, action)`, records an audit
     /// event under `event_id`, and returns the fail-closed [`AccessDecision`].

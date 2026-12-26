@@ -363,12 +363,13 @@ mod tests {
         );
         assert_eq!(
             codec
-                .decode_at::<SyntheticPrincipalClaims>(&token, EpochSecs(1_999_999_999))
+                .decode_at::<SyntheticPrincipalClaims>(&token, EpochSecs::from_secs(1_999_999_999))
                 .unwrap(),
             claims
         );
         assert_eq!(
-            codec.decode_at::<SyntheticPrincipalClaims>(&token, EpochSecs(2_000_000_000)),
+            codec
+                .decode_at::<SyntheticPrincipalClaims>(&token, EpochSecs::from_secs(2_000_000_000)),
             Err(SignedTokenError::Expired)
         );
 

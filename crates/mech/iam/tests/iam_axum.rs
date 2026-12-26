@@ -225,11 +225,10 @@ mod identity_and_middleware_tests {
     use svrkit_http::ProblemPolicy;
     use svrkit_iam::account::{AccountError, AccountStatus};
     use svrkit_iam::axum::{
-        AsyncIdentityAuthenticator, AuthLookupOutcome, AuthenticatedIdentity,
-        AuthenticatedPrincipal, IamErrorPolicy, IdentityAuthConfig, IdentityAuthLayer,
-        OwnedIdentityBinding, OwnedIdentityFact, account_error_to_api_error,
-        account_error_to_error, identity_reject_to_api_error, identity_reject_to_error,
-        with_identity_auth,
+        AuthLookupOutcome, AuthenticatedIdentity, AuthenticatedPrincipal, IamErrorPolicy,
+        IdentityAuthConfig, IdentityAuthLayer, IdentityAuthenticator, OwnedIdentityBinding,
+        OwnedIdentityFact, account_error_to_api_error, account_error_to_error,
+        identity_reject_to_api_error, identity_reject_to_error, with_identity_auth,
     };
     use svrkit_iam::identity::{
         AccessSessionRecord, IdentityRejectReason, SessionRejectReason, VerifiedIdentity,
@@ -287,7 +286,7 @@ mod identity_and_middleware_tests {
 
     struct HeaderDrivenAuthenticator;
 
-    impl AsyncIdentityAuthenticator for HeaderDrivenAuthenticator {
+    impl IdentityAuthenticator for HeaderDrivenAuthenticator {
         async fn authenticate(&self, headers: &HeaderMap) -> AuthLookupOutcome {
             match headers.get("x-test-auth").and_then(|v| v.to_str().ok()) {
                 Some("valid") => AuthLookupOutcome::Verified(valid_fact()),
