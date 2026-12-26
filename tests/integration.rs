@@ -861,16 +861,16 @@ async fn http_stack_observation_and_admission_compose_end_to_end() {
     use axum::routing::post;
     use tower::ServiceExt as _;
 
-    use svrkit::axum::admission::{
-        BoundedJsonWriter, ConcurrencyBudget, ResponseSlot, json_bytes_response, read_bounded_body,
-    };
-    use svrkit::axum::cors::CorsPolicy;
     use svrkit::axum::headers::{
         PROBLEM_JSON_CONTENT_TYPE, bearer_token_strict, cookie_value, extract_optional_bearer_str,
         parse_basic_auth_str, valid_ascii_header_token,
     };
+    use svrkit::axum::middleware::admission::{
+        BoundedJsonWriter, ConcurrencyBudget, ResponseSlot, json_bytes_response, read_bounded_body,
+    };
     use svrkit::axum::observation::{generate_correlation_id, route_template, target_uri};
     use svrkit::axum::routing::RouterBuilder;
+    use svrkit::axum::security::cors::CorsPolicy;
     use svrkit::axum::stack::HttpDefaults;
     use svrkit::http::origin::{OriginTlsPolicy, OriginValidationError, validate_allowed_origins};
     use svrkit::runtime::{Lifecycle, ReadinessRegistry};
@@ -1311,14 +1311,14 @@ async fn workflow_outbox_notify_end_to_end_contract() {
 
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::post;
-    use svrkit::core::{
-        ClassifyRetry, EpochMs, EpochSecs, OutboxDispatchOutcome, OutboxJob, OutboxJobSpec,
-        OutboxTopic,
+    use svrkit::core::outbox::{OutboxDispatchOutcome, OutboxJob, OutboxJobSpec, OutboxTopic};
+    use svrkit::core::{ClassifyRetry, EpochMs, EpochSecs};
+    use svrkit::http::webhook::{
+        DEFAULT_WEBHOOK_SIGNATURE_HEADER, ReplayWindow, verify_hmac_webhook_header,
     };
     use svrkit::http_client::{HttpBaseUrl, JsonTransport, TransportConfig};
     use svrkit::notify::{
-        ChannelRouter, NotificationMessage, OutboundUrlPolicy, WebhookChannel,
-        WebhookChannelConfig, verify_webhook_signature,
+        ChannelRouter, NotificationMessage, OutboundUrlPolicy, WebhookChannel, WebhookChannelConfig,
     };
     use svrkit::runtime::{OutboxWorker, OutboxWorkerConfig};
     use svrkit::sqlite::{
@@ -1438,12 +1438,13 @@ async fn workflow_outbox_notify_end_to_end_contract() {
     let deliveries = received.lock().expect("lock");
     assert_eq!(deliveries.len(), 1);
     assert!(
-        verify_webhook_signature(
-            &secret,
+        verify_hmac_webhook_header(
+            core::slice::from_ref(&secret),
+            DEFAULT_WEBHOOK_SIGNATURE_HEADER,
             &deliveries[0].0,
             &deliveries[0].1,
-            EpochSecs(1_700_000_005),
-            300,
+            EpochSecs(1_700_000_005).to_ms(),
+            ReplayWindow::from_secs(300),
         )
         .is_ok()
     );
@@ -1481,8 +1482,9 @@ async fn money_outbound_policy_send_raw_and_verified_webhook_contract() {
     use serde_json::{Value, json};
     use svrkit::axum::response::ApiError;
     use svrkit::axum::webhook::{VerifiedWebhook, WebhookVerifyConfig, WebhookVerifyLayer};
-    use svrkit::core::{
-        BasisPoints, CurrencyCode, EpochSecs, MinorAmount, Money, RoundingMode, allocate_weighted,
+    use svrkit::core::EpochSecs;
+    use svrkit::core::money::{
+        BasisPoints, CurrencyCode, MinorAmount, Money, RoundingMode, allocate_weighted,
     };
     use svrkit::http::{
         HmacSha256WebhookVerifier, OutboundUrlPolicy, ReplayWindow, sign_hmac_webhook_payload,
@@ -1588,10 +1590,9 @@ async fn money_outbound_policy_send_raw_and_verified_webhook_contract() {
 async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contract() {
     use std::sync::Arc;
 
-    use svrkit::core::{
-        ClassifyRetry, CurrencyCode, EpochMs, NonNegativeMinorAmount, OutboxJobSpec, OutboxTopic,
-        RetryClass, contains_corrupt_fact,
-    };
+    use svrkit::core::money::{CurrencyCode, NonNegativeMinorAmount};
+    use svrkit::core::outbox::{OutboxJobSpec, OutboxTopic};
+    use svrkit::core::{ClassifyRetry, EpochMs, RetryClass, contains_corrupt_fact};
     use svrkit::ledger::{
         AccountBalancePolicy, JournalDraft, NewLedgerAccount, NormalBalance, PostingLine,
         SqliteLedgerError, SqliteLedgerStore, ledger_schema_migration,

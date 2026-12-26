@@ -17,7 +17,7 @@ use svrkit::core::IdempotencyPolicy;
 use svrkit::http::IdempotencyMismatchPolicy;
 use svrkit::prelude::*;
 use svrkit::runtime::EpochClock;
-use svrkit::sqlite::{Migration, SqlitePool, idempotency_records_migration};
+use svrkit::sqlite::{Migration, SqliteIdempotencyStore, SqlitePool};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -28,7 +28,7 @@ pub struct AppState {
 
 fn migrations() -> Vec<Migration> {
     vec![
-        idempotency_records_migration(1),
+        SqliteIdempotencyStore::new().migration(1),
         Migration::new(
             2,
             "create_items",
@@ -180,7 +180,7 @@ mod tests {
             .await
             .assert_problem(StatusCode::UNPROCESSABLE_ENTITY, "IDEMPOTENCY_KEY_REUSED");
         assert_eq!(count_rows(&pool, "items"), 1);
-        assert_eq!(count_rows(&pool, "idempotency_records"), 1);
+        assert_eq!(count_rows(&pool, "idempotency_receipts"), 1);
         assert_eq!(count_rows(&pool, "test_insert_audit"), 1);
 
         client

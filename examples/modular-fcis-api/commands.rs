@@ -8,13 +8,12 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use svrkit::axum::request::{IfMatchVersion, OptionalIdempotencyKey, ParsedJson, Path};
 use svrkit::axum::response::ReplyWithEtag;
-use svrkit::core::{DataIntegrityError, compute_payload_sha256};
+use svrkit::core::{DataIntegrityError, EpochMs, IdempotencyScope, compute_payload_sha256_bytes};
 use svrkit::http::format_version_etag;
 use svrkit::prelude::*;
 use svrkit::sqlite::rusqlite::{OptionalExtension as _, Transaction, params};
 use svrkit::sqlite::{
-    IdempotencyReceipt, IdempotentExecution, SqliteError, SqliteIdempotencySpec,
-    execute_optional_idempotent,
+    IdempotentExecution, SqliteError, SqliteIdempotencyReceipt, SqliteIdempotencyStore,
 };
 
 use crate::AppState;
@@ -23,7 +22,6 @@ use crate::model::{
     decide_create, decide_rename,
 };
 
-const IDEMPOTENCY_SCOPE: &str = "GLOBAL";
 const CREATE_OPERATION: &str = "POST /v1/items";
 
 fn load_item_in_tx(tx: &Transaction<'_>, id: &ItemId) -> Result<Option<Item>, ApplicationError> {
@@ -86,31 +84,35 @@ pub async fn create_item(
     parsed: ParsedJson<CreateItemRequest, CreateItemCommand>,
 ) -> Result<ReplyWithEtag<Item>, ApiError> {
     let cmd = parsed.into_inner();
-    let digest = compute_payload_sha256(&cmd)
+    let digest = compute_payload_sha256_bytes(&cmd)
         .map_err(|err| ApiError::new(ApplicationError::internal_with_source(err)))?;
     let now_ms = state.clock.now_millis();
 
     let execution = state
         .pool
         .write_tx_async(move |tx| {
-            let spec = idem_key.as_ref().map(|key| {
-                SqliteIdempotencySpec::new(
-                    IDEMPOTENCY_SCOPE,
-                    key,
-                    CREATE_OPERATION,
-                    &digest,
-                    now_ms,
-                )
-            });
-            execute_optional_idempotent(tx, spec.as_ref(), |tx| {
+            let store = SqliteIdempotencyStore::new();
+            let work = |tx: &Transaction<'_>| {
                 let existing = load_item_in_tx(tx, &cmd.id)?;
                 let created = decide_create(&cmd, existing.as_ref(), now_ms)?;
                 insert_item_in_tx(tx, &created)?;
-                Ok::<_, ApplicationError>(IdempotencyReceipt::with_code(
+                Ok::<_, ApplicationError>(SqliteIdempotencyReceipt::with_code(
                     StatusCode::CREATED.as_u16(),
                     created,
                 ))
-            })
+            };
+            match idem_key.as_ref() {
+                Some(key) => store.execute(
+                    tx,
+                    &IdempotencyScope::GLOBAL,
+                    CREATE_OPERATION,
+                    key,
+                    &digest,
+                    EpochMs(now_ms),
+                    work,
+                ),
+                None => Ok(IdempotentExecution::Executed(work(tx)?)),
+            }
         })
         .await
         .map_err(ApiError::new)?;
@@ -196,7 +198,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use svrkit::http::{IdempotencyMismatchPolicy, status_code};
-    use svrkit::sqlite::{SqlitePool, execute_idempotent};
+    use svrkit::sqlite::SqlitePool;
 
     use crate::migrations;
 
@@ -207,6 +209,7 @@ mod tests {
         let pool = SqlitePool::open_in_memory().expect("in-memory sqlite");
         pool.migrate(&migrations()).expect("migrate");
 
+        let store = SqliteIdempotencyStore::new();
         let key = IdempotencyKey::parse_printable_128("idem-tx-1").expect("valid key");
         let cmd_a = CreateItemCommand {
             id: ItemId::parse("ord-1").expect("id"),
@@ -216,27 +219,28 @@ mod tests {
             id: ItemId::parse("ord-2").expect("id"),
             title: "Different".to_owned(),
         };
-        let digest_a = compute_payload_sha256(&cmd_a).expect("digest a");
-        let digest_b = compute_payload_sha256(&cmd_b).expect("digest b");
+        let digest_a = compute_payload_sha256_bytes(&cmd_a).expect("digest a");
+        let digest_b = compute_payload_sha256_bytes(&cmd_b).expect("digest b");
 
         let side_effects = AtomicUsize::new(0);
 
         let first = pool
             .write_tx::<_, ApplicationError, _>(|tx| {
-                let spec = SqliteIdempotencySpec::new(
-                    IDEMPOTENCY_SCOPE,
-                    &key,
+                store.execute(
+                    tx,
+                    &IdempotencyScope::GLOBAL,
                     CREATE_OPERATION,
+                    &key,
                     &digest_a,
-                    1_000,
-                );
-                execute_idempotent(tx, &spec, |tx| {
-                    side_effects.fetch_add(1, Ordering::AcqRel);
-                    let existing = load_item_in_tx(tx, &cmd_a.id)?;
-                    let created = decide_create(&cmd_a, existing.as_ref(), 1_000)?;
-                    insert_item_in_tx(tx, &created)?;
-                    Ok(IdempotencyReceipt::with_code(201, created))
-                })
+                    EpochMs(1_000),
+                    |tx| {
+                        side_effects.fetch_add(1, Ordering::AcqRel);
+                        let existing = load_item_in_tx(tx, &cmd_a.id)?;
+                        let created = decide_create(&cmd_a, existing.as_ref(), 1_000)?;
+                        insert_item_in_tx(tx, &created)?;
+                        Ok(SqliteIdempotencyReceipt::with_code(201, created))
+                    },
+                )
             })
             .expect("first execution");
         assert!(first.is_executed());
@@ -244,20 +248,21 @@ mod tests {
 
         let replayed = pool
             .write_tx::<_, ApplicationError, _>(|tx| {
-                let spec = SqliteIdempotencySpec::new(
-                    IDEMPOTENCY_SCOPE,
-                    &key,
+                store.execute(
+                    tx,
+                    &IdempotencyScope::GLOBAL,
                     CREATE_OPERATION,
+                    &key,
                     &digest_a,
-                    2_000,
-                );
-                execute_idempotent(tx, &spec, |tx| {
-                    side_effects.fetch_add(1, Ordering::AcqRel);
-                    let existing = load_item_in_tx(tx, &cmd_a.id)?;
-                    let created = decide_create(&cmd_a, existing.as_ref(), 2_000)?;
-                    insert_item_in_tx(tx, &created)?;
-                    Ok(IdempotencyReceipt::with_code(201, created))
-                })
+                    EpochMs(2_000),
+                    |tx| {
+                        side_effects.fetch_add(1, Ordering::AcqRel);
+                        let existing = load_item_in_tx(tx, &cmd_a.id)?;
+                        let created = decide_create(&cmd_a, existing.as_ref(), 2_000)?;
+                        insert_item_in_tx(tx, &created)?;
+                        Ok(SqliteIdempotencyReceipt::with_code(201, created))
+                    },
+                )
             })
             .expect("replay execution");
         assert!(replayed.is_replayed());
@@ -266,20 +271,21 @@ mod tests {
 
         let mismatch = pool
             .write_tx::<_, ApplicationError, _>(|tx| {
-                let spec = SqliteIdempotencySpec::new(
-                    IDEMPOTENCY_SCOPE,
-                    &key,
+                store.execute(
+                    tx,
+                    &IdempotencyScope::GLOBAL,
                     CREATE_OPERATION,
+                    &key,
                     &digest_b,
-                    3_000,
-                );
-                execute_idempotent(tx, &spec, |tx| {
-                    side_effects.fetch_add(1, Ordering::AcqRel);
-                    let existing = load_item_in_tx(tx, &cmd_b.id)?;
-                    let created = decide_create(&cmd_b, existing.as_ref(), 3_000)?;
-                    insert_item_in_tx(tx, &created)?;
-                    Ok(IdempotencyReceipt::with_code(201, created))
-                })
+                    EpochMs(3_000),
+                    |tx| {
+                        side_effects.fetch_add(1, Ordering::AcqRel);
+                        let existing = load_item_in_tx(tx, &cmd_b.id)?;
+                        let created = decide_create(&cmd_b, existing.as_ref(), 3_000)?;
+                        insert_item_in_tx(tx, &created)?;
+                        Ok(SqliteIdempotencyReceipt::with_code(201, created))
+                    },
+                )
             })
             .expect("mismatch outcome");
         assert_eq!(mismatch, IdempotentExecution::Mismatch);
