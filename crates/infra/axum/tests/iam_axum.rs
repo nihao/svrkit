@@ -262,16 +262,16 @@ mod identity_and_middleware_tests {
     }
 
     fn valid_session() -> AccessSessionRecord {
-        AccessSessionRecord {
-            session_id: "sess-100".to_owned(),
-            subject_id: "acct-42".to_owned(),
-            subject_active: true,
-            revoked: false,
-            issued_at_ms: 10_000,
-            min_issued_at_ms: Some(9_000),
-            access_expires_at_ms: 50_000,
-            absolute_expires_at_ms: Some(40_000),
-        }
+        AccessSessionRecord::try_new(
+            "sess-100",
+            "acct-42",
+            EpochMs::from_millis(10_000),
+            EpochMs::from_millis(50_000),
+        )
+        .expect("valid session")
+        .with_min_issued_at(Some(EpochMs::from_millis(9_000)))
+        .with_absolute_expires_at(Some(EpochMs::from_millis(40_000)))
+        .expect("valid abs")
     }
 
     fn valid_fact() -> OwnedIdentityFact {
@@ -312,9 +312,9 @@ mod identity_and_middleware_tests {
                 }
                 Some("disabled-account") => {
                     let mut fact = valid_fact();
-                    if let Some(session) = fact.session.as_mut() {
-                        session.subject_active = false;
-                    }
+                    fact.session = fact
+                        .session
+                        .map(|session| session.with_subject_active(false));
                     AuthLookupOutcome::Verified(fact)
                 }
                 Some("unavailable") => AuthLookupOutcome::ServiceUnavailable,

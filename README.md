@@ -259,51 +259,36 @@ fn main() {
 
     let expected = IdentityBinding::new("https://idp.example", "core-api", "prod");
     let now = EpochMs::from_millis(1_760_000_000_000);
-    let session = AccessSessionRecord {
-        session_id: "sess-1".to_owned(),
-        subject_id: "u-42".to_owned(),
-        subject_active: true,
-        revoked: false,
-        issued_at_ms: now.as_millis() - 10_000,
-        min_issued_at_ms: None,
-        access_expires_at_ms: now.as_millis() + 60_000,
-        absolute_expires_at_ms: None,
-    };
+    let session = AccessSessionRecord::try_new(
+        "sess-1",
+        "u-42",
+        now.saturating_sub(10_000),
+        now.saturating_add(60_000),
+    )
+    .expect("valid session");
     let verified = evaluate_identity(
-        &IdentityFact {
-            session: Some(&session),
-            binding: expected,
-            principal_kind: PrincipalKind::User,
-            source: PrincipalSource::OpaqueSession,
-            revocation_watermark: None,
-        },
+        &IdentityFact::new(
+            Some(&session),
+            expected,
+            PrincipalKind::User,
+            PrincipalSource::OpaqueSession,
+        ),
         expected,
         now,
     )
     .expect("verified identity");
 
     let target = Scope::resource("workspace", "ws-1");
-    let grants = [Grant {
-        source: GrantSource::Role("editor"),
-        scope: target,
-        actions: &["item.write"],
-        revoked: false,
-        validity: ValidityWindow::always(),
-    }];
+    let grants = [Grant::try_new(GrantSource::Role("editor"), target, &["item.write"])
+        .expect("valid grant")
+        .with_validity(ValidityWindow::always())];
     let evidence = evaluate_access(
-        &AccessRequest {
-            actor: verified.principal(),
-            actor_snapshot: PrincipalSnapshot {
-                principal: &verified.principal().id,
-                active: true,
-                revoked: false,
-                grants: &grants,
-            },
+        &AccessRequest::new(
+            verified.principal(),
+            PrincipalSnapshot::new(&verified.principal().id, &grants),
             target,
-            action: "item.write",
-            oauth_allowed_actions: None,
-            delegation: None,
-        },
+            "item.write",
+        ),
         now,
     )
     .expect("authorized");

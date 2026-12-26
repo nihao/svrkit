@@ -524,23 +524,24 @@ impl SqliteIamStore {
         let effective_revoked = session_revoked
             || session_revoked_at_ms.is_some()
             || session_auth_version != account.auth_version;
-        let access_record = AccessSessionRecord {
+        let access_record = AccessSessionRecord::try_new(
             session_id,
-            subject_id: account.principal_id.as_str().to_owned(),
-            subject_active: account.status.is_active(),
-            revoked: effective_revoked,
-            issued_at_ms,
-            min_issued_at_ms: None,
-            access_expires_at_ms,
-            absolute_expires_at_ms,
-        };
-        let fact = IdentityFact {
-            session: Some(&access_record),
-            binding: IdentityBinding::new(&issuer, &application, &environment),
-            principal_kind: account.kind,
+            account.principal_id.as_str(),
+            EpochMs::from_millis(issued_at_ms),
+            EpochMs::from_millis(access_expires_at_ms),
+        )
+        .map_err(|err| SqliteIamError::Identity(IdentityRejectReason::Session(err)))?
+        .with_subject_active(account.status.is_active())
+        .with_revoked(effective_revoked)
+        .with_absolute_expires_at(absolute_expires_at_ms.map(EpochMs::from_millis))
+        .map_err(|err| SqliteIamError::Identity(IdentityRejectReason::Session(err)))?;
+        let fact = IdentityFact::new(
+            Some(&access_record),
+            IdentityBinding::new(&issuer, &application, &environment),
+            account.kind,
             source,
-            revocation_watermark: account.revocation_watermark,
-        };
+        )
+        .with_revocation_watermark(account.revocation_watermark);
 
         Ok(evaluate_identity(&fact, expected_binding, now)?)
     }
@@ -584,12 +585,7 @@ impl SqliteIamStore {
 
         let loaded = load_refresh_session(tx, presented_refresh_hash)?;
         let Some(loaded) = loaded else {
-            return match decide_refresh_rotation(
-                None,
-                presented_refresh_hash,
-                now.as_millis(),
-                &policy,
-            ) {
+            return match decide_refresh_rotation(None, presented_refresh_hash, now, &policy) {
                 RefreshDecision::RejectUnauthorized { reason } => {
                     Err(SqliteIamError::Session(reason))
                 }
@@ -604,30 +600,24 @@ impl SqliteIamStore {
 
         let effective_revoked =
             loaded.revoked || loaded.auth_version != loaded.account.auth_version;
-        let refresh_record = RefreshSessionRecord {
-            session_id: loaded.session_id.clone(),
-            subject_id: loaded.account.principal_id.as_str().to_owned(),
-            subject_active: loaded.account.status.is_active(),
-            revoked: effective_revoked,
-            current_refresh_hash: loaded.current_refresh_hash,
-            previous_refresh_hash: loaded.previous_refresh_hash,
-            presented_token_consumed: false,
-            issued_at_ms: loaded.issued_at_ms,
-            min_issued_at_ms: loaded.account.revocation_watermark.map(EpochMs::as_millis),
-            refresh_expires_at_ms: loaded.refresh_expires_at_ms,
-            absolute_expires_at_ms: loaded.absolute_expires_at_ms,
-        };
+        let refresh_record = RefreshSessionRecord::try_new(
+            loaded.session_id.clone(),
+            loaded.account.principal_id.as_str(),
+            loaded.current_refresh_hash,
+            EpochMs::from_millis(loaded.issued_at_ms),
+            EpochMs::from_millis(loaded.refresh_expires_at_ms),
+        )?
+        .with_subject_active(loaded.account.status.is_active())
+        .with_revoked(effective_revoked)
+        .with_previous_refresh_hash(loaded.previous_refresh_hash)
+        .with_min_issued_at(loaded.account.revocation_watermark)
+        .with_absolute_expires_at(loaded.absolute_expires_at_ms.map(EpochMs::from_millis))?;
 
-        match decide_refresh_rotation(
-            Some(&refresh_record),
-            presented_refresh_hash,
-            now.as_millis(),
-            &policy,
-        ) {
+        match decide_refresh_rotation(Some(&refresh_record), presented_refresh_hash, now, &policy) {
             RefreshDecision::Rotated {
                 session_id,
-                next_access_expires_at_ms,
-                next_refresh_expires_at_ms,
+                next_access_expires_at,
+                next_refresh_expires_at,
                 ..
             } => {
                 let mut stmt = tx
@@ -645,8 +635,8 @@ impl SqliteIamStore {
                 let updated = match stmt.execute(params![
                     next_access_hash,
                     next_refresh_hash,
-                    next_access_expires_at_ms,
-                    next_refresh_expires_at_ms,
+                    next_access_expires_at.as_millis(),
+                    next_refresh_expires_at.as_millis(),
                     session_id,
                 ]) {
                     Ok(n) => n,
@@ -671,13 +661,13 @@ impl SqliteIamStore {
                     session_id,
                     principal_id: loaded.account.principal_id,
                     auth_version: loaded.auth_version,
-                    access_expires_at: EpochMs::from_millis(next_access_expires_at_ms),
-                    refresh_expires_at: EpochMs::from_millis(next_refresh_expires_at_ms),
+                    access_expires_at: next_access_expires_at,
+                    refresh_expires_at: next_refresh_expires_at,
                 })
             }
             RefreshDecision::RevokeFamilyAndReject {
                 session_id,
-                revoked_at_ms,
+                revoked_at,
                 ..
             } => {
                 let mut stmt = tx
@@ -688,7 +678,7 @@ impl SqliteIamStore {
                          WHERE session_id = ?2",
                     )
                     .map_err(SqliteError::from)?;
-                stmt.execute(params![revoked_at_ms, session_id])
+                stmt.execute(params![revoked_at.as_millis(), session_id])
                     .map_err(SqliteError::from)?;
 
                 Ok(SqliteRefreshOutcome::FamilyRevoked {

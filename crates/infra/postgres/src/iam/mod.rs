@@ -461,14 +461,14 @@ mod tests {
         };
         let (rec, _) = decode_refresh_session_row(&decoded, base_refresh.clone(), "hash-cur")
             .expect("valid refresh");
-        assert!(!rec.presented_token_consumed);
+        assert!(!rec.presented_token_consumed());
 
         // When a concurrent double-rotation moved both current and previous past the presented hash,
         // `presented_token_consumed` must be set to true so RFC 9700 revokes the family.
         let (double_rotated, _) =
             decode_refresh_session_row(&decoded, base_refresh.clone(), "hash-older")
                 .expect("double-rotated decode");
-        assert!(double_rotated.presented_token_consumed);
+        assert!(double_rotated.presented_token_consumed());
 
         assert!(matches!(
             decode_refresh_session_row(

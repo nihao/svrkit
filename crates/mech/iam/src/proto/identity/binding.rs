@@ -72,14 +72,45 @@ impl<'a> IdentityBinding<'a> {
 ///
 /// All fields must be populated from trusted server-side lookups or verified upstream credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct IdentityFact<'a> {
     pub session: Option<&'a AccessSessionRecord>,
     pub binding: IdentityBinding<'a>,
     pub principal_kind: PrincipalKind,
     pub source: PrincipalSource,
     /// Optional subject-wide revocation watermark merged monotonically (`max`) with
-    /// `session.min_issued_at_ms`.
+    /// `session.min_issued_at()`.
     pub revocation_watermark: Option<EpochMs>,
+}
+
+impl<'a> IdentityFact<'a> {
+    /// Constructs an [`IdentityFact`] from upstream-verified facts.
+    #[must_use]
+    pub const fn new(
+        session: Option<&'a AccessSessionRecord>,
+        binding: IdentityBinding<'a>,
+        principal_kind: PrincipalKind,
+        source: PrincipalSource,
+    ) -> Self {
+        Self {
+            session,
+            binding,
+            principal_kind,
+            source,
+            revocation_watermark: None,
+        }
+    }
+
+    /// Attaches an optional subject-wide revocation watermark merged monotonically with the
+    /// session's `min_issued_at`.
+    #[must_use]
+    pub const fn with_revocation_watermark(
+        mut self,
+        revocation_watermark: Option<EpochMs>,
+    ) -> Self {
+        self.revocation_watermark = revocation_watermark;
+        self
+    }
 }
 
 /// Fail-closed rejection reason returned by [`IdentityBinding::verify_against`] and
@@ -171,29 +202,23 @@ pub fn evaluate_identity(
     now: EpochMs,
 ) -> Result<VerifiedIdentity, IdentityRejectReason> {
     fact.binding.verify_against(expected)?;
-    let active = match (
-        fact.session,
-        fact.revocation_watermark.map(EpochMs::as_millis),
-    ) {
+    let active = match (fact.session, fact.revocation_watermark) {
         (Some(record), Some(watermark))
-            if record.min_issued_at_ms.is_none_or(|min| watermark > min) =>
+            if record.min_issued_at().is_none_or(|min| watermark > min) =>
         {
-            let adjusted = AccessSessionRecord {
-                min_issued_at_ms: Some(watermark),
-                ..record.clone()
-            };
-            super::session::evaluate_access_session_at(Some(&adjusted), now)?
+            let adjusted = record.clone().with_min_issued_at(Some(watermark));
+            super::session::evaluate_access_session(Some(&adjusted), now)?
         }
-        (session, _) => super::session::evaluate_access_session_at(session, now)?,
+        (session, _) => super::session::evaluate_access_session(session, now)?,
     };
 
-    let principal_id = PrincipalId::parse(&active.subject_id)
+    let principal_id = PrincipalId::parse(active.subject_id())
         .map_err(|_| IdentityRejectReason::InvalidPrincipalId)?;
 
     Ok(VerifiedIdentity {
         principal: Principal::new(principal_id, fact.principal_kind, fact.source),
-        session_id: active.session_id,
-        effective_expires_at: EpochMs::from_millis(active.effective_expires_at_ms),
+        session_id: active.session_id().to_owned(),
+        effective_expires_at: active.effective_expires_at(),
         issuer: fact.binding.issuer.to_owned(),
         application: fact.binding.application.to_owned(),
         environment: fact.binding.environment.to_owned(),
@@ -240,31 +265,31 @@ mod tests {
             assert_eq!(presented.verify_against(target), Err(err));
         }
 
-        let record = AccessSessionRecord {
-            session_id: "sess-1".to_owned(),
-            subject_id: "acct-42".to_owned(),
-            subject_active: true,
-            revoked: false,
-            issued_at_ms: 10_000,
-            min_issued_at_ms: Some(9_000),
-            access_expires_at_ms: 50_000,
-            absolute_expires_at_ms: Some(40_000),
-        };
-        let record_without_min = AccessSessionRecord {
-            min_issued_at_ms: None,
-            ..record.clone()
-        };
-        let record_bad_subject = AccessSessionRecord {
-            subject_id: " acct-42 ".to_owned(),
-            ..record.clone()
-        };
-        let base = IdentityFact {
-            session: Some(&record),
-            binding: expected,
-            principal_kind: PrincipalKind::User,
-            source: PrincipalSource::OpaqueSession,
-            revocation_watermark: Some(EpochMs::from_millis(10_000)),
-        };
+        let record = AccessSessionRecord::try_new(
+            "sess-1",
+            "acct-42",
+            EpochMs::from_millis(10_000),
+            EpochMs::from_millis(50_000),
+        )
+        .expect("valid session")
+        .with_min_issued_at(Some(EpochMs::from_millis(9_000)))
+        .with_absolute_expires_at(Some(EpochMs::from_millis(40_000)))
+        .expect("valid absolute expiry");
+        let record_without_min = record.clone().with_min_issued_at(None);
+        let record_bad_subject = AccessSessionRecord::try_new(
+            "sess-1",
+            " acct-42 ",
+            EpochMs::from_millis(10_000),
+            EpochMs::from_millis(50_000),
+        )
+        .expect("non-empty subject passes session check");
+        let base = IdentityFact::new(
+            Some(&record),
+            expected,
+            PrincipalKind::User,
+            PrincipalSource::OpaqueSession,
+        )
+        .with_revocation_watermark(Some(EpochMs::from_millis(10_000)));
 
         let verified =
             evaluate_identity(&base, expected, EpochMs::from_millis(39_999)).expect("valid");

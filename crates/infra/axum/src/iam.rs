@@ -425,13 +425,13 @@ impl OwnedIdentityFact {
     /// Borrows this owned snapshot as a `svrkit-iam` [`IdentityFact`].
     #[must_use]
     pub fn as_fact(&self) -> IdentityFact<'_> {
-        IdentityFact {
-            session: self.session.as_ref(),
-            binding: self.binding.as_binding(),
-            principal_kind: self.principal_kind,
-            source: self.source,
-            revocation_watermark: self.revocation_watermark,
-        }
+        IdentityFact::new(
+            self.session.as_ref(),
+            self.binding.as_binding(),
+            self.principal_kind,
+            self.source,
+        )
+        .with_revocation_watermark(self.revocation_watermark)
     }
 }
 

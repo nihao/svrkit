@@ -1780,26 +1780,19 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                 PrincipalKind::User,
                 PrincipalSource::OpaqueSession,
             );
-            let grants = [Grant {
-                source: GrantSource::Role("editor"),
-                scope: Scope::resource("doc", "doc-1"),
-                actions: &["doc.read"],
-                revoked: false,
-                validity: ValidityWindow::always(),
-            }];
-            let allow_req = AccessRequest {
-                actor: &actor,
-                actor_snapshot: PrincipalSnapshot {
-                    principal: &actor.id,
-                    active: true,
-                    revoked: false,
-                    grants: &grants,
-                },
-                target: Scope::resource("doc", "doc-1"),
-                action: "doc.read",
-                oauth_allowed_actions: None,
-                delegation: None,
-            };
+            let grants = [Grant::try_new(
+                GrantSource::Role("editor"),
+                Scope::resource("doc", "doc-1"),
+                &["doc.read"],
+            )
+            .expect("valid grant")
+            .with_validity(ValidityWindow::always())];
+            let allow_req = AccessRequest::new(
+                &actor,
+                PrincipalSnapshot::new(&actor.id, &grants),
+                Scope::resource("doc", "doc-1"),
+                "doc.read",
+            );
             let allow_ev =
                 evaluate_access(&allow_req, EpochMs::from_millis(20_000)).expect("allowed");
             let allow_rec = AuthzAuditRecord::from_access_allow(
@@ -1808,10 +1801,8 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                 Some("corr-allow"),
             );
 
-            let deny_req = AccessRequest {
-                action: "doc.delete",
-                ..allow_req
-            };
+            let mut deny_req = allow_req;
+            deny_req.action = "doc.delete";
             let deny_reason =
                 evaluate_access(&deny_req, EpochMs::from_millis(21_000)).expect_err("denied");
             let deny_rec = AuthzAuditRecord::from_access_deny(

@@ -248,25 +248,27 @@ pub(super) fn evaluate_decoded_access_row(
         row.session_auth_version,
     )?;
 
-    let session_record = AccessSessionRecord {
-        session_id: row.session_id,
-        subject_id: account.principal_id.as_str().to_owned(),
-        subject_active: account.status.is_active(),
-        revoked: row.revoked
-            || row.revoked_at_ms.is_some()
-            || session_auth_version != account.auth_version,
-        issued_at_ms: row.issued_at_ms,
-        min_issued_at_ms: account.revocation_watermark.map(EpochMs::as_millis),
-        access_expires_at_ms: row.access_expires_at_ms,
-        absolute_expires_at_ms: row.absolute_expires_at_ms,
-    };
-    let fact = IdentityFact {
-        session: Some(&session_record),
-        binding: IdentityBinding::new(&row.issuer, &row.application, &row.environment),
-        principal_kind: account.kind,
+    let session_record = AccessSessionRecord::try_new(
+        row.session_id,
+        account.principal_id.as_str(),
+        EpochMs::from_millis(row.issued_at_ms),
+        EpochMs::from_millis(row.access_expires_at_ms),
+    )
+    .map_err(|err| PgIamError::Identity(IdentityRejectReason::Session(err)))?
+    .with_subject_active(account.status.is_active())
+    .with_revoked(
+        row.revoked || row.revoked_at_ms.is_some() || session_auth_version != account.auth_version,
+    )
+    .with_min_issued_at(account.revocation_watermark)
+    .with_absolute_expires_at(row.absolute_expires_at_ms.map(EpochMs::from_millis))
+    .map_err(|err| PgIamError::Identity(IdentityRejectReason::Session(err)))?;
+    let fact = IdentityFact::new(
+        Some(&session_record),
+        IdentityBinding::new(&row.issuer, &row.application, &row.environment),
+        account.kind,
         source,
-        revocation_watermark: account.revocation_watermark,
-    };
+    )
+    .with_revocation_watermark(account.revocation_watermark);
     evaluate_identity(&fact, expected_binding, now).map_err(PgIamError::Identity)
 }
 
@@ -374,21 +376,23 @@ pub(super) fn decode_refresh_session_row(
     });
     let presented_token_consumed = !matches_current && !matches_previous;
 
-    let refresh_record = RefreshSessionRecord {
-        session_id: row.session_id,
-        subject_id: account.principal_id.as_str().to_owned(),
-        subject_active: account.status.is_active(),
-        revoked: row.revoked
-            || row.revoked_at_ms.is_some()
-            || session_auth_version != account.auth_version,
+    let refresh_record = RefreshSessionRecord::try_new(
+        row.session_id,
+        account.principal_id.as_str(),
         current_refresh_hash,
-        previous_refresh_hash: row.previous_refresh_hash,
-        presented_token_consumed,
-        issued_at_ms: row.issued_at_ms,
-        min_issued_at_ms: account.revocation_watermark.map(EpochMs::as_millis),
-        refresh_expires_at_ms,
-        absolute_expires_at_ms: row.absolute_expires_at_ms,
-    };
+        EpochMs::from_millis(row.issued_at_ms),
+        EpochMs::from_millis(refresh_expires_at_ms),
+    )
+    .map_err(PgIamError::Session)?
+    .with_subject_active(account.status.is_active())
+    .with_revoked(
+        row.revoked || row.revoked_at_ms.is_some() || session_auth_version != account.auth_version,
+    )
+    .with_previous_refresh_hash(row.previous_refresh_hash)
+    .with_presented_token_consumed(presented_token_consumed)
+    .with_min_issued_at(account.revocation_watermark)
+    .with_absolute_expires_at(row.absolute_expires_at_ms.map(EpochMs::from_millis))
+    .map_err(PgIamError::Session)?;
     let binding = OwnedIdentityBinding {
         issuer: row.issuer,
         application: row.application,

@@ -396,13 +396,7 @@ impl PgIamStore {
             .await?;
 
         let Some(row) = row else {
-            let fact = IdentityFact {
-                session: None,
-                binding: expected_binding,
-                principal_kind: PrincipalKind::User,
-                source,
-                revocation_watermark: None,
-            };
+            let fact = IdentityFact::new(None, expected_binding, PrincipalKind::User, source);
             return evaluate_identity(&fact, expected_binding, now).map_err(PgIamError::Identity);
         };
 
@@ -540,16 +534,11 @@ impl PgIamStore {
             .verify_against(expected_binding)
             .map_err(PgIamError::Identity)?;
 
-        match decide_refresh_rotation(
-            Some(&refresh_record),
-            presented_refresh_hash,
-            now.as_millis(),
-            &policy,
-        ) {
+        match decide_refresh_rotation(Some(&refresh_record), presented_refresh_hash, now, &policy) {
             RefreshDecision::Rotated {
                 session_id,
-                next_access_expires_at_ms,
-                next_refresh_expires_at_ms,
+                next_access_expires_at,
+                next_refresh_expires_at,
                 ..
             } => {
                 let update_sql = format!(
@@ -564,8 +553,8 @@ impl PgIamStore {
                 let updated = sqlx::query(&update_sql)
                     .bind(next_access_hash)
                     .bind(next_refresh_hash)
-                    .bind(next_access_expires_at_ms)
-                    .bind(next_refresh_expires_at_ms)
+                    .bind(next_access_expires_at.as_millis())
+                    .bind(next_refresh_expires_at.as_millis())
                     .bind(&session_id)
                     .execute(&mut **tx)
                     .await
@@ -590,13 +579,13 @@ impl PgIamStore {
                     session_id,
                     principal_id: account.principal_id,
                     principal_kind: account.kind,
-                    access_expires_at: EpochMs::from_millis(next_access_expires_at_ms),
-                    refresh_expires_at: EpochMs::from_millis(next_refresh_expires_at_ms),
+                    access_expires_at: next_access_expires_at,
+                    refresh_expires_at: next_refresh_expires_at,
                 })
             }
             RefreshDecision::RevokeFamilyAndReject {
                 session_id,
-                revoked_at_ms,
+                revoked_at,
                 reason,
                 ..
             } => {
@@ -607,7 +596,7 @@ impl PgIamStore {
                      WHERE session_id = $2"
                 );
                 let updated = sqlx::query(&revoke_sql)
-                    .bind(revoked_at_ms)
+                    .bind(revoked_at.as_millis())
                     .bind(&session_id)
                     .execute(&mut **tx)
                     .await?
@@ -624,7 +613,7 @@ impl PgIamStore {
                 Ok(PgRefreshOutcome::FamilyRevoked {
                     session_id,
                     principal_id: account.principal_id,
-                    revoked_at: EpochMs::from_millis(revoked_at_ms),
+                    revoked_at,
                     reason,
                 })
             }
@@ -798,7 +787,7 @@ fn reject_unrecognized_refresh(
     now: EpochMs,
     policy: &RefreshRotationPolicy,
 ) -> Result<PgRefreshOutcome, PgIamError> {
-    match decide_refresh_rotation(None, "", now.as_millis(), policy) {
+    match decide_refresh_rotation(None, "", now, policy) {
         RefreshDecision::RejectUnauthorized { reason } => Err(PgIamError::Session(reason)),
         RefreshDecision::Rotated { .. } | RefreshDecision::RevokeFamilyAndReject { .. } => {
             Err(PgIamError::Session(SessionRejectReason::Unrecognized))

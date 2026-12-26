@@ -552,13 +552,13 @@ mod problem_and_idempotency_core {
 #[cfg(feature = "iam-identity")]
 mod auth_contracts {
     use serde::{Deserialize, Serialize};
+    use svrkit::core::EpochMs;
     use svrkit::iam::credential::{
         ExpiringClaims, SignedTokenCodec, SignedTokenError, hash_opaque_token,
     };
     use svrkit::iam::identity::{
-        AccessSessionRecord, ActiveAccessSession, RefreshDecision, RefreshRotationPolicy,
-        RefreshSessionRecord, SessionRejectReason, decide_refresh_rotation,
-        evaluate_access_session,
+        AccessSessionRecord, RefreshDecision, RefreshRotationPolicy, RefreshSessionRecord,
+        SessionRejectReason, decide_refresh_rotation, evaluate_access_session,
     };
 
     // Independently generated synthetic SPT1 golden vector (HMAC-SHA256 + base64url no-pad).
@@ -693,50 +693,46 @@ mod auth_contracts {
         assert_eq!(hash_v1, REFRESH_V1_SHA256_GOLDEN);
         assert_eq!(hash_v2, REFRESH_V2_SHA256_GOLDEN);
 
-        let base_access = AccessSessionRecord {
-            session_id: "sess-sport-01".to_owned(),
-            subject_id: "u-org-001".to_owned(),
-            subject_active: true,
-            revoked: false,
-            issued_at_ms: 1_760_000_000_000,
-            min_issued_at_ms: Some(1_759_999_000_000),
-            access_expires_at_ms: 1_760_007_200_000,
-            absolute_expires_at_ms: Some(1_762_592_000_000),
-        };
+        let ms = EpochMs::from_millis;
+        let base_access = AccessSessionRecord::try_new(
+            "sess-sport-01",
+            "u-org-001",
+            ms(1_760_000_000_000),
+            ms(1_760_007_200_000),
+        )
+        .expect("valid access")
+        .with_min_issued_at(Some(ms(1_759_999_000_000)))
+        .with_absolute_expires_at(Some(ms(1_762_592_000_000)))
+        .expect("valid abs");
+        let active = evaluate_access_session(Some(&base_access), ms(1_760_007_199_999))
+            .expect("active session");
+        assert_eq!(active.session_id(), "sess-sport-01");
+        assert_eq!(active.subject_id(), "u-org-001");
+        assert_eq!(active.effective_expires_at(), ms(1_760_007_200_000));
         assert_eq!(
-            evaluate_access_session(Some(&base_access), 1_760_007_199_999),
-            Ok(ActiveAccessSession {
-                session_id: "sess-sport-01".to_owned(),
-                subject_id: "u-org-001".to_owned(),
-                effective_expires_at_ms: 1_760_007_200_000,
-            })
-        );
-        assert_eq!(
-            evaluate_access_session(Some(&base_access), 1_760_007_200_000),
+            evaluate_access_session(Some(&base_access), ms(1_760_007_200_000)),
             Err(SessionRejectReason::Expired)
         );
         assert_eq!(
             evaluate_access_session(
-                Some(&AccessSessionRecord {
-                    min_issued_at_ms: Some(1_760_000_000_001),
-                    ..base_access.clone()
-                }),
-                1_760_000_001_000,
+                Some(
+                    &base_access
+                        .clone()
+                        .with_min_issued_at(Some(ms(1_760_000_000_001)))
+                ),
+                ms(1_760_000_001_000),
             ),
             Err(SessionRejectReason::Revoked)
         );
         assert_eq!(
             evaluate_access_session(
-                Some(&AccessSessionRecord {
-                    subject_active: false,
-                    ..base_access
-                }),
-                1_760_000_001_000,
+                Some(&base_access.with_subject_active(false)),
+                ms(1_760_000_001_000),
             ),
             Err(SessionRejectReason::SubjectDisabled)
         );
         assert_eq!(
-            evaluate_access_session(None, 1_760_000_001_000),
+            evaluate_access_session(None, ms(1_760_000_001_000)),
             Err(SessionRejectReason::Unrecognized)
         );
 
@@ -745,54 +741,55 @@ mod auth_contracts {
         let policy = RefreshRotationPolicy::new(access_ttl_ms, refresh_ttl_ms).expect("policy");
         let now_ms = 1_760_001_000_000;
 
-        let mut session = RefreshSessionRecord {
-            session_id: "sess-sport-01".to_owned(),
-            subject_id: "u-org-001".to_owned(),
-            subject_active: true,
-            revoked: false,
-            current_refresh_hash: hash_v1.clone(),
-            previous_refresh_hash: None,
-            presented_token_consumed: false,
-            issued_at_ms: 1_760_000_000_000,
-            min_issued_at_ms: None,
-            refresh_expires_at_ms: 1_760_000_000_000 + refresh_ttl_ms,
-            absolute_expires_at_ms: None,
-        };
+        let session = RefreshSessionRecord::try_new(
+            "sess-sport-01",
+            "u-org-001",
+            hash_v1.clone(),
+            ms(1_760_000_000_000),
+            ms(1_760_000_000_000 + refresh_ttl_ms),
+        )
+        .expect("valid refresh");
 
         assert_eq!(
-            decide_refresh_rotation(Some(&session), &hash_v1, now_ms, &policy),
+            decide_refresh_rotation(Some(&session), &hash_v1, ms(now_ms), &policy),
             RefreshDecision::Rotated {
                 session_id: "sess-sport-01".to_owned(),
                 subject_id: "u-org-001".to_owned(),
-                next_access_expires_at_ms: now_ms + access_ttl_ms,
-                next_refresh_expires_at_ms: now_ms + refresh_ttl_ms,
+                next_access_expires_at: ms(now_ms + access_ttl_ms),
+                next_refresh_expires_at: ms(now_ms + refresh_ttl_ms),
             }
         );
 
-        session.previous_refresh_hash = Some(hash_v1.clone());
-        session.current_refresh_hash = hash_v2.clone();
-        session.refresh_expires_at_ms = now_ms + refresh_ttl_ms;
+        let rotated = RefreshSessionRecord::try_new(
+            "sess-sport-01",
+            "u-org-001",
+            hash_v2.clone(),
+            ms(1_760_000_000_000),
+            ms(now_ms + refresh_ttl_ms),
+        )
+        .expect("rotated refresh")
+        .with_previous_refresh_hash(Some(hash_v1.clone()));
 
         let replay_ts = now_ms + 5_000;
         assert_eq!(
-            decide_refresh_rotation(Some(&session), &hash_v1, replay_ts, &policy),
+            decide_refresh_rotation(Some(&rotated), &hash_v1, ms(replay_ts), &policy),
             RefreshDecision::RevokeFamilyAndReject {
                 session_id: "sess-sport-01".to_owned(),
                 subject_id: "u-org-001".to_owned(),
-                revoked_at_ms: replay_ts,
+                revoked_at: ms(replay_ts),
                 reason: SessionRejectReason::ReplayDetected,
             }
         );
 
-        session.revoked = true;
+        let revoked = rotated.with_revoked(true);
         assert_eq!(
-            decide_refresh_rotation(Some(&session), &hash_v2, now_ms + 6_000, &policy),
+            decide_refresh_rotation(Some(&revoked), &hash_v2, ms(now_ms + 6_000), &policy),
             RefreshDecision::RejectUnauthorized {
                 reason: SessionRejectReason::Revoked,
             }
         );
         assert_eq!(
-            decide_refresh_rotation(None, &hash_v2, now_ms + 6_000, &policy),
+            decide_refresh_rotation(None, &hash_v2, ms(now_ms + 6_000), &policy),
             RefreshDecision::RejectUnauthorized {
                 reason: SessionRejectReason::Unrecognized,
             }

@@ -372,23 +372,37 @@ impl SessionStore for MemoryIamStore {
                 )
             })?;
         let auth_version_revoked = sess.auth_version != account.auth_version;
-        let record = AccessSessionRecord {
-            session_id: sess.session_id.clone(),
-            subject_id: sess.principal_id.as_str().to_owned(),
-            subject_active: account.status.is_active(),
-            revoked: sess.revoked || auth_version_revoked,
-            issued_at_ms: sess.issued_at.as_millis(),
-            min_issued_at_ms: account.revocation_watermark.map(EpochMs::as_millis),
-            access_expires_at_ms: sess.access_expires_at.as_millis(),
-            absolute_expires_at_ms: sess.absolute_expires_at.map(EpochMs::as_millis),
-        };
-        let fact = IdentityFact {
-            session: Some(&record),
-            binding: IdentityBinding::new(&sess.issuer, &sess.application, &sess.environment),
-            principal_kind: account.kind,
+        let record = AccessSessionRecord::try_new(
+            sess.session_id.clone(),
+            sess.principal_id.as_str(),
+            sess.issued_at,
+            sess.access_expires_at,
+        )
+        .map_err(|_| {
+            svrkit_core::DataIntegrityError::new(
+                "iam_sessions",
+                "access_expires_at_ms",
+                "stored access session violates timestamp invariants",
+            )
+        })?
+        .with_subject_active(account.status.is_active())
+        .with_revoked(sess.revoked || auth_version_revoked)
+        .with_min_issued_at(account.revocation_watermark)
+        .with_absolute_expires_at(sess.absolute_expires_at)
+        .map_err(|_| {
+            svrkit_core::DataIntegrityError::new(
+                "iam_sessions",
+                "absolute_expires_at_ms",
+                "stored absolute_expires_at precedes issued_at",
+            )
+        })?;
+        let fact = IdentityFact::new(
+            Some(&record),
+            IdentityBinding::new(&sess.issuer, &sess.application, &sess.environment),
+            account.kind,
             source,
-            revocation_watermark: account.revocation_watermark,
-        };
+        )
+        .with_revocation_watermark(account.revocation_watermark);
         evaluate_identity(&fact, expected_binding, now).map_err(IamStoreError::from)
     }
 
@@ -459,30 +473,43 @@ impl SessionStore for MemoryIamStore {
             )
         })?;
         let auth_version_revoked = sess.auth_version != account.auth_version;
-        let record = RefreshSessionRecord {
-            session_id: sess.session_id.clone(),
-            subject_id: sess.principal_id.as_str().to_owned(),
-            subject_active: account.status.is_active(),
-            revoked: sess.revoked || auth_version_revoked,
-            current_refresh_hash: current_refresh,
-            previous_refresh_hash: sess.previous_refresh_hash.clone(),
-            presented_token_consumed: false,
-            issued_at_ms: sess.issued_at.as_millis(),
-            min_issued_at_ms: account.revocation_watermark.map(EpochMs::as_millis),
-            refresh_expires_at_ms: refresh_expires_at.as_millis(),
-            absolute_expires_at_ms: sess.absolute_expires_at.map(EpochMs::as_millis),
-        };
+        let record = RefreshSessionRecord::try_new(
+            sess.session_id.clone(),
+            sess.principal_id.as_str(),
+            current_refresh,
+            sess.issued_at,
+            refresh_expires_at,
+        )
+        .map_err(|_| {
+            svrkit_core::DataIntegrityError::new(
+                "iam_sessions",
+                "refresh_expires_at_ms",
+                "stored refresh session violates timestamp invariants",
+            )
+        })?
+        .with_subject_active(account.status.is_active())
+        .with_revoked(sess.revoked || auth_version_revoked)
+        .with_previous_refresh_hash(sess.previous_refresh_hash.clone())
+        .with_min_issued_at(account.revocation_watermark)
+        .with_absolute_expires_at(sess.absolute_expires_at)
+        .map_err(|_| {
+            svrkit_core::DataIntegrityError::new(
+                "iam_sessions",
+                "absolute_expires_at_ms",
+                "stored absolute_expires_at precedes issued_at",
+            )
+        })?;
 
         match decide_refresh_rotation(
             Some(&record),
             cmd.presented_refresh_hash,
-            cmd.now.as_millis(),
+            cmd.now,
             &cmd.policy,
         ) {
             RefreshDecision::Rotated {
                 session_id,
-                next_access_expires_at_ms,
-                next_refresh_expires_at_ms,
+                next_access_expires_at,
+                next_refresh_expires_at,
                 ..
             } => {
                 if guard.sessions.values().any(|s| {
@@ -498,28 +525,25 @@ impl SessionStore for MemoryIamStore {
                     target.previous_refresh_hash = target.current_refresh_hash.clone();
                     target.access_token_hash = cmd.next_access_hash.to_owned();
                     target.current_refresh_hash = Some(cmd.next_refresh_hash.to_owned());
-                    target.access_expires_at = EpochMs::from_millis(next_access_expires_at_ms);
-                    target.refresh_expires_at =
-                        Some(EpochMs::from_millis(next_refresh_expires_at_ms));
+                    target.access_expires_at = next_access_expires_at;
+                    target.refresh_expires_at = Some(next_refresh_expires_at);
                 }
                 Ok(RefreshRotationOutcome::Rotated {
                     session_id,
                     principal_id: sess.principal_id,
                     auth_version: sess.auth_version,
-                    access_expires_at: EpochMs::from_millis(next_access_expires_at_ms),
-                    refresh_expires_at: EpochMs::from_millis(next_refresh_expires_at_ms),
+                    access_expires_at: next_access_expires_at,
+                    refresh_expires_at: next_refresh_expires_at,
                 })
             }
             RefreshDecision::RevokeFamilyAndReject {
                 session_id,
-                revoked_at_ms,
+                revoked_at,
                 ..
             } => {
                 if let Some(target) = guard.sessions.get_mut(&session_id) {
                     target.revoked = true;
-                    target
-                        .revoked_at
-                        .get_or_insert(EpochMs::from_millis(revoked_at_ms));
+                    target.revoked_at.get_or_insert(revoked_at);
                 }
                 Ok(RefreshRotationOutcome::FamilyRevoked {
                     session_id,

@@ -21,12 +21,7 @@ mod access_contracts {
         principal: &'a PrincipalId,
         grants: &'a [Grant<'a>],
     ) -> PrincipalSnapshot<'a> {
-        PrincipalSnapshot {
-            principal,
-            active: true,
-            revoked: false,
-            grants,
-        }
+        PrincipalSnapshot::new(principal, grants)
     }
 
     pub(crate) fn active_grant<'a>(
@@ -34,13 +29,9 @@ mod access_contracts {
         scope: Scope<'a>,
         actions: &'a [&'a str],
     ) -> Grant<'a> {
-        Grant {
-            source,
-            scope,
-            actions,
-            revoked: false,
-            validity: ValidityWindow::always(),
-        }
+        Grant::try_new(source, scope, actions)
+            .expect("valid grant")
+            .with_validity(ValidityWindow::always())
     }
 
     #[test]
@@ -66,27 +57,25 @@ mod access_contracts {
             Scope::Global,
             &["deploy"],
         )];
-        let delegation = DelegationFact {
-            delegation_id: "del-scoped-role",
-            delegator: &lead.id,
-            delegatee: &session_editor.id,
-            revoked: false,
-            not_before: Some(EpochMs::from_millis(100)),
-            expires_at: EpochMs::from_millis(1_000),
-            scope: project,
-            allowed_actions: &["deploy", "rotate_key"],
-            delegator_snapshot: active_snapshot(&lead.id, &lead_grants),
-        };
+        let delegation = DelegationFact::new(
+            "del-scoped-role",
+            &lead.id,
+            &session_editor.id,
+            EpochMs::from_millis(1_000),
+            project,
+            &["deploy", "rotate_key"],
+            active_snapshot(&lead.id, &lead_grants),
+        )
+        .with_not_before(Some(EpochMs::from_millis(100)));
 
         // Scoped role without OAuth + delegation succeeds; global role does not match resource.
-        let base = AccessRequest {
-            actor: &session_editor,
-            actor_snapshot: active_snapshot(&session_editor.id, &editor_grants),
-            target: project,
-            action: "deploy",
-            oauth_allowed_actions: None,
-            delegation: Some(delegation),
-        };
+        let base = AccessRequest::new(
+            &session_editor,
+            active_snapshot(&session_editor.id, &editor_grants),
+            project,
+            "deploy",
+        )
+        .with_delegation(Some(delegation));
         let evidence = evaluate_access(&base, now).expect("scoped role without oauth");
         assert!(!evidence.oauth_constrained);
         assert_eq!(evidence.actor_grant.source, GrantSource::Role("editor"));
@@ -143,29 +132,29 @@ mod identity_contracts {
         issued_at_ms: i64,
         access_expires_at_ms: i64,
     ) -> AccessSessionRecord {
-        AccessSessionRecord {
-            session_id: "sess-1".to_owned(),
-            subject_id: subject_id.to_owned(),
-            subject_active: true,
-            revoked: false,
-            issued_at_ms,
-            min_issued_at_ms: Some(issued_at_ms - 10),
-            access_expires_at_ms,
-            absolute_expires_at_ms: Some(access_expires_at_ms - 20),
-        }
+        AccessSessionRecord::try_new(
+            "sess-1",
+            subject_id,
+            EpochMs::from_millis(issued_at_ms),
+            EpochMs::from_millis(access_expires_at_ms),
+        )
+        .expect("valid session")
+        .with_min_issued_at(Some(EpochMs::from_millis(issued_at_ms - 10)))
+        .with_absolute_expires_at(Some(EpochMs::from_millis(access_expires_at_ms - 20)))
+        .expect("valid abs")
     }
 
     #[test]
     fn identity_binding_and_session_evaluation_contract() {
         let expected = IdentityBinding::new("https://idp.example", "core-api", "prod");
         let record = active_session_record("u-member-1", 100, 200);
-        let fact = IdentityFact {
-            session: Some(&record),
-            binding: expected,
-            principal_kind: PrincipalKind::User,
-            source: PrincipalSource::OpaqueSession,
-            revocation_watermark: Some(EpochMs::from_millis(100)),
-        };
+        let fact = IdentityFact::new(
+            Some(&record),
+            expected,
+            PrincipalKind::User,
+            PrincipalSource::OpaqueSession,
+        )
+        .with_revocation_watermark(Some(EpochMs::from_millis(100)));
 
         let verified =
             evaluate_identity(&fact, expected, EpochMs::from_millis(150)).expect("valid identity");
@@ -183,7 +172,7 @@ mod identity_contracts {
 mod combined_iam_contracts {
     use svrkit::core::EpochMs;
     use svrkit::iam::access::{
-        AccessRequest, DelegationFact, DenyReason, Grant, GrantRejectCause, GrantSource, Scope,
+        AccessRequest, DelegationFact, DenyReason, GrantRejectCause, GrantSource, Scope,
         ValidityWindow, evaluate_access,
     };
     use svrkit::iam::identity::{
@@ -202,13 +191,13 @@ mod combined_iam_contracts {
         let lead = user_principal("u-lead", PrincipalSource::OpaqueSession);
         let session_record = active_session_record("u-operator-7", 10, 80);
 
-        let mut identity_fact = IdentityFact {
-            session: Some(&session_record),
-            binding: expected,
-            principal_kind: PrincipalKind::User,
-            source: PrincipalSource::OAuthToken,
-            revocation_watermark: Some(EpochMs::from_millis(10)),
-        };
+        let mut identity_fact = IdentityFact::new(
+            Some(&session_record),
+            expected,
+            PrincipalKind::User,
+            PrincipalSource::OAuthToken,
+        )
+        .with_revocation_watermark(Some(EpochMs::from_millis(10)));
         let verified =
             evaluate_identity(&identity_fact, expected, now).expect("verified oauth login");
 
@@ -217,32 +206,31 @@ mod combined_iam_contracts {
             workspace,
             &["deploy"],
         )];
-        let actor_grants = [Grant {
-            validity: ValidityWindow::between(EpochMs::from_millis(10), EpochMs::from_millis(50)),
-            ..active_grant(GrantSource::Role("operator"), workspace, &["deploy"])
-        }];
-        let revoked_grants = [Grant {
-            revoked: true,
-            ..actor_grants[0]
-        }];
-        let base = AccessRequest {
-            actor: verified.principal(),
-            actor_snapshot: active_snapshot(&verified.principal().id, &actor_grants),
-            target: workspace,
-            action: "deploy",
-            oauth_allowed_actions: Some(&["deploy"]),
-            delegation: Some(DelegationFact {
-                delegation_id: "del-oauth-1",
-                delegator: &lead.id,
-                delegatee: &verified.principal().id,
-                revoked: false,
-                not_before: Some(EpochMs::from_millis(15)),
-                expires_at: EpochMs::from_millis(40),
-                scope: workspace,
-                allowed_actions: &["deploy"],
-                delegator_snapshot: active_snapshot(&lead.id, &lead_grants),
-            }),
-        };
+        let actor_grants = [
+            active_grant(GrantSource::Role("operator"), workspace, &["deploy"]).with_validity(
+                ValidityWindow::between(EpochMs::from_millis(10), EpochMs::from_millis(50)),
+            ),
+        ];
+        let revoked_grants = [actor_grants[0].with_revoked(true)];
+        let base = AccessRequest::new(
+            verified.principal(),
+            active_snapshot(&verified.principal().id, &actor_grants),
+            workspace,
+            "deploy",
+        )
+        .with_oauth_allowed_actions(Some(&["deploy"]))
+        .with_delegation(Some(
+            DelegationFact::new(
+                "del-oauth-1",
+                &lead.id,
+                &verified.principal().id,
+                EpochMs::from_millis(40),
+                workspace,
+                &["deploy"],
+                active_snapshot(&lead.id, &lead_grants),
+            )
+            .with_not_before(Some(EpochMs::from_millis(15))),
+        ));
 
         assert!(
             evaluate_access(&base, now)
@@ -401,22 +389,18 @@ mod account_and_execution_contracts {
                 revoked: false,
                 allowed_scope: scope,
                 allowed_actions: &["job.run"],
-                mode: ExecutionMode::ActingOnBehalfOf(DelegationFact {
-                    delegation_id: "del-task-1",
-                    delegator: &owner.id,
-                    delegatee: &worker.id,
-                    revoked: false,
-                    not_before: Some(EpochMs::from_millis(1_000)),
-                    expires_at: EpochMs::from_millis(121_000),
-                    scope,
-                    allowed_actions: &["job.run"],
-                    delegator_snapshot: PrincipalSnapshot {
-                        principal: &owner.id,
-                        active: true,
-                        revoked: false,
-                        grants: &owner_grants,
-                    },
-                }),
+                mode: ExecutionMode::ActingOnBehalfOf(
+                    DelegationFact::new(
+                        "del-task-1",
+                        &owner.id,
+                        &worker.id,
+                        EpochMs::from_millis(121_000),
+                        scope,
+                        &["job.run"],
+                        PrincipalSnapshot::new(&owner.id, &owner_grants),
+                    )
+                    .with_not_before(Some(EpochMs::from_millis(1_000))),
+                ),
             },
             executor_snapshot: active_snapshot(&worker.id, &worker_grants),
             target: scope,

@@ -17,7 +17,7 @@
 //!   application-specific role or resource hierarchy into explicit [`Grant`] facts before invoking
 //!   [`evaluate_access`].
 
-use svrkit_core::EpochMs;
+use svrkit_core::{ApplicationError, EpochMs};
 use thiserror::Error;
 
 use crate::is_valid_token;
@@ -135,8 +135,29 @@ impl GrantSource<'_> {
     }
 }
 
+/// Validation error returned when constructing a [`Grant`] via [`Grant::try_new`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
+pub enum GrantError {
+    /// Target [`Scope`] is syntactically invalid (blank or control characters).
+    #[error("grant scope is syntactically invalid")]
+    InvalidScope,
+    /// [`GrantSource`] name is syntactically invalid (blank or control characters).
+    #[error("grant source name is syntactically invalid")]
+    InvalidSource,
+    /// [`GrantSource::Relation`] is permitted only on [`Scope::Resource`], never [`Scope::Global`].
+    #[error("GrantSource::Relation requires Scope::Resource and is forbidden on Scope::Global")]
+    RelationRequiresResourceScope,
+}
+
+impl From<GrantError> for ApplicationError {
+    fn from(err: GrantError) -> Self {
+        Self::bad_request("INVALID_GRANT", err.to_string())
+    }
+}
+
 /// Explicit authorization grant fact owned by a principal on an exact [`Scope`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Grant<'a> {
     pub source: GrantSource<'a>,
     pub scope: Scope<'a>,
@@ -145,10 +166,63 @@ pub struct Grant<'a> {
     pub validity: ValidityWindow,
 }
 
+impl<'a> Grant<'a> {
+    /// Validates `(source, scope)` invariants and constructs a non-revoked, always-valid [`Grant`].
+    ///
+    /// Rejects invalid tokens/scopes and rejects [`GrantSource::Relation`] combined with
+    /// [`Scope::Global`] at construction time.
+    pub fn try_new(
+        source: GrantSource<'a>,
+        scope: Scope<'a>,
+        actions: &'a [&'a str],
+    ) -> Result<Self, GrantError> {
+        if !scope.is_valid() {
+            return Err(GrantError::InvalidScope);
+        }
+        match source {
+            GrantSource::Role(name) => {
+                if !is_valid_token(name) {
+                    return Err(GrantError::InvalidSource);
+                }
+            }
+            GrantSource::Relation(name) => {
+                if !is_valid_token(name) {
+                    return Err(GrantError::InvalidSource);
+                }
+                if !matches!(scope, Scope::Resource { .. }) {
+                    return Err(GrantError::RelationRequiresResourceScope);
+                }
+            }
+        }
+        Ok(Self {
+            source,
+            scope,
+            actions,
+            revoked: false,
+            validity: ValidityWindow::always(),
+        })
+    }
+
+    /// Marks whether this grant has been revoked.
+    #[must_use]
+    pub const fn with_revoked(mut self, revoked: bool) -> Self {
+        self.revoked = revoked;
+        self
+    }
+
+    /// Configures the half-open [`ValidityWindow`] for this grant.
+    #[must_use]
+    pub const fn with_validity(mut self, validity: ValidityWindow) -> Self {
+        self.validity = validity;
+        self
+    }
+}
+
 /// Current authorization snapshot explicitly bound to a [`PrincipalId`].
 ///
 /// Must be loaded from an authoritative server-side store; never construct from client input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PrincipalSnapshot<'a> {
     pub principal: &'a PrincipalId,
     pub active: bool,
@@ -156,11 +230,39 @@ pub struct PrincipalSnapshot<'a> {
     pub grants: &'a [Grant<'a>],
 }
 
+impl<'a> PrincipalSnapshot<'a> {
+    /// Constructs an active, non-revoked [`PrincipalSnapshot`].
+    #[must_use]
+    pub const fn new(principal: &'a PrincipalId, grants: &'a [Grant<'a>]) -> Self {
+        Self {
+            principal,
+            active: true,
+            revoked: false,
+            grants,
+        }
+    }
+
+    /// Sets whether the principal account is active.
+    #[must_use]
+    pub const fn with_active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+
+    /// Sets whether the principal's authorization has been revoked.
+    #[must_use]
+    pub const fn with_revoked(mut self, revoked: bool) -> Self {
+        self.revoked = revoked;
+        self
+    }
+}
+
 /// Bounded, finite, revocable delegation binding `delegator` to `delegatee` (actor).
 ///
 /// Effective permission is the strict intersection of `delegator_snapshot`, `actor_snapshot`,
 /// `scope` + `allowed_actions`, and any OAuth action ceiling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DelegationFact<'a> {
     pub delegation_id: &'a str,
     pub delegator: &'a PrincipalId,
@@ -173,8 +275,49 @@ pub struct DelegationFact<'a> {
     pub delegator_snapshot: PrincipalSnapshot<'a>,
 }
 
+impl<'a> DelegationFact<'a> {
+    /// Constructs a non-revoked [`DelegationFact`] with explicit expiration bound.
+    #[must_use]
+    pub const fn new(
+        delegation_id: &'a str,
+        delegator: &'a PrincipalId,
+        delegatee: &'a PrincipalId,
+        expires_at: EpochMs,
+        scope: Scope<'a>,
+        allowed_actions: &'a [&'a str],
+        delegator_snapshot: PrincipalSnapshot<'a>,
+    ) -> Self {
+        Self {
+            delegation_id,
+            delegator,
+            delegatee,
+            revoked: false,
+            not_before: None,
+            expires_at,
+            scope,
+            allowed_actions,
+            delegator_snapshot,
+        }
+    }
+
+    /// Sets whether this delegation has been revoked.
+    #[must_use]
+    pub const fn with_revoked(mut self, revoked: bool) -> Self {
+        self.revoked = revoked;
+        self
+    }
+
+    /// Sets an optional `not_before` lower timestamp bound.
+    #[must_use]
+    pub const fn with_not_before(mut self, not_before: Option<EpochMs>) -> Self {
+        self.not_before = not_before;
+        self
+    }
+}
+
 /// Borrowed authorization request evaluated purely by [`evaluate_access`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AccessRequest<'a> {
     pub actor: &'a Principal,
     pub actor_snapshot: PrincipalSnapshot<'a>,
@@ -184,6 +327,43 @@ pub struct AccessRequest<'a> {
     /// narrows allowed actions for any source when `Some`.
     pub oauth_allowed_actions: Option<&'a [&'a str]>,
     pub delegation: Option<DelegationFact<'a>>,
+}
+
+impl<'a> AccessRequest<'a> {
+    /// Constructs an [`AccessRequest`] without OAuth ceiling or delegation.
+    #[must_use]
+    pub const fn new(
+        actor: &'a Principal,
+        actor_snapshot: PrincipalSnapshot<'a>,
+        target: Scope<'a>,
+        action: &'a str,
+    ) -> Self {
+        Self {
+            actor,
+            actor_snapshot,
+            target,
+            action,
+            oauth_allowed_actions: None,
+            delegation: None,
+        }
+    }
+
+    /// Attaches an optional OAuth action ceiling.
+    #[must_use]
+    pub const fn with_oauth_allowed_actions(
+        mut self,
+        oauth_allowed_actions: Option<&'a [&'a str]>,
+    ) -> Self {
+        self.oauth_allowed_actions = oauth_allowed_actions;
+        self
+    }
+
+    /// Attaches an optional bounded [`DelegationFact`].
+    #[must_use]
+    pub const fn with_delegation(mut self, delegation: Option<DelegationFact<'a>>) -> Self {
+        self.delegation = delegation;
+        self
+    }
 }
 
 /// Borrowed grant match recorded in [`AccessEvidence`].
@@ -881,5 +1061,39 @@ mod tests {
             assert_eq!(code, expected);
             assert!(seen.insert(code), "duplicate reason_code: {code}");
         }
+    }
+
+    #[test]
+    fn grant_try_new_rejects_relation_on_global_and_invalid_tokens() {
+        assert_eq!(
+            Grant::try_new(GrantSource::Relation("owner"), Scope::Global, &["read"]),
+            Err(GrantError::RelationRequiresResourceScope)
+        );
+        assert_eq!(
+            Grant::try_new(GrantSource::Role(" "), Scope::Global, &["read"]),
+            Err(GrantError::InvalidSource)
+        );
+        assert_eq!(
+            Grant::try_new(
+                GrantSource::Role("admin"),
+                Scope::resource(" ", "id-1"),
+                &["read"],
+            ),
+            Err(GrantError::InvalidScope)
+        );
+
+        let valid_global =
+            Grant::try_new(GrantSource::Role("admin"), Scope::Global, &["tenant.read"])
+                .expect("role on global is valid");
+        assert!(!valid_global.revoked);
+
+        let valid_relation = Grant::try_new(
+            GrantSource::Relation("owner"),
+            Scope::resource("doc", "d-1"),
+            &["doc.write"],
+        )
+        .expect("relation on resource is valid")
+        .with_revoked(true);
+        assert!(valid_relation.revoked);
     }
 }
