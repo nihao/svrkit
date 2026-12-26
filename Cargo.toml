@@ -25,7 +25,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.100"
 
@@ -48,33 +48,37 @@ tower-http = { version = "0.6", features = ["cors", "trace", "timeout", "limit"]
 tracing = "0.1"
 webpki-roots = "1"
 
-svrkit-auth = { path = "crates/security/auth", version = "0.3.0" }
-svrkit-axum = { path = "crates/web/axum", version = "0.3.0" }
-svrkit-config = { path = "crates/base/config", version = "0.3.0" }
-svrkit-core = { path = "crates/base/core", version = "0.3.0" }
-svrkit-http = { path = "crates/web/http", version = "0.3.0" }
-svrkit-http-client = { path = "crates/web/http-client", version = "0.3.0" }
-svrkit-iam = { path = "crates/security/iam", version = "0.3.0", default-features = false }
-svrkit-ledger = { path = "crates/ext/ledger", version = "0.3.0", default-features = false }
-svrkit-llm = { path = "crates/ai/llm", version = "0.3.0" }
-svrkit-mcp-gateway = { path = "crates/ai/mcp-gateway", version = "0.3.0" }
-svrkit-notify = { path = "crates/ext/notify", version = "0.3.0", default-features = false }
-svrkit-object-store = { path = "crates/storage/object-store", version = "0.3.0" }
-svrkit-openapi = { path = "crates/web/openapi", version = "0.3.0" }
-svrkit-payment = { path = "crates/ext/payment", version = "0.3.0", default-features = false }
-svrkit-postgres = { path = "crates/storage/postgres", version = "0.3.0" }
-svrkit-runtime = { path = "crates/base/runtime", version = "0.3.0", default-features = false }
-svrkit-server = { path = "crates/web/server", version = "0.3.0" }
-svrkit-sqlite = { path = "crates/storage/sqlite", version = "0.3.0" }
-svrkit-testing = { path = "crates/web/testing", version = "0.3.0" }
-svrkit-workflow = { path = "crates/ext/workflow", version = "0.3.0", default-features = false }
+svrkit-auth = { path = "crates/security/auth", version = "0.4.0" }
+svrkit-axum = { path = "crates/web/axum", version = "0.4.0" }
+svrkit-config = { path = "crates/base/config", version = "0.4.0" }
+svrkit-core = { path = "crates/base/core", version = "0.4.0" }
+svrkit-http = { path = "crates/web/http", version = "0.4.0" }
+svrkit-http-client = { path = "crates/web/http-client", version = "0.4.0" }
+svrkit-iam = { path = "crates/security/iam", version = "0.4.0", default-features = false }
+svrkit-ledger = { path = "crates/ext/ledger", version = "0.4.0", default-features = false }
+svrkit-llm = { path = "crates/ai/llm", version = "0.4.0" }
+svrkit-mcp-gateway = { path = "crates/ai/mcp-gateway", version = "0.4.0" }
+svrkit-notify = { path = "crates/ext/notify", version = "0.4.0", default-features = false }
+svrkit-object-store = { path = "crates/storage/object-store", version = "0.4.0" }
+svrkit-openapi = { path = "crates/web/openapi", version = "0.4.0" }
+svrkit-payment = { path = "crates/ext/payment", version = "0.4.0", default-features = false }
+svrkit-postgres = { path = "crates/storage/postgres", version = "0.4.0" }
+svrkit-runtime = { path = "crates/base/runtime", version = "0.4.0", default-features = false }
+svrkit-server = { path = "crates/web/server", version = "0.4.0" }
+svrkit-sqlite = { path = "crates/storage/sqlite", version = "0.4.0" }
+svrkit-testing = { path = "crates/web/testing", version = "0.4.0" }
+svrkit-workflow = { path = "crates/ext/workflow", version = "0.4.0", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+async_fn_in_trait = "forbid"
 
 [workspace.lints.clippy]
 allow_attributes = "deny"
 unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+await_holding_lock = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
 dbg_macro = "deny"

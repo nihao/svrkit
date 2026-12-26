@@ -6,6 +6,7 @@
 
 mod audit;
 mod dag;
+mod ergonomics;
 mod matrix;
 mod sloc;
 
@@ -206,6 +207,9 @@ fn run_verify() -> Result<(), String> {
 
     log_stdout("==> [SK-AR-07] Auditing library production AST for product-neutrality");
     audit::verify_product_neutrality(&root, &library_files)?;
+
+    log_stdout("==> [Ergonomics] Auditing G1-G6 cognitive-ergonomics structural gates");
+    ergonomics::verify_ergonomics_gates(&root, &metadata, &library_files)?;
 
     log_stdout("==> [Isolation] Auditing cargo tree -e normal dependency boundaries");
     matrix::verify_cargo_tree_isolation(&root, run_cargo_output)?;

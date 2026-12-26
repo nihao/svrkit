@@ -2145,7 +2145,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "svrkit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "serde",
@@ -2178,7 +2178,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-auth"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2189,7 +2189,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-axum"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2214,7 +2214,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-config"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dotenvy",
  "serde",
@@ -2226,7 +2226,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "hmac",
@@ -2240,7 +2240,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-http"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "percent-encoding",
  "serde",
@@ -2251,7 +2251,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-http-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2274,7 +2274,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-iam"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "argon2",
  "serde",
@@ -2286,7 +2286,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-ledger"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2300,7 +2300,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-llm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2317,7 +2317,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-mcp-gateway"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2336,7 +2336,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-notify"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "serde",
@@ -2351,7 +2351,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-object-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "jiff",
@@ -2365,7 +2365,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-openapi"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "http-body-util",
@@ -2381,7 +2381,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-payment"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2395,7 +2395,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-postgres"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2412,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-runtime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "svrkit-core",
@@ -2425,7 +2425,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "rustls",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-sqlite"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -2458,7 +2458,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-testing"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2477,7 +2477,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-workflow"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3322,7 +3322,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "proc-macro2",
  "quote",
