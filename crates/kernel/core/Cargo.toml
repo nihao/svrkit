@@ -13,16 +13,20 @@ pure = true
 default = []
 money = []
 outbox = []
+utoipa = ["dep:utoipa"]
+schemars = ["dep:schemars"]
 
 [dependencies]
 base64 = "0.22"
 hmac = "0.12"
+schemars = { workspace = true, optional = true }
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 subtle = "2"
 thiserror.workspace = true
+utoipa = { workspace = true, optional = true }
 
 [lints]
 workspace = true

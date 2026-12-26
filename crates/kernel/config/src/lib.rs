@@ -33,5 +33,6 @@ pub use svrkit_core::secret::{Secret, SecretString, deserialize_optional_secret}
 pub use template::{ConfigTemplateError, expand_env_template, try_expand_env_template};
 pub use validation::{
     ConfigIssues, require_host_port, require_http_url, require_http_url_normalized,
-    require_non_empty, require_non_empty_trimmed,
+    require_non_empty, require_non_empty_trimmed, require_non_zero_duration_ms,
+    require_optional_non_zero_duration_ms, require_positive_u32, require_positive_u64,
 };

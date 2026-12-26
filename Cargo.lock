@@ -2230,12 +2230,14 @@ version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "hmac",
+ "schemars",
  "secrecy",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
  "thiserror 2.0.24",
+ "utoipa",
 ]
 
 [[package]]
@@ -2243,11 +2245,13 @@ name = "svrkit-http"
 version = "0.5.0"
 dependencies = [
  "percent-encoding",
+ "schemars",
  "serde",
  "serde_json",
  "svrkit-core",
  "thiserror 2.0.24",
  "url",
+ "utoipa",
  "zeroize",
 ]
 
@@ -2427,6 +2431,7 @@ name = "svrkit-runtime"
 version = "0.5.0"
 dependencies = [
  "rustls",
+ "serde",
  "serde_json",
  "svrkit-core",
  "thiserror 2.0.24",

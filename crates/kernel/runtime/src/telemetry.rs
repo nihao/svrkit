@@ -9,7 +9,8 @@
 pub const DEFAULT_LOG_FILTER: &str = "info";
 
 /// Log formatting mode selected explicitly by the application composition root.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LogFormat {
     /// Human-readable compact output (recommended for development and tests).
     #[default]
@@ -85,6 +86,45 @@ impl TracingConfig {
     #[must_use]
     pub const fn resolved_format(&self) -> LogFormat {
         self.format
+    }
+}
+
+/// Declarative, `#[derive(Deserialize)]` telemetry configuration slice embedding into downstream
+/// application settings structs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct TelemetryConfig {
+    /// Optional explicit log format (`"compact"` or `"json"`). When `None`,
+    /// [`Self::into_tracing_config`] selects `Json` in production and `Compact` otherwise.
+    pub format: Option<LogFormat>,
+    /// Optional explicit `EnvFilter` directive taking precedence over `RUST_LOG`.
+    pub filter: Option<String>,
+    /// Fallback filter directive when neither `filter` nor `RUST_LOG` is set (defaults to `"info"`).
+    pub default_filter: String,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            format: None,
+            filter: None,
+            default_filter: DEFAULT_LOG_FILTER.to_owned(),
+        }
+    }
+}
+
+impl TelemetryConfig {
+    /// Converts this declarative slice into a concrete [`TracingConfig`] for [`try_init_tracing`].
+    #[must_use]
+    pub fn into_tracing_config(self, is_production: bool) -> TracingConfig {
+        let format = self
+            .format
+            .unwrap_or_else(|| LogFormat::for_production(is_production));
+        let mut cfg = TracingConfig::new(format).with_default_filter(self.default_filter);
+        if let Some(filter) = self.filter {
+            cfg = cfg.with_filter(filter);
+        }
+        cfg
     }
 }
 

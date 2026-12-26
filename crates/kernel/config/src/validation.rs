@@ -1,6 +1,7 @@
 //! Pure, zero-I/O configuration field validators and startup issue aggregation (`SK-AR-02`).
 
 use std::fmt;
+use std::time::Duration;
 
 /// Validates that a configuration field is non-empty after trimming whitespace.
 pub fn require_non_empty(context: &str, field: &str, value: &str) -> Result<(), String> {
@@ -84,6 +85,42 @@ pub fn require_host_port(context: &str, field: &str, value: &str) -> Result<Stri
     Ok(trimmed.to_owned())
 }
 
+/// Validates that a `u32` configuration field is strictly positive (`>= 1`).
+pub fn require_positive_u32(context: &str, field: &str, value: u32) -> Result<u32, String> {
+    if value == 0 {
+        return Err(format!("{context} '{field}' must be greater than zero"));
+    }
+    Ok(value)
+}
+
+/// Validates that a `u64` configuration field is strictly positive (`>= 1`).
+pub fn require_positive_u64(context: &str, field: &str, value: u64) -> Result<u64, String> {
+    if value == 0 {
+        return Err(format!("{context} '{field}' must be greater than zero"));
+    }
+    Ok(value)
+}
+
+/// Validates that a millisecond duration value is strictly positive and converts it to [`Duration`].
+pub fn require_non_zero_duration_ms(
+    context: &str,
+    field: &str,
+    ms: u64,
+) -> Result<Duration, String> {
+    require_positive_u64(context, field, ms)?;
+    Ok(Duration::from_millis(ms))
+}
+
+/// Validates an optional millisecond duration value, rejecting `Some(0)`.
+pub fn require_optional_non_zero_duration_ms(
+    context: &str,
+    field: &str,
+    ms: Option<u64>,
+) -> Result<Option<Duration>, String> {
+    ms.map(|v| require_non_zero_duration_ms(context, field, v))
+        .transpose()
+}
+
 /// Accumulates multiple configuration validation failures so operators see all issues at once.
 #[derive(Debug, Default)]
 pub struct ConfigIssues {
@@ -145,6 +182,11 @@ impl ConfigIssues {
             ));
         }
         value.ok_or_else(|| "incomplete server configuration".to_owned())
+    }
+
+    /// Finalizes validation without a constructed value, returning `Ok(())` when empty.
+    pub fn into_result(self) -> Result<(), String> {
+        self.finish(Some(()))
     }
 }
 

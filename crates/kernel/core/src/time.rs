@@ -14,6 +14,8 @@ const MICROS_PER_SEC: i64 = 1_000_000;
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(transparent)]
 pub struct EpochSecs(i64);
 
@@ -21,6 +23,8 @@ pub struct EpochSecs(i64);
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(transparent)]
 pub struct EpochMs(i64);
 
@@ -28,6 +32,8 @@ pub struct EpochMs(i64);
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(transparent)]
 pub struct EpochMicros(i64);
 
@@ -394,6 +400,42 @@ impl EpochMicros {
     #[must_use]
     pub fn saturating_sub_duration(self, duration: Duration) -> Self {
         self.saturating_sub_micros(duration_micros_i64(duration))
+    }
+}
+
+impl From<i64> for EpochSecs {
+    fn from(secs: i64) -> Self {
+        Self(secs)
+    }
+}
+
+impl From<EpochSecs> for i64 {
+    fn from(secs: EpochSecs) -> Self {
+        secs.0
+    }
+}
+
+impl From<i64> for EpochMs {
+    fn from(ms: i64) -> Self {
+        Self(ms)
+    }
+}
+
+impl From<EpochMs> for i64 {
+    fn from(ms: EpochMs) -> Self {
+        ms.0
+    }
+}
+
+impl From<i64> for EpochMicros {
+    fn from(micros: i64) -> Self {
+        Self(micros)
+    }
+}
+
+impl From<EpochMicros> for i64 {
+    fn from(micros: EpochMicros) -> Self {
+        micros.0
     }
 }
 

@@ -79,6 +79,8 @@ pub fn resolve_status_code(err: &ApplicationError, status_override: Option<u16>)
 
 /// Structured invalid-parameter entry for RFC 9457 Problem Details validation responses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ProblemInvalidParam {
     pub name: String,
     pub reason: String,
@@ -265,6 +267,8 @@ impl ProblemRenderOptions {
 
 /// Optional legacy `{ "code": "<lowercase>", "message": "<detail or title>" }` mirror object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ProblemLegacyMirror {
     pub code: String,
@@ -274,6 +278,8 @@ pub struct ProblemLegacyMirror {
 /// Serialized RFC 9457 Problem Details document produced by [`render_problem`] and
 /// [`render_problem_with_options`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ProblemDetails {
     #[serde(rename = "type")]
@@ -946,5 +952,89 @@ mod tests {
         assert_eq!(step_doc.code, "STEP_B");
         assert_eq!(step_doc.title, "Step B title");
         assert_eq!(step_doc.problem_type, "urn:acme:problem:step_b");
+    }
+
+    #[cfg(feature = "utoipa")]
+    #[test]
+    fn problem_details_and_core_types_generate_utoipa_schemas() {
+        use svrkit_core::{CursorPage, EpochMs, NumberedPage, PageLimit, TypedId};
+        use utoipa::PartialSchema as _;
+
+        struct DemoTag;
+        type DemoId = TypedId<DemoTag>;
+
+        let problem_schema = serde_json::to_value(ProblemDetails::schema()).expect("serialize");
+        assert_eq!(
+            problem_schema.get("type").and_then(|v| v.as_str()),
+            Some("object")
+        );
+        assert!(
+            problem_schema
+                .pointer("/properties/correlationId")
+                .is_some()
+        );
+        assert!(problem_schema.pointer("/properties/type").is_some());
+
+        let id_schema = serde_json::to_value(DemoId::schema()).expect("id schema");
+        assert_eq!(
+            id_schema.get("type").and_then(|v| v.as_str()),
+            Some("string")
+        );
+        assert_eq!(
+            id_schema.get("maxLength").and_then(|v| v.as_u64()),
+            Some(128)
+        );
+
+        let ms_schema = serde_json::to_value(EpochMs::schema()).expect("ms schema");
+        assert_eq!(
+            ms_schema.get("type").and_then(|v| v.as_str()),
+            Some("integer")
+        );
+
+        let limit_schema = serde_json::to_value(PageLimit::schema()).expect("limit schema");
+        assert_eq!(
+            limit_schema.get("type").and_then(|v| v.as_str()),
+            Some("integer")
+        );
+        assert_eq!(
+            limit_schema.get("minimum").and_then(|v| v.as_u64()),
+            Some(1)
+        );
+
+        let cursor_page = serde_json::to_value(CursorPage::<DemoId, String>::schema()).expect("cp");
+        assert!(cursor_page.pointer("/properties/nextCursor").is_some());
+
+        let numbered_page = serde_json::to_value(NumberedPage::<DemoId>::schema()).expect("np");
+        assert!(numbered_page.pointer("/properties/totalPages").is_some());
+    }
+
+    #[cfg(feature = "schemars")]
+    #[test]
+    fn problem_details_and_core_types_generate_schemars_json_schemas() {
+        use schemars::schema_for;
+        use svrkit_core::{CursorPage, EpochMs, NumberedPage, PageLimit, TypedId};
+
+        struct DemoTag;
+        type DemoId = TypedId<DemoTag>;
+
+        let root = serde_json::to_value(schema_for!(ProblemDetails)).expect("problem schema");
+        assert!(root.pointer("/properties/correlationId").is_some());
+        assert!(root.pointer("/properties/type").is_some());
+
+        let id = serde_json::to_value(schema_for!(DemoId)).expect("id schema");
+        assert_eq!(id.get("type").and_then(|v| v.as_str()), Some("string"));
+        assert_eq!(id.get("maxLength").and_then(|v| v.as_u64()), Some(128));
+
+        let ms = serde_json::to_value(schema_for!(EpochMs)).expect("ms schema");
+        assert_eq!(ms.get("type").and_then(|v| v.as_str()), Some("integer"));
+
+        let limit = serde_json::to_value(schema_for!(PageLimit)).expect("limit schema");
+        assert_eq!(limit.get("type").and_then(|v| v.as_str()), Some("integer"));
+
+        let cp = serde_json::to_value(schema_for!(CursorPage<DemoId, String>)).expect("cp");
+        assert!(cp.pointer("/properties/nextCursor").is_some());
+
+        let np = serde_json::to_value(schema_for!(NumberedPage<DemoId>)).expect("np");
+        assert!(np.pointer("/properties/totalPages").is_some());
     }
 }

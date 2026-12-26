@@ -225,6 +225,46 @@ impl<'de, Tag: ?Sized> Deserialize<'de> for TypedId<Tag> {
     }
 }
 
+#[cfg(feature = "utoipa")]
+impl<Tag: ?Sized> utoipa::PartialSchema for TypedId<Tag> {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        utoipa::openapi::ObjectBuilder::new()
+            .schema_type(utoipa::openapi::schema::SchemaType::Type(
+                utoipa::openapi::Type::String,
+            ))
+            .min_length(Some(1))
+            .max_length(Some(MAX_ID_LEN))
+            .into()
+    }
+}
+
+#[cfg(feature = "utoipa")]
+impl<Tag: ?Sized> utoipa::ToSchema for TypedId<Tag> {}
+
+#[cfg(feature = "schemars")]
+impl<Tag: ?Sized> schemars::JsonSchema for TypedId<Tag> {
+    fn is_referenceable() -> bool {
+        false
+    }
+
+    fn schema_name() -> String {
+        let full = core::any::type_name::<Tag>();
+        let short = full.rsplit("::").next().unwrap_or("TypedId");
+        format!("TypedId_{short}")
+    }
+
+    fn json_schema(_gen: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        let mut obj = schemars::schema::SchemaObject {
+            instance_type: Some(schemars::schema::InstanceType::String.into()),
+            ..Default::default()
+        };
+        let string = obj.string();
+        string.min_length = Some(1);
+        string.max_length = Some(MAX_ID_LEN as u32);
+        schemars::schema::Schema::Object(obj)
+    }
+}
+
 /// Defines one or more strong typed ID aliases backed by [`TypedId`] and zero-sized tag structs.
 ///
 /// # Examples

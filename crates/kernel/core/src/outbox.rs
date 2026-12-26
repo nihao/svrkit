@@ -201,6 +201,14 @@ impl fmt::Display for OutboxStatus {
     }
 }
 
+/// Failure metadata passed to transactional outbox adapters when recording a failed delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutboxFailure<'a> {
+    pub reason: &'a str,
+    pub retry_class: RetryClass,
+    pub policy: OutboxRetryPolicy,
+}
+
 /// Retry, backoff, and lease parameters for outbox job delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutboxRetryPolicy {

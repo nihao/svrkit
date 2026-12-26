@@ -46,6 +46,7 @@ rustls = { version = "0.23.43", default-features = false, features = [
     "std",
     "tls12",
 ] }
+schemars = "0.8"
 secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -68,6 +69,7 @@ tower-http = { version = "0.6", features = [
     "limit",
 ] }
 tracing = "0.1"
+utoipa = "6"
 webpki-roots = "1"
 
 svrkit-axum = { path = "crates/infra/axum", version = "0.5.0" }
@@ -158,8 +160,18 @@ llm = ["http-client", "dep:svrkit-llm", "svrkit-llm/http-client"]
 openapi = ["dep:svrkit-openapi"]
 openapi-export = ["openapi", "svrkit-openapi/fs"]
 openapi-axum = ["openapi", "svrkit-openapi/axum"]
-openapi-utoipa = ["openapi", "svrkit-openapi/utoipa"]
-openapi-schemars = ["openapi", "svrkit-openapi/schemars"]
+openapi-utoipa = [
+    "openapi",
+    "svrkit-openapi/utoipa",
+    "svrkit-core/utoipa",
+    "svrkit-http?/utoipa",
+]
+openapi-schemars = [
+    "openapi",
+    "svrkit-openapi/schemars",
+    "svrkit-core/schemars",
+    "svrkit-http?/schemars",
+]
 openapi-scalar = ["openapi-axum", "svrkit-openapi/scalar"]
 sqlite = [
     "dep:svrkit-sqlite",

@@ -34,9 +34,10 @@ pub use error::{
 pub use future::BoxFuture;
 pub use id::{IdFormatError, TypedId, is_valid_token};
 pub use idempotency::{
-    DigestBindingOutcome, IdempotencyKey, IdempotencyKeyCharset, IdempotencyKeyError,
-    IdempotencyOutcome, IdempotencyPolicy, IdempotencyScope, IdempotencyScopeError,
-    IdempotentExecution, StoredIdempotencyRecord, compute_payload_sha256,
+    DEFAULT_RECEIPT_CODE, DigestBindingOutcome, IdempotencyKey, IdempotencyKeyCharset,
+    IdempotencyKeyError, IdempotencyOutcome, IdempotencyPolicy, IdempotencyReceipt,
+    IdempotencyScope, IdempotencyScopeError, IdempotentExecution, MAX_RECEIPT_CODE,
+    MIN_RECEIPT_CODE, StoredIdempotencyRecord, compute_payload_sha256,
     compute_payload_sha256_bytes, evaluate_digest_binding, evaluate_idempotency_replay,
 };
 pub use pagination::{

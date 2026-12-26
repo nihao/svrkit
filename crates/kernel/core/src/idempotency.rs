@@ -230,6 +230,71 @@ impl Borrow<str> for IdempotencyKey {
     }
 }
 
+impl core::str::FromStr for IdempotencyKey {
+    type Err = IdempotencyKeyError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(
+            value,
+            IdempotencyPolicy {
+                required: true,
+                max_len: MAX_SAFE_IDEMPOTENCY_KEY_LEN,
+                charset: IdempotencyKeyCharset::PrintableAscii,
+            },
+        )
+    }
+}
+
+impl TryFrom<&str> for IdempotencyKey {
+    type Error = IdempotencyKeyError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl TryFrom<String> for IdempotencyKey {
+    type Error = IdempotencyKeyError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+
+#[cfg(feature = "utoipa")]
+impl utoipa::PartialSchema for IdempotencyKey {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        utoipa::openapi::ObjectBuilder::new()
+            .schema_type(utoipa::openapi::schema::SchemaType::Type(
+                utoipa::openapi::Type::String,
+            ))
+            .min_length(Some(1))
+            .max_length(Some(MAX_SAFE_IDEMPOTENCY_KEY_LEN))
+            .into()
+    }
+}
+
+#[cfg(feature = "utoipa")]
+impl utoipa::ToSchema for IdempotencyKey {}
+
+#[cfg(feature = "schemars")]
+impl schemars::JsonSchema for IdempotencyKey {
+    fn schema_name() -> String {
+        "IdempotencyKey".to_owned()
+    }
+
+    fn json_schema(_gen: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        let mut obj = schemars::schema::SchemaObject {
+            instance_type: Some(schemars::schema::InstanceType::String.into()),
+            ..Default::default()
+        };
+        let string = obj.string();
+        string.min_length = Some(1);
+        string.max_length = Some(MAX_SAFE_IDEMPOTENCY_KEY_LEN as u32);
+        schemars::schema::Schema::Object(obj)
+    }
+}
+
 impl Serialize for IdempotencyKey {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.0)
@@ -379,6 +444,40 @@ impl<T> IdempotencyOutcome<T> {
     #[must_use]
     pub const fn is_mismatch(&self) -> bool {
         matches!(self, Self::Mismatch)
+    }
+}
+
+/// Default receipt code stored when callers do not specify an explicit receipt code (`200`).
+pub const DEFAULT_RECEIPT_CODE: u16 = 200;
+
+/// Minimum permitted persisted receipt code (`100`).
+pub const MIN_RECEIPT_CODE: u16 = 100;
+
+/// Maximum permitted persisted receipt code (`599`).
+pub const MAX_RECEIPT_CODE: u16 = 599;
+
+/// Persisted protocol-agnostic idempotency receipt carrying a serialized payload and an opaque
+/// storage-constrained receipt code (`100..=599`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdempotencyReceipt<T> {
+    pub code: u16,
+    pub payload: T,
+}
+
+impl<T> IdempotencyReceipt<T> {
+    /// Creates a receipt with [`DEFAULT_RECEIPT_CODE`] (`200`).
+    #[must_use]
+    pub const fn new(payload: T) -> Self {
+        Self {
+            code: DEFAULT_RECEIPT_CODE,
+            payload,
+        }
+    }
+
+    /// Creates a receipt with an explicit storage-constrained receipt `code` (`100..=599`).
+    #[must_use]
+    pub const fn with_code(code: u16, payload: T) -> Self {
+        Self { code, payload }
     }
 }
 

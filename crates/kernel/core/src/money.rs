@@ -37,6 +37,8 @@ pub enum MoneyError {
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(transparent)]
 pub struct MinorAmount(pub i64);
 
@@ -114,6 +116,18 @@ impl fmt::Display for MinorAmount {
     }
 }
 
+impl From<i64> for MinorAmount {
+    fn from(value: i64) -> Self {
+        Self(value)
+    }
+}
+
+impl From<MinorAmount> for i64 {
+    fn from(value: MinorAmount) -> Self {
+        value.0
+    }
+}
+
 impl From<NonNegativeMinorAmount> for MinorAmount {
     fn from(value: NonNegativeMinorAmount) -> Self {
         Self(value.0)
@@ -122,6 +136,8 @@ impl From<NonNegativeMinorAmount> for MinorAmount {
 
 /// Non-negative (`>= 0`) exact integer amount in minor currency units.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(transparent)]
 pub struct NonNegativeMinorAmount(i64);
 
@@ -273,6 +289,50 @@ impl TryFrom<&str> for CurrencyCode {
     }
 }
 
+impl TryFrom<String> for CurrencyCode {
+    type Error = MoneyError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+#[cfg(feature = "utoipa")]
+impl utoipa::PartialSchema for CurrencyCode {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        utoipa::openapi::ObjectBuilder::new()
+            .schema_type(utoipa::openapi::schema::SchemaType::Type(
+                utoipa::openapi::Type::String,
+            ))
+            .min_length(Some(3))
+            .max_length(Some(3))
+            .pattern(Some("^[A-Z]{3}$"))
+            .into()
+    }
+}
+
+#[cfg(feature = "utoipa")]
+impl utoipa::ToSchema for CurrencyCode {}
+
+#[cfg(feature = "schemars")]
+impl schemars::JsonSchema for CurrencyCode {
+    fn schema_name() -> String {
+        "CurrencyCode".to_owned()
+    }
+
+    fn json_schema(_gen: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        let mut obj = schemars::schema::SchemaObject {
+            instance_type: Some(schemars::schema::InstanceType::String.into()),
+            ..Default::default()
+        };
+        let string = obj.string();
+        string.min_length = Some(3);
+        string.max_length = Some(3);
+        string.pattern = Some("^[A-Z]{3}$".to_owned());
+        schemars::schema::Schema::Object(obj)
+    }
+}
+
 impl Serialize for CurrencyCode {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.as_str())
@@ -288,6 +348,8 @@ impl<'de> Deserialize<'de> for CurrencyCode {
 
 /// Currency-tagged monetary value preventing accidental cross-currency arithmetic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct Money {
     amount: MinorAmount,
     currency: CurrencyCode,

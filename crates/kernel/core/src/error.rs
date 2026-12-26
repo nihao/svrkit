@@ -369,6 +369,8 @@ impl ErrorDefinition {
 
 /// Field-level validation diagnostic attached to [`ApplicationError`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InvalidParameter {
     pub name: Cow<'static, str>,

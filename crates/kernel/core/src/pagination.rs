@@ -24,6 +24,8 @@ pub const DEFAULT_MAX_CURSOR_BYTES: usize = 1024;
 
 /// Keyset/cursor page returned by read queries (Dual-Track Mode A).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct CursorPage<T, C> {
     pub items: Vec<T>,
@@ -49,6 +51,8 @@ impl<T, C> CursorPage<T, C> {
 
 /// 1-based numbered grid page with total count and overflow-safe total pages (Dual-Track Mode B).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct NumberedPage<T> {
     pub items: Vec<T>,
@@ -129,6 +133,48 @@ impl From<PageLimitError> for ApplicationError {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PageLimit(NonZeroU32);
+
+#[cfg(feature = "utoipa")]
+impl utoipa::PartialSchema for PageLimit {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        utoipa::openapi::ObjectBuilder::new()
+            .schema_type(utoipa::openapi::schema::SchemaType::Type(
+                utoipa::openapi::Type::Integer,
+            ))
+            .format(Some(utoipa::openapi::SchemaFormat::KnownFormat(
+                utoipa::openapi::KnownFormat::Int32,
+            )))
+            .minimum(Some(1))
+            .maximum(Some(DEFAULT_MAX_PAGE_LIMIT))
+            .into()
+    }
+}
+
+#[cfg(feature = "utoipa")]
+impl utoipa::ToSchema for PageLimit {}
+
+#[cfg(feature = "schemars")]
+impl schemars::JsonSchema for PageLimit {
+    fn is_referenceable() -> bool {
+        false
+    }
+
+    fn schema_name() -> String {
+        "PageLimit".to_owned()
+    }
+
+    fn json_schema(_gen: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        let mut obj = schemars::schema::SchemaObject {
+            instance_type: Some(schemars::schema::InstanceType::Integer.into()),
+            format: Some("uint32".to_owned()),
+            ..Default::default()
+        };
+        let num = obj.number();
+        num.minimum = Some(1.0);
+        num.maximum = Some(DEFAULT_MAX_PAGE_LIMIT as f64);
+        schemars::schema::Schema::Object(obj)
+    }
+}
 
 impl PageLimit {
     /// Default page limit (`50`).
