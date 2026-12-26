@@ -197,6 +197,15 @@ pub trait AsyncBearerVerifier: Send + Sync + 'static {
     ) -> impl Future<Output = Result<VerifiedBearerPrincipal, BearerAuthError>> + Send + 'a;
 }
 
+impl<T: AsyncBearerVerifier> AsyncBearerVerifier for Arc<T> {
+    fn verify<'a>(
+        &'a self,
+        request: BearerVerificationRequest<'a>,
+    ) -> impl Future<Output = Result<VerifiedBearerPrincipal, BearerAuthError>> + Send + 'a {
+        AsyncBearerVerifier::verify(self.as_ref(), request)
+    }
+}
+
 impl<T: AsyncBearerVerifier> BearerVerifier for T {
     fn verify<'a>(
         &'a self,
@@ -408,44 +417,127 @@ impl McpGatewayConfig {
     }
 }
 
-/// Composable, stateless Tower [`Layer`] implementing the Streamable HTTP MCP security gateway.
-#[derive(Debug, Clone)]
-pub struct McpGatewayLayer {
-    config: Arc<McpGatewayConfig>,
-}
+/// Default zero-sized verifier marker for [`McpGatewayLayer`] that delegates Bearer verification
+/// dynamically to [`McpGatewayConfig::auth_policy`].
+///
+/// To avoid dynamic dispatch and per-request `Box::pin` verifier futures on the hot path, pass a
+/// concrete [`AsyncBearerVerifier`] to [`McpGatewayLayer::with_verifier`] or
+/// [`with_mcp_gateway_verifier`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ErasedBearerVerifier;
 
-impl McpGatewayLayer {
-    /// Creates an [`McpGatewayLayer`] from `config`.
-    #[must_use]
-    pub fn new(config: McpGatewayConfig) -> Self {
-        Self {
-            config: Arc::new(config),
+mod sealed {
+    use super::*;
+
+    pub trait BearerDispatch: Clone + Send + Sync + 'static {
+        fn requires_bearer(&self, config: &McpGatewayConfig) -> bool;
+
+        fn verify<'a>(
+            &'a self,
+            config: &'a McpGatewayConfig,
+            request: BearerVerificationRequest<'a>,
+        ) -> impl Future<Output = Result<VerifiedBearerPrincipal, BearerAuthError>> + Send + 'a;
+    }
+
+    impl BearerDispatch for ErasedBearerVerifier {
+        fn requires_bearer(&self, config: &McpGatewayConfig) -> bool {
+            matches!(config.auth_policy, BearerAuthPolicy::Verified(_))
+        }
+
+        async fn verify<'a>(
+            &'a self,
+            config: &'a McpGatewayConfig,
+            request: BearerVerificationRequest<'a>,
+        ) -> Result<VerifiedBearerPrincipal, BearerAuthError> {
+            match &config.auth_policy {
+                BearerAuthPolicy::Verified(verifier) => verifier.verify(request).await,
+                BearerAuthPolicy::DelegatedToUpstream => Err(BearerAuthError::Internal),
+            }
+        }
+    }
+
+    impl<V: AsyncBearerVerifier + Clone> BearerDispatch for V {
+        fn requires_bearer(&self, _config: &McpGatewayConfig) -> bool {
+            true
+        }
+
+        fn verify<'a>(
+            &'a self,
+            _config: &'a McpGatewayConfig,
+            request: BearerVerificationRequest<'a>,
+        ) -> impl Future<Output = Result<VerifiedBearerPrincipal, BearerAuthError>> + Send + 'a
+        {
+            AsyncBearerVerifier::verify(self, request)
         }
     }
 }
 
-impl<S> Layer<S> for McpGatewayLayer {
-    type Service = McpGatewayService<S>;
+/// Composable, stateless Tower [`Layer`] implementing the Streamable HTTP MCP security gateway.
+///
+/// Defaults to `V = ErasedBearerVerifier`, reading [`McpGatewayConfig::auth_policy`] dynamically.
+/// Construct via [`McpGatewayLayer::with_verifier`] to monomorphize a concrete
+/// [`AsyncBearerVerifier`] without `dyn BearerVerifier` boxing.
+#[derive(Debug, Clone)]
+pub struct McpGatewayLayer<V = ErasedBearerVerifier> {
+    config: Arc<McpGatewayConfig>,
+    verifier: V,
+}
+
+impl McpGatewayLayer<ErasedBearerVerifier> {
+    /// Creates an [`McpGatewayLayer`] from `config`, dispatching Bearer verification via
+    /// [`McpGatewayConfig::auth_policy`].
+    #[must_use]
+    pub fn new(config: McpGatewayConfig) -> Self {
+        Self {
+            config: Arc::new(config),
+            verifier: ErasedBearerVerifier,
+        }
+    }
+}
+
+impl<V> McpGatewayLayer<V>
+where
+    V: AsyncBearerVerifier + Clone,
+{
+    /// Creates an [`McpGatewayLayer`] with a statically dispatched [`AsyncBearerVerifier`],
+    /// avoiding `dyn BearerVerifier` vtable dispatch and per-request verifier boxing.
+    #[must_use]
+    pub fn with_verifier(config: McpGatewayConfig, verifier: V) -> Self {
+        Self {
+            config: Arc::new(config),
+            verifier,
+        }
+    }
+}
+
+impl<S, V> Layer<S> for McpGatewayLayer<V>
+where
+    V: sealed::BearerDispatch,
+{
+    type Service = McpGatewayService<S, V>;
 
     fn layer(&self, inner: S) -> Self::Service {
         McpGatewayService {
             inner,
             config: Arc::clone(&self.config),
+            verifier: self.verifier.clone(),
         }
     }
 }
 
 /// Tower [`Service`] produced by [`McpGatewayLayer`].
 #[derive(Debug, Clone)]
-pub struct McpGatewayService<S> {
+pub struct McpGatewayService<S, V = ErasedBearerVerifier> {
     inner: S,
     config: Arc<McpGatewayConfig>,
+    verifier: V,
 }
 
-impl<S> Service<Request<Body>> for McpGatewayService<S>
+impl<S, V> Service<Request<Body>> for McpGatewayService<S, V>
 where
     S: Service<Request<Body>, Response = Response> + Clone + Send + 'static,
     S::Future: Send + 'static,
+    V: sealed::BearerDispatch,
 {
     type Response = Response;
     type Error = S::Error;
@@ -486,10 +578,9 @@ where
         }
 
         // 4. Synchronous Bearer header syntax check when an explicit verifier is configured.
-        let pending_bearer = if let BearerAuthPolicy::Verified(verifier) = &self.config.auth_policy
-        {
+        let pending_bearer = if self.verifier.requires_bearer(&self.config) {
             match extract_optional_bearer_str(req.headers()) {
-                Ok(Some(tok)) => Some((Arc::clone(verifier), tok.to_owned())),
+                Ok(Some(tok)) => Some(tok.to_owned()),
                 Ok(None) => {
                     emit_audit(
                         self.config.audit_sink.as_ref(),
@@ -561,7 +652,7 @@ where
         };
         let mut limited_req = Request::from_parts(parts, Body::new(limited_body));
 
-        let Some((verifier, token)) = pending_bearer else {
+        let Some(token) = pending_bearer else {
             let fut = self.inner.call(limited_req);
             return ResponseFuture::boxed(async move {
                 let mut response = fut.await?;
@@ -580,6 +671,7 @@ where
             });
         };
 
+        let verifier = self.verifier.clone();
         let mut inner = self.inner.clone();
         std::mem::swap(&mut self.inner, &mut inner);
 
@@ -592,7 +684,7 @@ where
                 resource: config.metadata.resource(),
             };
 
-            match verifier.verify(verify_req).await {
+            match verifier.verify(&config, verify_req).await {
                 Ok(principal) => {
                     limited_req.extensions_mut().insert(principal);
                 }
@@ -711,6 +803,22 @@ where
     let max_body_bytes = config.max_body_bytes();
     let limited = apply_body_limit_layer(router, Some(max_body_bytes));
     limited.layer(McpGatewayLayer::new(config))
+}
+
+/// Wraps an Axum [`Router`] with `svrkit-axum`'s [`apply_body_limit_layer`] and a statically
+/// dispatched [`McpGatewayLayer::with_verifier`].
+pub fn with_mcp_gateway_verifier<S, V>(
+    router: Router<S>,
+    config: McpGatewayConfig,
+    verifier: V,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+    V: AsyncBearerVerifier + Clone,
+{
+    let max_body_bytes = config.max_body_bytes();
+    let limited = apply_body_limit_layer(router, Some(max_body_bytes));
+    limited.layer(McpGatewayLayer::with_verifier(config, verifier))
 }
 
 fn verify_request_host(

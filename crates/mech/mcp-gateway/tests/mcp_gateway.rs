@@ -27,7 +27,7 @@ use svrkit_mcp_gateway::{
     BearerVerifier, DEFAULT_MAX_BODY_BYTES, ErrorCode, McpErrorPolicy, McpGatewayConfig,
     McpGatewayLayer, OriginPolicy, ProtectedResourceMetadata, VerifiedBearerPrincipal,
     map_application_error_to_jsonrpc, map_application_error_to_jsonrpc_with_policy,
-    protected_resource_metadata_router, with_mcp_gateway,
+    protected_resource_metadata_router, with_mcp_gateway, with_mcp_gateway_verifier,
 };
 use tower::{ServiceBuilder, ServiceExt as _};
 
@@ -1640,4 +1640,92 @@ async fn extension_injected_problem_policy_applies_uniformly_to_4xx_gateway_reje
             serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["type"], expected_type, "case `{label}` problem type");
     }
+}
+
+#[tokio::test]
+async fn static_generic_mcp_gateway_verifier_dispatches_without_dyn_erasure() {
+    let verifier = Arc::new(MockBearerVerifier::new("https://api.example.com/v1/mcp"));
+    let metadata = ProtectedResourceMetadata::builder("https://api.example.com/v1/mcp")
+        .with_authorization_server("https://auth.example.com")
+        .build()
+        .unwrap();
+    let config = McpGatewayConfig::new(
+        &["api.example.com"],
+        OriginPolicy::allow_missing_validate_present::<&str>(&[], OriginTlsPolicy::RequireHttps)
+            .unwrap(),
+        metadata,
+        BearerAuthPolicy::DelegatedToUpstream,
+    )
+    .unwrap();
+
+    let app = with_mcp_gateway_verifier(
+        Router::new().route(
+            "/v1/mcp",
+            post(
+                |Extension(principal): Extension<VerifiedBearerPrincipal>| async move {
+                    (StatusCode::OK, principal.subject)
+                },
+            ),
+        ),
+        config,
+        Arc::clone(&verifier),
+    );
+
+    // Valid token -> 200 OK with principal injected by concrete AsyncBearerVerifier.
+    let ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/mcp")
+                .header(header::HOST, "api.example.com")
+                .header(header::AUTHORIZATION, "Bearer valid-read-token")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(
+        ok.headers().get(header::CACHE_CONTROL),
+        Some(&HeaderValue::from_static("no-store"))
+    );
+    assert_eq!(
+        to_bytes(ok.into_body(), 256).await.unwrap(),
+        Bytes::from_static(b"user-reader")
+    );
+    assert_eq!(verifier.call_count(), 1);
+
+    // Missing token -> 401 without calling verifier.
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/mcp")
+                .header(header::HOST, "api.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(verifier.call_count(), 1);
+
+    // Invalid token -> 401 with WWW-Authenticate + verifier invoked.
+    let bad = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/mcp")
+                .header(header::HOST, "api.example.com")
+                .header(header::AUTHORIZATION, "Bearer invalid-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+    assert!(bad.headers().contains_key(header::WWW_AUTHENTICATE));
+    assert_eq!(verifier.call_count(), 2);
 }

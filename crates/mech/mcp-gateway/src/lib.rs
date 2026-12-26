@@ -45,8 +45,8 @@ pub mod policy {
 #[cfg(feature = "axum")]
 pub use gateway::{
     AsyncBearerVerifier, BearerAuthError, BearerAuthPolicy, BearerVerificationRequest,
-    BearerVerifier, McpConfigError, McpGatewayConfig, McpGatewayLayer, McpGatewayService,
-    VerifiedBearerPrincipal, with_mcp_gateway,
+    BearerVerifier, ErasedBearerVerifier, McpConfigError, McpGatewayConfig, McpGatewayLayer,
+    McpGatewayService, VerifiedBearerPrincipal, with_mcp_gateway, with_mcp_gateway_verifier,
 };
 pub use jsonrpc::{
     DEFAULT_INTERNAL_JSONRPC_MESSAGE, ErrorCode, ErrorData, map_application_error_to_jsonrpc,
