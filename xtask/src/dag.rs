@@ -27,7 +27,7 @@ const FORBIDDEN_PURE_DEPS: &[&str] = &[
 ];
 
 /// Database adapter crates that must never normal-depend on HTTP layers or clients.
-const DB_ADAPTER_CRATES: &[&str] = &["svrkit-sqlite", "svrkit-postgres"];
+const DB_ADAPTER_CRATES: &[&str] = &["svrkit-db"];
 
 const FORBIDDEN_DB_HTTP_DEPS: &[&str] = &[
     "svrkit-http",
@@ -88,6 +88,14 @@ const FORBIDDEN_DEFAULT_FACADE_TARGETS: &[&str] = &[
     "dep:svrkit-openapi",
     "svrkit-openapi",
     "sqlite",
+    "dep:svrkit-db",
+    "svrkit-db",
+    "svrkit-db/sqlite",
+    "svrkit-db/postgres",
+    "svrkit-db/outbox",
+    "svrkit-db?/outbox",
+    "svrkit-db/money",
+    "svrkit-db?/money",
     "dep:svrkit-sqlite",
     "svrkit-sqlite",
     "postgres",
@@ -188,10 +196,19 @@ const IAM_EXACT_FEATURES: &[(&str, &[&str])] = &[
     ("access", &[]),
     ("identity", &[]),
     ("password", &["dep:argon2"]),
+    ("runtime", &["dep:svrkit-runtime", "svrkit-runtime/tokio"]),
     ("testing", &[]),
-    ("sqlite", &["dep:svrkit-sqlite"]),
-    ("postgres", &["dep:svrkit-postgres", "dep:uuid"]),
-    ("tower", &["dep:http", "dep:tower", "dep:svrkit-runtime"]),
+    ("sqlite", &["dep:svrkit-db", "svrkit-db/sqlite"]),
+    ("postgres", &["dep:svrkit-db", "svrkit-db/postgres"]),
+    (
+        "tower",
+        &[
+            "dep:http",
+            "dep:tower",
+            "dep:svrkit-http",
+            "dep:svrkit-runtime",
+        ],
+    ),
     (
         "axum",
         &["tower", "dep:svrkit-axum", "dep:svrkit-http", "dep:axum"],
@@ -356,8 +373,7 @@ pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
             "svrkit-ledger" | "svrkit-payment" | "svrkit-workflow" => verify_ext_sql_features(pkg)?,
             "svrkit-iam" => verify_iam_features(pkg)?,
             "svrkit-object-store" => verify_object_store_features(pkg)?,
-            "svrkit-sqlite" => verify_sqlite_features(pkg)?,
-            "svrkit-postgres" => verify_postgres_features(pkg)?,
+            "svrkit-db" => verify_db_features(pkg)?,
             _ => {}
         }
 
@@ -573,6 +589,8 @@ fn verify_root_facade_features(pkg: &Package) -> Result<(), String> {
             &[
                 "sqlite",
                 "postgres",
+                "dep:svrkit-db",
+                "svrkit-db",
                 "dep:svrkit-sqlite",
                 "svrkit-sqlite",
                 "dep:svrkit-postgres",
@@ -757,7 +775,13 @@ fn verify_notify_features(pkg: &Package) -> Result<(), String> {
 fn verify_ext_sql_features(pkg: &Package) -> Result<(), String> {
     require_optional_deps(
         pkg,
-        &["svrkit-sqlite", "svrkit-postgres", "rusqlite", "sqlx"],
+        &[
+            "svrkit-db",
+            "svrkit-sqlite",
+            "svrkit-postgres",
+            "rusqlite",
+            "sqlx",
+        ],
     )?;
     if feature_enables_any(
         &pkg.features,
@@ -765,6 +789,8 @@ fn verify_ext_sql_features(pkg: &Package) -> Result<(), String> {
         &[
             "sqlite",
             "postgres",
+            "dep:svrkit-db",
+            "svrkit-db",
             "dep:svrkit-sqlite",
             "svrkit-sqlite",
             "dep:svrkit-postgres",
@@ -781,8 +807,8 @@ fn verify_ext_sql_features(pkg: &Package) -> Result<(), String> {
         &[
             ("default", &[]),
             ("testing", &[]),
-            ("sqlite", &["dep:svrkit-sqlite"]),
-            ("postgres", &["dep:svrkit-postgres"]),
+            ("sqlite", &["dep:svrkit-db", "svrkit-db/sqlite"]),
+            ("postgres", &["dep:svrkit-db", "svrkit-db/postgres"]),
         ],
     )
 }
@@ -793,15 +819,13 @@ fn verify_iam_features(pkg: &Package) -> Result<(), String> {
         &[
             "argon2",
             "secrecy",
-            "svrkit-sqlite",
-            "svrkit-postgres",
+            "svrkit-db",
             "svrkit-axum",
             "svrkit-http",
             "svrkit-runtime",
             "axum",
             "http",
             "tower",
-            "uuid",
         ],
     )?;
     for dep in pkg
@@ -897,69 +921,31 @@ fn verify_object_store_features(pkg: &Package) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_sqlite_features(pkg: &Package) -> Result<(), String> {
-    require_optional_deps(pkg, &["svrkit-iam"])?;
+fn verify_db_features(pkg: &Package) -> Result<(), String> {
+    require_optional_deps(pkg, &["sqlx", "svrkit-iam"])?;
     if feature_enables_any(
         &pkg.features,
         "default",
         &[
-            "iam",
-            "iam-identity",
-            "iam-access",
-            "dep:svrkit-iam",
+            "sqlite",
+            "postgres",
+            "outbox",
+            "money",
+            "dep:sqlx",
+            "sqlx",
             "svrkit-iam",
         ],
     ) {
         return Err(
-            "SK-AR-01 violation: `svrkit-sqlite` default features must not enable `iam`".to_owned(),
-        );
-    }
-    if pkg.features.contains_key("iam")
-        || pkg.features.contains_key("iam-identity")
-        || pkg.features.contains_key("iam-access")
-    {
-        require_exact_features(
-            pkg,
-            &[
-                ("iam-identity", &["dep:svrkit-iam", "svrkit-iam/identity"]),
-                ("iam-access", &["dep:svrkit-iam", "svrkit-iam/access"]),
-                ("iam", &["iam-identity", "iam-access"]),
-            ],
-        )?;
-    }
-    Ok(())
-}
-
-fn verify_postgres_features(pkg: &Package) -> Result<(), String> {
-    require_optional_deps(pkg, &["svrkit-iam"])?;
-    if feature_enables_any(
-        &pkg.features,
-        "default",
-        &[
-            "iam",
-            "iam-identity",
-            "iam-access",
-            "dep:svrkit-iam",
-            "svrkit-iam",
-        ],
-    ) {
-        return Err(
-            "SK-AR-01 violation: `svrkit-postgres` default features must not enable `iam`"
+            "SK-AR-01 violation: `svrkit-db` default features must remain empty (`default = []`)"
                 .to_owned(),
         );
     }
-    if pkg.features.contains_key("iam")
-        || pkg.features.contains_key("iam-identity")
-        || pkg.features.contains_key("iam-access")
-    {
-        require_exact_features(
-            pkg,
-            &[
-                ("iam-identity", &["dep:svrkit-iam", "svrkit-iam/identity"]),
-                ("iam-access", &["dep:svrkit-iam", "svrkit-iam/access"]),
-                ("iam", &["iam-identity", "iam-access"]),
-            ],
-        )?;
+    if feature_enables_any(&pkg.features, "sqlite", &["postgres", "sqlx/postgres"]) {
+        return Err("`svrkit-db` feature `sqlite` must not enable `postgres`".to_owned());
+    }
+    if feature_enables_any(&pkg.features, "postgres", &["sqlite", "sqlx/sqlite"]) {
+        return Err("`svrkit-db` feature `postgres` must not enable `sqlite`".to_owned());
     }
     Ok(())
 }
@@ -1117,10 +1103,11 @@ mod tests {
                             "access": [],
                             "identity": [],
                             "password": ["dep:argon2"],
+                            "runtime": ["dep:svrkit-runtime", "svrkit-runtime/tokio"],
                             "testing": [],
-                            "sqlite": ["dep:svrkit-sqlite"],
-                            "postgres": ["dep:svrkit-postgres", "dep:uuid"],
-                            "tower": ["dep:http", "dep:tower", "dep:svrkit-runtime"],
+                            "sqlite": ["dep:svrkit-db", "svrkit-db/sqlite"],
+                            "postgres": ["dep:svrkit-db", "svrkit-db/postgres"],
+                            "tower": ["dep:http", "dep:tower", "dep:svrkit-http", "dep:svrkit-runtime"],
                             "axum": ["tower", "dep:svrkit-axum", "dep:svrkit-http", "dep:axum"]
                         },
                         "dependencies": [
@@ -1220,11 +1207,11 @@ mod tests {
 
         let bad_db_http = parse_meta(
             r#"{
-                "workspace_members": ["id-pg", "id-http"],
+                "workspace_members": ["id-db", "id-http"],
                 "packages": [
                     {
-                        "id": "id-pg",
-                        "name": "svrkit-postgres",
+                        "id": "id-db",
+                        "name": "svrkit-db",
                         "dependencies": [{ "name": "svrkit-http", "kind": null }]
                     },
                     { "id": "id-http", "name": "svrkit-http", "dependencies": [] }
@@ -1619,16 +1606,10 @@ mod tests {
         };
 
         assert_dag_err("svrkit-iam", |p| dep_mut(p, "svrkit-http").optional = false);
-        assert_dag_err("svrkit-iam", |p| {
-            dep_mut(p, "svrkit-sqlite").optional = false
-        });
-        assert_dag_err("svrkit-iam", |p| {
-            dep_mut(p, "svrkit-postgres").optional = false
-        });
+        assert_dag_err("svrkit-iam", |p| dep_mut(p, "svrkit-db").optional = false);
         assert_dag_err("svrkit-iam", |p| dep_mut(p, "svrkit-axum").optional = false);
         assert_role_err("svrkit-axum", |p| add_dep(p, "svrkit-iam"));
-        assert_role_err("svrkit-sqlite", |p| add_dep(p, "svrkit-iam"));
-        assert_role_err("svrkit-postgres", |p| add_dep(p, "svrkit-iam"));
+        assert_role_err("svrkit-db", |p| add_dep(p, "svrkit-iam"));
         assert_dag_err("svrkit", |p| dep_mut(p, "svrkit-iam").optional = false);
         assert_dag_err("svrkit-iam", |p| dep_mut(p, "argon2").optional = false);
         assert_dag_err("svrkit-iam", |p| {
@@ -1671,7 +1652,7 @@ mod tests {
             p.features.remove("oidc");
         });
         assert_dag_err("svrkit-workflow", |p| {
-            dep_mut(p, "svrkit-sqlite").optional = false;
+            dep_mut(p, "svrkit-db").optional = false;
         });
         assert_dag_err("svrkit-workflow", |p| {
             p.features
@@ -1679,10 +1660,9 @@ mod tests {
                 .expect("default")
                 .push("sqlite".into());
         });
-        assert_role_err("svrkit-sqlite", |p| add_dep(p, "svrkit-workflow"));
-        assert_role_err("svrkit-postgres", |p| add_dep(p, "svrkit-workflow"));
-        assert_role_err("svrkit-sqlite", |p| add_dep(p, "svrkit-ledger"));
-        assert_role_err("svrkit-postgres", |p| add_dep(p, "svrkit-payment"));
+        assert_role_err("svrkit-db", |p| add_dep(p, "svrkit-workflow"));
+        assert_role_err("svrkit-db", |p| add_dep(p, "svrkit-ledger"));
+        assert_role_err("svrkit-db", |p| add_dep(p, "svrkit-payment"));
         assert_role_err("svrkit-notify", |p| add_dep(p, "svrkit-workflow"));
         assert_role_err("svrkit-ledger", |p| add_dep(p, "svrkit-payment"));
         assert_role_err("svrkit-payment", |p| add_dep(p, "svrkit-ledger"));
@@ -1693,7 +1673,7 @@ mod tests {
             dep_mut(p, "svrkit-axum").optional = false
         });
         assert_dag_err("svrkit-ledger", |p| {
-            dep_mut(p, "svrkit-sqlite").optional = false;
+            dep_mut(p, "svrkit-db").optional = false;
         });
         assert_dag_err("svrkit-payment", |p| {
             p.features

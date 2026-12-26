@@ -78,10 +78,7 @@ const R4_MECH_TO_MECH_DEBT: &[(&str, &str)] = &[];
 const R5_INFRA_TABLES: &[&str] = &["_schema_migrations", "idempotency_receipts", "outbox_jobs"];
 
 /// Infra driver source files allowed to parameterize their single infrastructure table (`{q}`).
-const R5_DYNAMIC_INFRA_DDL_FILES: &[&str] = &[
-    "crates/infra/postgres/src/idempotency.rs",
-    "crates/infra/postgres/src/outbox.rs",
-];
+const R5_DYNAMIC_INFRA_DDL_FILES: &[&str] = &[];
 
 /// Pre-S5 R5 DDL debt (`(rel_path, table_token)`), drained to empty in S5 when IAM moves out of
 /// `svrkit-sqlite` and `svrkit-postgres`.
@@ -298,9 +295,7 @@ pub fn verify_driver_ddl_allowlist(root: &Path, files: &[PathBuf]) -> Result<usi
             continue;
         }
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if !(rel_str.starts_with("crates/infra/sqlite/src/")
-            || rel_str.starts_with("crates/infra/postgres/src/"))
-        {
+        if !rel_str.starts_with("crates/infra/db/src/") {
             continue;
         }
         scanned += 1;

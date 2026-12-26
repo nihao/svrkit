@@ -614,7 +614,7 @@ mod tests {
                 "pub fn bad() { let _ = tokio::spawn(async {}); }",
             ),
             (
-                "crates/infra/postgres/src/sqlstate.rs",
+                "crates/infra/db/src/sqlstate.rs",
                 "pub fn bad() { let _ = std::env::var(\"X\"); }",
             ),
             ("crates/mech/iam/src/port.rs", "use getrandom::getrandom;"),

@@ -41,38 +41,7 @@ const G4_FEATURE_DOCS_ALLOWLIST: &[(&str, &str)] = &[];
 
 /// `G5`: Permanent backend-specific inherent methods that legitimately exist on only one SQL
 /// backend (`(domain, backend, method)` where `backend` is `"sqlite"` or `"postgres"`).
-const G5_BACKEND_SPECIFIC_METHODS: &[(&str, &str, &str)] = &[
-    // PG schema-qualified table introspection getters (SQLite uses single database schema).
-    ("IamStore", "postgres", "accounts_table"),
-    ("IamStore", "postgres", "authz_audit_table"),
-    ("IamStore", "postgres", "external_identities_table"),
-    ("IamStore", "postgres", "schema"),
-    ("IamStore", "postgres", "sessions_table"),
-    ("OutboxStore", "postgres", "table"),
-    // PG advisory locks, UNNEST batching, and schema-qualified table configuration.
-    ("IdempotencyStore", "postgres", "default_database_table"),
-    ("IdempotencyStore", "postgres", "insert_batch"),
-    ("IdempotencyStore", "postgres", "insert_with_payload"),
-    ("IdempotencyStore", "postgres", "load_binding"),
-    ("IdempotencyStore", "postgres", "load_payloads_by_resource"),
-    ("IdempotencyStore", "postgres", "lock"),
-    ("IdempotencyStore", "postgres", "lock_and_evaluate"),
-    ("IdempotencyStore", "postgres", "lock_and_replay_batch"),
-    ("IdempotencyStore", "postgres", "lock_and_replay_payload"),
-    ("IdempotencyStore", "postgres", "lock_batch"),
-    ("IdempotencyStore", "postgres", "lock_namespace"),
-    ("IdempotencyStore", "postgres", "table"),
-    ("IdempotencyStore", "postgres", "with_batch_chunk_size"),
-    ("IdempotencyStore", "postgres", "with_lock_namespace"),
-    // SQLite rusqlite::Transaction-bound synchronous helpers & Migration builders.
-    ("IdempotencyStore", "sqlite", "ensure_table"),
-    ("IdempotencyStore", "sqlite", "execute"),
-    ("IdempotencyStore", "sqlite", "migration"),
-    ("LedgerStore", "sqlite", "migration"),
-    ("OutboxStore", "sqlite", "migration"),
-    ("PaymentStore", "sqlite", "migration"),
-    ("WorkflowStore", "sqlite", "migration"),
-];
+const G5_BACKEND_SPECIFIC_METHODS: &[(&str, &str, &str)] = &[];
 
 /// `G5`: Temporary dual-backend method asymmetry debt (drained to empty).
 const G5_SYMMETRY_DEBT_ALLOWLIST: &[(&str, &str, &str)] = &[];
@@ -86,34 +55,14 @@ const G6_NON_HANDLER_ERROR_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "low-level XML parser error wrapped by StorageError",
     ),
     (
-        "crates/infra/object-store",
-        "PresignError",
-        "pure SigV4 parameter/signing validation error",
+        "crates/infra/db",
+        "DbSqlxError",
+        "redacted sqlx::Error wrapper embedded in DbError",
     ),
     (
-        "crates/infra/object-store",
-        "RangeError",
-        "pure HTTP Range header parse error",
-    ),
-    (
-        "crates/infra/postgres",
-        "PgSqlxError",
-        "redacted sqlx::Error wrapper embedded in PgError",
-    ),
-    (
-        "crates/infra/postgres",
+        "crates/infra/db",
         "IdentifierError",
         "startup DDL identifier validation error",
-    ),
-    (
-        "crates/infra/postgres",
-        "UnnestBoundsError",
-        "low-level UNNEST bind-parameter invariant error",
-    ),
-    (
-        "crates/infra/postgres",
-        "TxRetryError",
-        "generic wrapper over caller error E",
     ),
     (
         "crates/mech/mcp-gateway",
@@ -858,10 +807,10 @@ fn workspace_crate_key(rel: &Path) -> String {
 fn is_error_convergence_scoped_crate(crate_key: &str) -> bool {
     matches!(
         crate_key,
-        "crates/infra/sqlite"
-            | "crates/infra/postgres"
+        "crates/infra/db"
             | "crates/infra/object-store"
             | "crates/infra/http-client"
+            | "crates/mech/iam"
             | "crates/mech/ledger"
             | "crates/mech/payment"
             | "crates/mech/workflow"

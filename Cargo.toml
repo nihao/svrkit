@@ -24,7 +24,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.101"
 
@@ -71,24 +71,24 @@ tracing = "0.1"
 utoipa = "6"
 webpki-roots = "1"
 
-svrkit-axum = { path = "crates/infra/axum", version = "0.5.0" }
-svrkit-config = { path = "crates/kernel/config", version = "0.5.0" }
-svrkit-core = { path = "crates/kernel/core", version = "0.5.0" }
-svrkit-db = { path = "crates/infra/db", version = "0.5.0", default-features = false }
-svrkit-http = { path = "crates/kernel/http", version = "0.5.0" }
-svrkit-http-client = { path = "crates/infra/http-client", version = "0.5.0" }
-svrkit-iam = { path = "crates/mech/iam", version = "0.5.0", default-features = false }
-svrkit-ledger = { path = "crates/mech/ledger", version = "0.5.0", default-features = false }
-svrkit-llm = { path = "crates/mech/llm", version = "0.5.0", default-features = false }
-svrkit-mcp-gateway = { path = "crates/mech/mcp-gateway", version = "0.5.0", default-features = false }
-svrkit-notify = { path = "crates/mech/notify", version = "0.5.0", default-features = false }
-svrkit-object-store = { path = "crates/infra/object-store", version = "0.5.0" }
-svrkit-openapi = { path = "crates/infra/openapi", version = "0.5.0" }
-svrkit-payment = { path = "crates/mech/payment", version = "0.5.0", default-features = false }
-svrkit-runtime = { path = "crates/kernel/runtime", version = "0.5.0", default-features = false }
-svrkit-server = { path = "crates/host/server", version = "0.5.0" }
-svrkit-testing = { path = "crates/host/testing", version = "0.5.0" }
-svrkit-workflow = { path = "crates/mech/workflow", version = "0.5.0", default-features = false }
+svrkit-axum = { path = "crates/infra/axum", version = "0.6.0" }
+svrkit-config = { path = "crates/kernel/config", version = "0.6.0" }
+svrkit-core = { path = "crates/kernel/core", version = "0.6.0" }
+svrkit-db = { path = "crates/infra/db", version = "0.6.0", default-features = false }
+svrkit-http = { path = "crates/kernel/http", version = "0.6.0" }
+svrkit-http-client = { path = "crates/infra/http-client", version = "0.6.0" }
+svrkit-iam = { path = "crates/mech/iam", version = "0.6.0", default-features = false }
+svrkit-ledger = { path = "crates/mech/ledger", version = "0.6.0", default-features = false }
+svrkit-llm = { path = "crates/mech/llm", version = "0.6.0", default-features = false }
+svrkit-mcp-gateway = { path = "crates/mech/mcp-gateway", version = "0.6.0", default-features = false }
+svrkit-notify = { path = "crates/mech/notify", version = "0.6.0", default-features = false }
+svrkit-object-store = { path = "crates/infra/object-store", version = "0.6.0" }
+svrkit-openapi = { path = "crates/infra/openapi", version = "0.6.0" }
+svrkit-payment = { path = "crates/mech/payment", version = "0.6.0", default-features = false }
+svrkit-runtime = { path = "crates/kernel/runtime", version = "0.6.0", default-features = false }
+svrkit-server = { path = "crates/host/server", version = "0.6.0" }
+svrkit-testing = { path = "crates/host/testing", version = "0.6.0" }
+svrkit-workflow = { path = "crates/mech/workflow", version = "0.6.0", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -162,7 +162,7 @@ impl PgGateTarget {
 
 const PG_GATE_TARGETS: &[PgGateTarget] = &[
     PgGateTarget {
-        package: "svrkit-postgres",
+        package: "svrkit-db",
         all_features: true,
         features: None,
         test_target: "postgres",
@@ -356,10 +356,11 @@ fn run_check_arch() -> Result<(PathBuf, CargoMetadata), String> {
     audit::verify_pure_core_sources(&root, &metadata, &library_files)?;
 
     log_stdout(
-        "==> [Boundaries] Auditing core protocol-purity, DB HTTP-isolation, prelude & SLOC budgets",
+        "==> [Boundaries] Auditing core protocol-purity, DB HTTP-isolation, dual-SQL placeholders, prelude & SLOC budgets",
     );
     audit::verify_core_protocol_purity(&root, &library_files)?;
     audit::verify_db_http_isolation(&root, &library_files)?;
+    audit::verify_dual_sql_placeholders(&root, &library_files)?;
     audit::verify_prelude_budget(&root)?;
     audit::verify_production_sloc_budget(&root, &library_files)?;
 
@@ -560,13 +561,13 @@ mod tests {
     #[test]
     fn pg_gate_table_covers_postgres_all_features_and_ext_contracts() {
         assert_eq!(PG_GATE_TARGETS.len(), 5);
-        let pg = PG_GATE_TARGETS.first().expect("svrkit-postgres target");
+        let pg = PG_GATE_TARGETS.first().expect("svrkit-db target");
         assert_eq!(
             pg.cargo_args(),
             owned_args(&[
                 "test",
                 "-p",
-                "svrkit-postgres",
+                "svrkit-db",
                 "--all-features",
                 "--test",
                 "postgres",

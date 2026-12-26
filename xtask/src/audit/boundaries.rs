@@ -122,12 +122,8 @@ pub fn is_db_adapter_source_path(rel: &Path) -> bool {
     }
     let parts = path_components(rel);
     match split_crate_src_path(&parts) {
-        Some(("sqlite" | "postgres", _)) => true,
-        Some((_, ["sqlite.rs" | "postgres.rs"])) | Some((_, ["sqlite" | "postgres", ..]))
-            if parts.get(1) == Some(&"mech") =>
-        {
-            true
-        }
+        Some(("db", _)) if parts.get(1) == Some(&"infra") => true,
+        Some((_, ["sql.rs"])) | Some((_, ["sql", ..])) if parts.get(1) == Some(&"mech") => true,
         _ => false,
     }
 }
@@ -657,19 +653,19 @@ mod tests {
         }
 
         for db_path in [
-            "crates/infra/sqlite/src/idempotency.rs",
-            "crates/infra/postgres/src/pool.rs",
-            "crates/mech/workflow/src/sqlite.rs",
-            "crates/mech/workflow/src/postgres.rs",
-            "crates/mech/ledger/src/sqlite/store.rs",
-            "crates/mech/payment/src/postgres/ddl.rs",
+            "crates/infra/db/src/idempotency.rs",
+            "crates/infra/db/src/postgres/pool.rs",
+            "crates/mech/workflow/src/sql.rs",
+            "crates/mech/ledger/src/sql/store.rs",
+            "crates/mech/payment/src/sql/ddl.rs",
+            "crates/mech/iam/src/sql/identity.rs",
         ] {
             assert!(is_db_adapter_source_path(Path::new(db_path)));
         }
         for non_db in [
             "crates/mech/payment/src/intent.rs",
             "crates/mech/workflow/src/fsm.rs",
-            "crates/infra/postgres/tests/postgres.rs",
+            "crates/infra/db/tests/postgres.rs",
         ] {
             assert!(!is_db_adapter_source_path(Path::new(non_db)));
         }

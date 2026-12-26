@@ -10,6 +10,7 @@ mod common;
 mod docs;
 mod neutrality;
 mod purity;
+mod sql;
 
 pub use boundaries::{
     verify_core_protocol_purity, verify_db_http_isolation, verify_prelude_budget,
@@ -23,3 +24,4 @@ pub(crate) use common::{
 pub use docs::verify_docs_integrity;
 pub use neutrality::verify_product_neutrality;
 pub use purity::verify_pure_core_sources;
+pub use sql::verify_dual_sql_placeholders;

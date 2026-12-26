@@ -74,8 +74,7 @@ pub const INFRA_NO_DEFAULT_CRATES: &[&str] = &[
     "svrkit-openapi",
     "svrkit-http-client",
     "svrkit-axum",
-    "svrkit-sqlite",
-    "svrkit-postgres",
+    "svrkit-db",
 ];
 
 /// Host crates verified together under `--no-default-features`.
@@ -89,11 +88,15 @@ pub const SUBCRATE_ISOLATED_FEATURES: &[(&str, &str)] = &[
     ("svrkit-runtime", "outbox"),
     ("svrkit-runtime", "telemetry"),
     ("svrkit-runtime", "rustls-ring"),
-    ("svrkit-sqlite", "outbox"),
-    ("svrkit-postgres", "outbox"),
+    ("svrkit-db", "sqlite"),
+    ("svrkit-db", "postgres"),
+    ("svrkit-db", "sqlite,outbox"),
+    ("svrkit-db", "postgres,outbox"),
+    ("svrkit-db", "sqlite,postgres,outbox,money"),
     ("svrkit-iam", "access"),
     ("svrkit-iam", "identity"),
     ("svrkit-iam", "password"),
+    ("svrkit-iam", "password,runtime"),
     ("svrkit-iam", "access,identity,testing"),
     ("svrkit-iam", "identity,sqlite"),
     ("svrkit-iam", "access,sqlite"),
@@ -168,6 +171,7 @@ pub const NO_DEFAULT_ROOT_FORBIDDEN: &[&str] = &[
     "svrkit-llm",
     "svrkit-object-store",
     "svrkit-openapi",
+    "svrkit-db",
     "svrkit-sqlite",
     "svrkit-postgres",
     "svrkit-mcp-gateway",
@@ -201,6 +205,7 @@ pub const PURE_HTTP_SUBSET_FORBIDDEN: &[&str] = &[
     "svrkit-llm",
     "svrkit-object-store",
     "svrkit-openapi",
+    "svrkit-db",
     "svrkit-sqlite",
     "svrkit-postgres",
     "svrkit-mcp-gateway",
@@ -230,6 +235,7 @@ pub const SYNC_TOOL_SUBSET_FORBIDDEN: &[&str] = &[
     "svrkit-testing",
     "svrkit-http-client",
     "svrkit-llm",
+    "svrkit-db",
     "svrkit-sqlite",
     "svrkit-postgres",
     "svrkit-mcp-gateway",
@@ -248,6 +254,7 @@ pub const DEFAULT_FACADE_FORBIDDEN: &[&str] = &[
     "svrkit-openapi",
     "utoipa",
     "schemars",
+    "svrkit-db",
     "svrkit-sqlite",
     "rusqlite",
     "svrkit-postgres",
@@ -290,6 +297,7 @@ pub const TESTING_FORBIDDEN: &[&str] = &[
     "svrkit-llm",
     "svrkit-object-store",
     "svrkit-openapi",
+    "svrkit-db",
     "svrkit-sqlite",
     "svrkit-postgres",
     "svrkit-mcp-gateway",
@@ -315,6 +323,7 @@ pub const TELEMETRY_FORBIDDEN: &[&str] = &[
     "svrkit-testing",
     "svrkit-http-client",
     "svrkit-llm",
+    "svrkit-db",
     "svrkit-sqlite",
     "svrkit-postgres",
     "svrkit-mcp-gateway",
@@ -330,6 +339,7 @@ pub const RUSTLS_RING_FORBIDDEN: &[&str] = &[
     "svrkit-testing",
     "svrkit-http-client",
     "svrkit-llm",
+    "svrkit-db",
     "svrkit-sqlite",
     "svrkit-postgres",
     "svrkit-mcp-gateway",
@@ -344,6 +354,7 @@ pub const HTTP_CLIENT_FORBIDDEN: &[&str] = &[
     "rusqlite",
     "sqlx",
     "rmcp",
+    "svrkit-db",
     "svrkit-sqlite",
     "svrkit-postgres",
     "svrkit-mcp-gateway",
@@ -366,6 +377,7 @@ pub const NOTIFY_HTTP_FORBIDDEN: &[&str] = &[
     "rusqlite",
     "sqlx",
     "rmcp",
+    "svrkit-db",
     "svrkit-sqlite",
     "svrkit-postgres",
     "svrkit-mcp-gateway",
@@ -389,6 +401,7 @@ pub const HTTP_CLIENT_OIDC_FORBIDDEN: &[&str] = &[
     "rusqlite",
     "sqlx",
     "rmcp",
+    "svrkit-db",
     "svrkit-sqlite",
     "svrkit-postgres",
     "svrkit-mcp-gateway",
@@ -408,6 +421,7 @@ pub const HTTP_CLIENT_ROUTER_FORBIDDEN: &[&str] = &[
     "rusqlite",
     "sqlx",
     "rmcp",
+    "svrkit-db",
     "svrkit-sqlite",
     "svrkit-postgres",
     "svrkit-mcp-gateway",
@@ -427,6 +441,7 @@ pub const LLM_FORBIDDEN: &[&str] = &[
     "rusqlite",
     "sqlx",
     "rmcp",
+    "svrkit-db",
     "svrkit-sqlite",
     "svrkit-postgres",
     "svrkit-mcp-gateway",
@@ -461,6 +476,7 @@ pub const MCP_FORBIDDEN: &[&str] = &[
     "svrkit-auth",
     "rusqlite",
     "sqlx",
+    "svrkit-db",
     "svrkit-sqlite",
     "svrkit-postgres",
     "reqwest",
@@ -470,9 +486,27 @@ pub const MCP_FORBIDDEN: &[&str] = &[
     "svrkit-openapi",
 ];
 
+pub const DB_NO_DEFAULT_FORBIDDEN: &[&str] = &[
+    "sqlx",
+    "sqlx-sqlite",
+    "sqlx-postgres",
+    "rusqlite",
+    "svrkit-server",
+    "svrkit-http",
+    "svrkit-axum",
+    "svrkit-testing",
+    "svrkit-http-client",
+    "svrkit-llm",
+    "axum",
+    "reqwest",
+    "rmcp",
+    "svrkit-mcp-gateway",
+];
+
 pub const SQLITE_FORBIDDEN: &[&str] = &[
     "svrkit-postgres",
-    "sqlx",
+    "sqlx-postgres",
+    "rusqlite",
     "svrkit-server",
     "svrkit-http",
     "svrkit-axum",
@@ -487,6 +521,7 @@ pub const SQLITE_FORBIDDEN: &[&str] = &[
 
 pub const POSTGRES_FORBIDDEN: &[&str] = &[
     "svrkit-sqlite",
+    "sqlx-sqlite",
     "rusqlite",
     "svrkit-server",
     "svrkit-http",
@@ -687,27 +722,38 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
     ]),
     TreeCheck::single_feature("svrkit-mcp-gateway", "axum", MCP_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "mcp-gateway", MCP_FORBIDDEN),
-    // DB adapters: mutually isolated, default excludes IAM/auth/ext, and zero HTTP/server/axum/client/mcp
-    TreeCheck::default_of("svrkit-sqlite", SQLITE_FORBIDDEN).with_extra_forbidden(&[
+    // Unified DB adapter (`svrkit-db`): driver features stay mutually isolated, zero rusqlite, zero HTTP/server/axum/client/mcp
+    TreeCheck::no_default("svrkit-db", DB_NO_DEFAULT_FORBIDDEN).with_extra_forbidden(&[
         "svrkit-iam",
         "svrkit-auth",
         "svrkit-ledger",
         "svrkit-payment",
         "svrkit-workflow",
     ]),
-    TreeCheck::single_feature("svrkit", "sqlite", SQLITE_FORBIDDEN).with_extra_forbidden(&[
-        "svrkit-iam",
-        "svrkit-auth",
-        "svrkit-ledger",
-        "svrkit-payment",
-        "svrkit-workflow",
-    ]),
+    TreeCheck::single_feature("svrkit-db", "sqlite", SQLITE_FORBIDDEN)
+        .with_extra_forbidden(&[
+            "svrkit-iam",
+            "svrkit-auth",
+            "svrkit-ledger",
+            "svrkit-payment",
+            "svrkit-workflow",
+        ])
+        .with_required(&["sqlx-sqlite"]),
+    TreeCheck::single_feature("svrkit", "sqlite", SQLITE_FORBIDDEN)
+        .with_extra_forbidden(&[
+            "svrkit-iam",
+            "svrkit-auth",
+            "svrkit-ledger",
+            "svrkit-payment",
+            "svrkit-workflow",
+        ])
+        .with_required(&["svrkit-db", "sqlx-sqlite"]),
     TreeCheck::single_feature("svrkit-iam", "identity,access,sqlite", SQLITE_FORBIDDEN)
-        .with_required(&["svrkit-sqlite", "svrkit-core"]),
+        .with_required(&["svrkit-db", "svrkit-core"]),
     TreeCheck::single_feature("svrkit", "iam,sqlite", SQLITE_FORBIDDEN)
-        .with_required(&["svrkit-sqlite", "svrkit-iam"]),
+        .with_required(&["svrkit-db", "svrkit-iam"]),
     TreeCheck::single_feature("svrkit", "iam-access,sqlite", SQLITE_FORBIDDEN)
-        .with_required(&["svrkit-sqlite", "svrkit-iam"]),
+        .with_required(&["svrkit-db", "svrkit-iam"]),
     TreeCheck::single_feature("svrkit-ledger", "sqlite", SQLITE_FORBIDDEN)
         .with_extra_forbidden(&[
             "svrkit-iam",
@@ -715,7 +761,7 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
             "svrkit-payment",
             "svrkit-workflow",
         ])
-        .with_required(&["svrkit-sqlite", "svrkit-core"]),
+        .with_required(&["svrkit-db", "svrkit-core"]),
     TreeCheck::single_feature("svrkit", "ledger,sqlite", SQLITE_FORBIDDEN)
         .with_extra_forbidden(&[
             "svrkit-iam",
@@ -723,7 +769,7 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
             "svrkit-payment",
             "svrkit-workflow",
         ])
-        .with_required(&["svrkit-sqlite", "svrkit-ledger"]),
+        .with_required(&["svrkit-db", "svrkit-ledger"]),
     TreeCheck::single_feature("svrkit-payment", "sqlite", SQLITE_FORBIDDEN)
         .with_extra_forbidden(&[
             "svrkit-iam",
@@ -731,7 +777,7 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
             "svrkit-ledger",
             "svrkit-workflow",
         ])
-        .with_required(&["svrkit-sqlite", "svrkit-core"]),
+        .with_required(&["svrkit-db", "svrkit-core"]),
     TreeCheck::single_feature("svrkit", "payment,sqlite", SQLITE_FORBIDDEN)
         .with_extra_forbidden(&[
             "svrkit-iam",
@@ -739,33 +785,37 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
             "svrkit-ledger",
             "svrkit-workflow",
         ])
-        .with_required(&["svrkit-sqlite", "svrkit-payment"]),
+        .with_required(&["svrkit-db", "svrkit-payment"]),
     TreeCheck::single_feature("svrkit-workflow", "sqlite", SQLITE_FORBIDDEN)
         .with_extra_forbidden(&["svrkit-iam", "svrkit-auth"])
-        .with_required(&["svrkit-sqlite", "svrkit-core"]),
+        .with_required(&["svrkit-db", "svrkit-core"]),
     TreeCheck::single_feature("svrkit", "workflow,sqlite", SQLITE_FORBIDDEN)
         .with_extra_forbidden(&["svrkit-iam", "svrkit-auth"])
-        .with_required(&["svrkit-sqlite", "svrkit-workflow"]),
-    TreeCheck::default_of("svrkit-postgres", POSTGRES_FORBIDDEN).with_extra_forbidden(&[
-        "svrkit-iam",
-        "svrkit-auth",
-        "svrkit-ledger",
-        "svrkit-payment",
-        "svrkit-workflow",
-    ]),
-    TreeCheck::single_feature("svrkit", "postgres", POSTGRES_FORBIDDEN).with_extra_forbidden(&[
-        "svrkit-iam",
-        "svrkit-auth",
-        "svrkit-ledger",
-        "svrkit-payment",
-        "svrkit-workflow",
-    ]),
+        .with_required(&["svrkit-db", "svrkit-workflow"]),
+    TreeCheck::single_feature("svrkit-db", "postgres", POSTGRES_FORBIDDEN)
+        .with_extra_forbidden(&[
+            "svrkit-iam",
+            "svrkit-auth",
+            "svrkit-ledger",
+            "svrkit-payment",
+            "svrkit-workflow",
+        ])
+        .with_required(&["sqlx-postgres"]),
+    TreeCheck::single_feature("svrkit", "postgres", POSTGRES_FORBIDDEN)
+        .with_extra_forbidden(&[
+            "svrkit-iam",
+            "svrkit-auth",
+            "svrkit-ledger",
+            "svrkit-payment",
+            "svrkit-workflow",
+        ])
+        .with_required(&["svrkit-db", "sqlx-postgres"]),
     TreeCheck::single_feature("svrkit-iam", "identity,access,postgres", POSTGRES_FORBIDDEN)
-        .with_required(&["svrkit-postgres", "svrkit-core"]),
+        .with_required(&["svrkit-db", "svrkit-core"]),
     TreeCheck::single_feature("svrkit", "iam,postgres", POSTGRES_FORBIDDEN)
-        .with_required(&["svrkit-postgres", "svrkit-iam"]),
+        .with_required(&["svrkit-db", "svrkit-iam"]),
     TreeCheck::single_feature("svrkit", "iam-access,postgres", POSTGRES_FORBIDDEN)
-        .with_required(&["svrkit-postgres", "svrkit-iam"]),
+        .with_required(&["svrkit-db", "svrkit-iam"]),
     TreeCheck::single_feature("svrkit-ledger", "postgres", POSTGRES_FORBIDDEN)
         .with_extra_forbidden(&[
             "svrkit-iam",
@@ -773,7 +823,7 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
             "svrkit-payment",
             "svrkit-workflow",
         ])
-        .with_required(&["svrkit-postgres", "svrkit-core"]),
+        .with_required(&["svrkit-db", "svrkit-core"]),
     TreeCheck::single_feature("svrkit", "ledger,postgres", POSTGRES_FORBIDDEN)
         .with_extra_forbidden(&[
             "svrkit-iam",
@@ -781,7 +831,7 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
             "svrkit-payment",
             "svrkit-workflow",
         ])
-        .with_required(&["svrkit-postgres", "svrkit-ledger"]),
+        .with_required(&["svrkit-db", "svrkit-ledger"]),
     TreeCheck::single_feature("svrkit-payment", "postgres", POSTGRES_FORBIDDEN)
         .with_extra_forbidden(&[
             "svrkit-iam",
@@ -789,7 +839,7 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
             "svrkit-ledger",
             "svrkit-workflow",
         ])
-        .with_required(&["svrkit-postgres", "svrkit-core"]),
+        .with_required(&["svrkit-db", "svrkit-core"]),
     TreeCheck::single_feature("svrkit", "payment,postgres", POSTGRES_FORBIDDEN)
         .with_extra_forbidden(&[
             "svrkit-iam",
@@ -797,13 +847,13 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
             "svrkit-ledger",
             "svrkit-workflow",
         ])
-        .with_required(&["svrkit-postgres", "svrkit-payment"]),
+        .with_required(&["svrkit-db", "svrkit-payment"]),
     TreeCheck::single_feature("svrkit-workflow", "postgres", POSTGRES_FORBIDDEN)
         .with_extra_forbidden(&["svrkit-iam", "svrkit-auth"])
-        .with_required(&["svrkit-postgres", "svrkit-core"]),
+        .with_required(&["svrkit-db", "svrkit-core"]),
     TreeCheck::single_feature("svrkit", "workflow,postgres", POSTGRES_FORBIDDEN)
         .with_extra_forbidden(&["svrkit-iam", "svrkit-auth"])
-        .with_required(&["svrkit-postgres", "svrkit-workflow"]),
+        .with_required(&["svrkit-db", "svrkit-workflow"]),
     TreeCheck::single_feature(
         "svrkit",
         "iam-access,axum",
@@ -1563,8 +1613,10 @@ mod tests {
         );
         for expected in [
             "svrkit-iam,svrkit-ledger,svrkit-notify,svrkit-payment,svrkit-workflow,svrkit-llm,svrkit-mcp-gateway --no-default-features",
-            "svrkit-object-store,svrkit-openapi,svrkit-http-client,svrkit-axum,svrkit-sqlite,svrkit-postgres --no-default-features",
+            "svrkit-object-store,svrkit-openapi,svrkit-http-client,svrkit-axum,svrkit-db --no-default-features",
             "svrkit-testing,svrkit-server --no-default-features",
+            "svrkit-db --no-default-features --features sqlite",
+            "svrkit-db --no-default-features --features postgres",
             "svrkit-notify --no-default-features --features http",
             "svrkit-ledger --no-default-features --features sqlite,testing",
             "svrkit-ledger --no-default-features --features postgres,testing",
