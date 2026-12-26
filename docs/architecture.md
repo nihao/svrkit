@@ -8,41 +8,45 @@
 
 ## 1. Workspace 拓扑与实际直接依赖 DAG
 
-工作区包含 **18 个子包**，按职责归入 `crates/{base,security,web,storage,ai}/<pkg>`（分组目录不设 `Cargo.toml`，目录级依赖严格单向无环：`base` ← `security` ← `{web, storage}` ← `ai`），另于根目录保留门面 `svrkit` 与验证器 `xtask`。约定：**`A → B`** 表示 crate `A` 在 `[dependencies]`（**normal 生产依赖**，对应 `cargo tree -e normal`）中实际直接依赖工作区 crate `B`；`(opt: <feature>)` 表示仅在对应 Feature 启用时拉入。白名单由 [xtask/src/dag.rs](../xtask/src/dag.rs) 与根 [Cargo.toml](../Cargo.toml) 共同锁定。
+工作区包含 **20 个子包**，按职责归入 `crates/{base,security,web,storage,ai,ext}/<pkg>`（分组目录不设 `Cargo.toml`，目录层级严格偏序：`L0 base < L1 security < L2 {web, storage} < L3 {ai, ext}`，仅显式白名单放行 `object-store → http-client` 单向边），另于根目录保留门面 `svrkit` 与验证器 `xtask`。约定：**`A → B`** 表示 crate `A` 在 `[dependencies]`（**normal 生产依赖**，对应 `cargo tree -e normal`）中实际直接依赖工作区 crate `B`；`(opt: <feature>)` 表示仅在对应 Feature 启用时拉入。白名单与目录层号偏序由 [xtask/src/dag.rs](../xtask/src/dag.rs) 与根 [Cargo.toml](../Cargo.toml) 共同锁定。
 
 ```text
-# crates/base/（4 个子包：底座与零 Tokio 纯决策核，默认零 Tokio）
-svrkit-core        (crates/base/core)              无工作区依赖；协议无关纯核，统一 Secret/SecretString、EpochMs、Outbox 纯决策、无 HTTP/Problem/SQLSTATE
+# L0 crates/base/（3 个常驻子包：底座与零 Tokio 纯决策核，默认零 Tokio）
+svrkit-core        (crates/base/core)              无工作区依赖；协议无关纯核，统一 Secret/SecretString、EpochMs、Money/分摊原语、Outbox 纯决策、无 HTTP/Problem/SQLSTATE
 svrkit-config      (crates/base/config)            → svrkit-core；opt: toml, dotenv
 svrkit-runtime     (crates/base/runtime)           → svrkit-core（typed EpochClock::now() -> EpochMs）；opt: tokio 启异步监督/阻塞池/OutboxWorker
-svrkit-workflow    (crates/base/workflow)          → svrkit-core（零 Tokio 纯 FSM 与多模式审批引擎；根门面可选）
 
-# crates/security/（2 个子包：零 Tokio 协议无关认证/授权纯决策核；传输/中间件安全适配归各协议域，基础 Secret/crypto 留 base/core）
+# L1 crates/security/（2 个子包：零 Tokio 协议无关认证/授权纯决策核；传输/中间件安全适配归各协议域，基础 Secret/crypto 留 base/core）
 svrkit-auth        (crates/security/auth)          → svrkit-core（零 Tokio 纯认证决策核）
 svrkit-iam         (crates/security/iam)           → svrkit-core (opt: access/identity/password), svrkit-auth (opt: identity)（default = []；零 Tokio；opt: password → argon2）
 
-# crates/web/（7 个子包：纯 HTTP 协议/SSE、Axum 集成、运行宿主、测试、OpenAPI、出站客户端与多渠道通知）
-svrkit-http        (crates/web/http)               → svrkit-core（零 Tokio / 零 Axum 纯同步 HTTP 协议层，含 `sse` 协议解码）
+# L2 crates/web/（6 个子包：纯 HTTP 协议/SSE、Axum 集成、运行宿主、测试、OpenAPI 与出站客户端）
+svrkit-http        (crates/web/http)               → svrkit-core（零 Tokio / 零 Axum 纯同步 HTTP 协议层，含 `sse`、`outbound` URL 策略与入站 `webhook` 验签核）
 svrkit-axum        (crates/web/axum)               → svrkit-core, svrkit-http, svrkit-runtime[tokio], svrkit-auth (opt: auth), svrkit-iam (opt: iam-access/iam-identity/iam)
 svrkit-server      (crates/web/server)             → svrkit-runtime[tokio], svrkit-config (opt: telemetry)（不依赖 svrkit-axum）
 svrkit-testing     (crates/web/testing)            → svrkit-axum, svrkit-http, svrkit-runtime[tokio]（不依赖 svrkit-server）
 svrkit-openapi     (crates/web/openapi)            → svrkit-core（opt: fs/axum/scalar/utoipa/schemars）
 svrkit-http-client (crates/web/http-client)        → svrkit-core, svrkit-runtime[tokio]（无 svrkit-config；opt: router → axum/tower; opt: oidc → oauth2 5）
-svrkit-notify      (crates/web/notify)             → svrkit-core；默认零 Tokio（消息/模板/签名/SSRF 策略/路由）；opt: http → svrkit-http-client, svrkit-runtime[tokio]
 
-# crates/storage/（3 个子包：SQL 持久化与对象存储，全部零 HTTP/Axum/server 依赖）
-svrkit-postgres    (crates/storage/postgres)       → svrkit-core, svrkit-runtime[tokio], svrkit-auth/svrkit-iam (opt: iam-*), svrkit-workflow (opt: workflow)（sqlx 0.8；含 Outbox `SKIP LOCKED`）
-svrkit-sqlite      (crates/storage/sqlite)         → svrkit-core, svrkit-runtime[tokio], svrkit-auth/svrkit-iam (opt: iam-*), svrkit-workflow (opt: workflow)（rusqlite WAL；含 Outbox）
+# L2 crates/storage/（3 个子包：SQL 持久化与对象存储，全部零 HTTP/Axum/server 及零领域扩展依赖）
+svrkit-postgres    (crates/storage/postgres)       → svrkit-core, svrkit-runtime[tokio], svrkit-auth/svrkit-iam (opt: iam-*)（sqlx 0.8；含 Outbox `SKIP LOCKED`）
+svrkit-sqlite      (crates/storage/sqlite)         → svrkit-core, svrkit-runtime[tokio], svrkit-auth/svrkit-iam (opt: iam-*)（rusqlite WAL；含 Outbox）
 svrkit-object-store(crates/storage/object-store)   → svrkit-core, svrkit-runtime[tokio] (opt: backend), svrkit-http-client (opt: backend)（默认零 Tokio SigV4）
 
-# crates/ai/（2 个子包：多协议 LLM 客户端与 MCP 网关，全部禁止依赖 svrkit-server）
+# L3 crates/ai/（2 个子包：多协议 LLM 客户端与 MCP 网关，全部禁止依赖 svrkit-server）
 svrkit-llm         (crates/ai/llm)                 → svrkit-core, svrkit-http, svrkit-http-client, svrkit-runtime[tokio]（无 svrkit-config，零 Axum）
 svrkit-mcp-gateway (crates/ai/mcp-gateway)         → svrkit-core, svrkit-http, svrkit-axum
 
+# L3 crates/ext/（4 个领域中立扩展子包：默认零 Tokio 纯核，按需通过可选 Feature 向下依赖 storage/web，横向零耦合）
+svrkit-ledger      (crates/ext/ledger)             → svrkit-core；默认零 Tokio（复式分录守恒/冲正/Hold-Capture-Release）；opt: sqlite → svrkit-sqlite；opt: postgres → svrkit-postgres
+svrkit-notify      (crates/ext/notify)             → svrkit-core, svrkit-http；默认零 Tokio（消息/模板/签名/路由，复用 `svrkit-http` 出站 URL 策略与 Webhook HMAC）；opt: http → svrkit-http-client, svrkit-runtime[tokio]
+svrkit-payment     (crates/ext/payment)            → svrkit-core；默认零 Tokio（PaymentIntent/RefundIntent 三阶段无锁状态机/乱序收敛/对账/4 方法 AsyncPaymentGateway Port）；opt: sqlite → svrkit-sqlite；opt: postgres → svrkit-postgres
+svrkit-workflow    (crates/ext/workflow)           → svrkit-core；默认零 Tokio（pure FSM 与多模式审批核）；opt: sqlite → svrkit-sqlite；opt: postgres → svrkit-postgres
+
 # 根门面（仅聚合工作区子包，无外部 normal 依赖；default = ["server"]）
 svrkit             → svrkit-core, svrkit-config, svrkit-runtime (default-features = false)
-                   + 15 个可选子包: auth / http / axum / server / testing / http-client /
-                     iam / notify / workflow / llm / object-store / openapi / sqlite / postgres / mcp-gateway
+                   + 17 个可选子包: auth / http / axum / server / testing / http-client /
+                     iam / ledger / notify / payment / workflow / llm / object-store / openapi / sqlite / postgres / mcp-gateway
 ```
 
 ### 根门面 5 个 IAM Feature 组合边界（均无默认启用，弱依赖按需联动）
@@ -91,10 +95,10 @@ svrkit             → svrkit-core, svrkit-config, svrkit-runtime (default-featu
 
 | 编号 / 门禁 | 规则定义 | 类型 | 实际验证入口 |
 | :--- | :--- | :--- | :--- |
-| **`SK-AR-01`** | **单向无环 DAG 与 Feature 门控**：严格执行允许边白名单（16 子包 + 根 + `xtask`）；全部适配器、`svrkit-iam` 与 `svrkit-testing` 禁止 normal 依赖 `svrkit-server`；`svrkit-testing` 默认与 `auth` 隔离；`svrkit-iam` 默认空特性且 5 个根 IAM Feature 均不默认启用；根包 `default = ["server"]` 不启用可选适配器/IAM/遥测/TLS/配置解析器；禁止全部 **10 个** `0.2` 已移除 Feature 别名（`ai-client`、`telemetry-tracing`、`host`、`client`、`client-router`、`storage`、`db-postgres`、`db-sqlite`、`mcp`、`test-support`）回流。 | 机械门禁 | [xtask/src/dag.rs](../xtask/src/dag.rs) + [xtask/src/matrix.rs](../xtask/src/matrix.rs) |
-| **`SK-AR-02`** | **纯核与纯协议零副作用**：`crates/base/{core,workflow}/src/**`、`crates/security/{auth,iam}/src/**`、`crates/web/http/src/**`、`crates/web/http-client/src/{url,retry}.rs`、`crates/ai/llm/src/{chat,sse}.rs`、`crates/storage/postgres/src/sqlstate.rs` 及所有 `**/protocol/**`、`**/pure/**`、`**/pure.rs`、`**/model.rs` 生产源码禁止引用异步/I/O/隐式 RNG crate（含 `oauth2`/`getrandom`/`rand`）、`std::{fs,net,env}`、`SystemTime::now`/`Instant::now`。 | 机械门禁 | [xtask/src/dag.rs](../xtask/src/dag.rs) + [xtask/src/audit.rs](../xtask/src/audit.rs) |
+| **`SK-AR-01`** | **单向无环 DAG、目录层号偏序与 Feature 门控**：严格执行允许边白名单（20 子包 + 根 + `xtask`）与 `L0 base < L1 security < L2 {web, storage} < L3 {ai, ext}` 目录层号偏序（仅放行 `object-store → http-client` 单向跨组边，`ext` 间横向零依赖）；全部适配器、`svrkit-iam` 与 `svrkit-testing` 禁止 normal 依赖 `svrkit-server`；`svrkit-testing` 默认与 `auth` 隔离；`svrkit-iam` / `svrkit-ledger` / `svrkit-notify` / `svrkit-payment` / `svrkit-workflow` 默认空特性且不默认拉入异步或数据库依赖；根包 `default = ["server"]` 不启用可选适配器/IAM/扩展/遥测/TLS/配置解析器；禁止全部 **10 个** `0.2` 已移除 Feature 别名回流。 | 机械门禁 | [xtask/src/dag.rs](../xtask/src/dag.rs) + [xtask/src/matrix.rs](../xtask/src/matrix.rs) |
+| **`SK-AR-02`** | **纯核与纯协议零副作用**：`crates/base/core/src/**`、`crates/security/{auth,iam}/src/**`、`crates/web/http/src/**`、`crates/web/http-client/src/{url,retry}.rs`、`crates/ai/llm/src/{chat,sse}.rs`、`crates/storage/postgres/src/sqlstate.rs` 及所有 `**/protocol/**`、`**/pure/**`（含 `crates/ext/*/src/pure/**`）、`**/pure.rs`、`**/model.rs` 生产源码禁止引用异步/I/O/隐式 RNG crate（含 `oauth2`/`getrandom`/`rand`）、`std::{fs,net,env}`、`SystemTime::now`/`Instant::now`。 | 机械门禁 | [xtask/src/dag.rs](../xtask/src/dag.rs) + [xtask/src/audit.rs](../xtask/src/audit.rs) |
 | **Core 协议纯洁性** | `crates/base/core/src/**` 禁止公开任何 HTTP 状态码（`status_code`/`with_status_override`）、RFC 9457 Problem（`ProblemDetails`/`ProblemPolicy`/`render_problem`）、`IdempotencyMismatchPolicy`、`classify_http_status`、`SQLSTATE`、`WebOrigin` 或 `EntityTag` 符号。 | 机械门禁 | [xtask/src/audit.rs](../xtask/src/audit.rs)（`verify_core_protocol_purity`） |
-| **DB HTTP 隔离** | `crates/storage/{sqlite,postgres}/src/**` 禁止依赖或引用 `svrkit-http`/`svrkit-axum`/`axum` 及 `IdempotencyMismatchPolicy`/`Conflict409`/`Rejected422`/`Problem*`。 | 机械门禁 | [xtask/src/dag.rs](../xtask/src/dag.rs) + [xtask/src/audit.rs](../xtask/src/audit.rs)（`verify_db_http_isolation`） |
+| **DB HTTP 隔离** | `crates/storage/{sqlite,postgres}/src/**` 与 `crates/ext/*/src/{sqlite,postgres}.rs` 禁止依赖或引用 `svrkit-http`/`svrkit-axum`/`axum` 及 `IdempotencyMismatchPolicy`/`Conflict409`/`Rejected422`/`Problem*`。 | 机械门禁 | [xtask/src/dag.rs](../xtask/src/dag.rs) + [xtask/src/audit.rs](../xtask/src/audit.rs)（`verify_db_http_isolation`） |
 | **Prelude 符号预算** | 根 [src/prelude.rs](../src/prelude.rs) 公开导出符号数 `<= 15`，且严禁 `pub use ...::*` glob 重导出。 | 机械门禁 | [xtask/src/audit.rs](../xtask/src/audit.rs)（`verify_prelude_budget`） |
 | **`SK-AR-03`** | **数据策略优于 `dyn Trait`**：跨项目差异以值类型建模（`ProblemPolicy`、`IdempotencyPolicy`、`IdempotencyMismatchPolicy`、`HttpDefaults`、`CsrfPolicy`、`OpenApiAuditPolicy`、`PgSessionConfig`、`McpErrorPolicy`）；仅在真实 I/O 或多后端边界使用 Trait（`ObjectStorage`/`AsyncObjectStorage`、`ObservationHook`、`BearerVerifier`/`AsyncBearerVerifier`、`IdentityAuthenticator`/`AsyncIdentityAuthenticator`、`SecurityAuditSink`），并以 Rust 2024 原生 RPITIT `Async*` 扩展 Trait + 毯式实现兼顾零 `Box::pin` 样板与 `Arc<dyn ...>` 兼容。 | 人工评审 | 公共 API 评审 |
 | **`SK-AR-04`** | **Parse, Don't Validate**：边界输入在入口解析为不可构造非法状态的强类型值（`TypedId`、`IdempotencyKey`、`IdempotencyScope`、`WebOrigin`、`HttpBaseUrl`、`ObjectKey`、`QualifiedTable`、`ParsedJson<Raw, Domain>`）。 | 机械门禁 + 人工评审 | 边界单测 + API 评审 |

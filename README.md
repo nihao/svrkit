@@ -4,7 +4,7 @@
 
 > **Breaking Version（`0.3.0`）**：`0.3.0` 为破坏性版本，不保留 `0.2` 旧模块名、旧类型名或旧 Feature 别名（如 `ai-client`、`telemetry-tracing`、`host`、`test-support`、`ServerHost`、`AppBuilder`、`HttpStack`）。从 `0.2` 升级请直接对照下方[旧 → 新迁移速查](#02--03-用户迁移速查)。
 
-`svrkit` 采用 **「零协议纯核 + 独立纯 HTTP 协议层 + 框架/传输适配器 + 组合根宿主」** 分层，工作区包含 **16 个子包**（按 `crates/{base,security,web,storage,ai}/<pkg>` 分组，另根保留门面 `svrkit` 与验证工具 `xtask`）：
+`svrkit` 采用 **「零协议纯核 + 独立纯 HTTP 协议层 + 框架/传输适配器 + 领域中立扩展 + 组合根宿主」** 分层，工作区包含 **20 个子包**（按 `crates/{base,security,web,storage,ai,ext}/<pkg>` 分组，另根保留门面 `svrkit` 与验证工具 `xtask`）：
 
 - **零 Tokio 纯核边界**：`--no-default-features`（`core` + `config` + 同步 `runtime`）以及 `http`、`auth`、`iam-access`/`iam-identity`/`iam`/`iam-password`、`toml`/`dotenv`、`s3-presign`、`openapi` 子集均零 Tokio、零网络 I/O；
 - **协议与框架彻底解耦**：`svrkit::core` 不含 HTTP 状态码、RFC 9457 Problem Details 或 `SQLSTATE`；`svrkit::http` 是纯同步 HTTP 协议层；`svrkit::axum` 负责 Axum 0.8 集成；`svrkit::server` 负责监听、探针自动调度与双阶段优雅停机；`svrkit::testing` 零 `svrkit-server` 依赖；
@@ -25,21 +25,23 @@
 +-----------------------------------------------------------------------------+
 |  根门面 crate: `svrkit` (src/lib.rs 命名空间重导出 + 15 符号 src/prelude.rs)   |
 +-----------------------------------------------------------------------------+
-| crates/web/        | `http` (零 Tokio 协议/SSE) | `axum` (RouterBuilder/health)  |
-| (6 个子包)         | `server` (宿主/停机) | `testing` (零 server 内存测试)    |
-|                    | `openapi` (3.1 审计/导出) | `http-client` (含 opt `oidc`) |
+| crates/ext/        | `notify` (零 Tokio 通知核; opt `http`) | `workflow` (零 Tokio FSM/审批) |
+| (4 个子包，L3)     | `ledger` (零 Tokio 复式账本/Hold) | `payment` (零 Tokio 支付状态机/Port) |
 | crates/ai/         | `llm` (零 Axum 多协议流式) | `mcp-gateway` (安全网关)       |
-| (2 个子包)         |                                                           |
+| (2 个子包，L3)     |                                                           |
+| crates/web/        | `http` (零 Tokio 协议/SSE) | `axum` (RouterBuilder/health)  |
+| (6 个子包，L2)     | `server` (宿主/停机) | `testing` (零 server 内存测试)    |
+|                    | `openapi` (3.1 审计/导出) | `http-client` (含 opt `oidc`) |
 | crates/storage/    | `postgres` (sqlx 0.8) | `sqlite` (rusqlite WAL)           |
-| (3 个子包)         | `object-store` (默认零 Tokio SigV4; opt `backend`)        |
+| (3 个子包，L2)     | `object-store` (默认零 Tokio SigV4; opt `backend`)        |
 | crates/security/   | `auth` (零 Tokio 认证纯核)                                 |
-| (2 个子包)         | `iam` (零 Tokio 纯决策: access/identity/password)          |
+| (2 个子包，L1)     | `iam` (零 Tokio 纯决策: access/identity/password)          |
 | crates/base/       | `core` (L0 协议无关纯核/Secret) | `config` (TOML/${ENV})  |
-| (3 个子包，常驻)    | `runtime` (同步默认，opt `tokio`)                          |
+| (3 个子包，L0常驻)  | `runtime` (同步默认，opt `tokio`)                          |
 +-----------------------------------------------------------------------------+
 ```
 
-完整 16 子包直接依赖 DAG、成熟库选型与机械门禁见 [docs/architecture.md](docs/architecture.md)、[Cargo.toml](Cargo.toml) 与 [xtask/src/dag.rs](xtask/src/dag.rs)。
+完整 20 子包直接依赖 DAG、目录层号偏序、成熟库选型与机械门禁见 [docs/architecture.md](docs/architecture.md)、[Cargo.toml](Cargo.toml) 与 [xtask/src/dag.rs](xtask/src/dag.rs)。
 
 ---
 
