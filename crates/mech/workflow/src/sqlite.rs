@@ -10,7 +10,9 @@
 
 use svrkit_core::{ClassifyRetry, DataIntegrityError, EpochMs, RetryClass, contains_corrupt_fact};
 use svrkit_sqlite::rusqlite::{self, OptionalExtension as _, Transaction, params};
-use svrkit_sqlite::{Migration, SqliteError, classify_sqlite_error_chain};
+use svrkit_sqlite::{Migration, SqliteError, SqlitePool, classify_sqlite_error_chain};
+
+use crate::port::{WorkflowStore, WorkflowStoreError};
 
 use crate::pure::{
     ApprovalEvent, ApprovalEventKind, ApprovalInstance, ApprovalStatus, ApprovalTransition,
@@ -365,6 +367,102 @@ fn insert_event(tx: &Transaction<'_>, event: &ApprovalEvent) -> Result<(), Sqlit
     Ok(())
 }
 
+impl From<SqliteWorkflowError> for WorkflowStoreError {
+    fn from(err: SqliteWorkflowError) -> Self {
+        match err {
+            SqliteWorkflowError::VersionConflict {
+                instance_id,
+                expected_version,
+            } => Self::VersionConflict {
+                instance_id,
+                expected_version,
+            },
+            SqliteWorkflowError::Corrupt(fact) => Self::Corrupt(fact),
+            SqliteWorkflowError::Sqlite(err) => match err.retry_class() {
+                RetryClass::Transient => Self::unavailable(err.to_string()),
+                RetryClass::Permanent | RetryClass::UnknownOutcome => {
+                    Self::internal(err.to_string())
+                }
+            },
+        }
+    }
+}
+
+/// Pool-backed SQLite workflow adapter implementing [`WorkflowStore`] with atomic per-operation
+/// transactions.
+#[derive(Debug, Clone)]
+pub struct SqliteWorkflowPoolStore {
+    pool: SqlitePool,
+}
+
+impl SqliteWorkflowPoolStore {
+    /// Wraps `pool` for atomic [`WorkflowStore`] operations.
+    #[must_use]
+    pub const fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+impl WorkflowStore for SqliteWorkflowPoolStore {
+    async fn create_instance(
+        &self,
+        created: &ApprovalTransition,
+    ) -> Result<(), WorkflowStoreError> {
+        let created = created.clone();
+        self.pool
+            .write_tx_async(move |tx| SqliteWorkflowStore::create_instance(tx, &created))
+            .await
+            .map_err(WorkflowStoreError::from)
+    }
+
+    async fn commit_transition(
+        &self,
+        expected_version: u64,
+        transition: &ApprovalTransition,
+    ) -> Result<(), WorkflowStoreError> {
+        let transition = transition.clone();
+        self.pool
+            .write_tx_async(move |tx| {
+                SqliteWorkflowStore::commit_transition(tx, expected_version, &transition)
+            })
+            .await
+            .map_err(WorkflowStoreError::from)
+    }
+
+    async fn load_instance(
+        &self,
+        instance_id: &str,
+    ) -> Result<Option<ApprovalInstance>, WorkflowStoreError> {
+        let id = instance_id.to_owned();
+        self.pool
+            .read_tx_async(move |tx| SqliteWorkflowStore::load_instance(tx, &id))
+            .await
+            .map_err(WorkflowStoreError::from)
+    }
+
+    async fn list_events(
+        &self,
+        instance_id: &str,
+    ) -> Result<Vec<ApprovalEvent>, WorkflowStoreError> {
+        let id = instance_id.to_owned();
+        self.pool
+            .read_tx_async(move |tx| SqliteWorkflowStore::list_events(tx, &id))
+            .await
+            .map_err(WorkflowStoreError::from)
+    }
+
+    async fn list_overdue_instance_ids(
+        &self,
+        now: EpochMs,
+        limit: usize,
+    ) -> Result<Vec<String>, WorkflowStoreError> {
+        self.pool
+            .read_tx_async(move |tx| SqliteWorkflowStore::list_overdue_instance_ids(tx, now, limit))
+            .await
+            .map_err(WorkflowStoreError::from)
+    }
+}
+
 #[cfg(test)]
 #[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
@@ -454,5 +552,17 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].kind, ApprovalEventKind::Created);
         assert_eq!(events[1].kind, ApprovalEventKind::Approved);
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn sqlite_workflow_pool_store_passes_shared_contract() {
+        let pool = SqlitePool::open_in_memory().expect("pool");
+        pool.migrate(&[workflow_schema_migration(1)])
+            .expect("migrate");
+        let store = SqliteWorkflowPoolStore::new(pool);
+        crate::testing::contract::run_workflow_contract(&store)
+            .await
+            .expect("sqlite workflow store must pass shared contract");
     }
 }

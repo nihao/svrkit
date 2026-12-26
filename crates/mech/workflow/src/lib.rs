@@ -8,12 +8,16 @@
 //! - [`sqlite`] (`sqlite` feature): in-transaction SQLite persistence adapter.
 //! - [`postgres`] (`postgres` feature): schema-qualified PostgreSQL persistence adapter.
 
+pub mod port;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 mod pure;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
+#[cfg(feature = "testing")]
+pub mod testing;
 
+pub use port::{WorkflowStore, WorkflowStoreError};
 pub use pure::approval;
 pub use pure::fsm;
 pub use pure::{
@@ -24,7 +28,9 @@ pub use pure::{
 };
 
 #[cfg(feature = "sqlite")]
-pub use sqlite::{SqliteWorkflowError, SqliteWorkflowStore, workflow_schema_migration};
+pub use sqlite::{
+    SqliteWorkflowError, SqliteWorkflowPoolStore, SqliteWorkflowStore, workflow_schema_migration,
+};
 
 #[cfg(feature = "postgres")]
-pub use postgres::{PgWorkflowError, PgWorkflowStore};
+pub use postgres::{PgWorkflowError, PgWorkflowPoolStore, PgWorkflowStore};

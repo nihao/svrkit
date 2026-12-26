@@ -126,3 +126,42 @@ async fn pg_payment_for_update_prevents_concurrent_over_refund() {
         .execute(&pool)
         .await;
 }
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+#[ignore = "requires SVRKIT_TEST_PG_URL"]
+async fn pg_payment_pool_store_passes_shared_contract() {
+    let url = std::env::var("SVRKIT_TEST_PG_URL").expect("SVRKIT_TEST_PG_URL");
+    let pool = connect_pool(&url, &PgPoolConfig::hardened(8))
+        .await
+        .expect("connect pg");
+
+    let schema = format!(
+        "svrkit_payment_port_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+            % 1_000_000_000
+    );
+    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+        .execute(&pool)
+        .await
+        .expect("create schema");
+
+    let raw = PgPaymentStore::new(&schema).expect("store");
+    sqlx::raw_sql(&raw.schema_ddl())
+        .execute(&pool)
+        .await
+        .expect("ddl");
+
+    let store = svrkit_payment::PgPaymentPoolStore::new(pool.clone(), raw);
+    svrkit_payment::testing::contract::run_payment_contract(&store)
+        .await
+        .expect("postgres payment store must pass shared contract");
+
+    let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .execute(&pool)
+        .await;
+    pool.close().await;
+}

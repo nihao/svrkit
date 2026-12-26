@@ -5,10 +5,12 @@
 //! cleanly under [`svrkit_postgres::PgPoolConfig::hardened`] (`search_path = pg_catalog`).
 
 use svrkit_core::{ClassifyRetry, DataIntegrityError, EpochMs, RetryClass, contains_corrupt_fact};
-use svrkit_postgres::sqlx::{self, Postgres, Transaction};
+use svrkit_postgres::sqlx::{self, PgPool, Postgres, Transaction};
 use svrkit_postgres::{
     IdentifierError, PgTimestamp, QualifiedTable, classify_sqlx_error, validate_pg_identifier,
 };
+
+use crate::port::{WorkflowStore, WorkflowStoreError};
 
 use crate::pure::{
     ApprovalEvent, ApprovalEventKind, ApprovalInstance, ApprovalStatus, ApprovalTransition,
@@ -386,6 +388,102 @@ CREATE TABLE IF NOT EXISTS {ev} (
             .execute(&mut **tx)
             .await?;
         Ok(())
+    }
+}
+
+impl From<PgWorkflowError> for WorkflowStoreError {
+    fn from(err: PgWorkflowError) -> Self {
+        match err {
+            PgWorkflowError::VersionConflict {
+                instance_id,
+                expected_version,
+            } => Self::VersionConflict {
+                instance_id,
+                expected_version,
+            },
+            PgWorkflowError::Corrupt(fact) => Self::Corrupt(fact),
+            PgWorkflowError::Database(raw) => match classify_sqlx_error(&raw) {
+                RetryClass::Transient => Self::unavailable(raw.to_string()),
+                RetryClass::Permanent | RetryClass::UnknownOutcome => {
+                    Self::internal(raw.to_string())
+                }
+            },
+        }
+    }
+}
+
+/// Pool-backed PostgreSQL workflow adapter implementing [`WorkflowStore`] with atomic
+/// per-operation transactions.
+#[derive(Debug, Clone)]
+pub struct PgWorkflowPoolStore {
+    pool: PgPool,
+    store: PgWorkflowStore,
+}
+
+impl PgWorkflowPoolStore {
+    /// Wraps `pool` and schema-qualified `store` for atomic [`WorkflowStore`] operations.
+    #[must_use]
+    pub const fn new(pool: PgPool, store: PgWorkflowStore) -> Self {
+        Self { pool, store }
+    }
+}
+
+impl WorkflowStore for PgWorkflowPoolStore {
+    async fn create_instance(
+        &self,
+        created: &ApprovalTransition,
+    ) -> Result<(), WorkflowStoreError> {
+        let mut tx = self.pool.begin().await.map_err(PgWorkflowError::Database)?;
+        self.store.create_instance(&mut tx, created).await?;
+        tx.commit().await.map_err(PgWorkflowError::Database)?;
+        Ok(())
+    }
+
+    async fn commit_transition(
+        &self,
+        expected_version: u64,
+        transition: &ApprovalTransition,
+    ) -> Result<(), WorkflowStoreError> {
+        let mut tx = self.pool.begin().await.map_err(PgWorkflowError::Database)?;
+        self.store
+            .commit_transition(&mut tx, expected_version, transition)
+            .await?;
+        tx.commit().await.map_err(PgWorkflowError::Database)?;
+        Ok(())
+    }
+
+    async fn load_instance(
+        &self,
+        instance_id: &str,
+    ) -> Result<Option<ApprovalInstance>, WorkflowStoreError> {
+        let mut tx = self.pool.begin().await.map_err(PgWorkflowError::Database)?;
+        let out = self.store.load_instance(&mut tx, instance_id).await?;
+        tx.commit().await.map_err(PgWorkflowError::Database)?;
+        Ok(out)
+    }
+
+    async fn list_events(
+        &self,
+        instance_id: &str,
+    ) -> Result<Vec<ApprovalEvent>, WorkflowStoreError> {
+        let mut tx = self.pool.begin().await.map_err(PgWorkflowError::Database)?;
+        let out = self.store.list_events(&mut tx, instance_id).await?;
+        tx.commit().await.map_err(PgWorkflowError::Database)?;
+        Ok(out)
+    }
+
+    async fn list_overdue_instance_ids(
+        &self,
+        now: EpochMs,
+        limit: usize,
+    ) -> Result<Vec<String>, WorkflowStoreError> {
+        let mut tx = self.pool.begin().await.map_err(PgWorkflowError::Database)?;
+        let out = self
+            .store
+            .list_overdue_instance_ids(&mut tx, now, limit)
+            .await?;
+        tx.commit().await.map_err(PgWorkflowError::Database)?;
+        Ok(out)
     }
 }
 

@@ -11,16 +11,19 @@
 //! - [`postgres`] (`postgres` feature): schema-qualified PostgreSQL persistence adapter with
 //!   `SELECT ... FOR UPDATE` + `CHECK` over-refund protection and atomic event deduplication.
 
-pub mod gateway;
+pub mod port;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 mod pure;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
+#[cfg(feature = "testing")]
+pub mod testing;
 
-pub use gateway::{
+pub use port::{
     AsyncPaymentGateway, ChargeCreated, CreateChargeRequest, CreateRefundRequest, GatewayError,
-    NextAction, PaymentGateway, QueryChargeRequest, QueryRefundRequest, RefundCreated,
+    NextAction, PaymentGateway, PaymentStore, PaymentStoreError, QueryChargeRequest,
+    QueryRefundRequest, RefundCreated,
 };
 pub use pure::{
     ConvergenceEffect, LocalSettlementRecord, PAYMENT_INTENTS_TABLE, PAYMENT_PROVIDER_EVENTS_TABLE,
@@ -33,7 +36,9 @@ pub use pure::{
 };
 
 #[cfg(feature = "sqlite")]
-pub use sqlite::{SqlitePaymentError, SqlitePaymentStore, payment_schema_migration};
+pub use sqlite::{
+    SqlitePaymentError, SqlitePaymentPoolStore, SqlitePaymentStore, payment_schema_migration,
+};
 
 #[cfg(feature = "postgres")]
-pub use postgres::{PgPaymentError, PgPaymentStore};
+pub use postgres::{PgPaymentError, PgPaymentPoolStore, PgPaymentStore};

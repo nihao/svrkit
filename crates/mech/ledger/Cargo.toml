@@ -10,6 +10,7 @@ role = "mechanism"
 
 [features]
 default = []
+testing = []
 sqlite = ["dep:svrkit-sqlite"]
 postgres = ["dep:svrkit-postgres"]
 

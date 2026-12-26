@@ -1,15 +1,23 @@
-//! Channel-neutral 4-method payment gateway port (`create_charge`, `query_charge`,
-//! `create_refund`, `query_refund`) using Rust 2024 RPITIT [`AsyncPaymentGateway`] with a blanket
-//! implementation to object-safe [`PaymentGateway`].
+//! Channel-neutral payment gateway and atomic storage ports for `svrkit-payment`.
+//!
+//! - **Gateway port**: 4-method RPITIT [`AsyncPaymentGateway`] + object-safe [`PaymentGateway`].
+//! - **Storage port**: atomic RPITIT [`PaymentStore`] encapsulating transaction boundaries,
+//!   conditional refund-ceiling reservation, and `(provider, provider_event_id)` deduplication.
 
 use core::fmt;
 use core::future::Future;
 
 use serde::{Deserialize, Serialize};
 use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
-use svrkit_core::{BoxFuture, ClassifyRetry, EpochMs, RetryClass};
+use svrkit_core::{
+    ApplicationError, BoxFuture, ClassifyRetry, DataIntegrityError, EpochMs, ErrorKind, RetryClass,
+    contains_corrupt_fact,
+};
 
-use crate::pure::{ProviderChargeSnapshot, ProviderRefundSnapshot, ProviderRefundStatus};
+use crate::pure::{
+    PaymentConvergence, PaymentError, PaymentIntent, ProviderChargeSnapshot, ProviderEventReceipt,
+    ProviderRefundSnapshot, ProviderRefundStatus, RefundConvergence, RefundIntent,
+};
 
 /// Channel-neutral client invocation instruction returned by [`PaymentGateway::create_charge`].
 ///
@@ -113,9 +121,9 @@ pub enum GatewayError {
     Permanent { code: String, detail: String },
 }
 
-impl From<GatewayError> for svrkit_core::ApplicationError {
+impl From<GatewayError> for ApplicationError {
     fn from(err: GatewayError) -> Self {
-        use svrkit_core::{ErrorKind, UnknownOutcomeError};
+        use svrkit_core::UnknownOutcomeError;
         match err {
             GatewayError::Transient { .. } | GatewayError::RateLimited => Self::unavailable(
                 "PAYMENT_GATEWAY_UNAVAILABLE",
@@ -228,6 +236,152 @@ impl<T: AsyncPaymentGateway> PaymentGateway for T {
     ) -> BoxFuture<'a, Result<ProviderRefundSnapshot, GatewayError>> {
         Box::pin(AsyncPaymentGateway::query_refund(self, request))
     }
+}
+
+/// Protocol-agnostic error returned by [`PaymentStore`] implementations.
+#[derive(Debug, thiserror::Error)]
+pub enum PaymentStoreError {
+    #[error("{0}")]
+    Payment(#[from] PaymentError),
+    #[error("corrupt payment persistence row: {0}")]
+    Corrupt(#[from] DataIntegrityError),
+    #[error("payment store temporarily unavailable: {message}")]
+    Unavailable { message: String },
+    #[error("payment store internal error: {message}")]
+    Internal { message: String },
+}
+
+impl PaymentStoreError {
+    /// Constructs a transient storage unavailability error.
+    #[must_use]
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::Unavailable {
+            message: message.into(),
+        }
+    }
+
+    /// Constructs a permanent internal storage error.
+    #[must_use]
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::Internal {
+            message: message.into(),
+        }
+    }
+}
+
+impl From<PaymentStoreError> for ApplicationError {
+    fn from(err: PaymentStoreError) -> Self {
+        match err {
+            PaymentStoreError::Payment(err) => Self::from(err),
+            PaymentStoreError::Corrupt(fact) => Self::corrupt_fact(fact),
+            PaymentStoreError::Unavailable { .. } => Self::unavailable(
+                "PAYMENT_STORE_UNAVAILABLE",
+                "Payment store temporarily unavailable",
+            )
+            .with_source(err),
+            PaymentStoreError::Internal { .. } => Self::new(
+                ErrorKind::Internal,
+                "PAYMENT_STORE_ERROR",
+                "Payment store error",
+            )
+            .with_source(err),
+        }
+    }
+}
+
+impl ClassifyRetry for PaymentStoreError {
+    fn retry_class(&self) -> RetryClass {
+        if contains_corrupt_fact(self) {
+            return RetryClass::Permanent;
+        }
+        match self {
+            Self::Unavailable { .. } => RetryClass::Transient,
+            Self::Payment(_) | Self::Corrupt(_) | Self::Internal { .. } => RetryClass::Permanent,
+        }
+    }
+}
+
+/// Atomic persistence port for payment intents, refund intents, and provider event deduplication.
+pub trait PaymentStore: Send + Sync {
+    /// Atomically and idempotently creates a [`PaymentIntent`] in `PendingSubmission`.
+    fn create_payment_intent(
+        &self,
+        intent_id: &str,
+        merchant_trade_no: &str,
+        provider: &str,
+        currency: CurrencyCode,
+        amount: NonNegativeMinorAmount,
+        now: EpochMs,
+    ) -> impl Future<Output = Result<PaymentIntent, PaymentStoreError>> + Send;
+
+    /// Loads a [`PaymentIntent`] by `intent_id`.
+    fn load_payment(
+        &self,
+        intent_id: &str,
+    ) -> impl Future<Output = Result<Option<PaymentIntent>, PaymentStoreError>> + Send;
+
+    /// Loads a [`PaymentIntent`] by `merchant_trade_no`.
+    fn load_payment_by_trade_no(
+        &self,
+        merchant_trade_no: &str,
+    ) -> impl Future<Output = Result<Option<PaymentIntent>, PaymentStoreError>> + Send;
+
+    /// Records the outcome of an outbound `create_charge` call.
+    fn record_charge_submission(
+        &self,
+        merchant_trade_no: &str,
+        provider_trade_no: Option<String>,
+        unknown_outcome: bool,
+        now: EpochMs,
+    ) -> impl Future<Output = Result<PaymentConvergence, PaymentStoreError>> + Send;
+
+    /// Atomically records an inbound `(provider, provider_event_id)` deduplication receipt.
+    fn record_provider_event_once(
+        &self,
+        provider: &str,
+        provider_event_id: &str,
+        payload_sha256: &str,
+        now: EpochMs,
+    ) -> impl Future<Output = Result<ProviderEventReceipt, PaymentStoreError>> + Send;
+
+    /// Monotonically converges a [`PaymentIntent`] against a [`ProviderChargeSnapshot`].
+    fn converge_payment(
+        &self,
+        snapshot: &ProviderChargeSnapshot,
+        now: EpochMs,
+    ) -> impl Future<Output = Result<PaymentConvergence, PaymentStoreError>> + Send;
+
+    /// Atomically reserves refund headroom and inserts a [`RefundIntent`].
+    fn reserve_refund_intent(
+        &self,
+        payment_intent_id: &str,
+        refund_id: &str,
+        merchant_refund_no: &str,
+        amount: NonNegativeMinorAmount,
+        now: EpochMs,
+    ) -> impl Future<Output = Result<(PaymentIntent, RefundIntent), PaymentStoreError>> + Send;
+
+    /// Loads a [`RefundIntent`] by `merchant_refund_no`.
+    fn load_refund_by_no(
+        &self,
+        merchant_refund_no: &str,
+    ) -> impl Future<Output = Result<Option<RefundIntent>, PaymentStoreError>> + Send;
+
+    /// Records the outcome of an outbound `create_refund` call.
+    fn record_refund_submission(
+        &self,
+        merchant_refund_no: &str,
+        provider_refund_no: Option<String>,
+        outcome: Option<ProviderRefundStatus>,
+        now: EpochMs,
+    ) -> impl Future<Output = Result<RefundConvergence, PaymentStoreError>> + Send;
+
+    /// Monotonically converges a [`RefundIntent`] and updates its parent [`PaymentIntent`].
+    fn converge_refund(
+        &self,
+        snapshot: &ProviderRefundSnapshot,
+        now: EpochMs,
+    ) -> impl Future<Output = Result<RefundConvergence, PaymentStoreError>> + Send;
 }
 
 #[cfg(test)]

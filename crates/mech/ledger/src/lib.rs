@@ -8,12 +8,16 @@
 //! - [`postgres`] (`postgres` feature): schema-qualified PostgreSQL persistence adapter operating
 //!   on caller `&mut sqlx::Transaction<'_, Postgres>` with ascending `FOR UPDATE` locking.
 
+pub mod port;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 mod pure;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
+#[cfg(feature = "testing")]
+pub mod testing;
 
+pub use port::{LedgerStore, LedgerStoreError};
 pub use pure::{
     AccountBalancePolicy, CaptureHoldPlan, EntryDirection, HoldStatus, JournalDraft,
     LEDGER_ACCOUNTS_TABLE, LEDGER_ENTRIES_TABLE, LEDGER_HOLDS_TABLE, LEDGER_JOURNALS_TABLE,
@@ -24,7 +28,9 @@ pub use pure::{
 };
 
 #[cfg(feature = "sqlite")]
-pub use sqlite::{SqliteLedgerError, SqliteLedgerStore, ledger_schema_migration};
+pub use sqlite::{
+    SqliteLedgerError, SqliteLedgerPoolStore, SqliteLedgerStore, ledger_schema_migration,
+};
 
 #[cfg(feature = "postgres")]
-pub use postgres::{PgLedgerError, PgLedgerStore};
+pub use postgres::{PgLedgerError, PgLedgerPoolStore, PgLedgerStore};

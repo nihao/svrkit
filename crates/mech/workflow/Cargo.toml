@@ -10,6 +10,7 @@ role = "mechanism"
 
 [features]
 default = []
+testing = []
 sqlite = ["dep:svrkit-sqlite"]
 postgres = ["dep:svrkit-postgres"]
 
@@ -21,6 +22,9 @@ thiserror.workspace = true
 
 svrkit-postgres = { workspace = true, optional = true }
 svrkit-sqlite = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]
 workspace = true

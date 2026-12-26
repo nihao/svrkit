@@ -2492,6 +2492,7 @@ dependencies = [
  "svrkit-postgres",
  "svrkit-sqlite",
  "thiserror 2.0.24",
+ "tokio",
 ]
 
 [[package]]
