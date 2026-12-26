@@ -114,7 +114,7 @@ pub(crate) async fn collect_body_bounded(
 
 fn body_preview(bytes: &[u8]) -> String {
     let end = bytes.len().min(MAX_DIAGNOSTIC_PREVIEW_BYTES);
-    let mut preview = String::from_utf8_lossy(&bytes[..end]).into_owned();
+    let mut preview = String::from_utf8_lossy(bytes.get(..end).unwrap_or_default()).into_owned();
     if bytes.len() > MAX_DIAGNOSTIC_PREVIEW_BYTES {
         preview.push_str("...[truncated]");
     }
@@ -216,6 +216,10 @@ impl TestResponse {
     /// Asserts that the response status equals `expected`, panicking with a diagnostic summary on
     /// mismatch.
     #[track_caller]
+    #[expect(
+        clippy::panic,
+        reason = "test assertion helper intentionally panics on status mismatch; use check_status for fallible path"
+    )]
     pub fn assert_status(&self, expected: StatusCode) -> &Self {
         match self.check_status(expected) {
             Ok(resp) => resp,
@@ -274,6 +278,10 @@ impl TestResponse {
     /// Asserts that the response is an RFC 9457 Problem Details JSON response matching
     /// `expected_status` and `expected_code`, returning the parsed [`ProblemDetails`].
     #[track_caller]
+    #[expect(
+        clippy::panic,
+        reason = "test assertion helper intentionally panics on problem mismatch; use check_problem for fallible path"
+    )]
     pub fn assert_problem(
         &self,
         expected_status: StatusCode,

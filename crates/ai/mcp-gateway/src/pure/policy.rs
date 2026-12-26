@@ -718,17 +718,16 @@ fn validate_url_path(path: &str, forbid_route_template_chars: bool) -> Result<()
 
     let bytes = path.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         if b == b'%' {
-            if i + 2 >= bytes.len()
-                || !bytes[i + 1].is_ascii_hexdigit()
-                || !bytes[i + 2].is_ascii_hexdigit()
-            {
+            let (Some(&b1), Some(&b2)) = (bytes.get(i + 1), bytes.get(i + 2)) else {
+                return Err("URL path contains malformed percent-encoding");
+            };
+            if !b1.is_ascii_hexdigit() || !b2.is_ascii_hexdigit() {
                 return Err("URL path contains malformed percent-encoding");
             }
-            let hi = hex_nibble(bytes[i + 1]);
-            let lo = hex_nibble(bytes[i + 2]);
+            let hi = hex_nibble(b1);
+            let lo = hex_nibble(b2);
             let decoded = (hi << 4) | lo;
             if decoded < 0x20 || decoded == 0x7f {
                 return Err("URL path must not contain percent-encoded control characters");

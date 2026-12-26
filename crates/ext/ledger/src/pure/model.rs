@@ -625,6 +625,7 @@ pub(crate) fn validate_id(raw: &str, field: &'static str) -> Result<(), LedgerEr
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use super::*;
 

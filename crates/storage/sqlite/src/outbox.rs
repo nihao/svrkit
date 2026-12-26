@@ -569,6 +569,7 @@ impl AsyncOutboxStore for SqlitePoolOutboxStore {
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use svrkit_core::outbox::OutboxDispatchOutcome;
     use svrkit_runtime::{EpochClock, OutboxWorker, OutboxWorkerConfig};

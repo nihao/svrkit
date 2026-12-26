@@ -408,11 +408,11 @@ fn domain_matches_host(cookie_domain: Option<&str>, host: &str) -> bool {
 fn parse_http_date_epoch_secs(raw: &str) -> Option<i64> {
     let after_comma = raw.split_once(',').map_or(raw, |(_, rest)| rest).trim();
     let parts: Vec<&str> = after_comma.split_whitespace().collect();
-    if parts.len() < 4 {
+    let [day_s, month_s, year_s, time_s, ..] = parts.as_slice() else {
         return None;
-    }
-    let day: i64 = parts[0].parse().ok()?;
-    let month: i64 = match parts[1] {
+    };
+    let day: i64 = day_s.parse().ok()?;
+    let month: i64 = match *month_s {
         m if m.eq_ignore_ascii_case("jan") => 1,
         m if m.eq_ignore_ascii_case("feb") => 2,
         m if m.eq_ignore_ascii_case("mar") => 3,
@@ -427,14 +427,14 @@ fn parse_http_date_epoch_secs(raw: &str) -> Option<i64> {
         m if m.eq_ignore_ascii_case("dec") => 12,
         _ => return None,
     };
-    let year: i64 = parts[2].parse().ok()?;
-    let time_parts: Vec<&str> = parts[3].split(':').collect();
-    if time_parts.len() != 3 {
+    let year: i64 = year_s.parse().ok()?;
+    let time_parts: Vec<&str> = time_s.split(':').collect();
+    let [hour_s, min_s, sec_s] = time_parts.as_slice() else {
         return None;
-    }
-    let hour: i64 = time_parts[0].parse().ok()?;
-    let min: i64 = time_parts[1].parse().ok()?;
-    let sec: i64 = time_parts[2].parse().ok()?;
+    };
+    let hour: i64 = hour_s.parse().ok()?;
+    let min: i64 = min_s.parse().ok()?;
+    let sec: i64 = sec_s.parse().ok()?;
     if !(1..=31).contains(&day)
         || !(0..=23).contains(&hour)
         || !(0..=59).contains(&min)

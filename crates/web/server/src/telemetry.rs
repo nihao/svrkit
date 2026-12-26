@@ -205,6 +205,7 @@ pub fn try_init_tracing_for_env(
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use std::io;
     use std::sync::{Arc, Mutex};

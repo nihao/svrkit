@@ -1,3 +1,4 @@
+#![expect(clippy::indexing_slicing, reason = "test suite assertions and helpers")]
 #[cfg(feature = "utoipa")]
 mod utoipa_tests {
     use svrkit_openapi::{

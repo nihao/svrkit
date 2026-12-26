@@ -1,3 +1,4 @@
+#![expect(clippy::indexing_slicing, reason = "test suite assertions and helpers")]
 //! Behavioral integration tests for `svrkit-llm` covering unified `LlmClient` construction,
 //! multi-protocol completion & SSE streaming, cancellation, timeout/size bounds, secret redaction,
 //! and absence of implicit retries via real in-process `axum::Router` endpoints.

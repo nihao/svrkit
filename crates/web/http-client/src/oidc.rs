@@ -382,6 +382,7 @@ fn classify_oidc_reqwest_error(err: reqwest::Error) -> OidcHttpError {
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};

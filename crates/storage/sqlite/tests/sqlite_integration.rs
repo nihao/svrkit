@@ -3,6 +3,11 @@
     deprecated,
     reason = "covers legacy idempotency_records transition API until 0.5"
 )]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "test suite assertions and helpers"
+)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

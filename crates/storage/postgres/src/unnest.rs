@@ -15,6 +15,10 @@ pub const fn __unnest_col(name: &'static str, len: usize) -> UnnestColumnLen {
 }
 
 #[doc(hidden)]
+#[expect(
+    clippy::panic,
+    reason = "assert_unnest_bounds! explicitly panics on invariant violation"
+)]
 pub fn __assert_unnest_bounds_impl(
     columns: &[UnnestColumnLen],
     max_rows: usize,

@@ -1,3 +1,4 @@
+#![expect(clippy::indexing_slicing, reason = "test suite assertions and helpers")]
 //! Compatibility contracts for `tproject` through the root `svrkit` facade.
 //!
 //! Submodules are grouped by `#[cfg(feature = ...)]` at module entry so `--no-default-features`,

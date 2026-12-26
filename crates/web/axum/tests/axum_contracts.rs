@@ -1,3 +1,8 @@
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "test suite assertions and helpers"
+)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

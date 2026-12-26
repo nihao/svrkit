@@ -132,7 +132,7 @@ pub fn plan_migrations<'a>(
         }
     }
 
-    Ok(&planned[applied.len()..])
+    Ok(planned.get(applied.len()..).unwrap_or_default())
 }
 
 fn validate_planned_migrations(planned: &[Migration]) -> Result<(), DataIntegrityError> {

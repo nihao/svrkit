@@ -79,12 +79,12 @@ where
         out.push_str(&template[cursor..dollar_idx]);
 
         let after_dollar = dollar_idx + 1;
-        if after_dollar >= bytes.len() {
+        let Some(&next_byte) = bytes.get(after_dollar) else {
             out.push('$');
             break;
-        }
+        };
 
-        match bytes[after_dollar] {
+        match next_byte {
             b'$' => {
                 out.push('$');
                 cursor = after_dollar + 1;

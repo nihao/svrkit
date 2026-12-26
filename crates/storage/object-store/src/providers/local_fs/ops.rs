@@ -361,7 +361,9 @@ pub(super) fn get_blocking(
         if buf.len().saturating_add(n) > max_bytes {
             return Err(StorageError::ObjectTooLarge { max_bytes });
         }
-        buf.extend_from_slice(&chunk[..n]);
+        if let Some(read_bytes) = chunk.get(..n) {
+            buf.extend_from_slice(read_bytes);
+        }
     }
 
     let actual_sha256 = Sha256Digest::of_bytes(&buf);
@@ -432,8 +434,11 @@ pub(super) fn get_range_blocking(
     while remaining > 0 {
         check_cancel(cancel)?;
         let to_read = remaining.min(chunk.len());
+        let Some(read_buf) = chunk.get_mut(..to_read) else {
+            break;
+        };
         let n = file
-            .read(&mut chunk[..to_read])
+            .read(read_buf)
             .map_err(|e| StorageError::Io(format!("read range: {}", e.kind())))?;
         if n == 0 {
             return Err(StorageError::RangeOutOfBounds {
@@ -446,7 +451,9 @@ pub(super) fn get_range_blocking(
                 ),
             });
         }
-        buf.extend_from_slice(&chunk[..n]);
+        if let Some(read_bytes) = chunk.get(..n) {
+            buf.extend_from_slice(read_bytes);
+        }
         remaining -= n;
     }
 

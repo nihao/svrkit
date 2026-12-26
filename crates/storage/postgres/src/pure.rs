@@ -64,13 +64,18 @@ pub enum IdentifierError {
 /// Validates a strict unquoted lowercase PostgreSQL identifier (`^[a-z_][a-z0-9_]{0,62}$`).
 pub fn validate_pg_identifier(value: &str) -> Result<(), IdentifierError> {
     let bytes = value.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_PG_IDENTIFIER_LEN {
+    let Some((&first, rest)) = bytes.split_first() else {
+        return Err(IdentifierError::InvalidIdentifier {
+            value: value.to_owned(),
+        });
+    };
+    if bytes.len() > MAX_PG_IDENTIFIER_LEN {
         return Err(IdentifierError::InvalidIdentifier {
             value: value.to_owned(),
         });
     }
-    let first_ok = bytes[0].is_ascii_lowercase() || bytes[0] == b'_';
-    let rest_ok = bytes[1..]
+    let first_ok = first.is_ascii_lowercase() || first == b'_';
+    let rest_ok = rest
         .iter()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_');
     if !first_ok || !rest_ok {
@@ -291,7 +296,7 @@ pub fn check_unnest_bounds(
     if max_rows == 0 {
         return Err(UnnestBoundsError::ZeroMaxRows);
     }
-    let Some(first) = columns.first() else {
+    let Some((first, rest)) = columns.split_first() else {
         return Err(UnnestBoundsError::EmptyColumns);
     };
     let total = columns.len().saturating_add(extra_params);
@@ -302,7 +307,7 @@ pub fn check_unnest_bounds(
             total,
         });
     }
-    for col in &columns[1..] {
+    for col in rest {
         if col.len != first.len {
             return Err(UnnestBoundsError::ColumnLengthMismatch {
                 first_column: first.name,
@@ -614,6 +619,7 @@ pub fn decide_tx_retry(
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use super::*;
 

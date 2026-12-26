@@ -422,6 +422,7 @@ pub fn parse_openai_sse_data(frame: &SseDataFrame) -> Result<Option<StreamEvent>
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use super::*;
     use crate::chat::{ChatMessage, ReasoningEffort, ToolCallAccumulator, ToolDefinition};

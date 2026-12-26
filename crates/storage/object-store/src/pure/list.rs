@@ -346,6 +346,7 @@ fn unescape_xml_entities(raw: &str) -> Result<String, S3ListXmlError> {
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use super::*;
 

@@ -458,7 +458,7 @@ mod tests {
         let worker = OutboxWorker::new(
             Arc::clone(&store),
             |job: OutboxJob| async move {
-                match job.payload["op"].as_str() {
+                match job.payload.get("op").and_then(serde_json::Value::as_str) {
                     Some("ack") => OutboxDispatchOutcome::Ack,
                     Some("retry") => OutboxDispatchOutcome::Fail {
                         reason: "upstream 503".to_owned(),

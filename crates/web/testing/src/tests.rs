@@ -1,3 +1,4 @@
+#![expect(clippy::indexing_slicing, reason = "test suite assertions and helpers")]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;

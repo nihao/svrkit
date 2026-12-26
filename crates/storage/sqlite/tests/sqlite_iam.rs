@@ -1,5 +1,6 @@
 #![cfg(any(feature = "iam-identity", feature = "iam-access"))]
 #![forbid(unsafe_code)]
+#![expect(clippy::expect_used, reason = "test suite assertions and helpers")]
 
 #[cfg(feature = "iam-identity")]
 mod identity_tests {

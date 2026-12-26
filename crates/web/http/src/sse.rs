@@ -511,7 +511,7 @@ mod tests {
 
         let items = parse_sse_items(&raw).expect("parse items");
         assert_eq!(items.len(), 3);
-        assert_eq!(items[0], SseItem::Comment("hb".to_owned()));
+        assert_eq!(items.first(), Some(&SseItem::Comment("hb".to_owned())));
 
         let frames = parse_sse_frames(&raw).expect("parse frames");
         assert_eq!(

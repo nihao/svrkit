@@ -19,11 +19,17 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Encodes `bytes` as lowercase hexadecimal ASCII.
 #[must_use]
 pub fn hex_lower(bytes: &[u8]) -> String {
-    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+    #[inline]
+    fn nibble(n: u8) -> char {
+        match n & 0x0f {
+            v @ 0..=9 => (b'0' + v) as char,
+            v => (b'a' + (v - 10)) as char,
+        }
+    }
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        out.push(HEX_LOWER[(b >> 4) as usize] as char);
-        out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
+        out.push(nibble(b >> 4));
+        out.push(nibble(b));
     }
     out
 }

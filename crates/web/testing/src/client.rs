@@ -158,6 +158,10 @@ impl TestClient {
     ///
     /// Panics if response body collection fails or exceeds [`Self::max_response_bytes`]. Use
     /// [`Self::try_send`] for fallible error-path testing.
+    #[expect(
+        clippy::expect_used,
+        reason = "in-process test harness panics on request failure; use try_send for fallible path"
+    )]
     pub async fn send(&self, req: Request<Body>) -> TestResponse {
         self.try_send(req)
             .await
@@ -568,6 +572,10 @@ impl<'a> TestRequestBuilder<'a> {
 
     /// Sets `Content-Type: application/json` and encodes `value` as the request body.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "serde_json::Value serialization into Vec<u8> is infallible"
+    )]
     pub fn json_value(self, value: &Value) -> Self {
         let bytes = serde_json::to_vec(value).expect("serde_json::Value always serializes");
         self.header(header::CONTENT_TYPE, "application/json")
@@ -590,6 +598,10 @@ impl<'a> TestRequestBuilder<'a> {
 
     /// Sends the constructed request against the [`TestClient`] and collects a bounded
     /// [`TestResponse`].
+    #[expect(
+        clippy::expect_used,
+        reason = "in-process test harness panics on request failure; use try_send for fallible path"
+    )]
     pub async fn send(self) -> TestResponse {
         self.try_send()
             .await
@@ -608,6 +620,10 @@ impl<'a> TestRequestBuilder<'a> {
 
     /// Sends the constructed request and returns an incremental [`TestStreamResponse`] without
     /// waiting for EOF.
+    #[expect(
+        clippy::expect_used,
+        reason = "in-process test harness panics on stream failure; use try_send_stream for fallible path"
+    )]
     pub async fn send_stream(self) -> TestStreamResponse {
         self.try_send_stream()
             .await

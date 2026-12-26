@@ -1187,6 +1187,9 @@ mod tests {
         assert!(!app_val.is_internal());
         assert_eq!(app_val.exposure(), ErrorExposure::Public);
         assert_eq!(app_val.invalid_parameters().len(), 2);
-        assert_eq!(app_val.invalid_parameters()[1].name, "items[0].qty");
+        assert_eq!(
+            app_val.invalid_parameters().get(1).map(|p| &*p.name),
+            Some("items[0].qty")
+        );
     }
 }

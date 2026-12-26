@@ -189,13 +189,13 @@ impl LimiterState {
     }
 
     fn unlink(&mut self, idx: usize) {
-        let (prev, next) = match self.nodes[idx].as_mut() {
+        let (prev, next) = match self.nodes.get_mut(idx).and_then(Option::as_mut) {
             Some(node) => (node.prev.take(), node.next.take()),
             None => return,
         };
         match prev {
             Some(p) => {
-                if let Some(prev_node) = self.nodes[p].as_mut() {
+                if let Some(prev_node) = self.nodes.get_mut(p).and_then(Option::as_mut) {
                     prev_node.next = next;
                 }
             }
@@ -203,7 +203,7 @@ impl LimiterState {
         }
         match next {
             Some(n) => {
-                if let Some(next_node) = self.nodes[n].as_mut() {
+                if let Some(next_node) = self.nodes.get_mut(n).and_then(Option::as_mut) {
                     next_node.prev = prev;
                 }
             }
@@ -213,13 +213,13 @@ impl LimiterState {
 
     fn push_tail(&mut self, idx: usize) {
         let old_tail = self.tail;
-        if let Some(node) = self.nodes[idx].as_mut() {
+        if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
             node.prev = old_tail;
             node.next = None;
         }
         match old_tail {
             Some(t) => {
-                if let Some(tail_node) = self.nodes[t].as_mut() {
+                if let Some(tail_node) = self.nodes.get_mut(t).and_then(Option::as_mut) {
                     tail_node.next = Some(idx);
                 }
             }
@@ -241,7 +241,7 @@ impl LimiterState {
             return;
         };
         self.unlink(head_idx);
-        if let Some(node) = self.nodes[head_idx].take() {
+        if let Some(node) = self.nodes.get_mut(head_idx).and_then(Option::take) {
             self.index.remove(&node.key);
             self.free_slots.push(head_idx);
         }
@@ -255,8 +255,10 @@ impl LimiterState {
             prev: None,
             next: None,
         };
-        let idx = if let Some(slot) = self.free_slots.pop() {
-            self.nodes[slot] = Some(node);
+        let idx = if let Some(slot) = self.free_slots.pop()
+            && let Some(entry) = self.nodes.get_mut(slot)
+        {
+            *entry = Some(node);
             slot
         } else {
             let slot = self.nodes.len();
@@ -323,7 +325,7 @@ impl RateLimiter {
             for _ in 0..2 {
                 let head_idle = state
                     .head
-                    .and_then(|h| state.nodes[h].as_ref())
+                    .and_then(|h| state.nodes.get(h).and_then(Option::as_ref))
                     .is_some_and(|n| {
                         now_micros.saturating_sub(n.last_refill_micros) >= idle_micros
                     });
@@ -339,7 +341,7 @@ impl RateLimiter {
             state.insert_at_tail(key.to_owned(), burst_f, now_micros)
         };
 
-        let Some(bucket) = state.nodes[idx].as_mut() else {
+        let Some(bucket) = state.nodes.get_mut(idx).and_then(Option::as_mut) else {
             return RateLimitDecision::Allowed {
                 remaining: self.config.burst.saturating_sub(1),
                 limit: self.config.burst,

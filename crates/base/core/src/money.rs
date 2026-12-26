@@ -224,11 +224,13 @@ impl CurrencyCode {
 
     /// Strictly parses a 3-character uppercase ASCII currency code.
     pub fn parse(raw: &str) -> Result<Self, MoneyError> {
-        let bytes = raw.as_bytes();
-        if bytes.len() != 3 || !bytes.iter().all(u8::is_ascii_uppercase) {
+        let Ok(arr): Result<[u8; 3], _> = raw.as_bytes().try_into() else {
+            return Err(MoneyError::InvalidCurrencyCode);
+        };
+        if !arr.iter().all(u8::is_ascii_uppercase) {
             return Err(MoneyError::InvalidCurrencyCode);
         }
-        Ok(Self([bytes[0], bytes[1], bytes[2]]))
+        Ok(Self(arr))
     }
 
     #[must_use]
@@ -545,7 +547,8 @@ pub fn allocate_weighted(
     // Sort by descending remainder, ascending index for deterministic tie-breaking.
     remainders.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     for &(_, idx) in remainders.iter().take(leftover_count) {
-        shares[idx] = shares[idx].checked_add(1).ok_or(MoneyError::Overflow)?;
+        let slot = shares.get_mut(idx).ok_or(MoneyError::Overflow)?;
+        *slot = slot.checked_add(1).ok_or(MoneyError::Overflow)?;
     }
 
     let mut out = Vec::with_capacity(weights.len());

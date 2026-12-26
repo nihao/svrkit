@@ -166,6 +166,7 @@ const fn jsonrpc_error_code(kind: ErrorKind) -> ErrorCode {
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use svrkit_core::{DataIntegrityError, ErrorDefinition, InvalidParameter, ValidationErrors};
 

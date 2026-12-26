@@ -628,7 +628,10 @@ mod tests {
         panic_reg
             .register_critical("panicky", Duration::from_secs(1), || async {
                 panic!("unexpected probe bug");
-                #[expect(unreachable_code)]
+                #[expect(
+                    unreachable_code,
+                    reason = "test intentionally panics inside probe closure"
+                )]
                 Ok::<(), &'static str>(())
             })
             .expect("register panicky");
@@ -637,8 +640,8 @@ mod tests {
         assert_eq!(report.public.code, ReadinessCode::ProbeFailed);
         assert_eq!(report.public.reason, Some("dependency check failed"));
         assert!(matches!(
-            &report.probes[0].outcome,
-            ProbeOutcome::Failed { error } if error == "probe task panicked"
+            report.probes.first().map(|p| &p.outcome),
+            Some(ProbeOutcome::Failed { error }) if error == "probe task panicked"
         ));
     }
 
@@ -701,8 +704,8 @@ mod tests {
         assert_eq!(report.public.code, ReadinessCode::ProbeFailed);
         assert_eq!(report.public.reason, Some("dependency check failed"));
         assert!(matches!(
-            &report.probes[0].outcome,
-            ProbeOutcome::Failed { error } if error.contains("DB_DOWN")
+            report.probes.first().map(|p| &p.outcome),
+            Some(ProbeOutcome::Failed { error }) if error.contains("DB_DOWN")
         ));
 
         // 4. Recovery -> ready again.
@@ -1017,6 +1020,9 @@ mod tests {
             .expect("direct refresh_all returns promptly");
         assert!(!aborted_report.public.ready);
         assert_eq!(aborted_report.public.code, ReadinessCode::ShuttingDown);
-        assert_eq!(aborted_report.probes[0].code, ReadinessCode::ProbePending);
+        assert_eq!(
+            aborted_report.probes.first().map(|p| p.code),
+            Some(ReadinessCode::ProbePending)
+        );
     }
 }

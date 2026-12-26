@@ -234,7 +234,8 @@ fn split_crate_src_path<'a>(parts: &'a [&'a str]) -> Option<(&'a str, &'a [&'a s
         .skip(2)
         .find_map(|(idx, &seg)| (seg == "src").then_some(idx))?;
     let src_rel = parts.get(src_idx + 1..)?;
-    (!src_rel.is_empty()).then_some((parts[src_idx - 1], src_rel))
+    let crate_dir = *parts.get(src_idx.checked_sub(1)?)?;
+    (!src_rel.is_empty()).then_some((crate_dir, src_rel))
 }
 
 pub fn is_core_crate_source_path(rel: &Path) -> bool {
@@ -807,10 +808,12 @@ impl PureCoreVisitor<'_> {
     }
 
     fn check_segments(&mut self, segs: &[String], allow_single_crate: bool) {
-        if self.violation.is_some() || segs.is_empty() {
+        if self.violation.is_some() {
             return;
         }
-        let first = segs[0].as_str();
+        let Some(first) = segs.first().map(String::as_str) else {
+            return;
+        };
         if (allow_single_crate || segs.len() >= 2) && FORBIDDEN_PURE_CRATES.contains(&first) {
             self.fail(format!(
                 "forbidden pure-core crate reference `{}`",
@@ -818,21 +821,22 @@ impl PureCoreVisitor<'_> {
             ));
             return;
         }
-        if segs.len() >= 2 && self.std_aliases.contains(first) {
-            let second = segs[1].as_str();
-            if FORBIDDEN_STD_PREFIXES
+        if let Some(second) = segs.get(1).map(String::as_str)
+            && self.std_aliases.contains(first)
+            && FORBIDDEN_STD_PREFIXES
                 .iter()
                 .any(|&(_, module)| module == second)
-            {
-                self.fail(format!("forbidden pure-core reference `{first}::{second}`"));
-                return;
-            }
+        {
+            self.fail(format!("forbidden pure-core reference `{first}::{second}`"));
+            return;
         }
         for pair in segs.windows(2) {
-            if self.clock_aliases.contains(&pair[0]) && pair[1] == "now" {
+            if let [lhs, rhs] = pair
+                && self.clock_aliases.contains(lhs)
+                && rhs == "now"
+            {
                 self.fail(format!(
-                    "forbidden pure-core wall/monotonic clock call `{}::now`",
-                    pair[0]
+                    "forbidden pure-core wall/monotonic clock call `{lhs}::now`"
                 ));
                 return;
             }
@@ -881,27 +885,28 @@ impl PureCoreVisitor<'_> {
     fn scan_token_stream_paths(&mut self, tokens: TokenStream) {
         let items: Vec<TokenTree> = tokens.into_iter().collect();
         let mut i = 0;
-        while i < items.len() && self.violation.is_none() {
-            match &items[i] {
+        while let Some(tok) = items.get(i) {
+            if self.violation.is_some() {
+                break;
+            }
+            match tok {
                 TokenTree::Group(group) => {
                     self.scan_token_stream_paths(group.stream());
                     i += 1;
                 }
                 TokenTree::Ident(ident) => {
-                    let leading_colon =
-                        i >= 2 && is_joint_colon(&items[i - 2]) && is_colon(&items[i - 1]);
+                    let leading_colon = i >= 2
+                        && items.get(i - 2).is_some_and(is_joint_colon)
+                        && items.get(i - 1).is_some_and(is_colon);
                     let mut chain = vec![ident.to_string()];
                     i += 1;
-                    while i + 2 < items.len()
-                        && is_joint_colon(&items[i])
-                        && is_colon(&items[i + 1])
+                    while let (Some(c1), Some(c2), Some(TokenTree::Ident(next))) =
+                        (items.get(i), items.get(i + 1), items.get(i + 2))
+                        && is_joint_colon(c1)
+                        && is_colon(c2)
                     {
-                        if let TokenTree::Ident(next) = &items[i + 2] {
-                            chain.push(next.to_string());
-                            i += 3;
-                        } else {
-                            break;
-                        }
+                        chain.push(next.to_string());
+                        i += 3;
                     }
                     self.check_segments(&chain, leading_colon);
                 }
@@ -1181,10 +1186,12 @@ impl DbHttpIsolationVisitor<'_> {
     }
 
     fn check_crate_segments(&mut self, segs: &[String], allow_single_crate: bool) {
-        if self.violation.is_some() || segs.is_empty() {
+        if self.violation.is_some() {
             return;
         }
-        let first = segs[0].as_str();
+        let Some(first) = segs.first().map(String::as_str) else {
+            return;
+        };
         if (allow_single_crate || segs.len() >= 2) && FORBIDDEN_DB_HTTP_CRATES.contains(&first) {
             self.fail(format!(
                 "database adapter must not reference HTTP crate `{}`",
@@ -1235,31 +1242,32 @@ impl DbHttpIsolationVisitor<'_> {
     fn scan_token_stream(&mut self, tokens: TokenStream) {
         let items: Vec<TokenTree> = tokens.into_iter().collect();
         let mut i = 0;
-        while i < items.len() && self.violation.is_none() {
-            match &items[i] {
+        while let Some(tok) = items.get(i) {
+            if self.violation.is_some() {
+                break;
+            }
+            match tok {
                 TokenTree::Group(group) => {
                     self.scan_token_stream(group.stream());
                     i += 1;
                 }
                 TokenTree::Ident(ident) => {
-                    let leading_colon =
-                        i >= 2 && is_joint_colon(&items[i - 2]) && is_colon(&items[i - 1]);
+                    let leading_colon = i >= 2
+                        && items.get(i - 2).is_some_and(is_joint_colon)
+                        && items.get(i - 1).is_some_and(is_colon);
                     let first = ident.to_string();
                     self.check_ident_str(&first);
                     let mut chain = vec![first];
                     i += 1;
-                    while i + 2 < items.len()
-                        && is_joint_colon(&items[i])
-                        && is_colon(&items[i + 1])
+                    while let (Some(c1), Some(c2), Some(TokenTree::Ident(next))) =
+                        (items.get(i), items.get(i + 1), items.get(i + 2))
+                        && is_joint_colon(c1)
+                        && is_colon(c2)
                     {
-                        if let TokenTree::Ident(next) = &items[i + 2] {
-                            let seg = next.to_string();
-                            self.check_ident_str(&seg);
-                            chain.push(seg);
-                            i += 3;
-                        } else {
-                            break;
-                        }
+                        let seg = next.to_string();
+                        self.check_ident_str(&seg);
+                        chain.push(seg);
+                        i += 3;
                     }
                     self.check_crate_segments(&chain, leading_colon);
                 }
@@ -1404,8 +1412,9 @@ pub fn split_identifier_words(text: &str) -> Vec<String> {
         let chars: Vec<char> = run.chars().collect();
         let mut start = 0;
         for idx in 1..chars.len() {
-            let prev = chars[idx - 1];
-            let curr = chars[idx];
+            let (Some(&prev), Some(&curr)) = (chars.get(idx - 1), chars.get(idx)) else {
+                continue;
+            };
             let next = chars.get(idx + 1).copied();
             let boundary = (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
                 || (prev.is_ascii_digit() && curr.is_ascii_alphabetic())
@@ -1414,21 +1423,15 @@ pub fn split_identifier_words(text: &str) -> Vec<String> {
                     && curr.is_ascii_uppercase()
                     && next.is_some_and(|n| n.is_ascii_lowercase()));
             if boundary {
-                words.push(
-                    chars[start..idx]
-                        .iter()
-                        .collect::<String>()
-                        .to_ascii_lowercase(),
-                );
+                if let Some(slice) = chars.get(start..idx) {
+                    words.push(slice.iter().collect::<String>().to_ascii_lowercase());
+                }
                 start = idx;
             }
         }
-        words.push(
-            chars[start..]
-                .iter()
-                .collect::<String>()
-                .to_ascii_lowercase(),
-        );
+        if let Some(slice) = chars.get(start..) {
+            words.push(slice.iter().collect::<String>().to_ascii_lowercase());
+        }
     }
     words
 }

@@ -60,9 +60,10 @@ impl Sha256Digest {
             ));
         }
         let mut out = [0_u8; 32];
-        for (i, slot) in out.iter_mut().enumerate() {
-            let hi = decode_lower_hex_nibble(raw[i * 2])?;
-            let lo = decode_lower_hex_nibble(raw[i * 2 + 1])?;
+        let (pairs, _) = raw.as_chunks::<2>();
+        for (slot, &[hi_b, lo_b]) in out.iter_mut().zip(pairs) {
+            let hi = decode_lower_hex_nibble(hi_b)?;
+            let lo = decode_lower_hex_nibble(lo_b)?;
             *slot = (hi << 4) | lo;
         }
         Ok(Self(out))
@@ -123,7 +124,11 @@ impl ObjectKey {
                 )));
             }
             let bytes = segment.as_bytes();
-            let first = bytes[0];
+            let Some(&first) = bytes.first() else {
+                return Err(PresignError::BadRequest(format!(
+                    "object key segment must be 1..={MAX_OBJECT_KEY_SEGMENT_LEN} ASCII bytes"
+                )));
+            };
             if !(first.is_ascii_alphanumeric() || first == b'_' || first == b'-') {
                 return Err(PresignError::BadRequest(
                     "object key segment must start with [A-Za-z0-9_-] (no leading '.' or special chars)"
@@ -159,16 +164,14 @@ impl ObjectKey {
     /// segment (validating sharded `{d[0..2]}/{d[2..4]}/{d}` layout when at least 3 segments exist).
     pub fn content_addressed_digest(&self) -> Result<Sha256Digest, PresignError> {
         let parts: Vec<&str> = self.0.split('/').collect();
-        if parts.len() < 3 {
+        let [.., h0, h1, hex] = parts.as_slice() else {
             return Err(PresignError::BadRequest(
                 "content-addressed key must have at least 3 sharded segments (<h0>/<h1>/<sha256>)"
                     .into(),
             ));
-        }
-        let n = parts.len();
-        let digest = Sha256Digest::from_hex(parts[n - 1])?;
-        let hex = parts[n - 1];
-        if parts[n - 3] != &hex[0..2] || parts[n - 2] != &hex[2..4] {
+        };
+        let digest = Sha256Digest::from_hex(hex)?;
+        if *h0 != &hex[0..2] || *h1 != &hex[2..4] {
             return Err(PresignError::BadRequest(
                 "content-addressed key shard directories do not match SHA-256 digest prefix".into(),
             ));

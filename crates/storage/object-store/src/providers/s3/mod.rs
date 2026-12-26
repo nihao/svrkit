@@ -809,7 +809,9 @@ async fn map_error_status(mut resp: reqwest::Response, config: &S3StorageConfig)
             break;
         }
         let take = chunk.len().min(remaining);
-        snippet.extend_from_slice(&chunk[..take]);
+        if let Some(head) = chunk.get(..take) {
+            snippet.extend_from_slice(head);
+        }
     }
     let code = extract_s3_xml_error_code(&snippet).map(|c| redact_secrets(c, config));
     StorageError::HttpStatus { status, code }

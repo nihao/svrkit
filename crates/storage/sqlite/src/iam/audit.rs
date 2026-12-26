@@ -348,6 +348,7 @@ fn decode_authz_audit_row(row: &Row<'_>) -> Result<(String, AuthzAuditRecord), S
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use svrkit_core::{ClassifyRetry as _, RetryClass};
 

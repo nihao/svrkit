@@ -867,7 +867,10 @@ mod tests {
             lifecycle2.signal(),
             || async {
                 panic!("periodic panic");
-                #[expect(unreachable_code)]
+                #[expect(
+                    unreachable_code,
+                    reason = "test intentionally panics inside periodic job"
+                )]
                 Ok(())
             },
         );

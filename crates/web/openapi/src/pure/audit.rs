@@ -639,8 +639,11 @@ fn audit_refs_and_orphans(
                 continue;
             };
 
-            if tokens.len() >= 3 && tokens[0] == "components" && tokens[1] == "schemas" {
-                reachable_schemas.insert(tokens[2].clone());
+            if let [c, s, schema, ..] = tokens.as_slice()
+                && c == "components"
+                && s == "schemas"
+            {
+                reachable_schemas.insert(schema.clone());
             }
 
             if visited_targets.insert(tokens.clone()) {

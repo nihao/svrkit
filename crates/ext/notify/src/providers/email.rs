@@ -187,6 +187,7 @@ impl AsyncNotificationChannel for HttpEmailChannel {
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use axum::Json;
     use axum::http::{HeaderMap, StatusCode};

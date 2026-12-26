@@ -339,7 +339,7 @@ impl SqlitePool {
                 next_reader,
                 ..
             } => {
-                let conn = acquire_reader_round_robin(readers, next_reader);
+                let conn = acquire_reader_round_robin(readers, next_reader).map_err(E::from)?;
                 recover_clean_autocommit(&conn);
                 work(&conn)
             }
@@ -365,7 +365,7 @@ impl SqlitePool {
                 next_reader,
                 ..
             } => {
-                let mut conn = acquire_reader_round_robin(readers, next_reader);
+                let mut conn = acquire_reader_round_robin(readers, next_reader).map_err(E::from)?;
                 recover_clean_autocommit(&conn);
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Deferred)
@@ -580,18 +580,29 @@ fn configure_reader_connection(
 fn acquire_reader_round_robin<'a>(
     readers: &'a [Mutex<Connection>],
     next_reader: &AtomicUsize,
-) -> MutexGuard<'a, Connection> {
+) -> Result<MutexGuard<'a, Connection>, SqliteError> {
     let len = readers.len();
+    if len == 0 {
+        return Err(SqliteError::InvalidConfig(
+            "reader connection pool is empty".to_owned(),
+        ));
+    }
     let start = next_reader.fetch_add(1, Ordering::Relaxed) % len;
     for offset in 0..len {
         let idx = (start + offset) % len;
-        match readers[idx].try_lock() {
-            Ok(guard) => return guard,
-            Err(TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => {}
+        if let Some(reader) = readers.get(idx) {
+            match reader.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => {}
+            }
         }
     }
-    lock_unpoisoned(&readers[start])
+    let fallback = readers
+        .get(start)
+        .or_else(|| readers.first())
+        .ok_or_else(|| SqliteError::InvalidConfig("reader connection pool is empty".to_owned()))?;
+    Ok(lock_unpoisoned(fallback))
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

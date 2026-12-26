@@ -1247,7 +1247,7 @@ pub fn detect_cycles(graph: &BTreeMap<String, Vec<String>>) -> Result<(), String
                 match states.get(next.as_str()) {
                     Some(State::Visiting) => {
                         let start = stack.iter().position(|n| n == next).unwrap_or(0);
-                        let mut cycle = stack[start..].to_vec();
+                        let mut cycle = stack.get(start..).unwrap_or_default().to_vec();
                         cycle.push(next.clone());
                         return Err(format!(
                             "SK-AR-01 violation: workspace dependency cycle detected: {}",

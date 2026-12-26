@@ -167,6 +167,7 @@ impl AsyncNotificationChannel for ImWebhookChannel {
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use std::sync::{Arc, Mutex};
 

@@ -151,6 +151,7 @@ const fn statuses_equivalent(local: PaymentStatus, provider: ProviderChargeStatu
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use super::*;
 

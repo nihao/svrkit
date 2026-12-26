@@ -381,6 +381,7 @@ fn insert_event(tx: &Transaction<'_>, event: &ApprovalEvent) -> Result<(), Sqlit
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use svrkit_sqlite::SqlitePool;
 

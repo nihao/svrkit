@@ -1,3 +1,8 @@
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "test suite assertions and helpers"
+)]
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

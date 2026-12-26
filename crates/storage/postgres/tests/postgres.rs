@@ -1,4 +1,9 @@
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "test suite assertions and helpers"
+)]
 //! Conditional real PostgreSQL integration tests for `svrkit-postgres`.
 //!
 //! All tests are marked `#[ignore = "requires SVRKIT_TEST_PG_URL"]` so running

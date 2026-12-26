@@ -151,9 +151,9 @@ impl OutboundUrlPolicy {
             || self.allowed_hosts.contains(&host)
             || self.allowed_suffixes.iter().any(|suffix| {
                 host == *suffix
-                    || (host.len() > suffix.len()
-                        && host.ends_with(suffix.as_str())
-                        && host.as_bytes()[host.len() - suffix.len() - 1] == b'.')
+                    || host
+                        .strip_suffix(suffix.as_str())
+                        .is_some_and(|prefix| prefix.ends_with('.'))
             });
 
         if !allowed {

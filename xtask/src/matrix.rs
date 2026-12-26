@@ -1129,7 +1129,7 @@ mod tests {
     #[test]
     fn tree_checks_cover_03_targets_and_detect_isolation_violations() {
         assert!(!TREE_CHECKS.is_empty());
-        let first = TREE_CHECKS[0];
+        let first = TREE_CHECKS.first().expect("non-empty TREE_CHECKS");
         assert_eq!(
             first.cargo_args(),
             vec![
@@ -1415,8 +1415,11 @@ mod tests {
         let runs = build_root_feature_matrix(&meta).expect("matrix builds");
         let labels: Vec<String> = runs.iter().map(FeatureRun::label).collect();
 
-        assert_eq!(labels[0], "svrkit --no-default-features");
-        assert_eq!(labels[1], "svrkit (default)");
+        assert_eq!(
+            labels.first().map(String::as_str),
+            Some("svrkit --no-default-features")
+        );
+        assert_eq!(labels.get(1).map(String::as_str), Some("svrkit (default)"));
         for expected in [
             "svrkit --no-default-features --features http",
             "svrkit --no-default-features --features axum",
@@ -1467,8 +1470,10 @@ mod tests {
             .map(FeatureRun::label)
             .collect();
         assert_eq!(
-            subcrate_labels[0],
-            "svrkit-core,svrkit-auth,svrkit-http,svrkit-config,svrkit-runtime --no-default-features"
+            subcrate_labels.first().map(String::as_str),
+            Some(
+                "svrkit-core,svrkit-auth,svrkit-http,svrkit-config,svrkit-runtime --no-default-features"
+            )
         );
         for expected in [
             "svrkit-iam --no-default-features",

@@ -353,6 +353,7 @@ impl LlmEventStream {
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use std::collections::HashMap;
     use std::pin::Pin;

@@ -48,6 +48,7 @@ pub(crate) fn problem_json_response<T: Serialize>(
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use axum::body::to_bytes;
     use serde::Serialize;

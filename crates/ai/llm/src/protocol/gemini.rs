@@ -123,13 +123,11 @@ fn normalize_gemini_model(model: &str) -> Result<&str, ProtocolError> {
 /// `/v1/projects/{project}/locations/{location}` or `/v1beta1/projects/{project}/locations/{location}`.
 fn is_vertex_location_path(path: &str) -> bool {
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.len() < 4 {
-        return false;
+    if let [prefix @ .., "locations", location] = segments.as_slice() {
+        prefix.len() >= 2 && !location.is_empty() && prefix.contains(&"projects")
+    } else {
+        false
     }
-    let n = segments.len();
-    segments[n - 2] == "locations"
-        && !segments[n - 1].is_empty()
-        && segments[..n - 2].contains(&"projects")
 }
 
 fn resolve_gemini_action_url(
@@ -503,6 +501,7 @@ pub fn parse_gemini_sse_data(frame: &SseDataFrame) -> Result<Option<StreamEvent>
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use super::*;
     use crate::chat::{ChatMessage, ThinkingConfig, ThinkingLevel, strip_json_fence};

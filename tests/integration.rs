@@ -1,3 +1,4 @@
+#![expect(clippy::indexing_slicing, reason = "test suite assertions and helpers")]
 use serde::{Deserialize, Serialize};
 
 use svrkit::config::{

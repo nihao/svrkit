@@ -273,6 +273,7 @@ fn map_verification_error(err: WebhookVerificationError) -> ApiError {
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use axum::Json;
     use axum::body::Body;

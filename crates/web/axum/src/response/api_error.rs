@@ -432,6 +432,7 @@ where
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use axum::body::to_bytes;
 

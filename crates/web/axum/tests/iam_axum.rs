@@ -1,3 +1,8 @@
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "test suite assertions and helpers"
+)]
 #[cfg(any(feature = "iam-access", feature = "iam-identity"))]
 mod shared_policy_tests {
     use svrkit_axum::iam::IamErrorPolicy;

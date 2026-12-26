@@ -395,7 +395,10 @@ impl ApprovalInstance {
         validate_actor_token("initiator_id", &initiator_id)?;
         policy.validate()?;
 
-        let first_step = &policy.steps[0];
+        let first_step = policy
+            .steps
+            .first()
+            .ok_or_else(|| ApprovalError::InvalidPolicy("steps must not be empty".to_owned()))?;
         let active_approvers = collect_unique_actors(&first_step.approvers, "step.approvers")?;
         let step_deadline_at = compute_deadline(now, first_step.timeout_ms);
 
@@ -491,7 +494,10 @@ impl ApprovalInstance {
         });
 
         let approved_count = next.current_step_approval_count();
-        let step_spec = &next.policy.steps[next.current_step];
+        let step_spec =
+            next.policy.steps.get(next.current_step).ok_or_else(|| {
+                ApprovalError::InvalidPolicy("current_step out of bounds".to_owned())
+            })?;
         let step_satisfied = match step_spec.mode {
             ApprovalStepMode::AnyOf => approved_count >= 1,
             ApprovalStepMode::AllOf => approved_count >= next.active_approvers.len(),
@@ -500,9 +506,8 @@ impl ApprovalInstance {
 
         let event_kind = if !step_satisfied {
             ApprovalEventKind::StepApproved
-        } else if next.current_step + 1 < next.policy.steps.len() {
+        } else if let Some(next_step) = next.policy.steps.get(next.current_step + 1) {
             next.current_step += 1;
-            let next_step = &next.policy.steps[next.current_step];
             next.active_approvers = collect_unique_actors(&next_step.approvers, "step.approvers")?;
             next.step_entered_at = now;
             next.step_deadline_at = compute_deadline(now, next_step.timeout_ms);
@@ -642,7 +647,10 @@ impl ApprovalInstance {
 
         let mut next = self.clone();
         next.version = next.version.saturating_add(1);
-        next.active_approvers[pos] = to_actor_id.clone();
+        let slot = next.active_approvers.get_mut(pos).ok_or_else(|| {
+            ApprovalError::InvalidPolicy("approver index out of bounds".to_owned())
+        })?;
+        *slot = to_actor_id.clone();
         next.updated_at = now;
 
         let event = ApprovalEvent {
@@ -670,7 +678,13 @@ impl ApprovalInstance {
         next.step_deadline_at = None;
         next.updated_at = now;
 
-        let action = next.policy.steps[next.current_step].on_timeout.clone();
+        let action = next
+            .policy
+            .steps
+            .get(next.current_step)
+            .ok_or_else(|| ApprovalError::InvalidPolicy("current_step out of bounds".to_owned()))?
+            .on_timeout
+            .clone();
         let (event_kind, detail) = match action {
             TimeoutAction::Expire => {
                 next.status = ApprovalStatus::Expired;

@@ -578,6 +578,7 @@ pub async fn assert_runtime_role(
 }
 
 #[cfg(test)]
+#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use super::*;
 
