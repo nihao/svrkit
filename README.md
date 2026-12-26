@@ -53,6 +53,7 @@
 | :--- | :---: | :--- | :---: | :--- |
 | `--no-default-features` | — | `core`（`Secret`/`SecretString`、`EpochMs`/`EpochSecs`/`EpochMicros`、零 I/O `Clock`、`ApplicationError`、`Idempotency`）+ `config` + 同步 `runtime` | 是 | 纯业务域库、CLI、共享契约 |
 | `runtime` | 间接 | `svrkit-runtime/tokio`（`Lifecycle`、`ReadinessRegistry`、`TaskSupervisor`、`BlockingExecutor`） | 否 | 后台监督与阻塞计算舱壁 |
+| `aead` | 否 | `svrkit-core/aead`（域隔离 SHA-256 KDF 与显式 Nonce AES-256-GCM AAD 信封加解密，零隐式 RNG） | 是 | 零 Tokio 静态密文托管与信封加密 |
 | `money` | 否 | `svrkit-core/money` + `svrkit-db?/money`（ISO 4217 最小货币单位算术、100% 守恒分摊与 DB 编解码） | 是 | 零 Tokio 精确货币计算 |
 | `outbox` | 否 | `runtime` + `svrkit-core/outbox` + `svrkit-runtime/outbox` + `svrkit-db?/outbox` | 否 | 事务发件箱模型、Worker 与统一 SQL 存储 |
 | `http` | 间接 | `svrkit-http`（RFC 9457 Problem、`IdempotencyMismatchPolicy`、`auth_header`、`WebOrigin`/`__Host-` Cookie、`csrf`、`HttpBaseUrl`、`OutboundUrlPolicy`、ETag、`Content-Disposition`、Webhook HMAC、`sse`） | 是 | 零 Axum/零 Tokio 纯 HTTP 协议层 |
@@ -85,6 +86,9 @@
 | `notify` | 否 | `svrkit-notify`（校验消息、上下文转义模板、飞书/钉钉签名、`port`、`ChannelRouter`） | 是 | 零 Tokio 多通道通知核心 |
 | `notify-http` | 否 | `notify` + `http-client` + `svrkit-notify/http`（`WebhookChannel`、`ImWebhookChannel`、`HttpEmailChannel`） | 否 | Webhook / IM / HTTP 邮件外发 |
 | `payment` | 否 | `money` + `svrkit-payment`（支付/退款状态机、乱序收敛、对账、`port`；与 `sqlite`/`postgres` 组合自动启用参考适配器） | 单独是 | 渠道中立支付/退款编排与持久化 |
+| `wechat` | 否 | `svrkit-wechat`（`provider` 层零 Tokio 纯编解码、零 `unsafe` AES-128-CBC 群密文解密与 `session_key` AEAD 托管） | 是 | 微信小程序纯密码学与协议编解码 |
+| `wechat-miniapp` | 否 | `wechat` + `http-client` + `svrkit-wechat/miniapp`（`HttpWechatMiniAppClient`、`jscode2session`、单飞 `access_token` 缓存、订阅消息与动态消息） | 否 | 微信小程序服务端 OpenAPI 与登录态交换 |
+| `wechat-pay-v3` | 否 | `wechat` + `payment` + `http-client` + `svrkit-wechat/pay-v3`（`WechatPayGateway`、`WechatWebhookVerifier` 与 `AEAD_AES_256_GCM` 回调解密） | 否 | 微信支付 v3 JSAPI / 小程序支付网关与回调验签 |
 | `workflow` | 否 | `svrkit-workflow`（通用 FSM、多模式审批与 `port`；与 `sqlite`/`postgres` 组合自动启用参考适配器） | 单独是 | 零 Tokio 状态机与审批流编排 |
 | `testing` | 否 | `axum` + `svrkit-testing`（`TestContext`、`TestClient`、`CookieJar`、SSE/Problem 断言，**不含 `server`**） | 否 | 仅建议加入 `[dev-dependencies]` |
 

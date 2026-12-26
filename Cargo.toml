@@ -17,6 +17,7 @@ members = [
     "crates/mech/notify",
     "crates/mech/llm",
     "crates/mech/mcp-gateway",
+    "crates/providers/wechat",
     "crates/host/server",
     "crates/host/testing",
     "xtask",
@@ -88,6 +89,7 @@ svrkit-payment = { path = "crates/mech/payment", version = "0.6.0", default-feat
 svrkit-runtime = { path = "crates/kernel/runtime", version = "0.6.0", default-features = false }
 svrkit-server = { path = "crates/host/server", version = "0.6.0" }
 svrkit-testing = { path = "crates/host/testing", version = "0.6.0" }
+svrkit-wechat = { path = "crates/providers/wechat", version = "0.6.0", default-features = false }
 svrkit-workflow = { path = "crates/mech/workflow", version = "0.6.0", default-features = false }
 
 [workspace.lints.rust]
@@ -131,6 +133,7 @@ pure = false
 
 [features]
 default = ["server"]
+aead = ["svrkit-core/aead"]
 runtime = ["svrkit-runtime/tokio", "svrkit-iam?/runtime"]
 money = ["svrkit-core/money", "svrkit-db?/money"]
 outbox = [
@@ -192,6 +195,9 @@ ledger = ["money", "dep:svrkit-ledger"]
 notify = ["dep:svrkit-notify"]
 notify-http = ["notify", "http-client", "svrkit-notify/http"]
 payment = ["money", "dep:svrkit-payment"]
+wechat = ["dep:svrkit-wechat"]
+wechat-miniapp = ["wechat", "http-client", "svrkit-wechat/miniapp"]
+wechat-pay-v3 = ["wechat", "payment", "http-client", "svrkit-wechat/pay-v3"]
 workflow = ["dep:svrkit-workflow"]
 dotenv = ["svrkit-config/dotenv"]
 toml = ["svrkit-config/toml"]
@@ -216,6 +222,7 @@ svrkit-openapi = { workspace = true, optional = true }
 svrkit-payment = { workspace = true, optional = true }
 svrkit-server = { workspace = true, optional = true }
 svrkit-testing = { workspace = true, optional = true }
+svrkit-wechat = { workspace = true, optional = true }
 svrkit-workflow = { workspace = true, optional = true }
 
 [dev-dependencies]

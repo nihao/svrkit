@@ -4,7 +4,8 @@
 //! Public APIs are organized strictly by namespaced module re-exports gated by Cargo features:
 //!
 //! - **Zero-Tokio kernel** (always enabled): [`core`] (semantic errors, idempotency, pagination,
-//!   crypto, retry classification, typed IDs/timestamps, zero-I/O `Clock`; opt-in `money` for exact
+//!   crypto, retry classification, typed IDs/timestamps, zero-I/O `Clock`; opt-in `aead` for
+//!   deterministic AES-256-GCM envelope encryption, `money` for exact
 //!   minor-unit arithmetic and `outbox` for transactional outbox domain model, worker, and SQL
 //!   stores), [`config`] (settings validation, `${ENV}` templates, redacted secrets, optional
 //!   `toml`/`dotenv`), and [`runtime`] (`EpochClock` implementing `core::Clock`,
@@ -38,7 +39,9 @@
 //!   gateway port & reconciliation with weak-dep `sqlite`/`postgres`), `llm`, `s3-presign`
 //!   (exposes `object_store` with zero-Tokio SigV4; add `object-store` for async storage backends),
 //!   `openapi` (plus `openapi-export`, `openapi-axum`, `openapi-utoipa`, `openapi-schemars`,
-//!   `openapi-scalar`), `sqlite` / `postgres` (unified `svrkit::db` powered by `sqlx 0.8`), and
+//!   `openapi-scalar`), `sqlite` / `postgres` (unified `svrkit::db` powered by `sqlx 0.8`),
+//!   `wechat` / `wechat-miniapp` / `wechat-pay-v3` (provider-layer WeChat Mini Program codecs,
+//!   crypto, OpenAPI client, and WeChat Pay v3 gateway/webhook adapter), and
 //!   `mcp-gateway` (exposes `mcp_gateway`).
 //! - **Selective prelude**: import [`prelude`] for the 15 highest-frequency names matching active
 //!   features without glob-exporting third-party crates.
@@ -85,5 +88,7 @@ pub use svrkit_payment as payment;
 pub use svrkit_server as server;
 #[cfg(feature = "testing")]
 pub use svrkit_testing as testing;
+#[cfg(feature = "wechat")]
+pub use svrkit_wechat as wechat;
 #[cfg(feature = "workflow")]
 pub use svrkit_workflow as workflow;

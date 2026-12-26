@@ -1463,6 +1463,7 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rand_core",
+ "sha2",
  "signature",
  "spki",
  "subtle",
@@ -2108,6 +2109,7 @@ dependencies = [
  "svrkit-runtime",
  "svrkit-server",
  "svrkit-testing",
+ "svrkit-wechat",
  "svrkit-workflow",
  "tempfile",
  "thiserror 2.0.24",
@@ -2401,6 +2403,28 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tower",
+]
+
+[[package]]
+name = "svrkit-wechat"
+version = "0.6.0"
+dependencies = [
+ "bytes",
+ "pkcs8",
+ "ring",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha2",
+ "signature",
+ "spki",
+ "svrkit-core",
+ "svrkit-http",
+ "svrkit-http-client",
+ "svrkit-payment",
+ "svrkit-runtime",
+ "thiserror 2.0.24",
+ "tokio",
 ]
 
 [[package]]
