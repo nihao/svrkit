@@ -5,7 +5,7 @@ use super::{PgIamStore, quoted_table};
 impl PgIamStore {
     /// Returns explicit, idempotent schema-qualified DDL for `iam_accounts`,
     /// `iam_external_identities`, and `iam_sessions` (safe under `search_path = pg_catalog`).
-    #[cfg(feature = "iam-identity")]
+    #[cfg(feature = "identity")]
     #[must_use]
     pub fn identity_schema_ddl(&self) -> String {
         let accounts = quoted_table(&self.accounts_table);
@@ -59,7 +59,7 @@ impl PgIamStore {
 
     /// Returns explicit, idempotent schema-qualified DDL for `iam_authz_audit_events`
     /// (safe under `search_path = pg_catalog`).
-    #[cfg(feature = "iam-access")]
+    #[cfg(feature = "access")]
     #[must_use]
     pub fn authz_audit_schema_ddl(&self) -> String {
         let audit = quoted_table(&self.authz_audit_table);

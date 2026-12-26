@@ -136,6 +136,13 @@ const PG_GATE_TARGETS: &[PgGateTarget] = &[
         min_passed: MIN_PG_IGNORED_TESTS,
     },
     PgGateTarget {
+        package: "svrkit-iam",
+        all_features: false,
+        features: Some("identity,access,postgres,testing"),
+        test_target: "postgres_contracts",
+        min_passed: 1,
+    },
+    PgGateTarget {
         package: "svrkit-ledger",
         all_features: false,
         features: Some("postgres"),
@@ -495,7 +502,7 @@ mod tests {
 
     #[test]
     fn pg_gate_table_covers_postgres_all_features_and_ext_contracts() {
-        assert_eq!(PG_GATE_TARGETS.len(), 3);
+        assert_eq!(PG_GATE_TARGETS.len(), 4);
         let pg = PG_GATE_TARGETS.first().expect("svrkit-postgres target");
         assert_eq!(
             pg.cargo_args(),
@@ -515,6 +522,20 @@ mod tests {
             Some(owned_args(&[
                 "test",
                 "-p",
+                "svrkit-iam",
+                "--features",
+                "identity,access,postgres,testing",
+                "--test",
+                "postgres_contracts",
+                "--",
+                "--ignored",
+            ]))
+        );
+        assert_eq!(
+            PG_GATE_TARGETS.get(2).map(|t| t.cargo_args()),
+            Some(owned_args(&[
+                "test",
+                "-p",
                 "svrkit-ledger",
                 "--features",
                 "postgres",
@@ -525,7 +546,7 @@ mod tests {
             ]))
         );
         assert_eq!(
-            PG_GATE_TARGETS.get(2).map(|t| t.cargo_args()),
+            PG_GATE_TARGETS.get(3).map(|t| t.cargo_args()),
             Some(owned_args(&[
                 "test",
                 "-p",

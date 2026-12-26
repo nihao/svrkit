@@ -139,23 +139,11 @@ outbox = [
     "svrkit-postgres?/outbox",
 ]
 http = ["dep:svrkit-http"]
-iam-access = [
-    "dep:svrkit-iam",
-    "svrkit-iam/access",
-    "svrkit-axum?/iam-access",
-    "svrkit-postgres?/iam-access",
-    "svrkit-sqlite?/iam-access",
-]
-iam-identity = [
-    "dep:svrkit-iam",
-    "svrkit-iam/identity",
-    "svrkit-axum?/iam-identity",
-    "svrkit-postgres?/iam-identity",
-    "svrkit-sqlite?/iam-identity",
-]
+iam-access = ["dep:svrkit-iam", "svrkit-iam/access"]
+iam-identity = ["dep:svrkit-iam", "svrkit-iam/identity"]
 iam = ["iam-access", "iam-identity"]
 iam-password = ["dep:svrkit-iam", "svrkit-iam/password"]
-axum = ["http", "runtime", "dep:svrkit-axum"]
+axum = ["http", "runtime", "dep:svrkit-axum", "svrkit-iam?/axum"]
 server = ["axum", "dep:svrkit-server"]
 telemetry = ["svrkit-runtime/telemetry"]
 rustls-ring = ["svrkit-runtime/rustls-ring"]
@@ -173,12 +161,14 @@ openapi-schemars = ["openapi", "svrkit-openapi/schemars"]
 openapi-scalar = ["openapi-axum", "svrkit-openapi/scalar"]
 sqlite = [
     "dep:svrkit-sqlite",
+    "svrkit-iam?/sqlite",
     "svrkit-workflow?/sqlite",
     "svrkit-ledger?/sqlite",
     "svrkit-payment?/sqlite",
 ]
 postgres = [
     "dep:svrkit-postgres",
+    "svrkit-iam?/postgres",
     "svrkit-workflow?/postgres",
     "svrkit-ledger?/postgres",
     "svrkit-payment?/postgres",

@@ -26,7 +26,7 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
     ("svrkit-http", &["svrkit-core"]),
     (
         "svrkit-axum",
-        &["svrkit-core", "svrkit-http", "svrkit-runtime", "svrkit-iam"],
+        &["svrkit-core", "svrkit-http", "svrkit-runtime"],
     ),
     ("svrkit-server", &["svrkit-runtime"]),
     (
@@ -60,15 +60,19 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
         &["svrkit-core", "svrkit-runtime", "svrkit-http-client"],
     ),
     ("svrkit-openapi", &["svrkit-core"]),
+    ("svrkit-sqlite", &["svrkit-core", "svrkit-runtime"]),
+    ("svrkit-postgres", &["svrkit-core", "svrkit-runtime"]),
     (
-        "svrkit-sqlite",
-        &["svrkit-core", "svrkit-runtime", "svrkit-iam"],
+        "svrkit-iam",
+        &[
+            "svrkit-core",
+            "svrkit-http",
+            "svrkit-runtime",
+            "svrkit-axum",
+            "svrkit-sqlite",
+            "svrkit-postgres",
+        ],
     ),
-    (
-        "svrkit-postgres",
-        &["svrkit-core", "svrkit-runtime", "svrkit-iam"],
-    ),
-    ("svrkit-iam", &["svrkit-core"]),
     (
         "svrkit-mcp-gateway",
         &["svrkit-core", "svrkit-axum", "svrkit-http"],
@@ -101,17 +105,12 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
     ("xtask", &[]),
 ];
 
-/// Pure L0/L1/L2 crates whose entire normal dependency set is audited under `SK-AR-02`.
-const PURE_CORE_CRATES: &[&str] = &["svrkit-core", "svrkit-http", "svrkit-iam"];
+/// Pure kernel crates whose entire normal dependency set is audited under `SK-AR-02`.
+const PURE_CORE_CRATES: &[&str] = &["svrkit-core", "svrkit-http"];
 
-/// Explicitly permitted cross-group / transitional edges during the S3–S5 role-tier migration
-/// (`kernel < infra < mech < host`). Transitional `infra -> mech` edges are drained to empty in S5.
-const ALLOWED_CROSS_GROUP_SAME_TIER_EDGES: &[(&str, &str)] = &[
-    ("svrkit-object-store", "svrkit-http-client"),
-    ("svrkit-axum", "svrkit-iam"),
-    ("svrkit-sqlite", "svrkit-iam"),
-    ("svrkit-postgres", "svrkit-iam"),
-];
+/// Explicitly permitted cross-group / intra-tier edges (`kernel < infra < mech < host`).
+const ALLOWED_CROSS_GROUP_SAME_TIER_EDGES: &[(&str, &str)] =
+    &[("svrkit-object-store", "svrkit-http-client")];
 
 const FORBIDDEN_PURE_DEPS: &[&str] = &[
     "tokio",
@@ -277,26 +276,8 @@ const FORBIDDEN_DEFAULT_FACADE_TARGETS: &[&str] = &[
 ];
 
 const ROOT_IAM_EXACT_FEATURES: &[(&str, &[&str])] = &[
-    (
-        "iam-access",
-        &[
-            "dep:svrkit-iam",
-            "svrkit-iam/access",
-            "svrkit-axum?/iam-access",
-            "svrkit-postgres?/iam-access",
-            "svrkit-sqlite?/iam-access",
-        ],
-    ),
-    (
-        "iam-identity",
-        &[
-            "dep:svrkit-iam",
-            "svrkit-iam/identity",
-            "svrkit-axum?/iam-identity",
-            "svrkit-postgres?/iam-identity",
-            "svrkit-sqlite?/iam-identity",
-        ],
-    ),
+    ("iam-access", &["dep:svrkit-iam", "svrkit-iam/access"]),
+    ("iam-identity", &["dep:svrkit-iam", "svrkit-iam/identity"]),
     ("iam", &["iam-access", "iam-identity"]),
     ("iam-password", &["dep:svrkit-iam", "svrkit-iam/password"]),
     (
@@ -311,6 +292,18 @@ const IAM_EXACT_FEATURES: &[(&str, &[&str])] = &[
     ("identity", &[]),
     ("password", &["dep:argon2"]),
     ("testing", &[]),
+    ("sqlite", &["dep:svrkit-sqlite"]),
+    ("postgres", &["dep:svrkit-postgres", "dep:uuid"]),
+    (
+        "axum",
+        &[
+            "dep:svrkit-axum",
+            "dep:svrkit-http",
+            "dep:svrkit-runtime",
+            "dep:axum",
+            "dep:tower",
+        ],
+    ),
 ];
 
 /// Required executable examples registered in Cargo metadata.
@@ -987,7 +980,21 @@ fn verify_ext_sql_features(pkg: &Package) -> Result<(), String> {
 }
 
 fn verify_iam_features(pkg: &Package) -> Result<(), String> {
-    require_optional_deps(pkg, &["argon2", "secrecy"])?;
+    require_optional_deps(
+        pkg,
+        &[
+            "argon2",
+            "secrecy",
+            "svrkit-sqlite",
+            "svrkit-postgres",
+            "svrkit-axum",
+            "svrkit-http",
+            "svrkit-runtime",
+            "axum",
+            "tower",
+            "uuid",
+        ],
+    )?;
     for dep in pkg
         .dependencies
         .iter()
@@ -1333,7 +1340,16 @@ mod tests {
                             "access": [],
                             "identity": [],
                             "password": ["dep:argon2"],
-                            "testing": []
+                            "testing": [],
+                            "sqlite": ["dep:svrkit-sqlite"],
+                            "postgres": ["dep:svrkit-postgres", "dep:uuid"],
+                            "axum": [
+                                "dep:svrkit-axum",
+                                "dep:svrkit-http",
+                                "dep:svrkit-runtime",
+                                "dep:axum",
+                                "dep:tower"
+                            ]
                         },
                         "dependencies": [
                             { "name": "svrkit-core", "kind": null },
@@ -1562,12 +1578,11 @@ mod tests {
                             "default": ["server"],
                             "runtime": ["svrkit-runtime/tokio"],
                             "http": ["dep:svrkit-http"],
-                            "auth": ["dep:svrkit-auth", "svrkit-axum?/auth", "svrkit-testing?/auth"],
-                            "iam-access": ["dep:svrkit-iam", "svrkit-iam/access", "svrkit-axum?/iam-access", "svrkit-postgres?/iam-access", "svrkit-sqlite?/iam-access"],
-                            "iam-identity": ["dep:svrkit-iam", "svrkit-iam/identity", "svrkit-axum?/iam-identity", "svrkit-postgres?/iam-identity", "svrkit-sqlite?/iam-identity"],
+                            "iam-access": ["dep:svrkit-iam", "svrkit-iam/access"],
+                            "iam-identity": ["dep:svrkit-iam", "svrkit-iam/identity"],
                             "iam": ["iam-access", "iam-identity"],
                             "iam-password": ["dep:svrkit-iam", "svrkit-iam/password"],
-                            "axum": ["http", "runtime", "dep:svrkit-axum"],
+                            "axum": ["http", "runtime", "dep:svrkit-axum", "svrkit-iam?/axum"],
                             "server": ["axum", "dep:svrkit-server"],
                             "telemetry": ["svrkit-runtime/telemetry"],
                             "rustls-ring": ["svrkit-runtime/rustls-ring"],
@@ -1859,32 +1874,17 @@ mod tests {
             );
         };
 
-        assert_dag_err("svrkit-iam", |p| add_dep(p, "svrkit-http"));
-        assert_dag_err("svrkit-axum", |p| dep_mut(p, "svrkit-iam").optional = false);
-        assert_dag_err("svrkit-sqlite", |p| {
-            dep_mut(p, "svrkit-iam").optional = false
+        assert_dag_err("svrkit-iam", |p| dep_mut(p, "svrkit-http").optional = false);
+        assert_dag_err("svrkit-iam", |p| {
+            dep_mut(p, "svrkit-sqlite").optional = false
         });
-        assert_dag_err("svrkit-postgres", |p| {
-            dep_mut(p, "svrkit-iam").optional = false;
+        assert_dag_err("svrkit-iam", |p| {
+            dep_mut(p, "svrkit-postgres").optional = false
         });
-        assert_dag_err("svrkit-axum", |p| {
-            p.features
-                .get_mut("default")
-                .expect("default")
-                .push("iam".into());
-        });
-        assert_dag_err("svrkit-sqlite", |p| {
-            p.features
-                .get_mut("default")
-                .expect("default")
-                .push("iam".into());
-        });
-        assert_dag_err("svrkit-postgres", |p| {
-            p.features
-                .get_mut("default")
-                .expect("default")
-                .push("iam".into());
-        });
+        assert_dag_err("svrkit-iam", |p| dep_mut(p, "svrkit-axum").optional = false);
+        assert_dag_err("svrkit-axum", |p| add_dep(p, "svrkit-iam"));
+        assert_dag_err("svrkit-sqlite", |p| add_dep(p, "svrkit-iam"));
+        assert_dag_err("svrkit-postgres", |p| add_dep(p, "svrkit-iam"));
         assert_dag_err("svrkit", |p| dep_mut(p, "svrkit-iam").optional = false);
         assert_dag_err("svrkit-iam", |p| dep_mut(p, "argon2").optional = false);
         assert_dag_err("svrkit-iam", |p| {
@@ -2021,7 +2021,7 @@ mod tests {
         // Pure-core dep & required target negative mutations.
         for forbidden in ["oauth2", "getrandom"] {
             let mut mutated = base.clone();
-            add_dep(pkg_mut(&mut mutated, "svrkit-iam"), forbidden);
+            add_dep(pkg_mut(&mut mutated, "svrkit-http"), forbidden);
             assert!(verify_pure_core_deps(&mutated).is_err());
         }
         let mut missing_target = base.clone();

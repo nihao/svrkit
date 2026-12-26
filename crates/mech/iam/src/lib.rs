@@ -32,9 +32,15 @@
 //!
 //! [`EpochMs`]: svrkit_core::EpochMs
 
+#[cfg(feature = "axum")]
+pub mod axum;
 pub mod engine;
 pub mod port;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 pub mod proto;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 #[cfg(feature = "testing")]
 pub mod testing;
 

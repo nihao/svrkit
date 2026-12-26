@@ -3,7 +3,7 @@ name = "svrkit-iam"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Zero-I/O pure identity, credential, access decision, and optional password hashing primitives for svrkit"
+description = "Zero-I/O pure identity, credential, access decision, optional password hashing, and storage/HTTP adapters for svrkit"
 
 [package.metadata.svrkit]
 role = "mechanism"
@@ -14,14 +14,37 @@ access = []
 identity = []
 password = ["dep:argon2"]
 testing = []
+sqlite = ["dep:svrkit-sqlite"]
+postgres = ["dep:svrkit-postgres", "dep:uuid"]
+axum = [
+    "dep:svrkit-axum",
+    "dep:svrkit-http",
+    "dep:svrkit-runtime",
+    "dep:axum",
+    "dep:tower",
+]
 
 [dependencies]
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash", "zeroize"], optional = true }
+axum = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+svrkit-axum = { workspace = true, optional = true }
 svrkit-core.workspace = true
+svrkit-http = { workspace = true, optional = true }
+svrkit-postgres = { workspace = true, optional = true }
+svrkit-runtime = { workspace = true, optional = true }
+svrkit-sqlite = { workspace = true, optional = true }
 thiserror.workspace = true
+tower = { workspace = true, optional = true }
+uuid = { version = "1", features = ["serde"], optional = true }
 zeroize = "1"
+
+[dev-dependencies]
+http-body-util.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+tower = { workspace = true, features = ["util"] }
+uuid = { version = "1", features = ["v4", "v7"] }
 
 [lints]
 workspace = true

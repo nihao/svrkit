@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::dag::CargoMetadata;
 
 pub const MIN_DOCTEST_COUNT: usize = 10;
-pub const MIN_PG_IGNORED_TESTS: usize = 6;
+pub const MIN_PG_IGNORED_TESTS: usize = 5;
 
 const REQUIRED_COMPAT_SUITES: &[&str] = &["sport_contracts", "tproject_contracts"];
 const REQUIRED_IAM_CONTRACT_SUITES: &[&str] = &[
@@ -81,19 +81,20 @@ pub const SUBCRATE_ISOLATED_FEATURES: &[(&str, &str)] = &[
     ("svrkit-iam", "identity"),
     ("svrkit-iam", "password"),
     ("svrkit-iam", "access,identity,password"),
+    ("svrkit-iam", "access,identity,testing"),
+    ("svrkit-iam", "identity,sqlite"),
+    ("svrkit-iam", "access,sqlite"),
+    ("svrkit-iam", "identity,access,sqlite"),
+    ("svrkit-iam", "identity,postgres"),
+    ("svrkit-iam", "access,postgres"),
+    ("svrkit-iam", "identity,access,postgres"),
+    ("svrkit-iam", "access,axum"),
+    ("svrkit-iam", "identity,axum"),
+    ("svrkit-iam", "identity,access,axum"),
     ("svrkit-openapi", "fs"),
     ("svrkit-openapi", "axum"),
     ("svrkit-http-client", "router"),
     ("svrkit-http-client", "oidc"),
-    ("svrkit-axum", "iam-access"),
-    ("svrkit-axum", "iam-identity"),
-    ("svrkit-axum", "iam"),
-    ("svrkit-sqlite", "iam-identity"),
-    ("svrkit-sqlite", "iam-access"),
-    ("svrkit-sqlite", "iam"),
-    ("svrkit-postgres", "iam-identity"),
-    ("svrkit-postgres", "iam-access"),
-    ("svrkit-postgres", "iam"),
     ("svrkit-notify", "http"),
     ("svrkit-ledger", "sqlite"),
     ("svrkit-ledger", "postgres"),
@@ -680,8 +681,8 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
         "svrkit-payment",
         "svrkit-workflow",
     ]),
-    TreeCheck::single_feature("svrkit-sqlite", "iam", SQLITE_FORBIDDEN)
-        .with_required(&["svrkit-iam"]),
+    TreeCheck::single_feature("svrkit-iam", "identity,access,sqlite", SQLITE_FORBIDDEN)
+        .with_required(&["svrkit-sqlite", "svrkit-core"]),
     TreeCheck::single_feature("svrkit", "iam,sqlite", SQLITE_FORBIDDEN)
         .with_required(&["svrkit-sqlite", "svrkit-iam"]),
     TreeCheck::single_feature("svrkit", "iam-access,sqlite", SQLITE_FORBIDDEN)
@@ -738,8 +739,8 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
         "svrkit-payment",
         "svrkit-workflow",
     ]),
-    TreeCheck::single_feature("svrkit-postgres", "iam", POSTGRES_FORBIDDEN)
-        .with_required(&["svrkit-iam"]),
+    TreeCheck::single_feature("svrkit-iam", "identity,access,postgres", POSTGRES_FORBIDDEN)
+        .with_required(&["svrkit-postgres", "svrkit-core"]),
     TreeCheck::single_feature("svrkit", "iam,postgres", POSTGRES_FORBIDDEN)
         .with_required(&["svrkit-postgres", "svrkit-iam"]),
     TreeCheck::single_feature("svrkit", "iam-access,postgres", POSTGRES_FORBIDDEN)

@@ -1,33 +1,33 @@
 //! Fail-closed `FromRow` projections and `CorruptFact` row decoders for PostgreSQL IAM tables.
 
-use sqlx::postgres::PgRow;
-use sqlx::{FromRow, Row};
+use crate::PrincipalSource;
 use svrkit_core::{DataIntegrityError, EpochMs};
-use svrkit_iam::PrincipalSource;
+use svrkit_postgres::sqlx::postgres::PgRow;
+use svrkit_postgres::sqlx::{FromRow, Row};
 
-#[cfg(feature = "iam-identity")]
-use svrkit_core::crypto::constant_time_eq;
-#[cfg(feature = "iam-identity")]
-use svrkit_iam::account::{AccountError, AccountRecord, AccountStatus};
-#[cfg(feature = "iam-access")]
-use svrkit_iam::audit::{AuthzAuditRecord, AuthzOutcome};
-#[cfg(feature = "iam-identity")]
-use svrkit_iam::identity::{
+#[cfg(feature = "identity")]
+use crate::account::{AccountError, AccountRecord, AccountStatus};
+#[cfg(feature = "access")]
+use crate::audit::{AuthzAuditRecord, AuthzOutcome};
+#[cfg(feature = "identity")]
+use crate::identity::{
     AccessSessionRecord, IdentityBinding, IdentityFact, IdentityRejectReason, RefreshSessionRecord,
     VerifiedIdentity, evaluate_identity,
 };
-#[cfg(feature = "iam-identity")]
-use svrkit_iam::{PrincipalId, PrincipalKind};
-#[cfg(feature = "iam-access")]
+#[cfg(feature = "identity")]
+use crate::{PrincipalId, PrincipalKind};
+#[cfg(feature = "identity")]
+use svrkit_core::crypto::constant_time_eq;
+#[cfg(feature = "access")]
 use uuid::Uuid;
 
-#[cfg(feature = "iam-access")]
+#[cfg(feature = "access")]
 use super::AUTHZ_AUDIT_TABLE_NAME;
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 use super::{ACCOUNTS_TABLE_NAME, SESSIONS_TABLE_NAME};
 use super::{PgIamError, is_valid_token};
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 pub(super) fn u64_to_pg_bigint(value: u64) -> Result<i64, PgIamError> {
     if value == 0 {
         return Err(PgIamError::Account(AccountError::VersionOverflow));
@@ -35,7 +35,7 @@ pub(super) fn u64_to_pg_bigint(value: u64) -> Result<i64, PgIamError> {
     i64::try_from(value).map_err(|_| PgIamError::Account(AccountError::VersionOverflow))
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 pub(super) fn decode_positive_u64(
     entity: &'static str,
     field: &'static str,
@@ -57,7 +57,7 @@ pub(super) fn decode_positive_u64(
     })
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 pub(super) fn decode_principal_id(
     entity: &'static str,
     raw: &str,
@@ -72,7 +72,7 @@ pub(super) fn decode_principal_id(
     })
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 #[derive(Debug, Clone)]
 pub(super) struct AccountDbRow {
     pub(super) principal_id: String,
@@ -85,9 +85,9 @@ pub(super) struct AccountDbRow {
     pub(super) updated_at_ms: i64,
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 impl<'r> FromRow<'r, PgRow> for AccountDbRow {
-    fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
+    fn from_row(row: &'r PgRow) -> Result<Self, svrkit_postgres::sqlx::Error> {
         Ok(Self {
             principal_id: row.try_get("principal_id")?,
             principal_kind: row.try_get("principal_kind")?,
@@ -101,7 +101,7 @@ impl<'r> FromRow<'r, PgRow> for AccountDbRow {
     }
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 pub(super) fn decode_account_row(row: AccountDbRow) -> Result<AccountRecord, PgIamError> {
     let principal_id = decode_principal_id(ACCOUNTS_TABLE_NAME, &row.principal_id)?;
     let kind = PrincipalKind::parse(&row.principal_kind).ok_or_else(|| {
@@ -133,7 +133,7 @@ pub(super) fn decode_account_row(row: AccountDbRow) -> Result<AccountRecord, PgI
     })
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 #[derive(Debug, Clone)]
 pub(super) struct AccessSessionDbRow {
     pub(super) session_id: String,
@@ -157,9 +157,9 @@ pub(super) struct AccessSessionDbRow {
     pub(super) updated_at_ms: Option<i64>,
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 impl<'r> FromRow<'r, PgRow> for AccessSessionDbRow {
-    fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
+    fn from_row(row: &'r PgRow) -> Result<Self, svrkit_postgres::sqlx::Error> {
         Ok(Self {
             session_id: row.try_get("session_id")?,
             principal_id: row.try_get("principal_id")?,
@@ -184,7 +184,7 @@ impl<'r> FromRow<'r, PgRow> for AccessSessionDbRow {
     }
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 pub(super) fn evaluate_decoded_access_row(
     row: AccessSessionDbRow,
     expected_binding: IdentityBinding<'_>,
@@ -272,7 +272,7 @@ pub(super) fn evaluate_decoded_access_row(
     evaluate_identity(&fact, expected_binding, now).map_err(PgIamError::Identity)
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 #[derive(Debug, Clone)]
 pub(super) struct RefreshSessionOnlyDbRow {
     pub(super) session_id: String,
@@ -290,9 +290,9 @@ pub(super) struct RefreshSessionOnlyDbRow {
     pub(super) revoked_at_ms: Option<i64>,
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 impl<'r> FromRow<'r, PgRow> for RefreshSessionOnlyDbRow {
-    fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
+    fn from_row(row: &'r PgRow) -> Result<Self, svrkit_postgres::sqlx::Error> {
         Ok(Self {
             session_id: row.try_get("session_id")?,
             principal_id: row.try_get("principal_id")?,
@@ -311,7 +311,7 @@ impl<'r> FromRow<'r, PgRow> for RefreshSessionOnlyDbRow {
     }
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 #[derive(Debug, Clone)]
 pub(super) struct OwnedIdentityBinding {
     issuer: String,
@@ -319,7 +319,7 @@ pub(super) struct OwnedIdentityBinding {
     environment: String,
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 impl OwnedIdentityBinding {
     pub(super) fn verify_against(
         &self,
@@ -330,7 +330,7 @@ impl OwnedIdentityBinding {
     }
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 pub(super) fn decode_refresh_session_row(
     account: &AccountRecord,
     row: RefreshSessionOnlyDbRow,
@@ -401,7 +401,7 @@ pub(super) fn decode_refresh_session_row(
     Ok((refresh_record, binding))
 }
 
-#[cfg(feature = "iam-access")]
+#[cfg(feature = "access")]
 #[derive(Debug, Clone)]
 pub(super) struct AuthzAuditDbRow {
     pub(super) event_id: Uuid,
@@ -421,9 +421,9 @@ pub(super) struct AuthzAuditDbRow {
     pub(super) occurred_at_ms: i64,
 }
 
-#[cfg(feature = "iam-access")]
+#[cfg(feature = "access")]
 impl<'r> FromRow<'r, PgRow> for AuthzAuditDbRow {
-    fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
+    fn from_row(row: &'r PgRow) -> Result<Self, svrkit_postgres::sqlx::Error> {
         Ok(Self {
             event_id: row.try_get("event_id")?,
             actor_id: row.try_get("actor_id")?,
@@ -444,7 +444,7 @@ impl<'r> FromRow<'r, PgRow> for AuthzAuditDbRow {
     }
 }
 
-#[cfg(feature = "iam-access")]
+#[cfg(feature = "access")]
 pub(super) fn decode_authz_audit_row(
     row: AuthzAuditDbRow,
 ) -> Result<(Uuid, AuthzAuditRecord), PgIamError> {

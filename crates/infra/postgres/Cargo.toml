@@ -11,16 +11,12 @@ role = "infra"
 [features]
 default = []
 outbox = ["svrkit-core/outbox", "svrkit-runtime/outbox"]
-iam-identity = ["dep:svrkit-iam", "svrkit-iam/identity"]
-iam-access = ["dep:svrkit-iam", "svrkit-iam/access"]
-iam = ["iam-identity", "iam-access"]
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-ring", "json", "uuid", "migrate"] }
 svrkit-core.workspace = true
-svrkit-iam = { workspace = true, optional = true }
 svrkit-runtime = { workspace = true, features = ["tokio"] }
 thiserror.workspace = true
 tokio.workspace = true

@@ -1,14 +1,16 @@
 //! Append-only authorization audit event persistence and bounded actor listing for SQLite.
 
-use rusqlite::{Connection, Row, Transaction, params};
+use crate::PrincipalSource;
+use crate::audit::{AuthzAuditRecord, AuthzOutcome};
 use svrkit_core::{DataIntegrityError, EpochMs, is_valid_token};
-use svrkit_iam::PrincipalSource;
-use svrkit_iam::audit::{AuthzAuditRecord, AuthzOutcome};
+use svrkit_sqlite::rusqlite::{Connection, Row, Transaction, params};
 
-use crate::error::{SqliteError, corrupt_column};
-use crate::pure::Migration;
+use svrkit_sqlite::Migration;
+use svrkit_sqlite::SqliteError;
 
-use super::{SqliteIamError, SqliteIamStore, decode_bool_flag, is_unique_constraint};
+use super::{
+    SqliteIamError, SqliteIamStore, corrupt_column, decode_bool_flag, is_unique_constraint,
+};
 
 /// Canonical SQLite table name storing append-only authorization audit events.
 pub const IAM_AUTHZ_AUDIT_TABLE: &str = "iam_authz_audit_events";
@@ -352,7 +354,7 @@ fn decode_authz_audit_row(row: &Row<'_>) -> Result<(String, AuthzAuditRecord), S
 mod tests {
     use svrkit_core::{ClassifyRetry as _, RetryClass};
 
-    use crate::SqlitePool;
+    use svrkit_sqlite::SqlitePool;
 
     use super::*;
 

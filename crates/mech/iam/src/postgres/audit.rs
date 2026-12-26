@@ -1,9 +1,9 @@
 //! Append-only authorization audit event persistence and bounded actor listing for PostgreSQL.
 
-use sqlx::PgExecutor;
+use crate::PrincipalSource;
+use crate::audit::{AuthzAuditRecord, AuthzOutcome};
 use svrkit_core::DataIntegrityError;
-use svrkit_iam::PrincipalSource;
-use svrkit_iam::audit::{AuthzAuditRecord, AuthzOutcome};
+use svrkit_postgres::sqlx::PgExecutor;
 use uuid::Uuid;
 
 use super::codec::{AuthzAuditDbRow, decode_authz_audit_row};
@@ -34,7 +34,7 @@ impl PgIamStore {
               correlation_id, oauth_constrained, occurred_at_ms) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)"
         );
-        let rows = sqlx::query(&sql)
+        let rows = svrkit_postgres::sqlx::query(&sql)
             .bind(event_id)
             .bind(&record.actor_id)
             .bind(&record.actor_source)
@@ -97,7 +97,7 @@ impl PgIamStore {
              ORDER BY occurred_at_ms DESC, event_id DESC \
              LIMIT $2"
         );
-        let rows: Vec<AuthzAuditDbRow> = sqlx::query_as(&sql)
+        let rows: Vec<AuthzAuditDbRow> = svrkit_postgres::sqlx::query_as(&sql)
             .bind(actor_id)
             .bind(limit)
             .fetch_all(executor)

@@ -9,39 +9,51 @@
 //!   their `*_migration` / `ensure_*` helpers) in their own migrations.
 //! - **Hashed token digests only**: raw opaque access and refresh tokens are never persisted or
 //!   accepted. Callers must pass pre-hashed digests (for example, SHA-256 hex via
-//!   `svrkit_iam::hash_opaque_token`).
+//!   `crate::hash_opaque_token`).
 //! - **RFC 9700 commit discipline**: [`SqliteIamStore::rotate_refresh_token_hash`] returns
 //!   `Ok(SqliteRefreshOutcome::FamilyRevoked { .. })` when refresh-token replay is detected so
-//!   the enclosing [`crate::SqlitePool::write_tx`] **commits** the family-wide revocation instead
+//!   the enclosing [`svrkit_sqlite::SqlitePool::write_tx`] **commits** the family-wide revocation instead
 //!   of rolling it back.
 //! - **Fail-closed decoding**: any unrecognized enum string, negative counter or timestamp,
-//!   invalid [`svrkit_iam::PrincipalId`], inconsistent `allowed`/`deny_reason_code`, orphaned
+//!   invalid [`crate::PrincipalId`], inconsistent `allowed`/`deny_reason_code`, orphaned
 //!   session row, or unexpected SQLite storage class returns [`SqliteIamError::Corrupt`] wrapping
 //!   [`DataIntegrityError`].
 
-#[cfg(feature = "iam-access")]
+#[cfg(feature = "access")]
 mod audit;
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 mod identity;
 
-use rusqlite::{ErrorCode, Row, ffi};
 use svrkit_core::{ClassifyRetry, DataIntegrityError, RetryClass, contains_corrupt_fact};
+use svrkit_sqlite::rusqlite::{ErrorCode, Row, ffi};
 
-#[cfg(feature = "iam-identity")]
-use svrkit_iam::account::AccountError;
-#[cfg(feature = "iam-identity")]
-use svrkit_iam::identity::IdentityRejectReason;
-#[cfg(feature = "iam-identity")]
-use svrkit_iam::identity::SessionRejectReason;
+#[cfg(feature = "identity")]
+use crate::account::AccountError;
+#[cfg(feature = "identity")]
+use crate::identity::IdentityRejectReason;
+#[cfg(feature = "identity")]
+use crate::identity::SessionRejectReason;
 
-use crate::error::{SqliteError, corrupt_column};
+use svrkit_sqlite::SqliteError;
 
-#[cfg(feature = "iam-access")]
+pub(super) fn corrupt_column(
+    entity: &'static str,
+    field: &'static str,
+    err: impl std::fmt::Display,
+) -> DataIntegrityError {
+    DataIntegrityError::new(
+        entity,
+        field,
+        format!("corrupt sqlite column `{field}`: {err}"),
+    )
+}
+
+#[cfg(feature = "access")]
 pub use audit::{
     IAM_AUTHZ_AUDIT_SCHEMA_DDL, IAM_AUTHZ_AUDIT_TABLE, MAX_AUTHZ_AUDIT_LIST_LIMIT,
     authz_audit_schema_migration, ensure_authz_audit_table,
 };
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 pub use identity::{
     IAM_ACCOUNTS_TABLE, IAM_EXTERNAL_IDENTITIES_TABLE, IAM_SCHEMA_DDL, IAM_SESSIONS_TABLE,
     NewSqliteSession, SqliteRefreshOutcome, bind_external_identity, create_account,
@@ -56,17 +68,17 @@ pub use identity::{
 #[derive(Debug, thiserror::Error)]
 pub enum SqliteIamError {
     /// Pure account lifecycle or standing validation failure.
-    #[cfg(feature = "iam-identity")]
+    #[cfg(feature = "identity")]
     #[error("account error: {0}")]
     Account(#[from] AccountError),
 
     /// Pure identity-binding or access-session evaluation failure.
-    #[cfg(feature = "iam-identity")]
+    #[cfg(feature = "identity")]
     #[error("identity verification rejected: {0}")]
     Identity(#[from] IdentityRejectReason),
 
     /// Pure session lifecycle or refresh rotation rejection.
-    #[cfg(feature = "iam-identity")]
+    #[cfg(feature = "identity")]
     #[error("session rejected: {0}")]
     Session(#[from] SessionRejectReason),
 
@@ -104,16 +116,16 @@ impl From<SqliteIamError> for svrkit_core::ApplicationError {
             SqliteIamError::AlreadyExists { entity } => {
                 Self::conflict("IAM_ALREADY_EXISTS", format!("IAM {entity} already exists"))
             }
-            #[cfg(feature = "iam-identity")]
+            #[cfg(feature = "identity")]
             SqliteIamError::Account(err) => {
                 Self::conflict("IAM_ACCOUNT_CONFLICT", "Account state conflict").with_source(err)
             }
-            #[cfg(feature = "iam-identity")]
+            #[cfg(feature = "identity")]
             SqliteIamError::Identity(err) => {
                 Self::unauthenticated("IAM_IDENTITY_REJECTED", "Authentication failed")
                     .with_source(err)
             }
-            #[cfg(feature = "iam-identity")]
+            #[cfg(feature = "identity")]
             SqliteIamError::Session(err) => {
                 Self::unauthenticated("IAM_SESSION_REJECTED", "Session invalid or expired")
                     .with_source(err)
@@ -172,10 +184,10 @@ pub(super) fn decode_bool_flag(
     }
 }
 
-pub(super) fn is_unique_constraint(err: &rusqlite::Error) -> bool {
+pub(super) fn is_unique_constraint(err: &svrkit_sqlite::rusqlite::Error) -> bool {
     matches!(
         err,
-        rusqlite::Error::SqliteFailure(ffi_err, _)
+        svrkit_sqlite::rusqlite::Error::SqliteFailure(ffi_err, _)
             if ffi_err.code == ErrorCode::ConstraintViolation
                 && matches!(
                     ffi_err.extended_code,

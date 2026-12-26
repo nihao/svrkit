@@ -2,22 +2,24 @@
 
 use std::fmt;
 
-use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
-use svrkit_core::{DataIntegrityError, EpochMs};
-use svrkit_iam::account::{
+use crate::account::{
     AccountError, AccountRecord, AccountStatus, AccountTransition, ExternalIdentityLink,
 };
-use svrkit_iam::identity::{
+use crate::identity::{
     AccessSessionRecord, IdentityBinding, IdentityFact, IdentityRejectReason, RefreshDecision,
     RefreshRotationPolicy, RefreshSessionRecord, SessionRejectReason, VerifiedIdentity,
     decide_refresh_rotation, evaluate_identity,
 };
-use svrkit_iam::principal::{PrincipalId, PrincipalKind, PrincipalSource};
+use crate::principal::{PrincipalId, PrincipalKind, PrincipalSource};
+use svrkit_core::{DataIntegrityError, EpochMs};
+use svrkit_sqlite::rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
 
-use crate::error::{SqliteError, corrupt_column};
-use crate::pure::Migration;
+use svrkit_sqlite::Migration;
+use svrkit_sqlite::SqliteError;
 
-use super::{SqliteIamError, SqliteIamStore, decode_bool_flag, is_unique_constraint};
+use super::{
+    SqliteIamError, SqliteIamStore, corrupt_column, decode_bool_flag, is_unique_constraint,
+};
 
 fn is_valid_digest(value: &str) -> bool {
     !value.is_empty() && !value.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -326,10 +328,14 @@ impl SqliteIamStore {
             )
             .optional()
             .map_err(|err| match err {
-                rusqlite::Error::InvalidColumnType(_, _, _)
-                | rusqlite::Error::FromSqlConversionFailure(_, _, _) => SqliteIamError::Corrupt(
-                    corrupt_column(IAM_EXTERNAL_IDENTITIES_TABLE, "principal_id", err),
-                ),
+                svrkit_sqlite::rusqlite::Error::InvalidColumnType(_, _, _)
+                | svrkit_sqlite::rusqlite::Error::FromSqlConversionFailure(_, _, _) => {
+                    SqliteIamError::Corrupt(corrupt_column(
+                        IAM_EXTERNAL_IDENTITIES_TABLE,
+                        "principal_id",
+                        err,
+                    ))
+                }
                 other => SqliteError::from(other).into(),
             })?;
 

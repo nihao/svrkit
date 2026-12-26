@@ -11,16 +11,12 @@ role = "infra"
 [features]
 default = []
 outbox = ["svrkit-core/outbox", "svrkit-runtime/outbox"]
-iam-identity = ["dep:svrkit-iam", "svrkit-iam/identity"]
-iam-access = ["dep:svrkit-iam", "svrkit-iam/access"]
-iam = ["iam-identity", "iam-access"]
 
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
 svrkit-core.workspace = true
-svrkit-iam = { workspace = true, optional = true }
 svrkit-runtime = { workspace = true, features = ["tokio"] }
 thiserror.workspace = true
 tokio.workspace = true

@@ -55,8 +55,6 @@
 //! ```
 
 pub mod error;
-#[cfg(any(feature = "iam-identity", feature = "iam-access"))]
-pub mod iam;
 pub mod idempotency;
 pub mod migrations;
 #[cfg(feature = "outbox")]
@@ -70,12 +68,6 @@ pub use error::{
     SqliteError, classify_rusqlite_error, classify_rusqlite_error_in_phase,
     classify_sqlite_error_chain, classify_sqlite_error_chain_in_phase,
 };
-#[cfg(feature = "iam-access")]
-pub use iam::MAX_AUTHZ_AUDIT_LIST_LIMIT;
-#[cfg(feature = "iam-identity")]
-pub use iam::{NewSqliteSession, SqliteRefreshOutcome};
-#[cfg(any(feature = "iam-identity", feature = "iam-access"))]
-pub use iam::{SqliteIamError, SqliteIamStore};
 pub use idempotency::{
     DEFAULT_RECEIPT_CODE, MAX_RECEIPT_CODE, MIN_RECEIPT_CODE, SCOPED_IDEMPOTENCY_RECEIPTS_DDL,
     SCOPED_IDEMPOTENCY_RECEIPTS_TABLE, SqliteIdempotencyReceipt, SqliteIdempotencyStore,

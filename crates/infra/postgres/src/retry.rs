@@ -139,13 +139,6 @@ pub fn classify_pg_error_chain_in_phase(
                 _ => RetryClass::Permanent,
             };
         }
-        #[cfg(any(feature = "iam-identity", feature = "iam-access"))]
-        if let Some(iam_err) = cause.downcast_ref::<crate::iam::PgIamError>() {
-            return match iam_err {
-                crate::iam::PgIamError::Database(e) => classify_sqlx_error_in_phase(e, phase),
-                _ => RetryClass::Permanent,
-            };
-        }
         cur = cause.source();
     }
 

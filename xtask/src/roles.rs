@@ -66,11 +66,7 @@ const R2_ALLOWED_INTRA_INFRA_EDGES: &[(&str, &str)] =
     &[("svrkit-object-store", "svrkit-http-client")];
 
 /// Pre-S5 R2 transitional debt (`infra -> mechanism`), drained to empty in S5.
-const R2_INFRA_TO_MECH_DEBT: &[(&str, &str)] = &[
-    ("svrkit-axum", "svrkit-iam"),
-    ("svrkit-sqlite", "svrkit-iam"),
-    ("svrkit-postgres", "svrkit-iam"),
-];
+const R2_INFRA_TO_MECH_DEBT: &[(&str, &str)] = &[];
 
 /// Pre-S6 R3 transitional debt (non-optional `mechanism -> infra`), drained in S6.
 const R3_NON_OPTIONAL_INFRA_DEBT: &[(&str, &str)] = &[
@@ -92,22 +88,7 @@ const R5_DYNAMIC_INFRA_DDL_FILES: &[&str] = &[
 
 /// Pre-S5 R5 DDL debt (`(rel_path, table_token)`), drained to empty in S5 when IAM moves out of
 /// `svrkit-sqlite` and `svrkit-postgres`.
-const R5_DDL_DEBT: &[(&str, &str)] = &[
-    (
-        "crates/infra/sqlite/src/iam/audit.rs",
-        "iam_authz_audit_events",
-    ),
-    ("crates/infra/sqlite/src/iam/identity.rs", "iam_accounts"),
-    (
-        "crates/infra/sqlite/src/iam/identity.rs",
-        "iam_external_identities",
-    ),
-    ("crates/infra/sqlite/src/iam/identity.rs", "iam_sessions"),
-    ("crates/infra/postgres/src/iam/ddl.rs", "{accounts}"),
-    ("crates/infra/postgres/src/iam/ddl.rs", "{ext}"),
-    ("crates/infra/postgres/src/iam/ddl.rs", "{sessions}"),
-    ("crates/infra/postgres/src/iam/ddl.rs", "{audit}"),
-];
+const R5_DDL_DEBT: &[(&str, &str)] = &[];
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RoleGateSummary {

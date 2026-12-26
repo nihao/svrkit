@@ -4,11 +4,11 @@
 //!
 //! All SQL statements reference schema-qualified tables (`"{schema}"."{table}"` validated via
 //! [`QualifiedTable`]) so every operation runs cleanly under
-//! [`crate::PgPoolConfig::hardened`] (`search_path = pg_catalog`).
+//! [`svrkit_postgres::PgPoolConfig::hardened`] (`search_path = pg_catalog`).
 //!
 //! # Security, Lock Ordering & Transaction Contracts
 //! - Raw access and refresh tokens are **never** stored; callers must pass pre-hashed digests
-//!   (for example, via `svrkit_iam::hash_opaque_token`).
+//!   (for example, via `crate::hash_opaque_token`).
 //! - DDL is explicit and caller-owned via `identity_schema_ddl` and `authz_audit_schema_ddl`
 //!   (no hidden migrations on connect).
 //! - All pure domain decisions delegate to `svrkit_iam`.
@@ -17,35 +17,35 @@
 //!   FOR UPDATE`) order to eliminate concurrent disable/rotation TOCTOU and lock-order deadlocks.
 //! - **Least-privilege role note**: PostgreSQL `SELECT ... FOR SHARE` / `FOR UPDATE` requires
 //!   `UPDATE` privilege on the locked table, so `iam_accounts` and `iam_sessions` must be listed
-//!   in [`crate::RuntimeRolePolicy::mutable_tables`].
+//!   in [`svrkit_postgres::RuntimeRolePolicy::mutable_tables`].
 //! - When `rotate_refresh_token_hash` returns `Ok(PgRefreshOutcome::FamilyRevoked { .. })`, the
 //!   session family has been revoked inside the caller's transaction; callers **MUST commit** that
 //!   transaction before rejecting the client so RFC 9700 replay revocation persists.
 
-#[cfg(feature = "iam-access")]
+#[cfg(feature = "access")]
 mod audit;
 mod codec;
 mod ddl;
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 mod identity;
 
 use svrkit_core::{ClassifyRetry, DataIntegrityError, RetryClass, contains_corrupt_fact};
 use thiserror::Error;
 
-#[cfg(feature = "iam-access")]
+#[cfg(feature = "access")]
 pub use audit::MAX_AUTHZ_AUDIT_LIST_LIMIT;
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 pub use identity::{NewPgSession, PgRefreshOutcome};
 
-#[cfg(feature = "iam-identity")]
-use svrkit_iam::account::AccountError;
-#[cfg(feature = "iam-identity")]
-use svrkit_iam::identity::IdentityRejectReason;
-#[cfg(feature = "iam-identity")]
-use svrkit_iam::identity::SessionRejectReason;
+#[cfg(feature = "identity")]
+use crate::account::AccountError;
+#[cfg(feature = "identity")]
+use crate::identity::IdentityRejectReason;
+#[cfg(feature = "identity")]
+use crate::identity::SessionRejectReason;
 
-use crate::pure::QualifiedTable;
-use crate::retry::classify_sqlx_error;
+use svrkit_postgres::QualifiedTable;
+use svrkit_postgres::classify_sqlx_error;
 
 pub(super) const ACCOUNTS_TABLE_NAME: &str = "iam_accounts";
 pub(super) const EXTERNAL_IDENTITIES_TABLE_NAME: &str = "iam_external_identities";
@@ -53,7 +53,7 @@ pub(super) const SESSIONS_TABLE_NAME: &str = "iam_sessions";
 pub(super) const AUTHZ_AUDIT_TABLE_NAME: &str = "iam_authz_audit_events";
 
 pub(super) const SQLSTATE_UNIQUE_VIOLATION: &str = "23505";
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 pub(super) const SQLSTATE_FOREIGN_KEY_VIOLATION: &str = "23503";
 
 /// Protocol-agnostic errors produced by PostgreSQL IAM persistence operations.
@@ -67,19 +67,19 @@ pub enum PgIamError {
     NotFound { entity: &'static str },
     #[error("IAM {entity} already exists")]
     AlreadyExists { entity: &'static str },
-    #[cfg(feature = "iam-identity")]
+    #[cfg(feature = "identity")]
     #[error("account lifecycle error: {0}")]
     Account(#[from] AccountError),
-    #[cfg(feature = "iam-identity")]
+    #[cfg(feature = "identity")]
     #[error("identity verification rejected: {0}")]
     Identity(#[from] IdentityRejectReason),
-    #[cfg(feature = "iam-identity")]
+    #[cfg(feature = "identity")]
     #[error("session rejected: {0}")]
     Session(#[from] SessionRejectReason),
     #[error("corrupt IAM persisted fact: {0}")]
     Corrupt(#[from] DataIntegrityError),
     #[error("PostgreSQL IAM database error: {0}")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] svrkit_postgres::sqlx::Error),
 }
 
 impl From<PgIamError> for svrkit_core::ApplicationError {
@@ -96,16 +96,16 @@ impl From<PgIamError> for svrkit_core::ApplicationError {
             PgIamError::AlreadyExists { entity } => {
                 Self::conflict("IAM_ALREADY_EXISTS", format!("IAM {entity} already exists"))
             }
-            #[cfg(feature = "iam-identity")]
+            #[cfg(feature = "identity")]
             PgIamError::Account(err) => {
                 Self::conflict("IAM_ACCOUNT_CONFLICT", "Account state conflict").with_source(err)
             }
-            #[cfg(feature = "iam-identity")]
+            #[cfg(feature = "identity")]
             PgIamError::Identity(err) => {
                 Self::unauthenticated("IAM_IDENTITY_REJECTED", "Authentication failed")
                     .with_source(err)
             }
-            #[cfg(feature = "iam-identity")]
+            #[cfg(feature = "identity")]
             PgIamError::Session(err) => {
                 Self::unauthenticated("IAM_SESSION_REJECTED", "Session invalid or expired")
                     .with_source(err)
@@ -203,7 +203,7 @@ pub(super) fn quoted_table(table: &QualifiedTable) -> String {
 
 pub(super) use svrkit_core::is_valid_token;
 
-pub(super) fn is_sqlstate(error: &sqlx::Error, expected: &str) -> bool {
+pub(super) fn is_sqlstate(error: &svrkit_postgres::sqlx::Error, expected: &str) -> bool {
     error
         .as_database_error()
         .and_then(|err| err.code())
@@ -236,7 +236,7 @@ mod tests {
             "iam_app.iam_authz_audit_events"
         );
 
-        let overlong = "a".repeat(crate::MAX_PG_IDENTIFIER_LEN + 1);
+        let overlong = "a".repeat(svrkit_postgres::MAX_PG_IDENTIFIER_LEN + 1);
         for bad in [
             "",
             "IAM",
@@ -257,7 +257,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "iam-identity")]
+    #[cfg(feature = "identity")]
     #[test]
     fn identity_ddl_is_schema_qualified_and_complete() {
         let store = PgIamStore::new("iam_core").expect("valid schema");
@@ -282,15 +282,15 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "iam-identity")]
+    #[cfg(feature = "identity")]
     #[test]
     fn account_and_session_row_decoding_fails_closed_on_corrupt_rows() {
+        use crate::account::AccountStatus;
+        use crate::identity::IdentityBinding;
+        use crate::{PrincipalKind, PrincipalSource};
         use svrkit_core::EpochMs;
-        use svrkit_iam::account::AccountStatus;
-        use svrkit_iam::identity::IdentityBinding;
-        use svrkit_iam::{PrincipalKind, PrincipalSource};
 
-        use crate::iam::codec::{
+        use crate::postgres::codec::{
             AccessSessionDbRow, AccountDbRow, RefreshSessionOnlyDbRow, decode_account_row,
             decode_refresh_session_row, evaluate_decoded_access_row,
         };
@@ -505,14 +505,14 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "iam-identity")]
+    #[cfg(feature = "identity")]
     #[test]
     fn new_session_validation_and_debug_redaction() {
+        use crate::PrincipalId;
+        use crate::identity::IdentityBinding;
         use svrkit_core::EpochMs;
-        use svrkit_iam::PrincipalId;
-        use svrkit_iam::identity::IdentityBinding;
 
-        use crate::iam::identity::validate_new_session;
+        use crate::postgres::identity::validate_new_session;
 
         let pid = PrincipalId::parse("acct-1").expect("valid principal id");
         let valid = NewPgSession {
@@ -578,14 +578,14 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "iam-access")]
+    #[cfg(feature = "access")]
     #[test]
     fn authz_audit_ddl_limit_validation_and_corrupt_row_decoding() {
-        use svrkit_iam::audit::AuthzOutcome;
+        use crate::audit::AuthzOutcome;
         use uuid::Uuid;
 
-        use crate::iam::audit::{validate_authz_audit_input, validate_authz_audit_limit};
-        use crate::iam::codec::{AuthzAuditDbRow, decode_authz_audit_row};
+        use crate::postgres::audit::{validate_authz_audit_input, validate_authz_audit_limit};
+        use crate::postgres::codec::{AuthzAuditDbRow, decode_authz_audit_row};
 
         let store = PgIamStore::new("iam_audit").expect("valid schema");
         let ddl = store.authz_audit_schema_ddl();

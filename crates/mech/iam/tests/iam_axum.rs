@@ -3,9 +3,9 @@
     clippy::indexing_slicing,
     reason = "test suite assertions and helpers"
 )]
-#[cfg(any(feature = "iam-access", feature = "iam-identity"))]
+#[cfg(any(feature = "access", feature = "identity"))]
 mod shared_policy_tests {
-    use svrkit_axum::iam::IamErrorPolicy;
+    use svrkit_iam::axum::IamErrorPolicy;
 
     #[test]
     fn iam_error_policy_defaults_to_concealed_and_supports_builders() {
@@ -25,18 +25,18 @@ mod shared_policy_tests {
     }
 }
 
-#[cfg(feature = "iam-access")]
+#[cfg(feature = "access")]
 mod access_error_mapping_tests {
     use axum::body::to_bytes;
     use axum::http::{HeaderValue, StatusCode, header};
     use axum::response::IntoResponse as _;
     use svrkit_axum::headers::PROBLEM_JSON_CONTENT_TYPE;
-    use svrkit_axum::iam::{
+    use svrkit_core::ErrorKind;
+    use svrkit_iam::access::{DenyReason, GrantRejectCause};
+    use svrkit_iam::axum::{
         IamErrorPolicy, deny_reason_to_api_error, deny_reason_to_error,
         task_deny_reason_to_api_error, task_deny_reason_to_error,
     };
-    use svrkit_core::ErrorKind;
-    use svrkit_iam::access::{DenyReason, GrantRejectCause};
     use svrkit_iam::execution::TaskDenyReason;
 
     async fn render_json(resp: axum::response::Response) -> serde_json::Value {
@@ -210,7 +210,7 @@ mod access_error_mapping_tests {
     }
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 mod identity_and_middleware_tests {
     use std::sync::Arc;
 
@@ -220,16 +220,16 @@ mod identity_and_middleware_tests {
     use axum::response::IntoResponse as _;
     use axum::routing::get;
     use svrkit_axum::headers::PROBLEM_JSON_CONTENT_TYPE;
-    use svrkit_axum::iam::{
+    use svrkit_core::{EpochMs, ErrorKind};
+    use svrkit_http::ProblemPolicy;
+    use svrkit_iam::account::{AccountError, AccountStatus};
+    use svrkit_iam::axum::{
         AsyncIdentityAuthenticator, AuthLookupOutcome, AuthenticatedIdentity,
         AuthenticatedPrincipal, IamErrorPolicy, IdentityAuthConfig, IdentityAuthLayer,
         OwnedIdentityBinding, OwnedIdentityFact, account_error_to_api_error,
         account_error_to_error, identity_reject_to_api_error, identity_reject_to_error,
         with_identity_auth,
     };
-    use svrkit_core::{EpochMs, ErrorKind};
-    use svrkit_http::ProblemPolicy;
-    use svrkit_iam::account::{AccountError, AccountStatus};
     use svrkit_iam::identity::{
         AccessSessionRecord, IdentityRejectReason, SessionRejectReason, VerifiedIdentity,
         evaluate_identity,

@@ -1,8 +1,8 @@
-#![cfg(any(feature = "iam-identity", feature = "iam-access"))]
+#![cfg(all(feature = "sqlite", any(feature = "identity", feature = "access")))]
 #![forbid(unsafe_code)]
 #![expect(clippy::expect_used, reason = "test suite assertions and helpers")]
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 mod identity_tests {
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ mod identity_tests {
         hash_opaque_token,
     };
     use svrkit_iam::principal::{PrincipalId, PrincipalKind, PrincipalSource};
-    use svrkit_sqlite::iam::{
+    use svrkit_iam::sqlite::{
         IAM_ACCOUNTS_TABLE, IAM_EXTERNAL_IDENTITIES_TABLE, IAM_SESSIONS_TABLE, NewSqliteSession,
         SqliteIamError, SqliteRefreshOutcome, bind_external_identity, create_account,
         ensure_iam_tables, iam_schema_migration, insert_session, invalidate_account_credentials,
@@ -1488,15 +1488,15 @@ mod identity_tests {
     }
 }
 
-#[cfg(feature = "iam-access")]
+#[cfg(feature = "access")]
 mod access_audit_tests {
     use svrkit_core::EpochMs;
     use svrkit_iam::audit::{AuthzAuditRecord, AuthzOutcome};
-    use svrkit_sqlite::iam::{
-        IAM_AUTHZ_AUDIT_TABLE, MAX_AUTHZ_AUDIT_LIST_LIMIT, authz_audit_schema_migration,
-        ensure_authz_audit_table,
+    use svrkit_iam::sqlite::{
+        IAM_AUTHZ_AUDIT_TABLE, MAX_AUTHZ_AUDIT_LIST_LIMIT, SqliteIamError, SqliteIamStore,
+        authz_audit_schema_migration, ensure_authz_audit_table,
     };
-    use svrkit_sqlite::{SqliteError, SqliteIamError, SqliteIamStore, SqlitePool};
+    use svrkit_sqlite::{SqliteError, SqlitePool};
 
     fn make_record(actor_id: &str, occurred_at_ms: i64, outcome: AuthzOutcome) -> AuthzAuditRecord {
         AuthzAuditRecord {

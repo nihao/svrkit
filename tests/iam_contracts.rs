@@ -445,13 +445,13 @@ mod iam_axum_contracts {
     use axum::body::Body;
     use axum::http::{HeaderMap, Request, StatusCode, header};
     use axum::routing::get;
-    use svrkit::axum::iam::{
+    use svrkit::core::EpochMs;
+    use svrkit::iam::access::DenyReason;
+    use svrkit::iam::axum::{
         AsyncIdentityAuthenticator, AuthLookupOutcome, AuthenticatedIdentity,
         AuthenticatedPrincipal, IamErrorPolicy, IdentityAuthConfig, OwnedIdentityBinding,
         OwnedIdentityFact, deny_reason_to_error, with_identity_auth,
     };
-    use svrkit::core::EpochMs;
-    use svrkit::iam::access::DenyReason;
     use svrkit::iam::{PrincipalKind, PrincipalSource};
     use svrkit::runtime::EpochClock;
     use tower::ServiceExt as _;
@@ -562,13 +562,13 @@ mod iam_sqlite_contracts {
     use svrkit::core::EpochMs;
     use svrkit::iam::account::{AccountStatus, ExternalIdentityLink};
     use svrkit::iam::identity::{IdentityBinding, RefreshRotationPolicy};
+    use svrkit::iam::sqlite::{
+        NewSqliteSession, SqliteIamError, SqliteRefreshOutcome, bind_external_identity,
+        create_account, iam_schema_migration, insert_session, resolve_external_identity,
+        rotate_refresh_token_hash, update_account_status, verify_access_token_hash,
+    };
     use svrkit::iam::{PrincipalId, PrincipalKind, PrincipalSource};
     use svrkit::sqlite::SqlitePool;
-    use svrkit::sqlite::iam::{
-        NewSqliteSession, SqliteRefreshOutcome, bind_external_identity, create_account,
-        iam_schema_migration, insert_session, resolve_external_identity, rotate_refresh_token_hash,
-        update_account_status, verify_access_token_hash,
-    };
 
     #[test]
     fn sqlite_iam_account_session_and_rfc9700_rotation_contract() {
@@ -582,33 +582,31 @@ mod iam_sqlite_contracts {
 
         let uid_c = uid.clone();
         let link_c = link.clone();
-        pool.write_tx(
-            move |tx| -> Result<(), svrkit::sqlite::iam::SqliteIamError> {
-                let created = create_account(
-                    tx,
-                    uid_c.clone(),
-                    PrincipalKind::User,
-                    EpochMs::from_millis(1_000),
-                )?;
-                bind_external_identity(tx, &link_c, &uid_c, EpochMs::from_millis(1_000))?;
-                insert_session(
-                    tx,
-                    &NewSqliteSession {
-                        session_id: "sess-sq-1",
-                        principal_id: &uid_c,
-                        binding,
-                        auth_version: created.account.auth_version,
-                        access_token_hash: "acc_hash_1",
-                        refresh_token_hash: Some("ref_hash_1"),
-                        issued_at: EpochMs::from_millis(1_000),
-                        access_expires_at: EpochMs::from_millis(10_000),
-                        refresh_expires_at: Some(EpochMs::from_millis(50_000)),
-                        absolute_expires_at: Some(EpochMs::from_millis(100_000)),
-                    },
-                )?;
-                Ok(())
-            },
-        )
+        pool.write_tx(move |tx| -> Result<(), SqliteIamError> {
+            let created = create_account(
+                tx,
+                uid_c.clone(),
+                PrincipalKind::User,
+                EpochMs::from_millis(1_000),
+            )?;
+            bind_external_identity(tx, &link_c, &uid_c, EpochMs::from_millis(1_000))?;
+            insert_session(
+                tx,
+                &NewSqliteSession {
+                    session_id: "sess-sq-1",
+                    principal_id: &uid_c,
+                    binding,
+                    auth_version: created.account.auth_version,
+                    access_token_hash: "acc_hash_1",
+                    refresh_token_hash: Some("ref_hash_1"),
+                    issued_at: EpochMs::from_millis(1_000),
+                    access_expires_at: EpochMs::from_millis(10_000),
+                    refresh_expires_at: Some(EpochMs::from_millis(50_000)),
+                    absolute_expires_at: Some(EpochMs::from_millis(100_000)),
+                },
+            )?;
+            Ok(())
+        })
         .expect("tx 1");
 
         let resolved = pool
@@ -693,8 +691,8 @@ mod iam_sqlite_contracts {
 mod iam_sqlite_access_contracts {
     use svrkit::core::EpochMs;
     use svrkit::iam::audit::{AuthzAuditRecord, AuthzOutcome};
-    use svrkit::sqlite::iam::authz_audit_schema_migration;
-    use svrkit::sqlite::{SqliteIamError, SqliteIamStore, SqlitePool};
+    use svrkit::iam::sqlite::{SqliteIamError, SqliteIamStore, authz_audit_schema_migration};
+    use svrkit::sqlite::SqlitePool;
 
     #[test]
     fn sqlite_iam_access_authz_audit_contract() {

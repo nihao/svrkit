@@ -3,16 +3,16 @@
 
 use std::fmt;
 
-use sqlx::{PgExecutor, Postgres, Transaction};
-use svrkit_core::{DataIntegrityError, EpochMs};
-use svrkit_iam::account::{
+use crate::account::{
     AccountError, AccountRecord, AccountStatus, AccountTransition, ExternalIdentityLink,
 };
-use svrkit_iam::identity::{
+use crate::identity::{
     IdentityBinding, IdentityFact, IdentityRejectReason, RefreshDecision, RefreshRotationPolicy,
     SessionRejectReason, VerifiedIdentity, decide_refresh_rotation, evaluate_identity,
 };
-use svrkit_iam::{PrincipalId, PrincipalKind, PrincipalSource};
+use crate::{PrincipalId, PrincipalKind, PrincipalSource};
+use svrkit_core::{DataIntegrityError, EpochMs};
+use svrkit_postgres::sqlx::{PgExecutor, Postgres, Transaction};
 
 use super::codec::{
     AccessSessionDbRow, AccountDbRow, RefreshSessionOnlyDbRow, decode_account_row,
@@ -109,7 +109,7 @@ impl PgIamStore {
               revocation_watermark_ms, created_at_ms, updated_at_ms) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
         );
-        let rows = sqlx::query(&sql)
+        let rows = svrkit_postgres::sqlx::query(&sql)
             .bind(acct.principal_id.as_str())
             .bind(acct.kind.as_str())
             .bind(acct.status.as_str())
@@ -154,7 +154,7 @@ impl PgIamStore {
              FROM {accounts} \
              WHERE principal_id = $1"
         );
-        let row: Option<AccountDbRow> = sqlx::query_as(&sql)
+        let row: Option<AccountDbRow> = svrkit_postgres::sqlx::query_as(&sql)
             .bind(principal_id.as_str())
             .fetch_optional(executor)
             .await?;
@@ -218,7 +218,7 @@ impl PgIamStore {
              (provider, tenant_or_app, external_subject, principal_id, created_at_ms) \
              VALUES ($1, $2, $3, $4, $5)"
         );
-        let rows = sqlx::query(&sql)
+        let rows = svrkit_postgres::sqlx::query(&sql)
             .bind(link.provider())
             .bind(link.tenant_or_app())
             .bind(link.external_subject())
@@ -262,7 +262,7 @@ impl PgIamStore {
              FROM {ext} \
              WHERE provider = $1 AND tenant_or_app = $2 AND external_subject = $3"
         );
-        let raw: Option<String> = sqlx::query_scalar(&sql)
+        let raw: Option<String> = svrkit_postgres::sqlx::query_scalar(&sql)
             .bind(link.provider())
             .bind(link.tenant_or_app())
             .bind(link.external_subject())
@@ -305,7 +305,7 @@ impl PgIamStore {
               absolute_expires_at_ms, revoked, revoked_at_ms) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10, $11, $12, false, NULL)"
         );
-        let rows = sqlx::query(&sql)
+        let rows = svrkit_postgres::sqlx::query(&sql)
             .bind(session.session_id)
             .bind(session.principal_id.as_str())
             .bind(session.binding.issuer)
@@ -390,7 +390,7 @@ impl PgIamStore {
              LEFT JOIN {accounts} a ON a.principal_id = s.principal_id \
              WHERE s.access_token_hash = $1"
         );
-        let row: Option<AccessSessionDbRow> = sqlx::query_as(&sql)
+        let row: Option<AccessSessionDbRow> = svrkit_postgres::sqlx::query_as(&sql)
             .bind(access_token_hash)
             .fetch_optional(executor)
             .await?;
@@ -446,7 +446,7 @@ impl PgIamStore {
              FROM {sessions} \
              WHERE current_refresh_hash = $1 OR previous_refresh_hash = $1"
         );
-        let mut candidates: Vec<(String, String)> = sqlx::query_as(&candidate_sql)
+        let mut candidates: Vec<(String, String)> = svrkit_postgres::sqlx::query_as(&candidate_sql)
             .bind(presented_refresh_hash)
             .fetch_all(&mut **tx)
             .await?;
@@ -512,7 +512,7 @@ impl PgIamStore {
              FOR UPDATE"
         );
         let Some(locked_session): Option<RefreshSessionOnlyDbRow> =
-            sqlx::query_as(&lock_session_sql)
+            svrkit_postgres::sqlx::query_as(&lock_session_sql)
                 .bind(&candidate_session_id)
                 .fetch_optional(&mut **tx)
                 .await?
@@ -550,7 +550,7 @@ impl PgIamStore {
                          refresh_expires_at_ms = $4 \
                      WHERE session_id = $5"
                 );
-                let updated = sqlx::query(&update_sql)
+                let updated = svrkit_postgres::sqlx::query(&update_sql)
                     .bind(next_access_hash)
                     .bind(next_refresh_hash)
                     .bind(next_access_expires_at.as_millis())
@@ -595,7 +595,7 @@ impl PgIamStore {
                          revoked_at_ms = COALESCE(revoked_at_ms, $1) \
                      WHERE session_id = $2"
                 );
-                let updated = sqlx::query(&revoke_sql)
+                let updated = svrkit_postgres::sqlx::query(&revoke_sql)
                     .bind(revoked_at.as_millis())
                     .bind(&session_id)
                     .execute(&mut **tx)
@@ -641,7 +641,7 @@ impl PgIamStore {
                  revoked_at_ms = COALESCE(revoked_at_ms, $1) \
              WHERE session_id = $2 AND revoked = false"
         );
-        let rows = sqlx::query(&sql)
+        let rows = svrkit_postgres::sqlx::query(&sql)
             .bind(now.as_millis())
             .bind(session_id)
             .execute(&mut **tx)
@@ -673,7 +673,7 @@ impl PgIamStore {
              FROM locked \
              WHERE s.session_id = locked.session_id"
         );
-        let rows = sqlx::query(&sql)
+        let rows = svrkit_postgres::sqlx::query(&sql)
             .bind(now.as_millis())
             .bind(principal_id.as_str())
             .execute(&mut **tx)
@@ -696,7 +696,7 @@ impl PgIamStore {
              WHERE principal_id = $1 \
              {lock_clause}"
         );
-        let row: Option<AccountDbRow> = sqlx::query_as(&sql)
+        let row: Option<AccountDbRow> = svrkit_postgres::sqlx::query_as(&sql)
             .bind(principal_id.as_str())
             .fetch_optional(&mut **tx)
             .await?;
@@ -747,7 +747,7 @@ impl PgIamStore {
                  updated_at_ms = $5 \
              WHERE principal_id = $6 AND version = $7"
         );
-        let rows = sqlx::query(&sql)
+        let rows = svrkit_postgres::sqlx::query(&sql)
             .bind(acct.status.as_str())
             .bind(next_version)
             .bind(next_auth_version)

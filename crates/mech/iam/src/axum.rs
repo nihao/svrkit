@@ -13,52 +13,52 @@
 
 use svrkit_core::ApplicationError;
 
-use crate::response::ApiError;
+use svrkit_axum::response::ApiError;
 
-#[cfg(feature = "iam-access")]
-use svrkit_iam::access::DenyReason;
-#[cfg(feature = "iam-access")]
-use svrkit_iam::execution::TaskDenyReason;
+#[cfg(feature = "access")]
+use crate::access::DenyReason;
+#[cfg(feature = "access")]
+use crate::execution::TaskDenyReason;
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 use std::fmt;
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 use std::future::Future;
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 use std::ops::Deref;
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 use std::pin::Pin;
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 use std::sync::Arc;
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 use std::task::{Context, Poll};
 
-#[cfg(feature = "iam-identity")]
-use axum::Router;
-#[cfg(feature = "iam-identity")]
-use axum::extract::FromRequestParts;
-#[cfg(feature = "iam-identity")]
-use axum::http::HeaderMap;
-#[cfg(feature = "iam-identity")]
-use axum::http::request::Parts;
-#[cfg(feature = "iam-identity")]
-use axum::response::Response;
-#[cfg(feature = "iam-identity")]
-use svrkit_core::EpochMs;
-#[cfg(feature = "iam-identity")]
-use svrkit_http::ProblemPolicy;
-#[cfg(feature = "iam-identity")]
-use svrkit_iam::account::AccountError;
-#[cfg(feature = "iam-identity")]
-use svrkit_iam::identity::{
+#[cfg(feature = "identity")]
+use crate::account::AccountError;
+#[cfg(feature = "identity")]
+use crate::identity::{
     AccessSessionRecord, IdentityBinding, IdentityFact, IdentityRejectReason, VerifiedIdentity,
     evaluate_identity,
 };
-#[cfg(feature = "iam-identity")]
-use svrkit_iam::principal::{Principal, PrincipalKind, PrincipalSource};
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
+use crate::principal::{Principal, PrincipalKind, PrincipalSource};
+#[cfg(feature = "identity")]
+use ::axum::Router;
+#[cfg(feature = "identity")]
+use ::axum::extract::FromRequestParts;
+#[cfg(feature = "identity")]
+use ::axum::http::HeaderMap;
+#[cfg(feature = "identity")]
+use ::axum::http::request::Parts;
+#[cfg(feature = "identity")]
+use ::axum::response::Response;
+#[cfg(feature = "identity")]
+use svrkit_core::EpochMs;
+#[cfg(feature = "identity")]
+use svrkit_http::ProblemPolicy;
+#[cfg(feature = "identity")]
 use svrkit_runtime::clock::EpochClock;
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 use tower::{Layer, Service};
 
 /// Controls whether IAM authentication (`401`) and authorization (`403`) failure responses
@@ -115,7 +115,7 @@ impl IamErrorPolicy {
 /// - [`DenyReason::ActorDisabled`] | [`DenyReason::ActorRevoked`] -> `401` (`UNAUTHENTICATED` when
 ///   concealed, else `reason.reason_code()`)
 /// - All other variants -> `403` (`FORBIDDEN` when concealed, else `reason.reason_code()`)
-#[cfg(feature = "iam-access")]
+#[cfg(feature = "access")]
 #[must_use]
 pub fn deny_reason_to_error(reason: DenyReason, policy: IamErrorPolicy) -> ApplicationError {
     match reason {
@@ -143,7 +143,7 @@ pub fn deny_reason_to_error(reason: DenyReason, policy: IamErrorPolicy) -> Appli
 }
 
 /// Maps a `svrkit-iam` [`DenyReason`] into an HTTP [`ApiError`] carrying `Cache-Control: no-store`.
-#[cfg(feature = "iam-access")]
+#[cfg(feature = "access")]
 #[must_use]
 pub fn deny_reason_to_api_error(reason: DenyReason, policy: IamErrorPolicy) -> ApiError {
     ApiError::new(deny_reason_to_error(reason, policy)).with_no_store()
@@ -154,7 +154,7 @@ pub fn deny_reason_to_api_error(reason: DenyReason, policy: IamErrorPolicy) -> A
 /// - [`TaskDenyReason::InvalidLease`] -> `400` (`TASK_LEASE_INVALID`)
 /// - [`TaskDenyReason::Access`] -> delegates to [`deny_reason_to_error`]
 /// - All other variants -> `403` (`FORBIDDEN` when concealed, else `reason.reason_code()`)
-#[cfg(feature = "iam-access")]
+#[cfg(feature = "access")]
 #[must_use]
 pub fn task_deny_reason_to_error(
     reason: TaskDenyReason,
@@ -177,7 +177,7 @@ pub fn task_deny_reason_to_error(
 
 /// Maps a `svrkit-iam` [`TaskDenyReason`] into an HTTP [`ApiError`] carrying
 /// `Cache-Control: no-store`.
-#[cfg(feature = "iam-access")]
+#[cfg(feature = "access")]
 #[must_use]
 pub fn task_deny_reason_to_api_error(reason: TaskDenyReason, policy: IamErrorPolicy) -> ApiError {
     ApiError::new(task_deny_reason_to_error(reason, policy)).with_no_store()
@@ -189,7 +189,7 @@ pub fn task_deny_reason_to_api_error(reason: TaskDenyReason, policy: IamErrorPol
 ///
 /// Emits `"UNAUTHENTICATED"` when `policy.conceal_auth_details` is `true`, otherwise emits
 /// `reason.reason_code()`.
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 #[must_use]
 pub fn identity_reject_to_error(
     reason: IdentityRejectReason,
@@ -204,7 +204,7 @@ pub fn identity_reject_to_error(
 
 /// Maps a `svrkit-iam` [`IdentityRejectReason`] into a `401` [`ApiError`] carrying
 /// `Cache-Control: no-store`.
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 #[must_use]
 pub fn identity_reject_to_api_error(
     reason: IdentityRejectReason,
@@ -221,7 +221,7 @@ pub fn identity_reject_to_api_error(
 /// - [`AccountError::AccountInactive`] | [`AccountError::AuthVersionMismatch`] |
 ///   [`AccountError::RevokedByWatermark`] -> `401` (`UNAUTHENTICATED` when concealed, else
 ///   `err.reason_code()`)
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 #[must_use]
 pub fn account_error_to_error(err: AccountError, policy: IamErrorPolicy) -> ApplicationError {
     match err {
@@ -263,13 +263,13 @@ pub fn account_error_to_error(err: AccountError, policy: IamErrorPolicy) -> Appl
 
 /// Maps a `svrkit-iam` [`AccountError`] into an HTTP [`ApiError`] carrying
 /// `Cache-Control: no-store`.
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 #[must_use]
 pub fn account_error_to_api_error(err: AccountError, policy: IamErrorPolicy) -> ApiError {
     ApiError::new(account_error_to_error(err, policy)).with_no_store()
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 fn missing_authentication_api_error(parts: &Parts) -> ApiError {
     let mut err = ApiError::new(ApplicationError::unauthenticated(
         "UNAUTHENTICATED",
@@ -286,11 +286,11 @@ fn missing_authentication_api_error(parts: &Parts) -> ApiError {
 ///
 /// Fails closed with `401 UNAUTHENTICATED` (`Cache-Control: no-store`) when no upstream
 /// authentication middleware (such as [`IdentityAuthLayer`]) inserted a [`VerifiedIdentity`].
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedIdentity(pub VerifiedIdentity);
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 impl AuthenticatedIdentity {
     /// Unwraps the inner [`VerifiedIdentity`].
     #[must_use]
@@ -299,7 +299,7 @@ impl AuthenticatedIdentity {
     }
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 impl Deref for AuthenticatedIdentity {
     type Target = VerifiedIdentity;
 
@@ -308,7 +308,7 @@ impl Deref for AuthenticatedIdentity {
     }
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 impl<S> FromRequestParts<S> for AuthenticatedIdentity
 where
     S: Send + Sync,
@@ -330,11 +330,11 @@ where
 /// Checks `extensions.get::<Principal>()` first and falls back to
 /// `extensions.get::<VerifiedIdentity>().map(|v| v.principal().clone())`. Fails closed with
 /// `401 UNAUTHENTICATED` (`Cache-Control: no-store`) if neither is present.
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedPrincipal(pub Principal);
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 impl AuthenticatedPrincipal {
     /// Unwraps the inner [`Principal`].
     #[must_use]
@@ -343,7 +343,7 @@ impl AuthenticatedPrincipal {
     }
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 impl Deref for AuthenticatedPrincipal {
     type Target = Principal;
 
@@ -352,7 +352,7 @@ impl Deref for AuthenticatedPrincipal {
     }
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 impl<S> FromRequestParts<S> for AuthenticatedPrincipal
 where
     S: Send + Sync,
@@ -377,7 +377,7 @@ where
 
 /// Owned deployment context binding `(issuer, application, environment)` for middleware
 /// configuration and async authenticator outputs.
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OwnedIdentityBinding {
     pub issuer: String,
@@ -385,7 +385,7 @@ pub struct OwnedIdentityBinding {
     pub environment: String,
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 impl OwnedIdentityBinding {
     /// Creates a new [`OwnedIdentityBinding`].
     #[must_use]
@@ -409,8 +409,8 @@ impl OwnedIdentityBinding {
 }
 
 /// Owned upstream-verified identity and session snapshot returned by an [`IdentityAuthenticator`]
-/// and evaluated by [`svrkit_iam::identity::evaluate_identity`].
-#[cfg(feature = "iam-identity")]
+/// and evaluated by [`crate::identity::evaluate_identity`].
+#[cfg(feature = "identity")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedIdentityFact {
     pub session: Option<AccessSessionRecord>,
@@ -420,7 +420,7 @@ pub struct OwnedIdentityFact {
     pub revocation_watermark: Option<EpochMs>,
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 impl OwnedIdentityFact {
     /// Borrows this owned snapshot as a `svrkit-iam` [`IdentityFact`].
     #[must_use]
@@ -436,11 +436,11 @@ impl OwnedIdentityFact {
 }
 
 /// Outcome returned by [`IdentityAuthenticator::authenticate`].
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthLookupOutcome {
     /// Authoritative upstream credential/session snapshot to evaluate against expected binding
-    /// and current time via [`svrkit_iam::identity::evaluate_identity`].
+    /// and current time via [`crate::identity::evaluate_identity`].
     Verified(OwnedIdentityFact),
     /// Request lacks credentials or presented an unrecognized credential (`401` fail-closed).
     Unauthenticated,
@@ -452,7 +452,7 @@ pub enum AuthLookupOutcome {
 
 /// Pluggable asynchronous authenticator resolving HTTP request headers into an
 /// [`AuthLookupOutcome`] for [`IdentityAuthLayer`].
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 pub trait IdentityAuthenticator: Send + Sync + 'static {
     /// Inspects `headers` and loads the authoritative identity/session fact from upstream stores
     /// or cryptographic verification.
@@ -467,7 +467,7 @@ pub trait IdentityAuthenticator: Send + Sync + 'static {
 /// Implement this trait with plain `async fn authenticate(...)` without manual `Box::pin`
 /// boilerplate; a blanket implementation automatically provides [`IdentityAuthenticator`] for
 /// dyn-compatible storage in [`IdentityAuthLayer`].
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 pub trait AsyncIdentityAuthenticator: Send + Sync + 'static {
     /// Inspects `headers` and loads the authoritative identity/session fact from upstream stores
     /// or cryptographic verification.
@@ -477,7 +477,7 @@ pub trait AsyncIdentityAuthenticator: Send + Sync + 'static {
     ) -> impl Future<Output = AuthLookupOutcome> + Send + 'a;
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 impl<T: AsyncIdentityAuthenticator> IdentityAuthenticator for T {
     fn authenticate<'a>(
         &'a self,
@@ -488,7 +488,7 @@ impl<T: AsyncIdentityAuthenticator> IdentityAuthenticator for T {
 }
 
 /// Configuration for [`IdentityAuthLayer`] and [`IdentityAuthService`].
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 #[derive(Debug, Clone)]
 pub struct IdentityAuthConfig {
     expected_binding: OwnedIdentityBinding,
@@ -498,7 +498,7 @@ pub struct IdentityAuthConfig {
     explicit_problem_policy: bool,
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 impl IdentityAuthConfig {
     /// Creates an [`IdentityAuthConfig`] expecting `expected_binding` with [`EpochClock::system`],
     /// [`IamErrorPolicy::concealed`], and [`ProblemPolicy::default`].
@@ -562,16 +562,16 @@ impl IdentityAuthConfig {
 }
 
 /// Tower [`Layer`] authenticating requests via an [`IdentityAuthenticator`] and
-/// [`svrkit_iam::identity::evaluate_identity`], inserting [`VerifiedIdentity`] into request
+/// [`crate::identity::evaluate_identity`], inserting [`VerifiedIdentity`] into request
 /// extensions on success and rendering fail-closed RFC 9457 `no-store` rejections on failure.
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 #[derive(Clone)]
 pub struct IdentityAuthLayer {
     authenticator: Arc<dyn IdentityAuthenticator>,
     config: Arc<IdentityAuthConfig>,
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 impl fmt::Debug for IdentityAuthLayer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IdentityAuthLayer")
@@ -580,7 +580,7 @@ impl fmt::Debug for IdentityAuthLayer {
     }
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 impl IdentityAuthLayer {
     /// Creates a new [`IdentityAuthLayer`] from `authenticator` and `config`.
     #[must_use]
@@ -592,7 +592,7 @@ impl IdentityAuthLayer {
     }
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 impl<S> Layer<S> for IdentityAuthLayer {
     type Service = IdentityAuthService<S>;
 
@@ -606,7 +606,7 @@ impl<S> Layer<S> for IdentityAuthLayer {
 }
 
 /// Tower [`Service`] produced by [`IdentityAuthLayer`].
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 #[derive(Clone)]
 pub struct IdentityAuthService<S> {
     inner: S,
@@ -614,7 +614,7 @@ pub struct IdentityAuthService<S> {
     config: Arc<IdentityAuthConfig>,
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 impl<S: fmt::Debug> fmt::Debug for IdentityAuthService<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IdentityAuthService")
@@ -624,11 +624,11 @@ impl<S: fmt::Debug> fmt::Debug for IdentityAuthService<S> {
     }
 }
 
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 fn render_auth_rejection(
     mut err: ApiError,
     config: &IdentityAuthConfig,
-    extensions: &axum::http::Extensions,
+    extensions: &::axum::http::Extensions,
 ) -> Response {
     if config.explicit_problem_policy {
         err = err.with_policy(config.problem_policy.clone());
@@ -636,10 +636,10 @@ fn render_auth_rejection(
     err.into_response_for_extensions(extensions)
 }
 
-#[cfg(feature = "iam-identity")]
-impl<S, ReqBody> Service<axum::http::Request<ReqBody>> for IdentityAuthService<S>
+#[cfg(feature = "identity")]
+impl<S, ReqBody> Service<::axum::http::Request<ReqBody>> for IdentityAuthService<S>
 where
-    S: Service<axum::http::Request<ReqBody>, Response = Response> + Clone + Send + 'static,
+    S: Service<::axum::http::Request<ReqBody>, Response = Response> + Clone + Send + 'static,
     S::Future: Send + 'static,
     ReqBody: Send + 'static,
 {
@@ -651,7 +651,7 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, mut req: axum::http::Request<ReqBody>) -> Self::Future {
+    fn call(&mut self, mut req: ::axum::http::Request<ReqBody>) -> Self::Future {
         let authenticator = Arc::clone(&self.authenticator);
         let config = Arc::clone(&self.config);
         let mut inner = self.inner.clone();
@@ -709,7 +709,7 @@ where
 }
 
 /// Wraps `router` with [`IdentityAuthLayer`].
-#[cfg(feature = "iam-identity")]
+#[cfg(feature = "identity")]
 pub fn with_identity_auth<S>(
     router: Router<S>,
     authenticator: Arc<dyn IdentityAuthenticator>,
