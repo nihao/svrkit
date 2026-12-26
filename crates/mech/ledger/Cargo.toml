@@ -7,6 +7,8 @@ description = "Zero-Tokio double-entry ledger, immutable reversals, hold/capture
 
 [package.metadata.svrkit]
 role = "mechanism"
+pure_default = true
+io_modules = ["postgres", "sqlite", "testing"]
 
 [features]
 default = []

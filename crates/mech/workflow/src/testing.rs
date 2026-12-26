@@ -5,8 +5,8 @@ use std::sync::Mutex;
 
 use svrkit_core::EpochMs;
 
+use crate::approval::{ApprovalEvent, ApprovalInstance, ApprovalStatus, ApprovalTransition};
 use crate::port::{WorkflowStore, WorkflowStoreError};
-use crate::pure::{ApprovalEvent, ApprovalInstance, ApprovalStatus, ApprovalTransition};
 
 #[derive(Debug, Default)]
 struct MemoryWorkflowState {
@@ -126,11 +126,11 @@ pub mod contract {
 
     use svrkit_core::EpochMs;
 
-    use crate::port::{WorkflowStore, WorkflowStoreError};
-    use crate::pure::{
+    use crate::approval::{
         ApprovalCommand, ApprovalEventKind, ApprovalInstance, ApprovalPolicy, ApprovalStatus,
         ApprovalStepMode, ApprovalStepSpec, TimeoutAction,
     };
+    use crate::port::{WorkflowStore, WorkflowStoreError};
 
     fn check(cond: bool, msg: impl Into<String>) -> Result<(), String> {
         if cond { Ok(()) } else { Err(msg.into()) }

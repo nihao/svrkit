@@ -4,10 +4,13 @@ use serde::{Deserialize, Serialize};
 use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
 use svrkit_core::{DataIntegrityError, EpochMs};
 
-use super::model::{
-    AccountBalancePolicy, JournalDraft, LedgerAccount, LedgerError, PostingLine, ValidatedJournal,
-    validate_id, validate_journal,
+use crate::journal::{
+    AccountBalancePolicy, JournalDraft, LEDGER_ACCOUNTS_TABLE, LedgerAccount, LedgerError,
+    PostingLine, ValidatedJournal, validate_id, validate_journal,
 };
+
+/// Canonical table name for persisted funds reservation holds.
+pub const LEDGER_HOLDS_TABLE: &str = "ledger_holds";
 
 /// Lifecycle state of a funds reservation hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -42,80 +45,207 @@ impl HoldStatus {
     }
 }
 
-/// Persisted funds reservation hold on a single ledger account.
+#[derive(Deserialize)]
+struct RawLedgerHold {
+    hold_id: String,
+    hold_key: String,
+    account_id: String,
+    currency: CurrencyCode,
+    amount: NonNegativeMinorAmount,
+    captured_minor: i64,
+    released_minor: i64,
+    status: HoldStatus,
+    expires_at: Option<EpochMs>,
+    created_at: EpochMs,
+    updated_at: EpochMs,
+}
+
+/// Persisted funds reservation hold on a single ledger account with compile-time conservation
+/// invariants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawLedgerHold")]
 pub struct LedgerHold {
-    pub hold_id: String,
-    pub hold_key: String,
-    pub account_id: String,
-    pub currency: CurrencyCode,
-    pub amount: NonNegativeMinorAmount,
-    pub captured_minor: i64,
-    pub released_minor: i64,
-    pub status: HoldStatus,
-    pub expires_at: Option<EpochMs>,
-    pub created_at: EpochMs,
-    pub updated_at: EpochMs,
+    hold_id: String,
+    hold_key: String,
+    account_id: String,
+    currency: CurrencyCode,
+    amount: NonNegativeMinorAmount,
+    captured_minor: i64,
+    released_minor: i64,
+    status: HoldStatus,
+    expires_at: Option<EpochMs>,
+    created_at: EpochMs,
+    updated_at: EpochMs,
+}
+
+impl TryFrom<RawLedgerHold> for LedgerHold {
+    type Error = DataIntegrityError;
+
+    fn try_from(raw: RawLedgerHold) -> Result<Self, Self::Error> {
+        Self::try_from_persisted(
+            raw.hold_id,
+            raw.hold_key,
+            raw.account_id,
+            raw.currency,
+            raw.amount,
+            raw.captured_minor,
+            raw.released_minor,
+            raw.status,
+            raw.expires_at,
+            raw.created_at,
+            raw.updated_at,
+        )
+    }
 }
 
 impl LedgerHold {
-    /// Verifies persisted structural invariants, returning [`DataIntegrityError`] on corruption.
-    pub fn verify_integrity(&self) -> Result<(), DataIntegrityError> {
-        let amt = self.amount.as_i64();
+    /// Checked hydration boundary verifying all structural and conservation invariants.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "1:1 persisted row hydration matching ledger_holds schema"
+    )]
+    pub fn try_from_persisted(
+        hold_id: String,
+        hold_key: String,
+        account_id: String,
+        currency: CurrencyCode,
+        amount: NonNegativeMinorAmount,
+        captured_minor: i64,
+        released_minor: i64,
+        status: HoldStatus,
+        expires_at: Option<EpochMs>,
+        created_at: EpochMs,
+        updated_at: EpochMs,
+    ) -> Result<Self, DataIntegrityError> {
+        if validate_id(&hold_id, "hold_id").is_err()
+            || validate_id(&hold_key, "hold_key").is_err()
+            || validate_id(&account_id, "account_id").is_err()
+        {
+            return Err(DataIntegrityError::new(
+                LEDGER_HOLDS_TABLE,
+                "hold_id",
+                "invalid persisted hold identifier",
+            ));
+        }
+        let amt = amount.as_i64();
         if amt <= 0 {
             return Err(DataIntegrityError::new(
-                super::LEDGER_HOLDS_TABLE,
+                LEDGER_HOLDS_TABLE,
                 "amount_minor",
                 "hold amount must be strictly positive",
             ));
         }
-        if self.captured_minor < 0 || self.released_minor < 0 {
+        if captured_minor < 0 || released_minor < 0 {
             return Err(DataIntegrityError::new(
-                super::LEDGER_HOLDS_TABLE,
+                LEDGER_HOLDS_TABLE,
                 "captured_minor",
                 "negative captured_minor or released_minor",
             ));
         }
-        let settled = self
-            .captured_minor
-            .checked_add(self.released_minor)
-            .ok_or_else(|| {
-                DataIntegrityError::new(
-                    super::LEDGER_HOLDS_TABLE,
-                    "captured_minor",
-                    "hold settled sum overflow",
-                )
-            })?;
-        match self.status {
+        let settled = captured_minor.checked_add(released_minor).ok_or_else(|| {
+            DataIntegrityError::new(
+                LEDGER_HOLDS_TABLE,
+                "captured_minor",
+                "hold settled sum overflow",
+            )
+        })?;
+        match status {
             HoldStatus::Active => {
                 if settled != 0 {
                     return Err(DataIntegrityError::new(
-                        super::LEDGER_HOLDS_TABLE,
+                        LEDGER_HOLDS_TABLE,
                         "status",
                         "active hold has non-zero settled amounts",
                     ));
                 }
             }
             HoldStatus::Captured => {
-                if self.captured_minor <= 0 || settled != amt {
+                if captured_minor <= 0 || settled != amt {
                     return Err(DataIntegrityError::new(
-                        super::LEDGER_HOLDS_TABLE,
+                        LEDGER_HOLDS_TABLE,
                         "captured_minor",
                         "captured hold does not conserve amount_minor",
                     ));
                 }
             }
             HoldStatus::Released | HoldStatus::Expired => {
-                if self.captured_minor != 0 || self.released_minor != amt {
+                if captured_minor != 0 || released_minor != amt {
                     return Err(DataIntegrityError::new(
-                        super::LEDGER_HOLDS_TABLE,
+                        LEDGER_HOLDS_TABLE,
                         "released_minor",
                         "released/expired hold does not conserve amount_minor",
                     ));
                 }
             }
         }
-        Ok(())
+        Ok(Self {
+            hold_id,
+            hold_key,
+            account_id,
+            currency,
+            amount,
+            captured_minor,
+            released_minor,
+            status,
+            expires_at,
+            created_at,
+            updated_at,
+        })
+    }
+
+    #[must_use]
+    pub fn hold_id(&self) -> &str {
+        &self.hold_id
+    }
+
+    #[must_use]
+    pub fn hold_key(&self) -> &str {
+        &self.hold_key
+    }
+
+    #[must_use]
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    #[must_use]
+    pub const fn currency(&self) -> CurrencyCode {
+        self.currency
+    }
+
+    #[must_use]
+    pub const fn amount(&self) -> NonNegativeMinorAmount {
+        self.amount
+    }
+
+    #[must_use]
+    pub const fn captured_minor(&self) -> i64 {
+        self.captured_minor
+    }
+
+    #[must_use]
+    pub const fn released_minor(&self) -> i64 {
+        self.released_minor
+    }
+
+    #[must_use]
+    pub const fn status(&self) -> HoldStatus {
+        self.status
+    }
+
+    #[must_use]
+    pub const fn expires_at(&self) -> Option<EpochMs> {
+        self.expires_at
+    }
+
+    #[must_use]
+    pub const fn created_at(&self) -> EpochMs {
+        self.created_at
+    }
+
+    #[must_use]
+    pub const fn updated_at(&self) -> EpochMs {
+        self.updated_at
     }
 }
 
@@ -158,17 +288,17 @@ pub fn plan_place_hold(
         return Err(LedgerError::ZeroAmount);
     }
 
-    let available = account.available_minor()?;
-    if account.balance_policy == AccountBalancePolicy::NonNegativeAvailable
+    let available = account.available_minor();
+    if account.balance_policy() == AccountBalancePolicy::NonNegativeAvailable
         && available < amount.as_i64()
     {
         return Err(LedgerError::InsufficientAvailableFunds {
-            account_id: account.account_id.clone(),
+            account_id: account.account_id().to_owned(),
         });
     }
 
     let next_held_minor = account
-        .held_minor
+        .held_minor()
         .checked_add(amount.as_i64())
         .ok_or(LedgerError::ArithmeticOverflow)?;
 
@@ -176,8 +306,8 @@ pub fn plan_place_hold(
         hold: LedgerHold {
             hold_id,
             hold_key,
-            account_id: account.account_id.clone(),
-            currency: account.currency,
+            account_id: account.account_id().to_owned(),
+            currency: account.currency(),
             amount,
             captured_minor: 0,
             released_minor: 0,
@@ -201,30 +331,29 @@ pub fn plan_capture_hold(
     journal_key: impl Into<String>,
     now: EpochMs,
 ) -> Result<CaptureHoldPlan, LedgerError> {
-    hold.verify_integrity()?;
     if hold.status != HoldStatus::Active {
         return Err(LedgerError::InvalidHoldState {
             hold_id: hold.hold_id.clone(),
             state: hold.status.as_str(),
         });
     }
-    if hold.account_id != held_account.account_id || hold.currency != held_account.currency {
+    if hold.account_id != held_account.account_id() || hold.currency != held_account.currency() {
         return Err(LedgerError::Corrupt(DataIntegrityError::new(
-            super::LEDGER_HOLDS_TABLE,
+            LEDGER_HOLDS_TABLE,
             "account_id",
             "hold does not match loaded held account",
         )));
     }
-    if counter_account.account_id == held_account.account_id {
+    if counter_account.account_id() == held_account.account_id() {
         return Err(LedgerError::SameCounterAccount {
-            account_id: counter_account.account_id.clone(),
+            account_id: counter_account.account_id().to_owned(),
         });
     }
-    if counter_account.currency != hold.currency {
+    if counter_account.currency() != hold.currency {
         return Err(LedgerError::CurrencyMismatch {
-            account_id: counter_account.account_id.clone(),
+            account_id: counter_account.account_id().to_owned(),
             expected: hold.currency,
-            actual: counter_account.currency,
+            actual: counter_account.currency(),
         });
     }
     if capture_amount.is_zero() {
@@ -237,19 +366,19 @@ pub fn plan_capture_hold(
         });
     }
     let next_held_minor = held_account
-        .held_minor
+        .held_minor()
         .checked_sub(hold.amount.as_i64())
         .filter(|&v| v >= 0)
         .ok_or_else(|| {
             LedgerError::Corrupt(DataIntegrityError::new(
-                super::LEDGER_ACCOUNTS_TABLE,
+                LEDGER_ACCOUNTS_TABLE,
                 "held_minor",
                 "held_minor smaller than active hold amount",
             ))
         })?;
 
     let released_minor = hold.amount.as_i64() - capture_amount.as_i64();
-    let held_line_dir = held_account.normal_balance.decrease_direction();
+    let held_line_dir = held_account.normal_balance().decrease_direction();
     let counter_line_dir = held_line_dir.opposite();
 
     let draft = JournalDraft::new(
@@ -257,9 +386,9 @@ pub fn plan_capture_hold(
         journal_key,
         hold.currency,
         vec![
-            PostingLine::new(&held_account.account_id, held_line_dir, capture_amount)?,
+            PostingLine::new(held_account.account_id(), held_line_dir, capture_amount)?,
             PostingLine::new(
-                &counter_account.account_id,
+                counter_account.account_id(),
                 counter_line_dir,
                 capture_amount,
             )?,
@@ -289,27 +418,26 @@ pub fn plan_release_hold(
     as_expired: bool,
     now: EpochMs,
 ) -> Result<ReleaseHoldPlan, LedgerError> {
-    hold.verify_integrity()?;
     if hold.status != HoldStatus::Active {
         return Err(LedgerError::InvalidHoldState {
             hold_id: hold.hold_id.clone(),
             state: hold.status.as_str(),
         });
     }
-    if hold.account_id != held_account.account_id {
+    if hold.account_id != held_account.account_id() {
         return Err(LedgerError::Corrupt(DataIntegrityError::new(
-            super::LEDGER_HOLDS_TABLE,
+            LEDGER_HOLDS_TABLE,
             "account_id",
             "hold does not match loaded held account",
         )));
     }
     let next_held_minor = held_account
-        .held_minor
+        .held_minor()
         .checked_sub(hold.amount.as_i64())
         .filter(|&v| v >= 0)
         .ok_or_else(|| {
             LedgerError::Corrupt(DataIntegrityError::new(
-                super::LEDGER_ACCOUNTS_TABLE,
+                LEDGER_ACCOUNTS_TABLE,
                 "held_minor",
                 "held_minor smaller than active hold amount",
             ))
@@ -334,34 +462,36 @@ pub fn plan_release_hold(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pure::NormalBalance;
+    use crate::journal::NormalBalance;
 
     fn wallet(balance: i64, held: i64) -> LedgerAccount {
-        LedgerAccount {
-            account_id: "user:1".to_owned(),
-            currency: CurrencyCode::CNY,
-            normal_balance: NormalBalance::Credit,
-            balance_policy: AccountBalancePolicy::NonNegativeAvailable,
-            balance_minor: balance,
-            held_minor: held,
-            version: 1,
-            created_at: EpochMs::from_millis(1_700_000_000_000),
-            updated_at: EpochMs::from_millis(1_700_000_000_000),
-        }
+        LedgerAccount::try_from_persisted(
+            "user:1".to_owned(),
+            CurrencyCode::CNY,
+            NormalBalance::Credit,
+            AccountBalancePolicy::NonNegativeAvailable,
+            balance,
+            held,
+            1,
+            EpochMs::from_millis(1_700_000_000_000),
+            EpochMs::from_millis(1_700_000_000_000),
+        )
+        .expect("wallet")
     }
 
     fn revenue() -> LedgerAccount {
-        LedgerAccount {
-            account_id: "rev:platform".to_owned(),
-            currency: CurrencyCode::CNY,
-            normal_balance: NormalBalance::Credit,
-            balance_policy: AccountBalancePolicy::Unrestricted,
-            balance_minor: 0,
-            held_minor: 0,
-            version: 1,
-            created_at: EpochMs::from_millis(1_700_000_000_000),
-            updated_at: EpochMs::from_millis(1_700_000_000_000),
-        }
+        LedgerAccount::try_from_persisted(
+            "rev:platform".to_owned(),
+            CurrencyCode::CNY,
+            NormalBalance::Credit,
+            AccountBalancePolicy::Unrestricted,
+            0,
+            0,
+            1,
+            EpochMs::from_millis(1_700_000_000_000),
+            EpochMs::from_millis(1_700_000_000_000),
+        )
+        .expect("revenue")
     }
 
     #[test]

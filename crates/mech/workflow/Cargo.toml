@@ -7,6 +7,8 @@ description = "Zero-Tokio pure finite state machine, multi-mode approval workflo
 
 [package.metadata.svrkit]
 role = "mechanism"
+pure_default = true
+io_modules = ["postgres", "sqlite", "testing"]
 
 [features]
 default = []

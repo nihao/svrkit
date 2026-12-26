@@ -8,9 +8,9 @@ use svrkit_core::{
     contains_corrupt_fact,
 };
 
-use crate::pure::{
-    JournalDraft, LedgerAccount, LedgerError, LedgerHold, NewLedgerAccount, PostJournalOutcome,
-    PostedJournal,
+use crate::hold::LedgerHold;
+use crate::journal::{
+    JournalDraft, LedgerAccount, LedgerError, NewLedgerAccount, PostJournalOutcome, PostedJournal,
 };
 
 /// Protocol-agnostic error returned by [`LedgerStore`] implementations.

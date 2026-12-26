@@ -6,13 +6,13 @@ use std::sync::Mutex;
 use svrkit_core::EpochMs;
 use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
 
-use crate::port::{PaymentStore, PaymentStoreError};
-use crate::pure::{
+use crate::intent::{
     ConvergenceEffect, PaymentConvergence, PaymentError, PaymentIntent, ProviderChargeSnapshot,
     ProviderEventReceipt, ProviderRefundSnapshot, ProviderRefundStatus, RefundConvergence,
     RefundIntent, converge_payment, converge_refund, plan_create_payment, plan_create_refund,
     record_charge_outcome, record_refund_outcome,
 };
+use crate::port::{PaymentStore, PaymentStoreError};
 
 #[derive(Debug, Default)]
 struct MemoryPaymentState {
@@ -67,9 +67,9 @@ impl PaymentStore for MemoryPaymentStore {
                 .get(existing_id)
                 .cloned()
                 .ok_or_else(|| PaymentStoreError::internal("missing existing payment"))?;
-            if existing.provider == provider
-                && existing.currency == currency
-                && existing.amount == amount
+            if existing.provider() == provider
+                && existing.currency() == currency
+                && existing.amount() == amount
             {
                 return Ok(existing);
             }
@@ -79,12 +79,13 @@ impl PaymentStore for MemoryPaymentStore {
                 },
             ));
         }
-        guard
-            .payments_by_trade_no
-            .insert(planned.merchant_trade_no.clone(), planned.intent_id.clone());
+        guard.payments_by_trade_no.insert(
+            planned.merchant_trade_no().to_owned(),
+            planned.intent_id().to_owned(),
+        );
         guard
             .payments
-            .insert(planned.intent_id.clone(), planned.clone());
+            .insert(planned.intent_id().to_owned(), planned.clone());
         Ok(planned)
     }
 
@@ -191,7 +192,7 @@ impl PaymentStore for MemoryPaymentStore {
     ) -> Result<(PaymentIntent, RefundIntent), PaymentStoreError> {
         let mut guard = self.lock()?;
         if let Some(existing) = guard.refunds.get(merchant_refund_no).cloned() {
-            if existing.payment_intent_id == payment_intent_id && existing.amount == amount {
+            if existing.payment_intent_id() == payment_intent_id && existing.amount() == amount {
                 let payment = guard
                     .payments
                     .get(payment_intent_id)
@@ -218,10 +219,10 @@ impl PaymentStore for MemoryPaymentStore {
             plan_create_refund(&payment, refund_id, merchant_refund_no, amount, now)?;
         guard
             .payments
-            .insert(next_payment.intent_id.clone(), next_payment.clone());
+            .insert(next_payment.intent_id().to_owned(), next_payment.clone());
         guard
             .refunds
-            .insert(refund.merchant_refund_no.clone(), refund.clone());
+            .insert(refund.merchant_refund_no().to_owned(), refund.clone());
         Ok((next_payment, refund))
     }
 
@@ -252,17 +253,17 @@ impl PaymentStore for MemoryPaymentStore {
             })?;
         let payment = guard
             .payments
-            .get(&refund.payment_intent_id)
+            .get(refund.payment_intent_id())
             .cloned()
             .ok_or_else(|| PaymentStoreError::internal("parent payment missing"))?;
         let conv = record_refund_outcome(&payment, &refund, provider_refund_no, outcome, now)?;
         if conv.effect == ConvergenceEffect::Transitioned {
             guard.payments.insert(
-                conv.next_payment.intent_id.clone(),
+                conv.next_payment.intent_id().to_owned(),
                 conv.next_payment.clone(),
             );
             guard.refunds.insert(
-                conv.next_refund.merchant_refund_no.clone(),
+                conv.next_refund.merchant_refund_no().to_owned(),
                 conv.next_refund.clone(),
             );
         }
@@ -286,17 +287,17 @@ impl PaymentStore for MemoryPaymentStore {
             })?;
         let payment = guard
             .payments
-            .get(&refund.payment_intent_id)
+            .get(refund.payment_intent_id())
             .cloned()
             .ok_or_else(|| PaymentStoreError::internal("parent payment missing"))?;
         let conv = converge_refund(&payment, &refund, snapshot, now)?;
         if conv.effect == ConvergenceEffect::Transitioned {
             guard.payments.insert(
-                conv.next_payment.intent_id.clone(),
+                conv.next_payment.intent_id().to_owned(),
                 conv.next_payment.clone(),
             );
             guard.refunds.insert(
-                conv.next_refund.merchant_refund_no.clone(),
+                conv.next_refund.merchant_refund_no().to_owned(),
                 conv.next_refund.clone(),
             );
         }
@@ -312,12 +313,12 @@ pub mod contract {
     use svrkit_core::EpochMs;
     use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
 
-    use crate::port::{PaymentStore, PaymentStoreError};
-    use crate::pure::{
+    use crate::intent::{
         ConvergenceEffect, PaymentError, PaymentStatus, ProviderChargeSnapshot,
         ProviderChargeStatus, ProviderEventReceipt, ProviderRefundSnapshot, ProviderRefundStatus,
         RefundStatus,
     };
+    use crate::port::{PaymentStore, PaymentStoreError};
 
     fn check(cond: bool, msg: impl Into<String>) -> Result<(), String> {
         if cond { Ok(()) } else { Err(msg.into()) }
@@ -350,7 +351,7 @@ pub mod contract {
             .await
             .map_err(|e| format!("create_payment_intent failed: {e}"))?;
         check_eq(
-            &created.status,
+            &created.status(),
             &PaymentStatus::PendingSubmission,
             "initial status",
         )?;
@@ -386,7 +387,7 @@ pub mod contract {
             "converge payment",
         )?;
         check_eq(
-            &conv.next.status,
+            &conv.next.status(),
             &PaymentStatus::Succeeded,
             "succeeded status",
         )?;
@@ -401,9 +402,13 @@ pub mod contract {
             )
             .await
             .map_err(|e| format!("reserve_refund_intent failed: {e}"))?;
-        check_eq(&p_res.pending_refund_minor, &600, "pending refund reserved")?;
         check_eq(
-            &r_res.status,
+            &p_res.pending_refund_minor(),
+            &600,
+            "pending refund reserved",
+        )?;
+        check_eq(
+            &r_res.status(),
             &RefundStatus::PendingSubmission,
             "refund pending",
         )?;
@@ -443,17 +448,17 @@ pub mod contract {
             .await
             .map_err(|e| format!("converge_refund failed: {e}"))?;
         check_eq(
-            &r_conv.next_refund.status,
+            &r_conv.next_refund.status(),
             &RefundStatus::Succeeded,
             "refund succeeded",
         )?;
         check_eq(
-            &r_conv.next_payment.refunded_minor,
+            &r_conv.next_payment.refunded_minor(),
             &600,
             "payment refunded minor",
         )?;
         check_eq(
-            &r_conv.next_payment.pending_refund_minor,
+            &r_conv.next_payment.pending_refund_minor(),
             &0,
             "payment pending cleared",
         )?;

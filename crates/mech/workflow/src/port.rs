@@ -11,7 +11,7 @@ use svrkit_core::{
     contains_corrupt_fact,
 };
 
-use crate::pure::{ApprovalEvent, ApprovalInstance, ApprovalTransition};
+use crate::approval::{ApprovalEvent, ApprovalInstance, ApprovalTransition};
 
 /// Protocol-agnostic error returned by [`WorkflowStore`] implementations.
 #[derive(Debug, thiserror::Error)]

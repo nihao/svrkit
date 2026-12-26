@@ -8,29 +8,27 @@
 //! - [`sqlite`] (`sqlite` feature): in-transaction SQLite persistence adapter.
 //! - [`postgres`] (`postgres` feature): schema-qualified PostgreSQL persistence adapter.
 
+pub mod approval;
+pub mod fsm;
 pub mod port;
 #[cfg(feature = "postgres")]
 pub mod postgres;
-mod pure;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use port::{WorkflowStore, WorkflowStoreError};
-pub use pure::approval;
-pub use pure::fsm;
-pub use pure::{
+pub use approval::{
     ApprovalCommand, ApprovalDecisionKind, ApprovalError, ApprovalEvent, ApprovalEventKind,
     ApprovalInstance, ApprovalPolicy, ApprovalStatus, ApprovalStepMode, ApprovalStepSpec,
-    ApprovalTransition, FsmError, FsmTransition, RecordedApproval, StateMachine,
-    StateMachineBuilder, TimeoutAction, WORKFLOW_EVENTS_TABLE, WORKFLOW_INSTANCES_TABLE,
+    ApprovalTransition, RecordedApproval, TimeoutAction, WORKFLOW_EVENTS_TABLE,
+    WORKFLOW_INSTANCES_TABLE,
 };
+pub use fsm::{FsmError, FsmTransition, StateMachine, StateMachineBuilder};
+pub use port::{WorkflowStore, WorkflowStoreError};
 
 #[cfg(feature = "sqlite")]
-pub use sqlite::{
-    SqliteWorkflowError, SqliteWorkflowPoolStore, SqliteWorkflowStore, workflow_schema_migration,
-};
+pub use sqlite::{SqliteWorkflowError, SqliteWorkflowPoolStore, SqliteWorkflowStore};
 
 #[cfg(feature = "postgres")]
 pub use postgres::{PgWorkflowError, PgWorkflowPoolStore, PgWorkflowStore};

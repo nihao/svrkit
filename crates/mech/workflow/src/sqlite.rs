@@ -3,7 +3,7 @@
 //!
 //! # Contract
 //! - **Caller-owned schema**: explicitly include [`SqliteWorkflowStore::schema_ddl`] or
-//!   [`workflow_schema_migration`] in application migrations; no hidden DDL runs on open.
+//!   `SqliteWorkflowStore::new().migration(...)` in application migrations; no hidden DDL runs on open.
 //! - **Optimistic concurrency**: [`SqliteWorkflowStore::commit_transition`] checks
 //!   `version = expected_version` before updating and returns [`SqliteWorkflowError::VersionConflict`]
 //!   on concurrent mutation.
@@ -14,10 +14,10 @@ use svrkit_sqlite::{Migration, SqliteError, SqlitePool, classify_sqlite_error_ch
 
 use crate::port::{WorkflowStore, WorkflowStoreError};
 
-use crate::pure::{
+use crate::approval::{
     ApprovalEvent, ApprovalEventKind, ApprovalInstance, ApprovalStatus, ApprovalTransition,
 };
-pub use crate::pure::{WORKFLOW_EVENTS_TABLE, WORKFLOW_INSTANCES_TABLE};
+pub use crate::approval::{WORKFLOW_EVENTS_TABLE, WORKFLOW_INSTANCES_TABLE};
 
 /// Explicit DDL for `workflow_instances` and `workflow_events` tables and indexes.
 const WORKFLOW_SCHEMA_DDL: &str = "\
@@ -48,12 +48,6 @@ CREATE TABLE IF NOT EXISTS workflow_events (
     PRIMARY KEY (instance_id, version),
     FOREIGN KEY (instance_id) REFERENCES workflow_instances(instance_id) ON DELETE CASCADE
 );";
-
-/// Constructs an explicit [`Migration`] creating the workflow tables at `version`.
-#[must_use]
-pub const fn workflow_schema_migration(version: i64) -> Migration {
-    SqliteWorkflowStore::new().migration(version)
-}
 
 /// Protocol-agnostic errors returned by SQLite workflow persistence operations.
 #[derive(Debug, thiserror::Error)]
@@ -469,14 +463,14 @@ mod tests {
     use svrkit_sqlite::SqlitePool;
 
     use super::*;
-    use crate::pure::{
+    use crate::approval::{
         ApprovalCommand, ApprovalPolicy, ApprovalStepMode, ApprovalStepSpec, TimeoutAction,
     };
 
     #[test]
     fn sqlite_workflow_persists_transitions_detects_version_conflict_and_finds_overdue() {
         let pool = SqlitePool::open_in_memory().expect("open");
-        pool.migrate(&[workflow_schema_migration(1)])
+        pool.migrate(&[SqliteWorkflowStore::new().migration(1)])
             .expect("migrate");
 
         let t0 = EpochMs::from_millis(1_700_000_000_000);
@@ -558,7 +552,7 @@ mod tests {
     #[tokio::test]
     async fn sqlite_workflow_pool_store_passes_shared_contract() {
         let pool = SqlitePool::open_in_memory().expect("pool");
-        pool.migrate(&[workflow_schema_migration(1)])
+        pool.migrate(&[SqliteWorkflowStore::new().migration(1)])
             .expect("migrate");
         let store = SqliteWorkflowPoolStore::new(pool);
         crate::testing::contract::run_workflow_contract(&store)

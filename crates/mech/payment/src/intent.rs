@@ -7,6 +7,15 @@ use svrkit_core::id::MAX_ID_LEN;
 use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
 use svrkit_core::{DataIntegrityError, EpochMs, is_valid_token};
 
+/// Canonical SQL table name for payment intents.
+pub const PAYMENT_INTENTS_TABLE: &str = "payment_intents";
+
+/// Canonical SQL table name for refund intents.
+pub const REFUND_INTENTS_TABLE: &str = "refund_intents";
+
+/// Canonical SQL table name for deduplicated provider webhook events.
+pub const PAYMENT_PROVIDER_EVENTS_TABLE: &str = "payment_provider_events";
+
 /// Exhaustive lifecycle status of a [`PaymentIntent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -224,114 +233,433 @@ impl From<PaymentError> for svrkit_core::ApplicationError {
     }
 }
 
-/// Persisted payment intent with strict refund headroom invariants.
+#[derive(Deserialize)]
+struct RawPaymentIntent {
+    intent_id: String,
+    merchant_trade_no: String,
+    provider: String,
+    provider_trade_no: Option<String>,
+    currency: CurrencyCode,
+    amount: NonNegativeMinorAmount,
+    captured_minor: i64,
+    refunded_minor: i64,
+    pending_refund_minor: i64,
+    status: PaymentStatus,
+    version: u64,
+    created_at: EpochMs,
+    updated_at: EpochMs,
+}
+
+/// Persisted payment intent with compile-time enforced refund headroom and capture invariants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawPaymentIntent")]
 pub struct PaymentIntent {
-    pub intent_id: String,
-    pub merchant_trade_no: String,
-    pub provider: String,
-    pub provider_trade_no: Option<String>,
-    pub currency: CurrencyCode,
-    pub amount: NonNegativeMinorAmount,
-    pub captured_minor: i64,
-    pub refunded_minor: i64,
-    pub pending_refund_minor: i64,
-    pub status: PaymentStatus,
-    pub version: u64,
-    pub created_at: EpochMs,
-    pub updated_at: EpochMs,
+    intent_id: String,
+    merchant_trade_no: String,
+    provider: String,
+    provider_trade_no: Option<String>,
+    currency: CurrencyCode,
+    amount: NonNegativeMinorAmount,
+    captured_minor: i64,
+    refunded_minor: i64,
+    pending_refund_minor: i64,
+    status: PaymentStatus,
+    version: u64,
+    created_at: EpochMs,
+    updated_at: EpochMs,
+}
+
+impl TryFrom<RawPaymentIntent> for PaymentIntent {
+    type Error = DataIntegrityError;
+
+    fn try_from(raw: RawPaymentIntent) -> Result<Self, Self::Error> {
+        Self::try_from_persisted(
+            raw.intent_id,
+            raw.merchant_trade_no,
+            raw.provider,
+            raw.provider_trade_no,
+            raw.currency,
+            raw.amount,
+            raw.captured_minor,
+            raw.refunded_minor,
+            raw.pending_refund_minor,
+            raw.status,
+            raw.version,
+            raw.created_at,
+            raw.updated_at,
+        )
+    }
 }
 
 impl PaymentIntent {
-    /// Remaining amount that can safely be reserved for new refunds.
-    pub fn refundable_minor(&self) -> Result<i64, DataIntegrityError> {
-        self.verify_integrity()?;
-        Ok(self.captured_minor - self.refunded_minor - self.pending_refund_minor)
-    }
-
-    /// Fails closed with [`DataIntegrityError`] if persisted fields breach core money invariants.
-    pub fn verify_integrity(&self) -> Result<(), DataIntegrityError> {
-        let amt = self.amount.as_i64();
+    /// Checked hydration boundary verifying all structural, capture, and refund ceiling invariants.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "1:1 persisted row hydration matching payment_intents schema"
+    )]
+    pub fn try_from_persisted(
+        intent_id: String,
+        merchant_trade_no: String,
+        provider: String,
+        provider_trade_no: Option<String>,
+        currency: CurrencyCode,
+        amount: NonNegativeMinorAmount,
+        captured_minor: i64,
+        refunded_minor: i64,
+        pending_refund_minor: i64,
+        status: PaymentStatus,
+        version: u64,
+        created_at: EpochMs,
+        updated_at: EpochMs,
+    ) -> Result<Self, DataIntegrityError> {
+        if validate_id(&intent_id, "intent_id").is_err()
+            || validate_id(&merchant_trade_no, "merchant_trade_no").is_err()
+            || validate_id(&provider, "provider").is_err()
+        {
+            return Err(DataIntegrityError::new(
+                PAYMENT_INTENTS_TABLE,
+                "intent_id",
+                "invalid persisted payment identifier",
+            ));
+        }
+        if let Some(ref trade_no) = provider_trade_no
+            && validate_id(trade_no, "provider_trade_no").is_err()
+        {
+            return Err(DataIntegrityError::new(
+                PAYMENT_INTENTS_TABLE,
+                "provider_trade_no",
+                "invalid persisted provider_trade_no",
+            ));
+        }
+        if version == 0 {
+            return Err(DataIntegrityError::new(
+                PAYMENT_INTENTS_TABLE,
+                "version",
+                "payment intent version must be >= 1",
+            ));
+        }
+        let amt = amount.as_i64();
         if amt <= 0 {
             return Err(DataIntegrityError::new(
-                super::PAYMENT_INTENTS_TABLE,
+                PAYMENT_INTENTS_TABLE,
                 "amount_minor",
                 "payment amount must be strictly positive",
             ));
         }
-        if self.captured_minor < 0
-            || self.captured_minor > amt
-            || self.refunded_minor < 0
-            || self.pending_refund_minor < 0
+        if captured_minor < 0
+            || captured_minor > amt
+            || refunded_minor < 0
+            || pending_refund_minor < 0
         {
             return Err(DataIntegrityError::new(
-                super::PAYMENT_INTENTS_TABLE,
+                PAYMENT_INTENTS_TABLE,
                 "captured_minor",
                 "negative or out-of-bounds captured/refunded minor units",
             ));
         }
-        let reserved_total = self
-            .refunded_minor
-            .checked_add(self.pending_refund_minor)
+        let reserved_total = refunded_minor
+            .checked_add(pending_refund_minor)
             .ok_or_else(|| {
                 DataIntegrityError::new(
-                    super::PAYMENT_INTENTS_TABLE,
+                    PAYMENT_INTENTS_TABLE,
                     "refunded_minor",
                     "refunded + pending_refund overflow",
                 )
             })?;
-        if reserved_total > self.captured_minor {
+        if reserved_total > captured_minor {
             return Err(DataIntegrityError::new(
-                super::PAYMENT_INTENTS_TABLE,
+                PAYMENT_INTENTS_TABLE,
                 "refunded_minor",
                 "cumulative refunded + pending_refund exceeds captured_minor",
             ));
         }
-        if self.status == PaymentStatus::Succeeded && self.captured_minor != amt {
+        if status == PaymentStatus::Succeeded && captured_minor != amt {
             return Err(DataIntegrityError::new(
-                super::PAYMENT_INTENTS_TABLE,
+                PAYMENT_INTENTS_TABLE,
                 "captured_minor",
                 "succeeded payment has captured_minor != amount_minor",
             ));
         }
-        if self.status != PaymentStatus::Succeeded && self.captured_minor != 0 {
+        if status != PaymentStatus::Succeeded && captured_minor != 0 {
             return Err(DataIntegrityError::new(
-                super::PAYMENT_INTENTS_TABLE,
+                PAYMENT_INTENTS_TABLE,
                 "captured_minor",
                 "non-succeeded payment has non-zero captured_minor",
             ));
         }
-        Ok(())
+        Ok(Self {
+            intent_id,
+            merchant_trade_no,
+            provider,
+            provider_trade_no,
+            currency,
+            amount,
+            captured_minor,
+            refunded_minor,
+            pending_refund_minor,
+            status,
+            version,
+            created_at,
+            updated_at,
+        })
+    }
+
+    #[must_use]
+    pub fn intent_id(&self) -> &str {
+        &self.intent_id
+    }
+
+    #[must_use]
+    pub fn merchant_trade_no(&self) -> &str {
+        &self.merchant_trade_no
+    }
+
+    #[must_use]
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    #[must_use]
+    pub fn provider_trade_no(&self) -> Option<&str> {
+        self.provider_trade_no.as_deref()
+    }
+
+    #[must_use]
+    pub const fn currency(&self) -> CurrencyCode {
+        self.currency
+    }
+
+    #[must_use]
+    pub const fn amount(&self) -> NonNegativeMinorAmount {
+        self.amount
+    }
+
+    #[must_use]
+    pub const fn captured_minor(&self) -> i64 {
+        self.captured_minor
+    }
+
+    #[must_use]
+    pub const fn refunded_minor(&self) -> i64 {
+        self.refunded_minor
+    }
+
+    #[must_use]
+    pub const fn pending_refund_minor(&self) -> i64 {
+        self.pending_refund_minor
+    }
+
+    #[must_use]
+    pub const fn status(&self) -> PaymentStatus {
+        self.status
+    }
+
+    #[must_use]
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    #[must_use]
+    pub const fn created_at(&self) -> EpochMs {
+        self.created_at
+    }
+
+    #[must_use]
+    pub const fn updated_at(&self) -> EpochMs {
+        self.updated_at
+    }
+
+    /// Remaining amount that can safely be reserved for new refunds.
+    #[must_use]
+    pub const fn refundable_minor(&self) -> i64 {
+        self.captured_minor - self.refunded_minor - self.pending_refund_minor
     }
 }
 
-/// Persisted refund intent linked to a [`PaymentIntent`].
+#[derive(Deserialize)]
+struct RawRefundIntent {
+    refund_id: String,
+    payment_intent_id: String,
+    merchant_trade_no: String,
+    merchant_refund_no: String,
+    provider: String,
+    provider_refund_no: Option<String>,
+    currency: CurrencyCode,
+    amount: NonNegativeMinorAmount,
+    status: RefundStatus,
+    version: u64,
+    created_at: EpochMs,
+    updated_at: EpochMs,
+}
+
+/// Persisted refund intent linked to a [`PaymentIntent`] with compile-time enforced invariants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawRefundIntent")]
 pub struct RefundIntent {
-    pub refund_id: String,
-    pub payment_intent_id: String,
-    pub merchant_trade_no: String,
-    pub merchant_refund_no: String,
-    pub provider: String,
-    pub provider_refund_no: Option<String>,
-    pub currency: CurrencyCode,
-    pub amount: NonNegativeMinorAmount,
-    pub status: RefundStatus,
-    pub version: u64,
-    pub created_at: EpochMs,
-    pub updated_at: EpochMs,
+    refund_id: String,
+    payment_intent_id: String,
+    merchant_trade_no: String,
+    merchant_refund_no: String,
+    provider: String,
+    provider_refund_no: Option<String>,
+    currency: CurrencyCode,
+    amount: NonNegativeMinorAmount,
+    status: RefundStatus,
+    version: u64,
+    created_at: EpochMs,
+    updated_at: EpochMs,
+}
+
+impl TryFrom<RawRefundIntent> for RefundIntent {
+    type Error = DataIntegrityError;
+
+    fn try_from(raw: RawRefundIntent) -> Result<Self, Self::Error> {
+        Self::try_from_persisted(
+            raw.refund_id,
+            raw.payment_intent_id,
+            raw.merchant_trade_no,
+            raw.merchant_refund_no,
+            raw.provider,
+            raw.provider_refund_no,
+            raw.currency,
+            raw.amount,
+            raw.status,
+            raw.version,
+            raw.created_at,
+            raw.updated_at,
+        )
+    }
 }
 
 impl RefundIntent {
-    pub fn verify_integrity(&self) -> Result<(), DataIntegrityError> {
-        if self.amount.as_i64() <= 0 {
+    /// Checked hydration boundary verifying all persisted refund intent invariants.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "1:1 persisted row hydration matching refund_intents schema"
+    )]
+    pub fn try_from_persisted(
+        refund_id: String,
+        payment_intent_id: String,
+        merchant_trade_no: String,
+        merchant_refund_no: String,
+        provider: String,
+        provider_refund_no: Option<String>,
+        currency: CurrencyCode,
+        amount: NonNegativeMinorAmount,
+        status: RefundStatus,
+        version: u64,
+        created_at: EpochMs,
+        updated_at: EpochMs,
+    ) -> Result<Self, DataIntegrityError> {
+        if validate_id(&refund_id, "refund_id").is_err()
+            || validate_id(&payment_intent_id, "payment_intent_id").is_err()
+            || validate_id(&merchant_trade_no, "merchant_trade_no").is_err()
+            || validate_id(&merchant_refund_no, "merchant_refund_no").is_err()
+            || validate_id(&provider, "provider").is_err()
+        {
             return Err(DataIntegrityError::new(
-                super::REFUND_INTENTS_TABLE,
+                REFUND_INTENTS_TABLE,
+                "refund_id",
+                "invalid persisted refund identifier",
+            ));
+        }
+        if let Some(ref refund_no) = provider_refund_no
+            && validate_id(refund_no, "provider_refund_no").is_err()
+        {
+            return Err(DataIntegrityError::new(
+                REFUND_INTENTS_TABLE,
+                "provider_refund_no",
+                "invalid persisted provider_refund_no",
+            ));
+        }
+        if version == 0 {
+            return Err(DataIntegrityError::new(
+                REFUND_INTENTS_TABLE,
+                "version",
+                "refund intent version must be >= 1",
+            ));
+        }
+        if amount.as_i64() <= 0 {
+            return Err(DataIntegrityError::new(
+                REFUND_INTENTS_TABLE,
                 "amount_minor",
                 "refund amount must be strictly positive",
             ));
         }
-        Ok(())
+        Ok(Self {
+            refund_id,
+            payment_intent_id,
+            merchant_trade_no,
+            merchant_refund_no,
+            provider,
+            provider_refund_no,
+            currency,
+            amount,
+            status,
+            version,
+            created_at,
+            updated_at,
+        })
+    }
+
+    #[must_use]
+    pub fn refund_id(&self) -> &str {
+        &self.refund_id
+    }
+
+    #[must_use]
+    pub fn payment_intent_id(&self) -> &str {
+        &self.payment_intent_id
+    }
+
+    #[must_use]
+    pub fn merchant_trade_no(&self) -> &str {
+        &self.merchant_trade_no
+    }
+
+    #[must_use]
+    pub fn merchant_refund_no(&self) -> &str {
+        &self.merchant_refund_no
+    }
+
+    #[must_use]
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    #[must_use]
+    pub fn provider_refund_no(&self) -> Option<&str> {
+        self.provider_refund_no.as_deref()
+    }
+
+    #[must_use]
+    pub const fn currency(&self) -> CurrencyCode {
+        self.currency
+    }
+
+    #[must_use]
+    pub const fn amount(&self) -> NonNegativeMinorAmount {
+        self.amount
+    }
+
+    #[must_use]
+    pub const fn status(&self) -> RefundStatus {
+        self.status
+    }
+
+    #[must_use]
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    #[must_use]
+    pub const fn created_at(&self) -> EpochMs {
+        self.created_at
+    }
+
+    #[must_use]
+    pub const fn updated_at(&self) -> EpochMs {
+        self.updated_at
     }
 }
 
@@ -464,7 +792,6 @@ pub fn record_charge_outcome(
     unknown_outcome: bool,
     now: EpochMs,
 ) -> Result<PaymentConvergence, PaymentError> {
-    intent.verify_integrity()?;
     let mut next = intent.clone();
     match intent.status {
         PaymentStatus::PendingSubmission => {
@@ -534,7 +861,6 @@ pub fn converge_payment(
     snapshot: &ProviderChargeSnapshot,
     now: EpochMs,
 ) -> Result<PaymentConvergence, PaymentError> {
-    intent.verify_integrity()?;
     if snapshot.merchant_trade_no != intent.merchant_trade_no {
         return Err(PaymentError::ProviderSnapshotMismatch {
             field: "merchant_trade_no",
@@ -736,13 +1062,13 @@ pub fn plan_create_refund(
     amount: NonNegativeMinorAmount,
     now: EpochMs,
 ) -> Result<(PaymentIntent, RefundIntent), PaymentError> {
-    let available = payment.refundable_minor()?;
     if payment.status != PaymentStatus::Succeeded {
         return Err(PaymentError::PaymentNotRefundable {
             intent_id: payment.intent_id.clone(),
             status: payment.status.as_str(),
         });
     }
+    let available = payment.refundable_minor();
     let refund_id = refund_id.into();
     let merchant_refund_no = merchant_refund_no.into();
     validate_id(&refund_id, "refund_id")?;
@@ -763,7 +1089,7 @@ pub fn plan_create_refund(
         .checked_add(amount.as_i64())
         .ok_or_else(|| {
             DataIntegrityError::new(
-                super::PAYMENT_INTENTS_TABLE,
+                PAYMENT_INTENTS_TABLE,
                 "pending_refund_minor",
                 "pending_refund_minor overflow",
             )
@@ -797,11 +1123,9 @@ pub fn record_refund_outcome(
     outcome: Option<ProviderRefundStatus>,
     now: EpochMs,
 ) -> Result<RefundConvergence, PaymentError> {
-    payment.verify_integrity()?;
-    refund.verify_integrity()?;
     if refund.payment_intent_id != payment.intent_id {
         return Err(PaymentError::Corrupt(DataIntegrityError::new(
-            super::REFUND_INTENTS_TABLE,
+            REFUND_INTENTS_TABLE,
             "payment_intent_id",
             "refund does not belong to payment intent",
         )));
@@ -855,11 +1179,9 @@ pub fn converge_refund(
     snapshot: &ProviderRefundSnapshot,
     now: EpochMs,
 ) -> Result<RefundConvergence, PaymentError> {
-    payment.verify_integrity()?;
-    refund.verify_integrity()?;
     if refund.payment_intent_id != payment.intent_id {
         return Err(PaymentError::Corrupt(DataIntegrityError::new(
-            super::REFUND_INTENTS_TABLE,
+            REFUND_INTENTS_TABLE,
             "payment_intent_id",
             "refund does not belong to payment intent",
         )));
@@ -1001,7 +1323,7 @@ pub fn converge_refund(
                 .filter(|&v| v >= 0)
                 .ok_or_else(|| {
                     DataIntegrityError::new(
-                        super::PAYMENT_INTENTS_TABLE,
+                        PAYMENT_INTENTS_TABLE,
                         "pending_refund_minor",
                         "pending_refund_minor smaller than settling refund",
                     )
@@ -1012,7 +1334,7 @@ pub fn converge_refund(
                 .filter(|&v| v <= next_payment.captured_minor)
                 .ok_or_else(|| {
                     DataIntegrityError::new(
-                        super::PAYMENT_INTENTS_TABLE,
+                        PAYMENT_INTENTS_TABLE,
                         "refunded_minor",
                         "refunded_minor exceeds captured_minor on settlement",
                     )
@@ -1052,7 +1374,7 @@ pub fn converge_refund(
                 .filter(|&v| v >= 0)
                 .ok_or_else(|| {
                     DataIntegrityError::new(
-                        super::PAYMENT_INTENTS_TABLE,
+                        PAYMENT_INTENTS_TABLE,
                         "pending_refund_minor",
                         "pending_refund_minor smaller than failed/closed refund",
                     )
@@ -1117,7 +1439,7 @@ mod tests {
             EpochMs::from_millis(t0.as_millis() + 500),
         )
         .expect("unknown");
-        assert_eq!(unk.next.status, PaymentStatus::OutcomeUnknown);
+        assert_eq!(unk.next.status(), PaymentStatus::OutcomeUnknown);
 
         // Query / webhook converges directly to Succeeded.
         let succ_snap = ProviderChargeSnapshot {
@@ -1135,8 +1457,8 @@ mod tests {
         )
         .expect("converge succeeded");
         assert_eq!(paid.effect, ConvergenceEffect::Transitioned);
-        assert_eq!(paid.next.status, PaymentStatus::Succeeded);
-        assert_eq!(paid.next.captured_minor, 1_000);
+        assert_eq!(paid.next.status(), PaymentStatus::Succeeded);
+        assert_eq!(paid.next.captured_minor(), 1_000);
 
         // Out-of-order stale Pending notification is a safe NoOp.
         let stale_snap = ProviderChargeSnapshot {
@@ -1150,7 +1472,7 @@ mod tests {
         )
         .expect("stale pending");
         assert_eq!(noop.effect, ConvergenceEffect::NoOp);
-        assert_eq!(noop.next.status, PaymentStatus::Succeeded);
+        assert_eq!(noop.next.status(), PaymentStatus::Succeeded);
 
         // Conflicting Failed after Succeeded fails closed.
         let conflict_snap = ProviderChargeSnapshot {
@@ -1175,8 +1497,8 @@ mod tests {
             EpochMs::from_millis(t0.as_millis() + 3_000),
         )
         .expect("r1");
-        assert_eq!(p_after_r1.pending_refund_minor, 600);
-        assert_eq!(p_after_r1.refundable_minor().expect("headroom"), 400);
+        assert_eq!(p_after_r1.pending_refund_minor(), 600);
+        assert_eq!(p_after_r1.refundable_minor(), 400);
 
         // Requesting 401 while 600 is pending is rejected!
         assert!(matches!(
@@ -1202,15 +1524,51 @@ mod tests {
                 merchant_trade_no: "mtn-1".to_owned(),
                 provider_refund_no: Some("pr-1".to_owned()),
                 currency: CurrencyCode::CNY,
-                amount: r1.amount,
+                amount: r1.amount(),
                 status: ProviderRefundStatus::Succeeded,
                 occurred_at: EpochMs::from_millis(t0.as_millis() + 4_000),
             },
             EpochMs::from_millis(t0.as_millis() + 4_000),
         )
         .expect("r1 done");
-        assert_eq!(r1_done.next_payment.pending_refund_minor, 0);
-        assert_eq!(r1_done.next_payment.refunded_minor, 600);
-        assert_eq!(r1_done.next_refund.status, RefundStatus::Succeeded);
+        assert_eq!(r1_done.next_payment.pending_refund_minor(), 0);
+        assert_eq!(r1_done.next_payment.refunded_minor(), 600);
+        assert_eq!(r1_done.next_refund.status(), RefundStatus::Succeeded);
+    }
+
+    #[test]
+    fn serde_deserialization_rejects_corrupt_payment_and_refund_invariants() {
+        let corrupt_payment = serde_json::json!({
+            "intent_id": "pi-bad",
+            "merchant_trade_no": "mtn-bad",
+            "provider": "gw",
+            "provider_trade_no": null,
+            "currency": "CNY",
+            "amount": 1000,
+            "captured_minor": 1000,
+            "refunded_minor": 600,
+            "pending_refund_minor": 500,
+            "status": "succeeded",
+            "version": 2,
+            "created_at": 1_700_000_000_000_i64,
+            "updated_at": 1_700_000_000_000_i64
+        });
+        assert!(serde_json::from_value::<PaymentIntent>(corrupt_payment).is_err());
+
+        let corrupt_refund = serde_json::json!({
+            "refund_id": "rf-bad",
+            "payment_intent_id": "pi-1",
+            "merchant_trade_no": "mtn-1",
+            "merchant_refund_no": "mrn-bad",
+            "provider": "gw",
+            "provider_refund_no": null,
+            "currency": "CNY",
+            "amount": 0,
+            "status": "pending_submission",
+            "version": 1,
+            "created_at": 1_700_000_000_000_i64,
+            "updated_at": 1_700_000_000_000_i64
+        });
+        assert!(serde_json::from_value::<RefundIntent>(corrupt_refund).is_err());
     }
 }

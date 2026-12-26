@@ -1,6 +1,6 @@
 //! Channel-neutral payment gateway and atomic storage ports for `svrkit-payment`.
 //!
-//! - **Gateway port**: 4-method RPITIT [`AsyncPaymentGateway`] + object-safe [`PaymentGateway`].
+//! - **Gateway port**: 4-method RPITIT [`PaymentGateway`] + object-safe [`DynPaymentGateway`].
 //! - **Storage port**: atomic RPITIT [`PaymentStore`] encapsulating transaction boundaries,
 //!   conditional refund-ceiling reservation, and `(provider, provider_event_id)` deduplication.
 
@@ -14,7 +14,7 @@ use svrkit_core::{
     contains_corrupt_fact,
 };
 
-use crate::pure::{
+use crate::intent::{
     PaymentConvergence, PaymentError, PaymentIntent, ProviderChargeSnapshot, ProviderEventReceipt,
     ProviderRefundSnapshot, ProviderRefundStatus, RefundConvergence, RefundIntent,
 };
@@ -153,8 +153,34 @@ impl ClassifyRetry for GatewayError {
     }
 }
 
-/// Object-safe 4-method payment gateway contract (`Arc<dyn PaymentGateway>`).
+/// Primary zero-allocation 4-method RPITIT payment gateway contract.
 pub trait PaymentGateway: Send + Sync {
+    /// Stable provider name (e.g. `"wechat_pay_v3"`, `"stripe"`).
+    fn provider_name(&self) -> &str;
+
+    fn create_charge(
+        &self,
+        request: &CreateChargeRequest,
+    ) -> impl Future<Output = Result<ChargeCreated, GatewayError>> + Send;
+
+    fn query_charge(
+        &self,
+        request: &QueryChargeRequest,
+    ) -> impl Future<Output = Result<ProviderChargeSnapshot, GatewayError>> + Send;
+
+    fn create_refund(
+        &self,
+        request: &CreateRefundRequest,
+    ) -> impl Future<Output = Result<RefundCreated, GatewayError>> + Send;
+
+    fn query_refund(
+        &self,
+        request: &QueryRefundRequest,
+    ) -> impl Future<Output = Result<ProviderRefundSnapshot, GatewayError>> + Send;
+}
+
+/// Object-safe dynamic-dispatch wrapper for [`PaymentGateway`] (`Arc<dyn DynPaymentGateway>`).
+pub trait DynPaymentGateway: Send + Sync {
     /// Stable provider name (e.g. `"wechat_pay_v3"`, `"stripe"`).
     fn provider_name(&self) -> &str;
 
@@ -179,62 +205,37 @@ pub trait PaymentGateway: Send + Sync {
     ) -> BoxFuture<'a, Result<ProviderRefundSnapshot, GatewayError>>;
 }
 
-/// Rust 2024 RPITIT extension trait for ergonomic async [`PaymentGateway`] implementations.
-pub trait AsyncPaymentGateway: Send + Sync {
-    fn provider_name(&self) -> &str;
-
-    fn create_charge(
-        &self,
-        request: &CreateChargeRequest,
-    ) -> impl Future<Output = Result<ChargeCreated, GatewayError>> + Send;
-
-    fn query_charge(
-        &self,
-        request: &QueryChargeRequest,
-    ) -> impl Future<Output = Result<ProviderChargeSnapshot, GatewayError>> + Send;
-
-    fn create_refund(
-        &self,
-        request: &CreateRefundRequest,
-    ) -> impl Future<Output = Result<RefundCreated, GatewayError>> + Send;
-
-    fn query_refund(
-        &self,
-        request: &QueryRefundRequest,
-    ) -> impl Future<Output = Result<ProviderRefundSnapshot, GatewayError>> + Send;
-}
-
-impl<T: AsyncPaymentGateway> PaymentGateway for T {
+impl<T: PaymentGateway> DynPaymentGateway for T {
     fn provider_name(&self) -> &str {
-        AsyncPaymentGateway::provider_name(self)
+        PaymentGateway::provider_name(self)
     }
 
     fn create_charge<'a>(
         &'a self,
         request: &'a CreateChargeRequest,
     ) -> BoxFuture<'a, Result<ChargeCreated, GatewayError>> {
-        Box::pin(AsyncPaymentGateway::create_charge(self, request))
+        Box::pin(PaymentGateway::create_charge(self, request))
     }
 
     fn query_charge<'a>(
         &'a self,
         request: &'a QueryChargeRequest,
     ) -> BoxFuture<'a, Result<ProviderChargeSnapshot, GatewayError>> {
-        Box::pin(AsyncPaymentGateway::query_charge(self, request))
+        Box::pin(PaymentGateway::query_charge(self, request))
     }
 
     fn create_refund<'a>(
         &'a self,
         request: &'a CreateRefundRequest,
     ) -> BoxFuture<'a, Result<RefundCreated, GatewayError>> {
-        Box::pin(AsyncPaymentGateway::create_refund(self, request))
+        Box::pin(PaymentGateway::create_refund(self, request))
     }
 
     fn query_refund<'a>(
         &'a self,
         request: &'a QueryRefundRequest,
     ) -> BoxFuture<'a, Result<ProviderRefundSnapshot, GatewayError>> {
-        Box::pin(AsyncPaymentGateway::query_refund(self, request))
+        Box::pin(PaymentGateway::query_refund(self, request))
     }
 }
 

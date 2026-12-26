@@ -6,12 +6,12 @@ use std::sync::Mutex;
 use svrkit_core::EpochMs;
 use svrkit_core::money::NonNegativeMinorAmount;
 
-use crate::port::{LedgerStore, LedgerStoreError};
-use crate::pure::{
-    JournalDraft, LedgerAccount, LedgerError, LedgerHold, NewLedgerAccount, PostJournalOutcome,
-    PostedJournal, ValidatedJournal, build_reversal_draft, plan_capture_hold, plan_place_hold,
-    plan_release_hold, validate_journal,
+use crate::hold::{LedgerHold, plan_capture_hold, plan_place_hold, plan_release_hold};
+use crate::journal::{
+    JournalDraft, LedgerAccount, LedgerError, NewLedgerAccount, PostJournalOutcome, PostedJournal,
+    ValidatedJournal, build_reversal_draft, validate_journal,
 };
+use crate::port::{LedgerStore, LedgerStoreError};
 
 #[derive(Debug, Default)]
 struct MemoryLedgerState {
@@ -71,35 +71,28 @@ fn post_validated_in_memory(
     let updates = validated.compute_account_updates(&accounts)?;
     for (account_id, new_balance_minor) in updates {
         if let Some(target) = guard.accounts.get_mut(&account_id) {
-            target.balance_minor = new_balance_minor;
-            target.version = target.version.saturating_add(1);
-            target.updated_at = draft.occurred_at;
+            target.apply_balance_update(new_balance_minor, draft.occurred_at);
         }
     }
 
-    let posted = PostedJournal {
-        journal_id: draft.journal_id.clone(),
-        journal_key: draft.journal_key.clone(),
-        currency: draft.currency,
-        lines: draft.lines.clone(),
-        reverses_journal_id: draft.reverses_journal_id.clone(),
-        metadata: draft.metadata.clone(),
-        occurred_at: draft.occurred_at,
-    };
+    let posted = PostedJournal::from_validated(validated);
     guard
         .journals
-        .insert(posted.journal_id.clone(), posted.clone());
+        .insert(posted.journal_id().to_owned(), posted.clone());
     guard.journals_by_key.insert(
-        posted.journal_key.clone(),
+        posted.journal_key().to_owned(),
         (
-            posted.journal_id.clone(),
+            posted.journal_id().to_owned(),
             validated.payload_sha256().to_owned(),
         ),
     );
-    if let Some(orig_id) = &posted.reverses_journal_id {
+    if let Some(orig_id) = posted.reverses_journal_id() {
         guard.reversals.insert(
-            orig_id.clone(),
-            (posted.journal_id.clone(), posted.journal_key.clone()),
+            orig_id.to_owned(),
+            (
+                posted.journal_id().to_owned(),
+                posted.journal_key().to_owned(),
+            ),
         );
     }
     Ok(PostJournalOutcome::Posted(posted))
@@ -119,18 +112,10 @@ impl LedgerStore for MemoryLedgerStore {
                 },
             ));
         }
-        let acct = LedgerAccount {
-            account_id: spec.account_id.clone(),
-            currency: spec.currency,
-            normal_balance: spec.normal_balance,
-            balance_policy: spec.balance_policy,
-            balance_minor: 0,
-            held_minor: 0,
-            version: 1,
-            created_at: now,
-            updated_at: now,
-        };
-        guard.accounts.insert(acct.account_id.clone(), acct.clone());
+        let acct = LedgerAccount::new_zero(spec, now);
+        guard
+            .accounts
+            .insert(acct.account_id().to_owned(), acct.clone());
         Ok(acct)
     }
 
@@ -208,7 +193,7 @@ impl LedgerStore for MemoryLedgerStore {
                 .get(existing_id)
                 .cloned()
                 .ok_or_else(|| LedgerStoreError::internal("missing existing hold"))?;
-            if existing.account_id == account_id && existing.amount == amount {
+            if existing.account_id() == account_id && existing.amount() == amount {
                 return Ok(existing);
             }
             return Err(LedgerStoreError::Ledger(LedgerError::IdempotencyConflict {
@@ -222,16 +207,14 @@ impl LedgerStore for MemoryLedgerStore {
         })?;
         let plan = plan_place_hold(&acct, hold_id, hold_key, amount, expires_at, now)?;
         if let Some(target) = guard.accounts.get_mut(account_id) {
-            target.held_minor = plan.next_held_minor;
-            target.version = target.version.saturating_add(1);
-            target.updated_at = now;
+            target.apply_held_update(plan.next_held_minor, now);
         }
         guard
             .holds_by_key
-            .insert(hold_key.to_owned(), plan.hold.hold_id.clone());
+            .insert(hold_key.to_owned(), plan.hold.hold_id().to_owned());
         guard
             .holds
-            .insert(plan.hold.hold_id.clone(), plan.hold.clone());
+            .insert(plan.hold.hold_id().to_owned(), plan.hold.clone());
         Ok(plan.hold)
     }
 
@@ -252,11 +235,11 @@ impl LedgerStore for MemoryLedgerStore {
         })?;
         let held_account = guard
             .accounts
-            .get(&hold.account_id)
+            .get(hold.account_id())
             .cloned()
             .ok_or_else(|| {
                 LedgerStoreError::Ledger(LedgerError::AccountNotFound {
-                    account_id: hold.account_id.clone(),
+                    account_id: hold.account_id().to_owned(),
                 })
             })?;
         let counter_account = guard
@@ -277,15 +260,13 @@ impl LedgerStore for MemoryLedgerStore {
             journal_key,
             now,
         )?;
-        if let Some(target) = guard.accounts.get_mut(&hold.account_id) {
-            target.held_minor = plan.next_held_minor;
-            target.version = target.version.saturating_add(1);
-            target.updated_at = now;
+        if let Some(target) = guard.accounts.get_mut(hold.account_id()) {
+            target.apply_held_update(plan.next_held_minor, now);
         }
         let posted = post_validated_in_memory(&mut guard, &plan.journal)?;
         guard
             .holds
-            .insert(plan.next_hold.hold_id.clone(), plan.next_hold.clone());
+            .insert(plan.next_hold.hold_id().to_owned(), plan.next_hold.clone());
         Ok((plan.next_hold, posted.journal().clone()))
     }
 
@@ -303,22 +284,20 @@ impl LedgerStore for MemoryLedgerStore {
         })?;
         let held_account = guard
             .accounts
-            .get(&hold.account_id)
+            .get(hold.account_id())
             .cloned()
             .ok_or_else(|| {
                 LedgerStoreError::Ledger(LedgerError::AccountNotFound {
-                    account_id: hold.account_id.clone(),
+                    account_id: hold.account_id().to_owned(),
                 })
             })?;
         let plan = plan_release_hold(&hold, &held_account, as_expired, now)?;
-        if let Some(target) = guard.accounts.get_mut(&hold.account_id) {
-            target.held_minor = plan.next_held_minor;
-            target.version = target.version.saturating_add(1);
-            target.updated_at = now;
+        if let Some(target) = guard.accounts.get_mut(hold.account_id()) {
+            target.apply_held_update(plan.next_held_minor, now);
         }
         guard
             .holds
-            .insert(plan.next_hold.hold_id.clone(), plan.next_hold.clone());
+            .insert(plan.next_hold.hold_id().to_owned(), plan.next_hold.clone());
         Ok(plan.next_hold)
     }
 }
@@ -331,10 +310,10 @@ pub mod contract {
     use svrkit_core::EpochMs;
     use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
 
-    use crate::port::LedgerStore;
-    use crate::pure::{
+    use crate::journal::{
         AccountBalancePolicy, JournalDraft, NewLedgerAccount, NormalBalance, PostingLine,
     };
+    use crate::port::LedgerStore;
 
     fn check(cond: bool, msg: impl Into<String>) -> Result<(), String> {
         if cond { Ok(()) } else { Err(msg.into()) }
@@ -434,11 +413,11 @@ pub mod contract {
             )
             .await
             .map_err(|e| format!("capture_hold failed: {e}"))?;
-        check_eq(&captured.captured_minor, &400, "captured minor")?;
-        check_eq(&captured.released_minor, &200, "released minor")?;
+        check_eq(&captured.captured_minor(), &400, "captured minor")?;
+        check_eq(&captured.released_minor(), &200, "released minor")?;
         check_eq(
-            &cap_journal.journal_id,
-            &"j-cap-contract".to_owned(),
+            &cap_journal.journal_id(),
+            &"j-cap-contract",
             "capture journal id",
         )?;
 
@@ -466,9 +445,9 @@ pub mod contract {
             .await
             .map_err(|e| format!("load rev failed: {e}"))?
             .ok_or_else(|| "rev missing".to_owned())?;
-        check_eq(&w.balance_minor, &1_000, "wallet restored balance")?;
-        check_eq(&w.held_minor, &0, "wallet restored held")?;
-        check_eq(&r.balance_minor, &0, "revenue reversed to 0")?;
+        check_eq(&w.balance_minor(), &1_000, "wallet restored balance")?;
+        check_eq(&w.held_minor(), &0, "wallet restored held")?;
+        check_eq(&r.balance_minor(), &0, "revenue reversed to 0")?;
 
         Ok(())
     }

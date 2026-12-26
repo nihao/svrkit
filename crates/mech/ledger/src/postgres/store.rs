@@ -1,30 +1,27 @@
-//! Schema-qualified PostgreSQL persistence adapter for double-entry ledgers and
-//! balance holds.
-//!
-//! All mutating methods take `&mut sqlx::Transaction<'_, Postgres>` and lock accounts strictly in
-//! ascending `account_id` order (`ORDER BY account_id ASC FOR UPDATE`) to prevent deadlocks across
-//! concurrent multi-account postings.
+//! Schema-qualified PostgreSQL double-entry ledger store (`PgLedgerStore`).
 
 use std::collections::BTreeMap;
 
 use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
 use svrkit_core::{ClassifyRetry, DataIntegrityError, EpochMs, RetryClass, contains_corrupt_fact};
-use svrkit_postgres::sqlx::{self, PgPool, Postgres, Transaction};
+use svrkit_postgres::sqlx::{self, Postgres, Transaction};
 use svrkit_postgres::{
     IdentifierError, PgTimestamp, QualifiedTable, classify_sqlx_error, validate_pg_identifier,
 };
 
-use crate::port::{LedgerStore, LedgerStoreError};
-
-use crate::pure::{
-    AccountBalancePolicy, EntryDirection, HoldStatus, JournalDraft, LEDGER_ACCOUNTS_TABLE,
-    LEDGER_ENTRIES_TABLE, LEDGER_HOLDS_TABLE, LEDGER_JOURNALS_TABLE, LedgerAccount, LedgerError,
-    LedgerHold, NewLedgerAccount, NormalBalance, PostJournalOutcome, PostedJournal, PostingLine,
-    ValidatedJournal, build_reversal_draft, plan_capture_hold, plan_place_hold, plan_release_hold,
-    validate_journal,
+use crate::hold::{
+    LEDGER_HOLDS_TABLE, LedgerHold, plan_capture_hold, plan_place_hold, plan_release_hold,
+};
+use crate::journal::{
+    EntryDirection, JournalDraft, LEDGER_ACCOUNTS_TABLE, LEDGER_ENTRIES_TABLE,
+    LEDGER_JOURNALS_TABLE, LedgerAccount, LedgerError, NewLedgerAccount, PostJournalOutcome,
+    PostedJournal, PostingLine, ValidatedJournal, build_reversal_draft, validate_journal,
 };
 
-/// Protocol-agnostic errors returned by PostgreSQL ledger persistence operations.
+use super::codec::{
+    PgAccountRow, PgHoldRow, PgJournalHeaderRow, parse_pg_account_row, parse_pg_hold_row,
+};
+
 #[derive(Debug, thiserror::Error)]
 pub enum PgLedgerError {
     #[error("{0}")]
@@ -125,59 +122,12 @@ impl PgLedgerStore {
     /// Generates explicit schema-qualified DDL safe under hardened `search_path = pg_catalog`.
     #[must_use]
     pub fn schema_ddl(&self) -> String {
-        let acct = self.q_accounts();
-        let jrnl = self.q_journals();
-        let ent = self.q_entries();
-        let hold = self.q_holds();
-        let schema = &self.schema;
-        format!(
-            "\
-CREATE TABLE IF NOT EXISTS {acct} (
-    account_id TEXT PRIMARY KEY,
-    currency TEXT NOT NULL,
-    normal_balance TEXT NOT NULL CHECK (normal_balance IN ('debit', 'credit')),
-    balance_policy TEXT NOT NULL CHECK (balance_policy IN ('unrestricted', 'non_negative_available')),
-    balance_minor BIGINT NOT NULL DEFAULT 0,
-    held_minor BIGINT NOT NULL DEFAULT 0 CHECK (held_minor >= 0),
-    version BIGINT NOT NULL DEFAULT 1 CHECK (version >= 1),
-    created_at TIMESTAMPTZ NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL,
-    CHECK (balance_policy <> 'non_negative_available' OR balance_minor - held_minor >= 0)
-);
-CREATE TABLE IF NOT EXISTS {jrnl} (
-    journal_id TEXT PRIMARY KEY,
-    journal_key TEXT NOT NULL UNIQUE,
-    currency TEXT NOT NULL,
-    payload_sha256 TEXT NOT NULL,
-    reverses_journal_id TEXT UNIQUE REFERENCES {jrnl}(journal_id),
-    metadata_json JSONB NOT NULL,
-    occurred_at TIMESTAMPTZ NOT NULL
-);
-CREATE TABLE IF NOT EXISTS {ent} (
-    journal_id TEXT NOT NULL REFERENCES {jrnl}(journal_id),
-    line_index INTEGER NOT NULL CHECK (line_index >= 0),
-    account_id TEXT NOT NULL REFERENCES {acct}(account_id),
-    direction TEXT NOT NULL CHECK (direction IN ('debit', 'credit')),
-    amount_minor BIGINT NOT NULL CHECK (amount_minor > 0),
-    memo TEXT,
-    PRIMARY KEY (journal_id, line_index)
-);
-CREATE INDEX IF NOT EXISTS \"idx_{schema}_ledger_entries_account\"
-    ON {ent} (account_id, journal_id);
-CREATE TABLE IF NOT EXISTS {hold} (
-    hold_id TEXT PRIMARY KEY,
-    hold_key TEXT NOT NULL UNIQUE,
-    account_id TEXT NOT NULL REFERENCES {acct}(account_id),
-    currency TEXT NOT NULL,
-    amount_minor BIGINT NOT NULL CHECK (amount_minor > 0),
-    captured_minor BIGINT NOT NULL DEFAULT 0 CHECK (captured_minor >= 0),
-    released_minor BIGINT NOT NULL DEFAULT 0 CHECK (released_minor >= 0),
-    status TEXT NOT NULL CHECK (status IN ('active', 'captured', 'released', 'expired')),
-    expires_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL,
-    CHECK (captured_minor + released_minor <= amount_minor)
-);"
+        super::ddl::build_ledger_schema_ddl(
+            &self.schema,
+            &self.q_accounts(),
+            &self.q_journals(),
+            &self.q_entries(),
+            &self.q_holds(),
         )
     }
 
@@ -210,17 +160,7 @@ CREATE TABLE IF NOT EXISTS {hold} (
                 account_id: spec.account_id.clone(),
             }));
         }
-        Ok(LedgerAccount {
-            account_id: spec.account_id.clone(),
-            currency: spec.currency,
-            normal_balance: spec.normal_balance,
-            balance_policy: spec.balance_policy,
-            balance_minor: 0,
-            held_minor: 0,
-            version: 1,
-            created_at: now,
-            updated_at: now,
-        })
+        Ok(LedgerAccount::new_zero(spec, now))
     }
 
     /// Loads a ledger account by ID inside `tx`.
@@ -332,7 +272,7 @@ CREATE TABLE IF NOT EXISTS {hold} (
         now: EpochMs,
     ) -> Result<LedgerHold, PgLedgerError> {
         if let Some(existing) = self.load_hold_by_key(tx, hold_key).await? {
-            if existing.account_id == account_id && existing.amount == amount {
+            if existing.account_id() == account_id && existing.amount() == amount {
                 return Ok(existing);
             }
             return Err(PgLedgerError::Ledger(LedgerError::IdempotencyConflict {
@@ -358,7 +298,7 @@ CREATE TABLE IF NOT EXISTS {hold} (
         sqlx::query(&upd_sql)
             .bind(plan.next_held_minor)
             .bind(PgTimestamp::new(now.to_micros()))
-            .bind(&account.account_id)
+            .bind(account.account_id())
             .execute(&mut **tx)
             .await?;
 
@@ -371,14 +311,14 @@ CREATE TABLE IF NOT EXISTS {hold} (
         );
         let ts = PgTimestamp::new(now.to_micros());
         sqlx::query(&ins_sql)
-            .bind(&plan.hold.hold_id)
-            .bind(&plan.hold.hold_key)
-            .bind(&plan.hold.account_id)
-            .bind(plan.hold.currency.as_str())
-            .bind(plan.hold.amount.as_i64())
+            .bind(plan.hold.hold_id())
+            .bind(plan.hold.hold_key())
+            .bind(plan.hold.account_id())
+            .bind(plan.hold.currency().as_str())
+            .bind(plan.hold.amount().as_i64())
             .bind(
                 plan.hold
-                    .expires_at
+                    .expires_at()
                     .map(|e| PgTimestamp::new(e.to_micros())),
             )
             .bind(ts)
@@ -427,13 +367,13 @@ CREATE TABLE IF NOT EXISTS {hold} (
                 hold_id: hold_id.to_owned(),
             }));
         };
-        let mut ids = vec![hold.account_id.clone(), counter_account_id.to_owned()];
+        let mut ids = vec![hold.account_id().to_owned(), counter_account_id.to_owned()];
         ids.sort();
         ids.dedup();
         let accounts = self.lock_accounts_ascending(tx, &ids).await?;
-        let Some(held_account) = accounts.get(&hold.account_id) else {
+        let Some(held_account) = accounts.get(hold.account_id()) else {
             return Err(PgLedgerError::Ledger(LedgerError::AccountNotFound {
-                account_id: hold.account_id,
+                account_id: hold.account_id().to_owned(),
             }));
         };
         let Some(counter_account) = accounts.get(counter_account_id) else {
@@ -460,7 +400,7 @@ CREATE TABLE IF NOT EXISTS {hold} (
         sqlx::query(&upd_acct)
             .bind(plan.next_held_minor)
             .bind(PgTimestamp::new(now.to_micros()))
-            .bind(&held_account.account_id)
+            .bind(held_account.account_id())
             .execute(&mut **tx)
             .await?;
 
@@ -473,11 +413,11 @@ CREATE TABLE IF NOT EXISTS {hold} (
              WHERE hold_id = $5"
         );
         sqlx::query(&upd_hold)
-            .bind(plan.next_hold.status.as_str())
-            .bind(plan.next_hold.captured_minor)
-            .bind(plan.next_hold.released_minor)
+            .bind(plan.next_hold.status().as_str())
+            .bind(plan.next_hold.captured_minor())
+            .bind(plan.next_hold.released_minor())
             .bind(PgTimestamp::new(now.to_micros()))
-            .bind(&plan.next_hold.hold_id)
+            .bind(plan.next_hold.hold_id())
             .execute(&mut **tx)
             .await?;
 
@@ -498,11 +438,11 @@ CREATE TABLE IF NOT EXISTS {hold} (
             }));
         };
         let accounts = self
-            .lock_accounts_ascending(tx, core::slice::from_ref(&hold.account_id))
+            .lock_accounts_ascending(tx, &[hold.account_id().to_owned()])
             .await?;
-        let Some(held_account) = accounts.get(&hold.account_id) else {
+        let Some(held_account) = accounts.get(hold.account_id()) else {
             return Err(PgLedgerError::Ledger(LedgerError::AccountNotFound {
-                account_id: hold.account_id,
+                account_id: hold.account_id().to_owned(),
             }));
         };
         let plan = plan_release_hold(&hold, held_account, as_expired, now)?;
@@ -515,7 +455,7 @@ CREATE TABLE IF NOT EXISTS {hold} (
         sqlx::query(&upd_acct)
             .bind(plan.next_held_minor)
             .bind(PgTimestamp::new(now.to_micros()))
-            .bind(&held_account.account_id)
+            .bind(held_account.account_id())
             .execute(&mut **tx)
             .await?;
 
@@ -526,10 +466,10 @@ CREATE TABLE IF NOT EXISTS {hold} (
              WHERE hold_id = $4"
         );
         sqlx::query(&upd_hold)
-            .bind(plan.next_hold.status.as_str())
-            .bind(plan.next_hold.released_minor)
+            .bind(plan.next_hold.status().as_str())
+            .bind(plan.next_hold.released_minor())
             .bind(PgTimestamp::new(now.to_micros()))
-            .bind(&plan.next_hold.hold_id)
+            .bind(plan.next_hold.hold_id())
             .execute(&mut **tx)
             .await?;
 
@@ -557,7 +497,7 @@ CREATE TABLE IF NOT EXISTS {hold} (
         let mut map = BTreeMap::new();
         for row in rows {
             let acct = parse_pg_account_row(row)?;
-            map.insert(acct.account_id.clone(), acct);
+            map.insert(acct.account_id().to_owned(), acct);
         }
         Ok(map)
     }
@@ -647,15 +587,9 @@ CREATE TABLE IF NOT EXISTS {hold} (
                 .await?;
         }
 
-        Ok(PostJournalOutcome::Posted(PostedJournal {
-            journal_id: draft.journal_id.clone(),
-            journal_key: draft.journal_key.clone(),
-            currency: draft.currency,
-            lines: draft.lines.clone(),
-            reverses_journal_id: draft.reverses_journal_id.clone(),
-            metadata: draft.metadata.clone(),
-            occurred_at: draft.occurred_at,
-        }))
+        Ok(PostJournalOutcome::Posted(PostedJournal::from_validated(
+            validated,
+        )))
     }
 
     async fn hydrate_journal(
@@ -713,15 +647,15 @@ CREATE TABLE IF NOT EXISTS {hold} (
                 "persisted journal violates double-entry conservation",
             )));
         }
-        Ok(PostedJournal {
+        Ok(PostedJournal::try_from_persisted(
             journal_id,
             journal_key,
             currency,
             lines,
             reverses_journal_id,
             metadata,
-            occurred_at: EpochMs::from_micros_trunc(occurred_at.into_inner()),
-        })
+            EpochMs::from_micros_trunc(occurred_at.into_inner()),
+        )?)
     }
 
     async fn load_hold_for_update(
@@ -758,283 +692,5 @@ CREATE TABLE IF NOT EXISTS {hold} (
             .fetch_optional(&mut **tx)
             .await?;
         row.map(parse_pg_hold_row).transpose()
-    }
-}
-
-type PgAccountRow = (
-    String,
-    String,
-    String,
-    String,
-    i64,
-    i64,
-    i64,
-    PgTimestamp,
-    PgTimestamp,
-);
-type PgJournalHeaderRow = (
-    String,
-    String,
-    String,
-    Option<String>,
-    serde_json::Value,
-    PgTimestamp,
-);
-type PgHoldRow = (
-    String,
-    String,
-    String,
-    String,
-    i64,
-    i64,
-    i64,
-    String,
-    Option<PgTimestamp>,
-    PgTimestamp,
-    PgTimestamp,
-);
-
-fn parse_pg_account_row(row: PgAccountRow) -> Result<LedgerAccount, PgLedgerError> {
-    let (id, curr_raw, norm_raw, pol_raw, balance, held, ver_raw, created, updated) = row;
-    let currency = CurrencyCode::parse(&curr_raw).map_err(|_| {
-        DataIntegrityError::new(LEDGER_ACCOUNTS_TABLE, "currency", "invalid currency code")
-    })?;
-    let normal_balance = NormalBalance::parse(&norm_raw).ok_or_else(|| {
-        DataIntegrityError::new(
-            LEDGER_ACCOUNTS_TABLE,
-            "normal_balance",
-            "unrecognized normal_balance",
-        )
-    })?;
-    let balance_policy = AccountBalancePolicy::parse(&pol_raw).ok_or_else(|| {
-        DataIntegrityError::new(
-            LEDGER_ACCOUNTS_TABLE,
-            "balance_policy",
-            "unrecognized balance_policy",
-        )
-    })?;
-    let version = u64::try_from(ver_raw).map_err(|_| {
-        DataIntegrityError::new(LEDGER_ACCOUNTS_TABLE, "version", "negative version")
-    })?;
-    let acct = LedgerAccount {
-        account_id: id,
-        currency,
-        normal_balance,
-        balance_policy,
-        balance_minor: balance,
-        held_minor: held,
-        version,
-        created_at: EpochMs::from_micros_trunc(created.into_inner()),
-        updated_at: EpochMs::from_micros_trunc(updated.into_inner()),
-    };
-    let _ = acct.available_minor()?;
-    Ok(acct)
-}
-
-fn parse_pg_hold_row(row: PgHoldRow) -> Result<LedgerHold, PgLedgerError> {
-    let (
-        hold_id,
-        hold_key,
-        account_id,
-        curr_raw,
-        amt_raw,
-        captured_minor,
-        released_minor,
-        status_raw,
-        expires_at,
-        created,
-        updated,
-    ) = row;
-    let currency = CurrencyCode::parse(&curr_raw).map_err(|_| {
-        DataIntegrityError::new(LEDGER_HOLDS_TABLE, "currency", "invalid currency code")
-    })?;
-    let amount = NonNegativeMinorAmount::new(amt_raw).map_err(|_| {
-        DataIntegrityError::new(LEDGER_HOLDS_TABLE, "amount_minor", "negative hold amount")
-    })?;
-    let status = HoldStatus::parse(&status_raw).ok_or_else(|| {
-        DataIntegrityError::new(LEDGER_HOLDS_TABLE, "status", "unrecognized hold status")
-    })?;
-    let hold = LedgerHold {
-        hold_id,
-        hold_key,
-        account_id,
-        currency,
-        amount,
-        captured_minor,
-        released_minor,
-        status,
-        expires_at: expires_at.map(|t| EpochMs::from_micros_trunc(t.into_inner())),
-        created_at: EpochMs::from_micros_trunc(created.into_inner()),
-        updated_at: EpochMs::from_micros_trunc(updated.into_inner()),
-    };
-    hold.verify_integrity()?;
-    Ok(hold)
-}
-
-impl From<PgLedgerError> for LedgerStoreError {
-    fn from(err: PgLedgerError) -> Self {
-        match err {
-            PgLedgerError::Ledger(err) => Self::Ledger(err),
-            PgLedgerError::Corrupt(fact) => Self::Corrupt(fact),
-            PgLedgerError::Database(raw) => match classify_sqlx_error(&raw) {
-                RetryClass::Transient => Self::unavailable(raw.to_string()),
-                RetryClass::Permanent | RetryClass::UnknownOutcome => {
-                    Self::internal(raw.to_string())
-                }
-            },
-        }
-    }
-}
-
-/// Pool-backed PostgreSQL ledger adapter implementing [`LedgerStore`] with atomic per-operation
-/// transactions.
-#[derive(Debug, Clone)]
-pub struct PgLedgerPoolStore {
-    pool: PgPool,
-    store: PgLedgerStore,
-}
-
-impl PgLedgerPoolStore {
-    /// Wraps `pool` and schema-qualified `store` for atomic [`LedgerStore`] operations.
-    #[must_use]
-    pub const fn new(pool: PgPool, store: PgLedgerStore) -> Self {
-        Self { pool, store }
-    }
-}
-
-impl LedgerStore for PgLedgerPoolStore {
-    async fn create_account(
-        &self,
-        spec: &NewLedgerAccount,
-        now: EpochMs,
-    ) -> Result<LedgerAccount, LedgerStoreError> {
-        let mut tx = self.pool.begin().await.map_err(PgLedgerError::Database)?;
-        let out = self.store.create_account(&mut tx, spec, now).await?;
-        tx.commit().await.map_err(PgLedgerError::Database)?;
-        Ok(out)
-    }
-
-    async fn load_account(
-        &self,
-        account_id: &str,
-    ) -> Result<Option<LedgerAccount>, LedgerStoreError> {
-        let mut tx = self.pool.begin().await.map_err(PgLedgerError::Database)?;
-        let out = self.store.load_account(&mut tx, account_id).await?;
-        tx.commit().await.map_err(PgLedgerError::Database)?;
-        Ok(out)
-    }
-
-    async fn load_journal(
-        &self,
-        journal_id: &str,
-    ) -> Result<Option<PostedJournal>, LedgerStoreError> {
-        let mut tx = self.pool.begin().await.map_err(PgLedgerError::Database)?;
-        let out = self.store.load_journal(&mut tx, journal_id).await?;
-        tx.commit().await.map_err(PgLedgerError::Database)?;
-        Ok(out)
-    }
-
-    async fn post_journal(
-        &self,
-        draft: &JournalDraft,
-    ) -> Result<PostJournalOutcome, LedgerStoreError> {
-        let mut tx = self.pool.begin().await.map_err(PgLedgerError::Database)?;
-        let out = self.store.post_journal(&mut tx, draft).await?;
-        tx.commit().await.map_err(PgLedgerError::Database)?;
-        Ok(out)
-    }
-
-    async fn reverse_journal(
-        &self,
-        original_journal_id: &str,
-        reversal_id: &str,
-        reversal_key: &str,
-        now: EpochMs,
-    ) -> Result<PostJournalOutcome, LedgerStoreError> {
-        let mut tx = self.pool.begin().await.map_err(PgLedgerError::Database)?;
-        let out = self
-            .store
-            .reverse_journal(&mut tx, original_journal_id, reversal_id, reversal_key, now)
-            .await?;
-        tx.commit().await.map_err(PgLedgerError::Database)?;
-        Ok(out)
-    }
-
-    async fn place_hold(
-        &self,
-        account_id: &str,
-        hold_id: &str,
-        hold_key: &str,
-        amount: NonNegativeMinorAmount,
-        expires_at: Option<EpochMs>,
-        now: EpochMs,
-    ) -> Result<LedgerHold, LedgerStoreError> {
-        let mut tx = self.pool.begin().await.map_err(PgLedgerError::Database)?;
-        let out = self
-            .store
-            .place_hold(
-                &mut tx, account_id, hold_id, hold_key, amount, expires_at, now,
-            )
-            .await?;
-        tx.commit().await.map_err(PgLedgerError::Database)?;
-        Ok(out)
-    }
-
-    async fn capture_hold(
-        &self,
-        hold_id: &str,
-        capture_amount: NonNegativeMinorAmount,
-        counter_account_id: &str,
-        journal_id: &str,
-        journal_key: &str,
-        now: EpochMs,
-    ) -> Result<(LedgerHold, PostedJournal), LedgerStoreError> {
-        let mut tx = self.pool.begin().await.map_err(PgLedgerError::Database)?;
-        let out = self
-            .store
-            .capture_hold(
-                &mut tx,
-                hold_id,
-                capture_amount,
-                counter_account_id,
-                journal_id,
-                journal_key,
-                now,
-            )
-            .await?;
-        tx.commit().await.map_err(PgLedgerError::Database)?;
-        Ok(out)
-    }
-
-    async fn release_hold(
-        &self,
-        hold_id: &str,
-        as_expired: bool,
-        now: EpochMs,
-    ) -> Result<LedgerHold, LedgerStoreError> {
-        let mut tx = self.pool.begin().await.map_err(PgLedgerError::Database)?;
-        let out = self
-            .store
-            .release_hold(&mut tx, hold_id, as_expired, now)
-            .await?;
-        tx.commit().await.map_err(PgLedgerError::Database)?;
-        Ok(out)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pg_ledger_schema_ddl_is_schema_qualified_with_integrity_checks() {
-        let store = PgLedgerStore::new("finance").expect("store");
-        let ddl = store.schema_ddl();
-        assert!(ddl.contains("\"finance\".\"ledger_accounts\""));
-        assert!(ddl.contains("\"finance\".\"ledger_journals\""));
-        assert!(ddl.contains("\"finance\".\"ledger_entries\""));
-        assert!(ddl.contains("\"finance\".\"ledger_holds\""));
-        assert!(ddl.contains("idx_finance_ledger_entries_account"));
-        assert!(ddl.contains("CHECK (captured_minor + released_minor <= amount_minor)"));
     }
 }

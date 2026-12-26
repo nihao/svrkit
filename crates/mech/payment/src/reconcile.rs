@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use svrkit_core::money::CurrencyCode;
 
-use super::intent::{PaymentStatus, ProviderChargeStatus};
+use crate::intent::{PaymentStatus, ProviderChargeStatus};
 
 /// Local payment settlement record fed into [`reconcile_settlements`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

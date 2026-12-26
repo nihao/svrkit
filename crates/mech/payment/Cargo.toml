@@ -7,6 +7,8 @@ description = "Zero-Tokio channel-neutral payment & refund intent state machine,
 
 [package.metadata.svrkit]
 role = "mechanism"
+pure_default = true
+io_modules = ["postgres", "sqlite", "testing"]
 
 [features]
 default = []

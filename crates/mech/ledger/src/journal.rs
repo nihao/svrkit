@@ -8,6 +8,15 @@ use svrkit_core::id::MAX_ID_LEN;
 use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
 use svrkit_core::{DataIntegrityError, EpochMs, compute_payload_sha256, is_valid_token};
 
+/// Canonical table name for persisted ledger accounts.
+pub const LEDGER_ACCOUNTS_TABLE: &str = "ledger_accounts";
+
+/// Canonical table name for immutable posted journal headers.
+pub const LEDGER_JOURNALS_TABLE: &str = "ledger_journals";
+
+/// Canonical table name for double-entry posting lines.
+pub const LEDGER_ENTRIES_TABLE: &str = "ledger_entries";
+
 /// Accounting normal balance direction of a ledger account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -248,40 +257,202 @@ impl NewLedgerAccount {
     }
 }
 
-/// Persisted snapshot of a ledger account.
+#[derive(Deserialize)]
+struct RawLedgerAccount {
+    account_id: String,
+    currency: CurrencyCode,
+    normal_balance: NormalBalance,
+    balance_policy: AccountBalancePolicy,
+    balance_minor: i64,
+    held_minor: i64,
+    version: u64,
+    created_at: EpochMs,
+    updated_at: EpochMs,
+}
+
+/// Persisted snapshot of a ledger account with compile-time structural invariants.
+///
+/// Constructed only via [`LedgerAccount::try_from_persisted`] (or validated serde
+/// deserialization), guaranteeing:
+/// - Valid non-empty `account_id`
+/// - `held_minor >= 0` and `version >= 1`
+/// - `balance_minor - held_minor` does not overflow
+/// - If `balance_policy == AccountBalancePolicy::NonNegativeAvailable`, `available_minor() >= 0`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawLedgerAccount")]
 pub struct LedgerAccount {
-    pub account_id: String,
-    pub currency: CurrencyCode,
-    pub normal_balance: NormalBalance,
-    pub balance_policy: AccountBalancePolicy,
-    pub balance_minor: i64,
-    pub held_minor: i64,
-    pub version: u64,
-    pub created_at: EpochMs,
-    pub updated_at: EpochMs,
+    account_id: String,
+    currency: CurrencyCode,
+    normal_balance: NormalBalance,
+    balance_policy: AccountBalancePolicy,
+    balance_minor: i64,
+    held_minor: i64,
+    version: u64,
+    created_at: EpochMs,
+    updated_at: EpochMs,
+}
+
+impl TryFrom<RawLedgerAccount> for LedgerAccount {
+    type Error = DataIntegrityError;
+
+    fn try_from(raw: RawLedgerAccount) -> Result<Self, Self::Error> {
+        Self::try_from_persisted(
+            raw.account_id,
+            raw.currency,
+            raw.normal_balance,
+            raw.balance_policy,
+            raw.balance_minor,
+            raw.held_minor,
+            raw.version,
+            raw.created_at,
+            raw.updated_at,
+        )
+    }
 }
 
 impl LedgerAccount {
-    /// Computes available balance (`balance_minor - held_minor`), failing closed with
-    /// [`DataIntegrityError`] if `held_minor < 0` or overflows.
-    pub fn available_minor(&self) -> Result<i64, DataIntegrityError> {
-        if self.held_minor < 0 {
+    /// Checked hydration boundary constructing a [`LedgerAccount`] from persisted fields.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "1:1 persisted row hydration matching ledger_accounts schema"
+    )]
+    pub fn try_from_persisted(
+        account_id: String,
+        currency: CurrencyCode,
+        normal_balance: NormalBalance,
+        balance_policy: AccountBalancePolicy,
+        balance_minor: i64,
+        held_minor: i64,
+        version: u64,
+        created_at: EpochMs,
+        updated_at: EpochMs,
+    ) -> Result<Self, DataIntegrityError> {
+        if validate_id(&account_id, "account_id").is_err() {
             return Err(DataIntegrityError::new(
-                super::LEDGER_ACCOUNTS_TABLE,
+                LEDGER_ACCOUNTS_TABLE,
+                "account_id",
+                "invalid persisted account_id",
+            ));
+        }
+        if held_minor < 0 {
+            return Err(DataIntegrityError::new(
+                LEDGER_ACCOUNTS_TABLE,
                 "held_minor",
                 "negative held_minor balance",
             ));
         }
+        if version == 0 {
+            return Err(DataIntegrityError::new(
+                LEDGER_ACCOUNTS_TABLE,
+                "version",
+                "account version must be >= 1",
+            ));
+        }
+        let available = balance_minor.checked_sub(held_minor).ok_or_else(|| {
+            DataIntegrityError::new(
+                LEDGER_ACCOUNTS_TABLE,
+                "balance_minor",
+                "available balance subtraction overflow",
+            )
+        })?;
+        if balance_policy == AccountBalancePolicy::NonNegativeAvailable && available < 0 {
+            return Err(DataIntegrityError::new(
+                LEDGER_ACCOUNTS_TABLE,
+                "balance_minor",
+                "non_negative_available account has negative available balance",
+            ));
+        }
+        Ok(Self {
+            account_id,
+            currency,
+            normal_balance,
+            balance_policy,
+            balance_minor,
+            held_minor,
+            version,
+            created_at,
+            updated_at,
+        })
+    }
+
+    #[must_use]
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    #[must_use]
+    pub const fn currency(&self) -> CurrencyCode {
+        self.currency
+    }
+
+    #[must_use]
+    pub const fn normal_balance(&self) -> NormalBalance {
+        self.normal_balance
+    }
+
+    #[must_use]
+    pub const fn balance_policy(&self) -> AccountBalancePolicy {
+        self.balance_policy
+    }
+
+    #[must_use]
+    pub const fn balance_minor(&self) -> i64 {
         self.balance_minor
-            .checked_sub(self.held_minor)
-            .ok_or_else(|| {
-                DataIntegrityError::new(
-                    super::LEDGER_ACCOUNTS_TABLE,
-                    "balance_minor",
-                    "available balance subtraction overflow",
-                )
-            })
+    }
+
+    #[must_use]
+    pub const fn held_minor(&self) -> i64 {
+        self.held_minor
+    }
+
+    #[must_use]
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    #[must_use]
+    pub const fn created_at(&self) -> EpochMs {
+        self.created_at
+    }
+
+    #[must_use]
+    pub const fn updated_at(&self) -> EpochMs {
+        self.updated_at
+    }
+
+    /// Returns available balance (`balance_minor - held_minor`), guaranteed non-overflowing by
+    /// construction invariants.
+    #[must_use]
+    pub const fn available_minor(&self) -> i64 {
+        self.balance_minor.saturating_sub(self.held_minor)
+    }
+
+    pub(crate) fn new_zero(spec: &NewLedgerAccount, now: EpochMs) -> Self {
+        Self {
+            account_id: spec.account_id.clone(),
+            currency: spec.currency,
+            normal_balance: spec.normal_balance,
+            balance_policy: spec.balance_policy,
+            balance_minor: 0,
+            held_minor: 0,
+            version: 1,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) fn apply_balance_update(&mut self, new_balance_minor: i64, now: EpochMs) {
+        self.balance_minor = new_balance_minor;
+        self.version = self.version.saturating_add(1);
+        self.updated_at = now;
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) fn apply_held_update(&mut self, new_held_minor: i64, now: EpochMs) {
+        self.held_minor = new_held_minor;
+        self.version = self.version.saturating_add(1);
+        self.updated_at = now;
     }
 }
 
@@ -448,7 +619,6 @@ impl ValidatedJournal {
                 .ok_or(LedgerError::ArithmeticOverflow)?;
             let new_balance =
                 i64::try_from(new_balance_i128).map_err(|_| LedgerError::ArithmeticOverflow)?;
-            let _ = acct.available_minor()?;
             if acct.balance_policy == AccountBalancePolicy::NonNegativeAvailable {
                 let new_available = new_balance_i128
                     .checked_sub(i128::from(acct.held_minor))
@@ -465,16 +635,184 @@ impl ValidatedJournal {
     }
 }
 
-/// Immutable posted journal persisted in the ledger.
+#[derive(Deserialize)]
+struct RawPostedJournal {
+    journal_id: String,
+    journal_key: String,
+    currency: CurrencyCode,
+    lines: Vec<PostingLine>,
+    reverses_journal_id: Option<String>,
+    metadata: serde_json::Value,
+    occurred_at: EpochMs,
+}
+
+/// Immutable posted journal persisted in the ledger with compile-time structural invariants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawPostedJournal")]
 pub struct PostedJournal {
-    pub journal_id: String,
-    pub journal_key: String,
-    pub currency: CurrencyCode,
-    pub lines: Vec<PostingLine>,
-    pub reverses_journal_id: Option<String>,
-    pub metadata: serde_json::Value,
-    pub occurred_at: EpochMs,
+    journal_id: String,
+    journal_key: String,
+    currency: CurrencyCode,
+    lines: Vec<PostingLine>,
+    reverses_journal_id: Option<String>,
+    metadata: serde_json::Value,
+    occurred_at: EpochMs,
+}
+
+impl TryFrom<RawPostedJournal> for PostedJournal {
+    type Error = DataIntegrityError;
+
+    fn try_from(raw: RawPostedJournal) -> Result<Self, Self::Error> {
+        Self::try_from_persisted(
+            raw.journal_id,
+            raw.journal_key,
+            raw.currency,
+            raw.lines,
+            raw.reverses_journal_id,
+            raw.metadata,
+            raw.occurred_at,
+        )
+    }
+}
+
+impl PostedJournal {
+    /// Checked hydration boundary constructing a [`PostedJournal`] from persisted fields.
+    pub fn try_from_persisted(
+        journal_id: String,
+        journal_key: String,
+        currency: CurrencyCode,
+        lines: Vec<PostingLine>,
+        reverses_journal_id: Option<String>,
+        metadata: serde_json::Value,
+        occurred_at: EpochMs,
+    ) -> Result<Self, DataIntegrityError> {
+        if validate_id(&journal_id, "journal_id").is_err() {
+            return Err(DataIntegrityError::new(
+                LEDGER_JOURNALS_TABLE,
+                "journal_id",
+                "invalid persisted journal_id",
+            ));
+        }
+        if validate_id(&journal_key, "journal_key").is_err() {
+            return Err(DataIntegrityError::new(
+                LEDGER_JOURNALS_TABLE,
+                "journal_key",
+                "invalid persisted journal_key",
+            ));
+        }
+        if let Some(ref rev) = reverses_journal_id
+            && validate_id(rev, "reverses_journal_id").is_err()
+        {
+            return Err(DataIntegrityError::new(
+                LEDGER_JOURNALS_TABLE,
+                "reverses_journal_id",
+                "invalid persisted reverses_journal_id",
+            ));
+        }
+        if lines.len() < 2 {
+            return Err(DataIntegrityError::new(
+                LEDGER_ENTRIES_TABLE,
+                "lines",
+                "persisted journal has fewer than 2 lines",
+            ));
+        }
+        let mut debit: i128 = 0;
+        let mut credit: i128 = 0;
+        for line in &lines {
+            if validate_id(&line.account_id, "account_id").is_err() || line.amount.is_zero() {
+                return Err(DataIntegrityError::new(
+                    LEDGER_ENTRIES_TABLE,
+                    "amount_minor",
+                    "invalid persisted posting line",
+                ));
+            }
+            let amt = i128::from(line.amount.as_i64());
+            match line.direction {
+                EntryDirection::Debit => {
+                    debit = debit.checked_add(amt).ok_or_else(|| {
+                        DataIntegrityError::new(
+                            LEDGER_ENTRIES_TABLE,
+                            "amount_minor",
+                            "debit sum overflow",
+                        )
+                    })?;
+                }
+                EntryDirection::Credit => {
+                    credit = credit.checked_add(amt).ok_or_else(|| {
+                        DataIntegrityError::new(
+                            LEDGER_ENTRIES_TABLE,
+                            "amount_minor",
+                            "credit sum overflow",
+                        )
+                    })?;
+                }
+            }
+        }
+        if debit != credit || debit <= 0 {
+            return Err(DataIntegrityError::new(
+                LEDGER_ENTRIES_TABLE,
+                "amount_minor",
+                "persisted journal is unbalanced",
+            ));
+        }
+        Ok(Self {
+            journal_id,
+            journal_key,
+            currency,
+            lines,
+            reverses_journal_id,
+            metadata,
+            occurred_at,
+        })
+    }
+
+    #[must_use]
+    pub fn journal_id(&self) -> &str {
+        &self.journal_id
+    }
+
+    #[must_use]
+    pub fn journal_key(&self) -> &str {
+        &self.journal_key
+    }
+
+    #[must_use]
+    pub const fn currency(&self) -> CurrencyCode {
+        self.currency
+    }
+
+    #[must_use]
+    pub fn lines(&self) -> &[PostingLine] {
+        &self.lines
+    }
+
+    #[must_use]
+    pub fn reverses_journal_id(&self) -> Option<&str> {
+        self.reverses_journal_id.as_deref()
+    }
+
+    #[must_use]
+    pub const fn metadata(&self) -> &serde_json::Value {
+        &self.metadata
+    }
+
+    #[must_use]
+    pub const fn occurred_at(&self) -> EpochMs {
+        self.occurred_at
+    }
+
+    pub(crate) fn from_validated(validated: &ValidatedJournal) -> Self {
+        let draft = validated.draft();
+        Self {
+            journal_id: draft.journal_id.clone(),
+            journal_key: draft.journal_key.clone(),
+            currency: draft.currency,
+            lines: draft.lines.clone(),
+            reverses_journal_id: draft.reverses_journal_id.clone(),
+            metadata: draft.metadata.clone(),
+            occurred_at: draft.occurred_at,
+        }
+    }
 }
 
 /// Outcome of an idempotent journal posting operation.
@@ -568,7 +906,7 @@ pub fn compute_journal_digest(draft: &JournalDraft) -> Result<String, LedgerErro
     })
     .map_err(|_| {
         LedgerError::Corrupt(DataIntegrityError::new(
-            super::LEDGER_JOURNALS_TABLE,
+            LEDGER_JOURNALS_TABLE,
             "payload_sha256",
             "failed to hash journal payload",
         ))
@@ -587,13 +925,6 @@ pub fn build_reversal_draft(
     let reversal_key = reversal_key.into();
     validate_id(&reversal_id, "journal_id")?;
     validate_id(&reversal_key, "journal_key")?;
-    if original.lines.len() < 2 {
-        return Err(LedgerError::Corrupt(DataIntegrityError::new(
-            super::LEDGER_ENTRIES_TABLE,
-            "lines",
-            "persisted journal has fewer than 2 lines",
-        )));
-    }
 
     let reversed_lines: Vec<PostingLine> = original
         .lines
@@ -637,17 +968,18 @@ mod tests {
         balance_minor: i64,
         held_minor: i64,
     ) -> LedgerAccount {
-        LedgerAccount {
-            account_id: id.to_owned(),
+        LedgerAccount::try_from_persisted(
+            id.to_owned(),
             currency,
-            normal_balance: normal,
-            balance_policy: policy,
+            normal,
+            policy,
             balance_minor,
             held_minor,
-            version: 1,
-            created_at: EpochMs::from_millis(1_700_000_000_000),
-            updated_at: EpochMs::from_millis(1_700_000_000_000),
-        }
+            1,
+            EpochMs::from_millis(1_700_000_000_000),
+            EpochMs::from_millis(1_700_000_000_000),
+        )
+        .expect("valid test account")
     }
 
     #[test]
@@ -750,18 +1082,19 @@ mod tests {
     #[test]
     fn reversal_flips_all_lines_and_conserves_zero_net_effect() {
         let amt = NonNegativeMinorAmount::new(500).expect("500");
-        let posted = PostedJournal {
-            journal_id: "j-orig".to_owned(),
-            journal_key: "k-orig".to_owned(),
-            currency: CurrencyCode::USD,
-            lines: vec![
+        let posted = PostedJournal::try_from_persisted(
+            "j-orig".to_owned(),
+            "k-orig".to_owned(),
+            CurrencyCode::USD,
+            vec![
                 PostingLine::debit("acct-user", amt).expect("d"),
                 PostingLine::credit("acct-rev", amt).expect("c"),
             ],
-            reverses_journal_id: None,
-            metadata: serde_json::Value::Null,
-            occurred_at: EpochMs::from_millis(1_700_000_000_000),
-        };
+            None,
+            serde_json::Value::Null,
+            EpochMs::from_millis(1_700_000_000_000),
+        )
+        .expect("valid posted journal");
         let rev = build_reversal_draft(
             &posted,
             "j-rev",

@@ -1,26 +1,22 @@
-//! Schema-qualified PostgreSQL persistence adapter for payment/refund intents and
-//! atomic `provider_event_id` deduplication.
-//!
-//! All mutating methods require `&mut sqlx::Transaction<'_, Postgres>` and serialize concurrent
-//! refund reservations with `SELECT ... FOR UPDATE` on `payment_intents` backed by SQL `CHECK`
-//! constraints (`refunded_minor + pending_refund_minor <= captured_minor`).
+//! Schema-qualified PostgreSQL payment & refund intent store (`PgPaymentStore`).
 
 use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
 use svrkit_core::{ClassifyRetry, DataIntegrityError, EpochMs, RetryClass, contains_corrupt_fact};
-use svrkit_postgres::sqlx::{self, PgPool, Postgres, Transaction};
+use svrkit_postgres::sqlx::{self, Postgres, Transaction};
 use svrkit_postgres::{
     IdentifierError, PgTimestamp, QualifiedTable, classify_sqlx_error, validate_pg_identifier,
 };
 
-use crate::port::{PaymentStore, PaymentStoreError};
-
-use crate::pure::{
+use crate::intent::{
     ConvergenceEffect, PAYMENT_INTENTS_TABLE, PAYMENT_PROVIDER_EVENTS_TABLE, PaymentConvergence,
-    PaymentError, PaymentIntent, PaymentStatus, ProviderChargeSnapshot, ProviderEventReceipt,
+    PaymentError, PaymentIntent, ProviderChargeSnapshot, ProviderEventReceipt,
     ProviderRefundSnapshot, ProviderRefundStatus, REFUND_INTENTS_TABLE, RefundConvergence,
-    RefundIntent, RefundStatus, converge_payment, converge_refund, plan_create_payment,
-    plan_create_refund, record_charge_outcome, record_refund_outcome,
+    RefundIntent, converge_payment, converge_refund, plan_create_payment, plan_create_refund,
+    record_charge_outcome, record_refund_outcome,
 };
+
+use super::codec::{PgPaymentRow, PgRefundRow, parse_pg_payment_row, parse_pg_refund_row};
+use super::ddl::build_payment_schema_ddl;
 
 /// Protocol-agnostic errors returned by PostgreSQL payment persistence operations.
 #[derive(Debug, thiserror::Error)]
@@ -113,55 +109,11 @@ impl PgPaymentStore {
     /// Generates explicit schema-qualified DDL safe under hardened `search_path = pg_catalog`.
     #[must_use]
     pub fn schema_ddl(&self) -> String {
-        let pay = self.q_payments();
-        let refnd = self.q_refunds();
-        let ev = self.q_events();
-        let schema = &self.schema;
-        format!(
-            "\
-CREATE TABLE IF NOT EXISTS {pay} (
-    intent_id TEXT PRIMARY KEY,
-    merchant_trade_no TEXT NOT NULL UNIQUE,
-    provider TEXT NOT NULL,
-    provider_trade_no TEXT UNIQUE,
-    currency TEXT NOT NULL,
-    amount_minor BIGINT NOT NULL CHECK (amount_minor > 0),
-    captured_minor BIGINT NOT NULL DEFAULT 0 CHECK (captured_minor >= 0 AND captured_minor <= amount_minor),
-    refunded_minor BIGINT NOT NULL DEFAULT 0 CHECK (refunded_minor >= 0),
-    pending_refund_minor BIGINT NOT NULL DEFAULT 0 CHECK (pending_refund_minor >= 0),
-    status TEXT NOT NULL CHECK (status IN (
-        'pending_submission', 'awaiting_action', 'outcome_unknown', 'succeeded', 'failed', 'closed'
-    )),
-    version BIGINT NOT NULL DEFAULT 1 CHECK (version >= 1),
-    created_at TIMESTAMPTZ NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL,
-    CHECK (refunded_minor + pending_refund_minor <= captured_minor)
-);
-CREATE TABLE IF NOT EXISTS {refnd} (
-    refund_id TEXT PRIMARY KEY,
-    payment_intent_id TEXT NOT NULL REFERENCES {pay}(intent_id),
-    merchant_trade_no TEXT NOT NULL,
-    merchant_refund_no TEXT NOT NULL UNIQUE,
-    provider TEXT NOT NULL,
-    provider_refund_no TEXT UNIQUE,
-    currency TEXT NOT NULL,
-    amount_minor BIGINT NOT NULL CHECK (amount_minor > 0),
-    status TEXT NOT NULL CHECK (status IN (
-        'pending_submission', 'processing', 'outcome_unknown', 'succeeded', 'failed', 'closed'
-    )),
-    version BIGINT NOT NULL DEFAULT 1 CHECK (version >= 1),
-    created_at TIMESTAMPTZ NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL
-);
-CREATE INDEX IF NOT EXISTS \"idx_{schema}_refund_intents_payment\"
-    ON {refnd} (payment_intent_id, created_at);
-CREATE TABLE IF NOT EXISTS {ev} (
-    provider TEXT NOT NULL,
-    provider_event_id TEXT NOT NULL,
-    payload_sha256 TEXT NOT NULL,
-    received_at TIMESTAMPTZ NOT NULL,
-    PRIMARY KEY (provider, provider_event_id)
-);"
+        build_payment_schema_ddl(
+            &self.schema,
+            &self.q_payments(),
+            &self.q_refunds(),
+            &self.q_events(),
         )
     }
 
@@ -192,9 +144,9 @@ CREATE TABLE IF NOT EXISTS {ev} (
             .load_payment_by_trade_no_inner(tx, merchant_trade_no, false)
             .await?
         {
-            if existing.provider == provider
-                && existing.currency == currency
-                && existing.amount == amount
+            if existing.provider() == provider
+                && existing.currency() == currency
+                && existing.amount() == amount
             {
                 return Ok(existing);
             }
@@ -215,11 +167,11 @@ CREATE TABLE IF NOT EXISTS {ev} (
         );
         let ts = PgTimestamp::new(now.to_micros());
         sqlx::query(&sql)
-            .bind(&planned.intent_id)
-            .bind(&planned.merchant_trade_no)
-            .bind(&planned.provider)
-            .bind(planned.currency.as_str())
-            .bind(planned.amount.as_i64())
+            .bind(planned.intent_id())
+            .bind(planned.merchant_trade_no())
+            .bind(planned.provider())
+            .bind(planned.currency().as_str())
+            .bind(planned.amount().as_i64())
             .bind(ts)
             .execute(&mut **tx)
             .await?;
@@ -274,7 +226,7 @@ CREATE TABLE IF NOT EXISTS {ev} (
         };
         let conv = record_charge_outcome(&current, provider_trade_no, unknown_outcome, now)?;
         if conv.effect == ConvergenceEffect::Transitioned {
-            self.persist_payment_update(tx, current.version, &conv.next)
+            self.persist_payment_update(tx, current.version(), &conv.next)
                 .await?;
         }
         Ok(conv)
@@ -326,7 +278,7 @@ CREATE TABLE IF NOT EXISTS {ev} (
         };
         let conv = converge_payment(&current, snapshot, now)?;
         if conv.effect == ConvergenceEffect::Transitioned {
-            self.persist_payment_update(tx, current.version, &conv.next)
+            self.persist_payment_update(tx, current.version(), &conv.next)
                 .await?;
         }
         Ok(conv)
@@ -354,7 +306,7 @@ CREATE TABLE IF NOT EXISTS {ev} (
             .load_refund_by_no_inner(tx, merchant_refund_no, false)
             .await?
         {
-            if existing.payment_intent_id == payment_intent_id && existing.amount == amount {
+            if existing.payment_intent_id() == payment_intent_id && existing.amount() == amount {
                 return Ok((payment, existing));
             }
             return Err(PgPaymentError::Payment(
@@ -366,7 +318,7 @@ CREATE TABLE IF NOT EXISTS {ev} (
 
         let (next_payment, refund) =
             plan_create_refund(&payment, refund_id, merchant_refund_no, amount, now)?;
-        self.persist_payment_update(tx, payment.version, &next_payment)
+        self.persist_payment_update(tx, payment.version(), &next_payment)
             .await?;
 
         let qr = self.q_refunds();
@@ -379,13 +331,13 @@ CREATE TABLE IF NOT EXISTS {ev} (
         );
         let ts = PgTimestamp::new(now.to_micros());
         sqlx::query(&sql)
-            .bind(&refund.refund_id)
-            .bind(&refund.payment_intent_id)
-            .bind(&refund.merchant_trade_no)
-            .bind(&refund.merchant_refund_no)
-            .bind(&refund.provider)
-            .bind(refund.currency.as_str())
-            .bind(refund.amount.as_i64())
+            .bind(refund.refund_id())
+            .bind(refund.payment_intent_id())
+            .bind(refund.merchant_trade_no())
+            .bind(refund.merchant_refund_no())
+            .bind(refund.provider())
+            .bind(refund.currency().as_str())
+            .bind(refund.amount().as_i64())
             .bind(ts)
             .execute(&mut **tx)
             .await?;
@@ -432,11 +384,11 @@ CREATE TABLE IF NOT EXISTS {ev} (
             })?;
         let conv = record_refund_outcome(&payment, &refund, provider_refund_no, outcome, now)?;
         if conv.effect == ConvergenceEffect::Transitioned {
-            if conv.next_payment.version != payment.version {
-                self.persist_payment_update(tx, payment.version, &conv.next_payment)
+            if conv.next_payment.version() != payment.version() {
+                self.persist_payment_update(tx, payment.version(), &conv.next_payment)
                     .await?;
             }
-            self.persist_refund_update(tx, refund.version, &conv.next_refund)
+            self.persist_refund_update(tx, refund.version(), &conv.next_refund)
                 .await?;
         }
         Ok(conv)
@@ -480,11 +432,11 @@ CREATE TABLE IF NOT EXISTS {ev} (
             })?;
         let conv = converge_refund(&payment, &refund, snapshot, now)?;
         if conv.effect == ConvergenceEffect::Transitioned {
-            if conv.next_payment.version != payment.version {
-                self.persist_payment_update(tx, payment.version, &conv.next_payment)
+            if conv.next_payment.version() != payment.version() {
+                self.persist_payment_update(tx, payment.version(), &conv.next_payment)
                     .await?;
             }
-            self.persist_refund_update(tx, refund.version, &conv.next_refund)
+            self.persist_refund_update(tx, refund.version(), &conv.next_refund)
                 .await?;
         }
         Ok(conv)
@@ -586,14 +538,14 @@ CREATE TABLE IF NOT EXISTS {ev} (
              WHERE intent_id = $8 AND version = $9"
         );
         let res = sqlx::query(&sql)
-            .bind(&next.provider_trade_no)
-            .bind(next.captured_minor)
-            .bind(next.refunded_minor)
-            .bind(next.pending_refund_minor)
-            .bind(next.status.as_str())
-            .bind(i64::try_from(next.version).unwrap_or(i64::MAX))
-            .bind(PgTimestamp::new(next.updated_at.to_micros()))
-            .bind(&next.intent_id)
+            .bind(next.provider_trade_no())
+            .bind(next.captured_minor())
+            .bind(next.refunded_minor())
+            .bind(next.pending_refund_minor())
+            .bind(next.status().as_str())
+            .bind(i64::try_from(next.version()).unwrap_or(i64::MAX))
+            .bind(PgTimestamp::new(next.updated_at().to_micros()))
+            .bind(next.intent_id())
             .bind(i64::try_from(expected_version).unwrap_or(i64::MAX))
             .execute(&mut **tx)
             .await?;
@@ -623,11 +575,11 @@ CREATE TABLE IF NOT EXISTS {ev} (
              WHERE refund_id = $5 AND version = $6"
         );
         let res = sqlx::query(&sql)
-            .bind(&next.provider_refund_no)
-            .bind(next.status.as_str())
-            .bind(i64::try_from(next.version).unwrap_or(i64::MAX))
-            .bind(PgTimestamp::new(next.updated_at.to_micros()))
-            .bind(&next.refund_id)
+            .bind(next.provider_refund_no())
+            .bind(next.status().as_str())
+            .bind(i64::try_from(next.version()).unwrap_or(i64::MAX))
+            .bind(PgTimestamp::new(next.updated_at().to_micros()))
+            .bind(next.refund_id())
             .bind(i64::try_from(expected_version).unwrap_or(i64::MAX))
             .execute(&mut **tx)
             .await?;
@@ -639,349 +591,5 @@ CREATE TABLE IF NOT EXISTS {ev} (
             )));
         }
         Ok(())
-    }
-}
-
-type PgPaymentRow = (
-    String,
-    String,
-    String,
-    Option<String>,
-    String,
-    i64,
-    i64,
-    i64,
-    i64,
-    String,
-    i64,
-    PgTimestamp,
-    PgTimestamp,
-);
-
-type PgRefundRow = (
-    String,
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    String,
-    i64,
-    String,
-    i64,
-    PgTimestamp,
-    PgTimestamp,
-);
-
-fn parse_pg_payment_row(row: PgPaymentRow) -> Result<PaymentIntent, PgPaymentError> {
-    let (
-        intent_id,
-        merchant_trade_no,
-        provider,
-        provider_trade_no,
-        curr_raw,
-        amt_raw,
-        captured_minor,
-        refunded_minor,
-        pending_refund_minor,
-        status_raw,
-        ver_raw,
-        created,
-        updated,
-    ) = row;
-    let currency = CurrencyCode::parse(&curr_raw).map_err(|_| {
-        DataIntegrityError::new(PAYMENT_INTENTS_TABLE, "currency", "invalid currency code")
-    })?;
-    let amount = NonNegativeMinorAmount::new(amt_raw).map_err(|_| {
-        DataIntegrityError::new(PAYMENT_INTENTS_TABLE, "amount_minor", "negative amount")
-    })?;
-    let status = PaymentStatus::parse(&status_raw).ok_or_else(|| {
-        DataIntegrityError::new(PAYMENT_INTENTS_TABLE, "status", "invalid payment status")
-    })?;
-    let version = u64::try_from(ver_raw).map_err(|_| {
-        DataIntegrityError::new(PAYMENT_INTENTS_TABLE, "version", "negative version")
-    })?;
-    let intent = PaymentIntent {
-        intent_id,
-        merchant_trade_no,
-        provider,
-        provider_trade_no,
-        currency,
-        amount,
-        captured_minor,
-        refunded_minor,
-        pending_refund_minor,
-        status,
-        version,
-        created_at: EpochMs::from_micros_trunc(created.into_inner()),
-        updated_at: EpochMs::from_micros_trunc(updated.into_inner()),
-    };
-    intent.verify_integrity()?;
-    Ok(intent)
-}
-
-fn parse_pg_refund_row(row: PgRefundRow) -> Result<RefundIntent, PgPaymentError> {
-    let (
-        refund_id,
-        payment_intent_id,
-        merchant_trade_no,
-        merchant_refund_no,
-        provider,
-        provider_refund_no,
-        curr_raw,
-        amt_raw,
-        status_raw,
-        ver_raw,
-        created,
-        updated,
-    ) = row;
-    let currency = CurrencyCode::parse(&curr_raw).map_err(|_| {
-        DataIntegrityError::new(REFUND_INTENTS_TABLE, "currency", "invalid currency code")
-    })?;
-    let amount = NonNegativeMinorAmount::new(amt_raw).map_err(|_| {
-        DataIntegrityError::new(
-            REFUND_INTENTS_TABLE,
-            "amount_minor",
-            "negative refund amount",
-        )
-    })?;
-    let status = RefundStatus::parse(&status_raw).ok_or_else(|| {
-        DataIntegrityError::new(REFUND_INTENTS_TABLE, "status", "invalid refund status")
-    })?;
-    let version = u64::try_from(ver_raw).map_err(|_| {
-        DataIntegrityError::new(REFUND_INTENTS_TABLE, "version", "negative version")
-    })?;
-    let refund = RefundIntent {
-        refund_id,
-        payment_intent_id,
-        merchant_trade_no,
-        merchant_refund_no,
-        provider,
-        provider_refund_no,
-        currency,
-        amount,
-        status,
-        version,
-        created_at: EpochMs::from_micros_trunc(created.into_inner()),
-        updated_at: EpochMs::from_micros_trunc(updated.into_inner()),
-    };
-    refund.verify_integrity()?;
-    Ok(refund)
-}
-
-impl From<PgPaymentError> for PaymentStoreError {
-    fn from(err: PgPaymentError) -> Self {
-        match err {
-            PgPaymentError::Payment(err) => Self::Payment(err),
-            PgPaymentError::Corrupt(fact) => Self::Corrupt(fact),
-            PgPaymentError::Database(raw) => match classify_sqlx_error(&raw) {
-                RetryClass::Transient => Self::unavailable(raw.to_string()),
-                RetryClass::Permanent | RetryClass::UnknownOutcome => {
-                    Self::internal(raw.to_string())
-                }
-            },
-        }
-    }
-}
-
-/// Pool-backed PostgreSQL payment adapter implementing [`PaymentStore`] with atomic per-operation
-/// transactions.
-#[derive(Debug, Clone)]
-pub struct PgPaymentPoolStore {
-    pool: PgPool,
-    store: PgPaymentStore,
-}
-
-impl PgPaymentPoolStore {
-    /// Wraps `pool` and schema-qualified `store` for atomic [`PaymentStore`] operations.
-    #[must_use]
-    pub const fn new(pool: PgPool, store: PgPaymentStore) -> Self {
-        Self { pool, store }
-    }
-}
-
-impl PaymentStore for PgPaymentPoolStore {
-    async fn create_payment_intent(
-        &self,
-        intent_id: &str,
-        merchant_trade_no: &str,
-        provider: &str,
-        currency: CurrencyCode,
-        amount: NonNegativeMinorAmount,
-        now: EpochMs,
-    ) -> Result<PaymentIntent, PaymentStoreError> {
-        let mut tx = self.pool.begin().await.map_err(PgPaymentError::Database)?;
-        let out = self
-            .store
-            .create_payment_intent(
-                &mut tx,
-                intent_id,
-                merchant_trade_no,
-                provider,
-                currency,
-                amount,
-                now,
-            )
-            .await?;
-        tx.commit().await.map_err(PgPaymentError::Database)?;
-        Ok(out)
-    }
-
-    async fn load_payment(
-        &self,
-        intent_id: &str,
-    ) -> Result<Option<PaymentIntent>, PaymentStoreError> {
-        let mut tx = self.pool.begin().await.map_err(PgPaymentError::Database)?;
-        let out = self.store.load_payment(&mut tx, intent_id).await?;
-        tx.commit().await.map_err(PgPaymentError::Database)?;
-        Ok(out)
-    }
-
-    async fn load_payment_by_trade_no(
-        &self,
-        merchant_trade_no: &str,
-    ) -> Result<Option<PaymentIntent>, PaymentStoreError> {
-        let mut tx = self.pool.begin().await.map_err(PgPaymentError::Database)?;
-        let out = self
-            .store
-            .load_payment_by_trade_no(&mut tx, merchant_trade_no)
-            .await?;
-        tx.commit().await.map_err(PgPaymentError::Database)?;
-        Ok(out)
-    }
-
-    async fn record_charge_submission(
-        &self,
-        merchant_trade_no: &str,
-        provider_trade_no: Option<String>,
-        unknown_outcome: bool,
-        now: EpochMs,
-    ) -> Result<PaymentConvergence, PaymentStoreError> {
-        let mut tx = self.pool.begin().await.map_err(PgPaymentError::Database)?;
-        let out = self
-            .store
-            .record_charge_submission(
-                &mut tx,
-                merchant_trade_no,
-                provider_trade_no,
-                unknown_outcome,
-                now,
-            )
-            .await?;
-        tx.commit().await.map_err(PgPaymentError::Database)?;
-        Ok(out)
-    }
-
-    async fn record_provider_event_once(
-        &self,
-        provider: &str,
-        provider_event_id: &str,
-        payload_sha256: &str,
-        now: EpochMs,
-    ) -> Result<ProviderEventReceipt, PaymentStoreError> {
-        let mut tx = self.pool.begin().await.map_err(PgPaymentError::Database)?;
-        let out = self
-            .store
-            .record_provider_event_once(&mut tx, provider, provider_event_id, payload_sha256, now)
-            .await?;
-        tx.commit().await.map_err(PgPaymentError::Database)?;
-        Ok(out)
-    }
-
-    async fn converge_payment(
-        &self,
-        snapshot: &ProviderChargeSnapshot,
-        now: EpochMs,
-    ) -> Result<PaymentConvergence, PaymentStoreError> {
-        let mut tx = self.pool.begin().await.map_err(PgPaymentError::Database)?;
-        let out = self.store.converge_payment(&mut tx, snapshot, now).await?;
-        tx.commit().await.map_err(PgPaymentError::Database)?;
-        Ok(out)
-    }
-
-    async fn reserve_refund_intent(
-        &self,
-        payment_intent_id: &str,
-        refund_id: &str,
-        merchant_refund_no: &str,
-        amount: NonNegativeMinorAmount,
-        now: EpochMs,
-    ) -> Result<(PaymentIntent, RefundIntent), PaymentStoreError> {
-        let mut tx = self.pool.begin().await.map_err(PgPaymentError::Database)?;
-        let out = self
-            .store
-            .reserve_refund_intent(
-                &mut tx,
-                payment_intent_id,
-                refund_id,
-                merchant_refund_no,
-                amount,
-                now,
-            )
-            .await?;
-        tx.commit().await.map_err(PgPaymentError::Database)?;
-        Ok(out)
-    }
-
-    async fn load_refund_by_no(
-        &self,
-        merchant_refund_no: &str,
-    ) -> Result<Option<RefundIntent>, PaymentStoreError> {
-        let mut tx = self.pool.begin().await.map_err(PgPaymentError::Database)?;
-        let out = self
-            .store
-            .load_refund_by_no(&mut tx, merchant_refund_no)
-            .await?;
-        tx.commit().await.map_err(PgPaymentError::Database)?;
-        Ok(out)
-    }
-
-    async fn record_refund_submission(
-        &self,
-        merchant_refund_no: &str,
-        provider_refund_no: Option<String>,
-        outcome: Option<ProviderRefundStatus>,
-        now: EpochMs,
-    ) -> Result<RefundConvergence, PaymentStoreError> {
-        let mut tx = self.pool.begin().await.map_err(PgPaymentError::Database)?;
-        let out = self
-            .store
-            .record_refund_submission(
-                &mut tx,
-                merchant_refund_no,
-                provider_refund_no,
-                outcome,
-                now,
-            )
-            .await?;
-        tx.commit().await.map_err(PgPaymentError::Database)?;
-        Ok(out)
-    }
-
-    async fn converge_refund(
-        &self,
-        snapshot: &ProviderRefundSnapshot,
-        now: EpochMs,
-    ) -> Result<RefundConvergence, PaymentStoreError> {
-        let mut tx = self.pool.begin().await.map_err(PgPaymentError::Database)?;
-        let out = self.store.converge_refund(&mut tx, snapshot, now).await?;
-        tx.commit().await.map_err(PgPaymentError::Database)?;
-        Ok(out)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pg_payment_schema_ddl_is_schema_qualified_with_refund_ceiling_check() {
-        let store = PgPaymentStore::new("pay").expect("store");
-        let ddl = store.schema_ddl();
-        assert!(ddl.contains("\"pay\".\"payment_intents\""));
-        assert!(ddl.contains("\"pay\".\"refund_intents\""));
-        assert!(ddl.contains("\"pay\".\"payment_provider_events\""));
-        assert!(ddl.contains("idx_pay_refund_intents_payment"));
-        assert!(ddl.contains("CHECK (refunded_minor + pending_refund_minor <= captured_minor)"));
     }
 }

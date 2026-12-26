@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 //! Zero-Tokio, channel-neutral payment & refund intent state machine, reconciliation kernel,
 //! minimal async gateway port, and optional SQLite/PostgreSQL persistence adapters:
-//! - **Pure payment core**: exhaustive `PaymentIntent` / `RefundIntent` FSM, cumulative refund
-//!   ceiling (`refunded_minor + pending_refund_minor <= captured_minor`), monotonic out-of-order
-//!   notification convergence, and settlement reconciliation.
-//! - [`port`]: 4-method RPITIT [`AsyncPaymentGateway`] + object-safe [`PaymentGateway`] +
+//! - [`intent`] & [`reconcile`]: exhaustive `PaymentIntent` / `RefundIntent` FSM with compile-time
+//!   refund ceiling invariants (`refunded_minor + pending_refund_minor <= captured_minor`),
+//!   monotonic out-of-order notification convergence, and settlement reconciliation.
+//! - [`port`]: 4-method RPITIT [`PaymentGateway`] + object-safe [`DynPaymentGateway`] +
 //!   [`PaymentStore`] with merchant trade/refund numbers as first-class query keys and
 //!   protocol-neutral [`NextAction`].
 //! - [`sqlite`] (`sqlite` feature): in-transaction SQLite persistence adapter with `CHECK` +
@@ -12,34 +12,36 @@
 //! - [`postgres`] (`postgres` feature): schema-qualified PostgreSQL persistence adapter with
 //!   `SELECT ... FOR UPDATE` + `CHECK` over-refund protection and atomic event deduplication.
 
+pub mod intent;
 pub mod port;
 #[cfg(feature = "postgres")]
 pub mod postgres;
-mod pure;
+pub mod reconcile;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 #[cfg(feature = "testing")]
 pub mod testing;
 
+pub use intent::{
+    ConvergenceEffect, PAYMENT_INTENTS_TABLE, PAYMENT_PROVIDER_EVENTS_TABLE, PaymentConvergence,
+    PaymentDomainEvent, PaymentError, PaymentIntent, PaymentStatus, ProviderChargeSnapshot,
+    ProviderChargeStatus, ProviderEventReceipt, ProviderRefundSnapshot, ProviderRefundStatus,
+    REFUND_INTENTS_TABLE, RefundConvergence, RefundIntent, RefundStatus, converge_payment,
+    converge_refund, plan_create_payment, plan_create_refund, record_charge_outcome,
+    record_refund_outcome,
+};
 pub use port::{
-    AsyncPaymentGateway, ChargeCreated, CreateChargeRequest, CreateRefundRequest, GatewayError,
+    ChargeCreated, CreateChargeRequest, CreateRefundRequest, DynPaymentGateway, GatewayError,
     NextAction, PaymentGateway, PaymentStore, PaymentStoreError, QueryChargeRequest,
     QueryRefundRequest, RefundCreated,
 };
-pub use pure::{
-    ConvergenceEffect, LocalSettlementRecord, PAYMENT_INTENTS_TABLE, PAYMENT_PROVIDER_EVENTS_TABLE,
-    PaymentConvergence, PaymentDomainEvent, PaymentError, PaymentIntent, PaymentStatus,
-    ProviderChargeSnapshot, ProviderChargeStatus, ProviderEventReceipt, ProviderRefundSnapshot,
-    ProviderRefundStatus, ProviderSettlementRecord, REFUND_INTENTS_TABLE, ReconciliationDiff,
-    ReconciliationDiffKind, ReconciliationReport, RefundConvergence, RefundIntent, RefundStatus,
-    converge_payment, converge_refund, plan_create_payment, plan_create_refund,
-    reconcile_settlements, record_charge_outcome, record_refund_outcome,
+pub use reconcile::{
+    LocalSettlementRecord, ProviderSettlementRecord, ReconciliationDiff, ReconciliationDiffKind,
+    ReconciliationReport, reconcile_settlements,
 };
 
 #[cfg(feature = "sqlite")]
-pub use sqlite::{
-    SqlitePaymentError, SqlitePaymentPoolStore, SqlitePaymentStore, payment_schema_migration,
-};
+pub use sqlite::{SqlitePaymentError, SqlitePaymentPoolStore, SqlitePaymentStore};
 
 #[cfg(feature = "postgres")]
 pub use postgres::{PgPaymentError, PgPaymentPoolStore, PgPaymentStore};

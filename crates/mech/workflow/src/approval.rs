@@ -16,6 +16,12 @@ use serde::{Deserialize, Serialize};
 use svrkit_core::id::MAX_ID_LEN;
 use svrkit_core::{EpochMs, is_valid_token};
 
+/// Canonical table name for persisted workflow approval instances.
+pub const WORKFLOW_INSTANCES_TABLE: &str = "workflow_instances";
+
+/// Canonical table name for append-only workflow approval audit events.
+pub const WORKFLOW_EVENTS_TABLE: &str = "workflow_events";
+
 /// Approval step voting mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]

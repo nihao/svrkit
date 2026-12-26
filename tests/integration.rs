@@ -1331,12 +1331,15 @@ async fn workflow_outbox_notify_end_to_end_contract() {
     };
     use svrkit::workflow::{
         ApprovalCommand, ApprovalInstance, ApprovalPolicy, ApprovalStatus, ApprovalStepMode,
-        ApprovalStepSpec, SqliteWorkflowError, SqliteWorkflowStore, workflow_schema_migration,
+        ApprovalStepSpec, SqliteWorkflowError, SqliteWorkflowStore,
     };
 
     let pool = SqlitePool::open_in_memory().expect("open sqlite");
-    pool.migrate(&[outbox_jobs_migration(1), workflow_schema_migration(2)])
-        .expect("migrate");
+    pool.migrate(&[
+        outbox_jobs_migration(1),
+        SqliteWorkflowStore::new().migration(2),
+    ])
+    .expect("migrate");
 
     let now = EpochMs::from_millis(1_700_000_000_000);
     let policy = ApprovalPolicy::new(vec![ApprovalStepSpec::new(
@@ -1604,22 +1607,22 @@ async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contra
     use svrkit::core::{ClassifyRetry, EpochMs, RetryClass, contains_corrupt_fact};
     use svrkit::ledger::{
         AccountBalancePolicy, JournalDraft, NewLedgerAccount, NormalBalance, PostingLine,
-        SqliteLedgerError, SqliteLedgerStore, ledger_schema_migration,
+        SqliteLedgerError, SqliteLedgerStore,
     };
     use svrkit::payment::{
-        AsyncPaymentGateway, ChargeCreated, ConvergenceEffect, CreateChargeRequest,
-        CreateRefundRequest, GatewayError, LocalSettlementRecord, NextAction, PaymentDomainEvent,
+        ChargeCreated, ConvergenceEffect, CreateChargeRequest, CreateRefundRequest,
+        DynPaymentGateway, GatewayError, LocalSettlementRecord, NextAction, PaymentDomainEvent,
         PaymentGateway, PaymentStatus, ProviderChargeSnapshot, ProviderChargeStatus,
         ProviderEventReceipt, ProviderRefundSnapshot, ProviderRefundStatus,
         ProviderSettlementRecord, QueryChargeRequest, QueryRefundRequest, RefundCreated,
-        SqlitePaymentError, SqlitePaymentStore, payment_schema_migration, reconcile_settlements,
+        SqlitePaymentError, SqlitePaymentStore, reconcile_settlements,
     };
     use svrkit::sqlite::{SqliteOutboxStore, SqlitePool, outbox_jobs_migration};
 
-    /// Deterministic in-memory gateway exercising RPITIT `AsyncPaymentGateway` -> `Arc<dyn PaymentGateway>`.
+    /// Deterministic in-memory gateway exercising RPITIT `PaymentGateway` -> `Arc<dyn DynPaymentGateway>`.
     struct StubGateway;
 
-    impl AsyncPaymentGateway for StubGateway {
+    impl PaymentGateway for StubGateway {
         fn provider_name(&self) -> &str {
             "stub-gw"
         }
@@ -1677,8 +1680,8 @@ async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contra
     let pool = SqlitePool::open_in_memory().expect("open");
     pool.migrate(&[
         outbox_jobs_migration(1),
-        ledger_schema_migration(2),
-        payment_schema_migration(3),
+        SqliteLedgerStore::new().migration(2),
+        SqlitePaymentStore::new().migration(3),
     ])
     .expect("migrate");
 
@@ -1724,8 +1727,8 @@ async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contra
     })
     .expect("tx1");
 
-    // Lock-free outbound RPC via object-safe Arc<dyn PaymentGateway>.
-    let gw: Arc<dyn PaymentGateway> = Arc::new(StubGateway);
+    // Lock-free outbound RPC via object-safe Arc<dyn DynPaymentGateway>.
+    let gw: Arc<dyn DynPaymentGateway> = Arc::new(StubGateway);
     let charge_err = gw
         .create_charge(&CreateChargeRequest {
             merchant_trade_no: "mtn-e2e-1".to_owned(),
@@ -1749,7 +1752,7 @@ async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contra
             true,
             EpochMs::from_millis(t0.as_millis() + 1_000),
         )?;
-        assert_eq!(conv.next.status, PaymentStatus::OutcomeUnknown);
+        assert_eq!(conv.next.status(), PaymentStatus::OutcomeUnknown);
         Ok(())
     })
     .expect("tx2");

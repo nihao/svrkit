@@ -12,10 +12,10 @@ use svrkit_postgres::{
 
 use crate::port::{WorkflowStore, WorkflowStoreError};
 
-use crate::pure::{
+use crate::approval::{
     ApprovalEvent, ApprovalEventKind, ApprovalInstance, ApprovalStatus, ApprovalTransition,
 };
-pub use crate::pure::{WORKFLOW_EVENTS_TABLE, WORKFLOW_INSTANCES_TABLE};
+pub use crate::approval::{WORKFLOW_EVENTS_TABLE, WORKFLOW_INSTANCES_TABLE};
 
 type PgWorkflowEventRow = (
     i64,

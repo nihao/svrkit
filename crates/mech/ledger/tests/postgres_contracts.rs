@@ -119,8 +119,8 @@ async fn pg_ledger_concurrent_opposite_direction_postings_do_not_deadlock() {
         .await
         .expect("load b")
         .expect("b");
-    assert_eq!(a.balance_minor, 0);
-    assert_eq!(b.balance_minor, 0);
+    assert_eq!(a.balance_minor(), 0);
+    assert_eq!(b.balance_minor(), 0);
     verify_tx.rollback().await.expect("rollback");
 
     let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
