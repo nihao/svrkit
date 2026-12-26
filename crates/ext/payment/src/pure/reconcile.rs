@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use svrkit_core::CurrencyCode;
+use svrkit_core::money::CurrencyCode;
 
 use super::intent::{PaymentStatus, ProviderChargeStatus};
 

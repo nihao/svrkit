@@ -20,7 +20,7 @@ pub enum TemplateEscape {
 
 /// Errors produced by [`render_template`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum TemplateError {
+pub enum NotifyTemplateError {
     #[error("unclosed placeholder starting at byte offset {offset}")]
     UnclosedPlaceholder { offset: usize },
     #[error("invalid placeholder key `{key}`")]
@@ -29,6 +29,16 @@ pub enum TemplateError {
     MissingVariable { key: String },
     #[error("rendered output exceeded maximum {max_bytes} bytes")]
     OutputLimitExceeded { max_bytes: usize },
+}
+
+/// Deprecated alias for [`NotifyTemplateError`].
+#[deprecated(since = "0.4.0", note = "use `NotifyTemplateError` instead")]
+pub type TemplateError = NotifyTemplateError;
+
+impl From<NotifyTemplateError> for svrkit_core::ApplicationError {
+    fn from(err: NotifyTemplateError) -> Self {
+        Self::bad_request("INVALID_NOTIFICATION_TEMPLATE", err.to_string())
+    }
 }
 
 /// Renders `template` in a single left-to-right pass replacing `{{key}}` placeholders with
@@ -40,7 +50,7 @@ pub fn render_template(
     vars: &BTreeMap<String, String>,
     escape: TemplateEscape,
     max_output_bytes: usize,
-) -> Result<String, TemplateError> {
+) -> Result<String, NotifyTemplateError> {
     let mut out = String::with_capacity(template.len().min(max_output_bytes));
     let mut cursor = 0;
 
@@ -54,19 +64,19 @@ pub fn render_template(
         append_bounded(&mut out, &rest[..rel_open], max_output_bytes)?;
         let key_start = cursor + rel_open + 2;
         let Some(rel_close) = template[key_start..].find("}}") else {
-            return Err(TemplateError::UnclosedPlaceholder {
+            return Err(NotifyTemplateError::UnclosedPlaceholder {
                 offset: cursor + rel_open,
             });
         };
 
         let key = template[key_start..key_start + rel_close].trim();
         if !is_valid_template_key(key) {
-            return Err(TemplateError::InvalidKey {
+            return Err(NotifyTemplateError::InvalidKey {
                 key: key.to_owned(),
             });
         }
         let Some(val) = vars.get(key) else {
-            return Err(TemplateError::MissingVariable {
+            return Err(NotifyTemplateError::MissingVariable {
                 key: key.to_owned(),
             });
         };
@@ -87,9 +97,13 @@ fn is_valid_template_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-fn append_bounded(out: &mut String, piece: &str, max_bytes: usize) -> Result<(), TemplateError> {
+fn append_bounded(
+    out: &mut String,
+    piece: &str,
+    max_bytes: usize,
+) -> Result<(), NotifyTemplateError> {
     if out.len().saturating_add(piece.len()) > max_bytes {
-        return Err(TemplateError::OutputLimitExceeded { max_bytes });
+        return Err(NotifyTemplateError::OutputLimitExceeded { max_bytes });
     }
     out.push_str(piece);
     Ok(())
@@ -181,17 +195,17 @@ mod tests {
 
         assert_eq!(
             render_template("hi {{missing}}", &vars, TemplateEscape::Plain, 64),
-            Err(TemplateError::MissingVariable {
+            Err(NotifyTemplateError::MissingVariable {
                 key: "missing".to_owned()
             })
         );
         assert_eq!(
             render_template("hi {{a", &vars, TemplateEscape::Plain, 64),
-            Err(TemplateError::UnclosedPlaceholder { offset: 3 })
+            Err(NotifyTemplateError::UnclosedPlaceholder { offset: 3 })
         );
         assert_eq!(
             render_template("{{a}}{{a}}", &vars, TemplateEscape::Plain, 12),
-            Err(TemplateError::OutputLimitExceeded { max_bytes: 12 })
+            Err(NotifyTemplateError::OutputLimitExceeded { max_bytes: 12 })
         );
     }
 }

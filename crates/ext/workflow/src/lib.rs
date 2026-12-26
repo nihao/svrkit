@@ -10,7 +10,7 @@
 
 #[cfg(feature = "postgres")]
 pub mod postgres;
-pub mod pure;
+mod pure;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 
@@ -24,6 +24,10 @@ pub use pure::{
 };
 
 #[cfg(feature = "sqlite")]
+#[expect(
+    deprecated,
+    reason = "re-export deprecated DDL/ensure helpers until 0.5"
+)]
 pub use sqlite::{
     SqliteWorkflowError, SqliteWorkflowStore, WORKFLOW_SCHEMA_DDL, ensure_workflow_tables,
     workflow_schema_migration,

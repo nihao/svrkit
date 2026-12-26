@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 //! Zero-Tokio, channel-neutral payment & refund intent state machine, reconciliation kernel,
 //! minimal async gateway port, and optional SQLite/PostgreSQL persistence adapters:
-//! - [`pure`]: exhaustive `PaymentIntent` / `RefundIntent` FSM, cumulative refund ceiling
-//!   (`refunded_minor + pending_refund_minor <= captured_minor`), monotonic out-of-order
+//! - **Pure payment core**: exhaustive `PaymentIntent` / `RefundIntent` FSM, cumulative refund
+//!   ceiling (`refunded_minor + pending_refund_minor <= captured_minor`), monotonic out-of-order
 //!   notification convergence, and settlement reconciliation.
 //! - [`gateway`]: 4-method RPITIT [`AsyncPaymentGateway`] + object-safe [`PaymentGateway`] with
 //!   merchant trade/refund numbers as first-class query keys and protocol-neutral [`NextAction`].
@@ -14,10 +14,14 @@
 pub mod gateway;
 #[cfg(feature = "postgres")]
 pub mod postgres;
-pub mod pure;
+mod pure;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 
+#[expect(
+    deprecated,
+    reason = "re-export deprecated BoxPaymentFuture alias until 0.5"
+)]
 pub use gateway::{
     AsyncPaymentGateway, BoxPaymentFuture, ChargeCreated, CreateChargeRequest, CreateRefundRequest,
     GatewayError, NextAction, PaymentGateway, QueryChargeRequest, QueryRefundRequest,
@@ -34,6 +38,10 @@ pub use pure::{
 };
 
 #[cfg(feature = "sqlite")]
+#[expect(
+    deprecated,
+    reason = "re-export deprecated DDL/ensure helpers until 0.5"
+)]
 pub use sqlite::{
     PAYMENT_SCHEMA_DDL, SqlitePaymentError, SqlitePaymentStore, ensure_payment_tables,
     payment_schema_migration,

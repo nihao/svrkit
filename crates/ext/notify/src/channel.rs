@@ -2,15 +2,17 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
+
+use svrkit_core::BoxFuture;
 
 use crate::pure::{
     ChannelKind, NotificationDeliveryResult, NotificationError, NotificationMessage,
 };
 
-/// Boxed future alias for object-safe [`NotificationChannel`] dispatch.
-pub type BoxNotifyFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+/// Deprecated alias for [`svrkit_core::BoxFuture`].
+#[deprecated(since = "0.4.0", note = "use `svrkit_core::BoxFuture` instead")]
+pub type BoxNotifyFuture<'a, T> = BoxFuture<'a, T>;
 
 /// Object-safe notification delivery provider contract.
 pub trait NotificationChannel: Send + Sync {
@@ -24,7 +26,7 @@ pub trait NotificationChannel: Send + Sync {
     fn send<'a>(
         &'a self,
         message: &'a NotificationMessage,
-    ) -> BoxNotifyFuture<'a, Result<NotificationDeliveryResult, NotificationError>>;
+    ) -> BoxFuture<'a, Result<NotificationDeliveryResult, NotificationError>>;
 }
 
 /// RPITIT extension trait for ergonomic async [`NotificationChannel`] implementations.
@@ -51,7 +53,7 @@ impl<T: AsyncNotificationChannel> NotificationChannel for T {
     fn send<'a>(
         &'a self,
         message: &'a NotificationMessage,
-    ) -> BoxNotifyFuture<'a, Result<NotificationDeliveryResult, NotificationError>> {
+    ) -> BoxFuture<'a, Result<NotificationDeliveryResult, NotificationError>> {
         Box::pin(AsyncNotificationChannel::send(self, message))
     }
 }

@@ -20,6 +20,23 @@ pub enum FsmError<S, A> {
     GuardRejected { reason: String },
 }
 
+impl<S, A> From<FsmError<S, A>> for svrkit_core::ApplicationError
+where
+    S: core::fmt::Debug + Send + Sync + 'static,
+    A: core::fmt::Debug + Send + Sync + 'static,
+{
+    fn from(err: FsmError<S, A>) -> Self {
+        match &err {
+            FsmError::DuplicateRule { .. } => Self::internal_with_source(err),
+            FsmError::TerminalState { .. }
+            | FsmError::InvalidTransition { .. }
+            | FsmError::GuardRejected { .. } => {
+                Self::conflict("WORKFLOW_INVALID_TRANSITION", err.to_string()).with_source(err)
+            }
+        }
+    }
+}
+
 /// Deterministic audit record emitted when a [`StateMachine`] applies a valid transition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FsmTransition<S, A> {

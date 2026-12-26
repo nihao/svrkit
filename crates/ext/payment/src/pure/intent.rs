@@ -3,9 +3,9 @@
 //! convergence.
 
 use serde::{Deserialize, Serialize};
-use svrkit_core::{
-    CurrencyCode, DataIntegrityError, EpochMs, MAX_ID_LEN, NonNegativeMinorAmount, is_valid_token,
-};
+use svrkit_core::id::MAX_ID_LEN;
+use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
+use svrkit_core::{DataIntegrityError, EpochMs, is_valid_token};
 
 /// Exhaustive lifecycle status of a [`PaymentIntent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -198,6 +198,30 @@ pub enum PaymentError {
     },
     #[error("corrupt payment persistence state: {0}")]
     Corrupt(#[from] DataIntegrityError),
+}
+
+impl From<PaymentError> for svrkit_core::ApplicationError {
+    fn from(err: PaymentError) -> Self {
+        match err {
+            PaymentError::InvalidIdentifier { .. }
+            | PaymentError::ZeroAmount
+            | PaymentError::RefundExceedsCaptured { .. } => {
+                Self::bad_request("INVALID_PAYMENT_REQUEST", err.to_string())
+            }
+            PaymentError::PaymentNotFound { .. } | PaymentError::RefundNotFound { .. } => {
+                Self::not_found("PAYMENT_NOT_FOUND", err.to_string())
+            }
+            PaymentError::DuplicateMerchantTradeNo { .. }
+            | PaymentError::DuplicateMerchantRefundNo { .. }
+            | PaymentError::InvalidTransition { .. }
+            | PaymentError::PaymentNotRefundable { .. }
+            | PaymentError::ProviderSnapshotMismatch { .. }
+            | PaymentError::ConflictingTerminalState { .. } => {
+                Self::conflict("PAYMENT_CONFLICT", err.to_string())
+            }
+            PaymentError::Corrupt(fact) => Self::corrupt_fact(fact),
+        }
+    }
 }
 
 /// Persisted payment intent with strict refund headroom invariants.

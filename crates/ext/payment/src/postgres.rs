@@ -1,14 +1,12 @@
-//! Schema-qualified PostgreSQL persistence adapter for [`crate::pure`] payment/refund intents and
+//! Schema-qualified PostgreSQL persistence adapter for payment/refund intents and
 //! atomic `provider_event_id` deduplication.
 //!
 //! All mutating methods require `&mut sqlx::Transaction<'_, Postgres>` and serialize concurrent
 //! refund reservations with `SELECT ... FOR UPDATE` on `payment_intents` backed by SQL `CHECK`
 //! constraints (`refunded_minor + pending_refund_minor <= captured_minor`).
 
-use svrkit_core::{
-    ClassifyRetry, CurrencyCode, DataIntegrityError, EpochMs, NonNegativeMinorAmount, RetryClass,
-    contains_corrupt_fact,
-};
+use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
+use svrkit_core::{ClassifyRetry, DataIntegrityError, EpochMs, RetryClass, contains_corrupt_fact};
 use svrkit_postgres::sqlx::{self, Postgres, Transaction};
 use svrkit_postgres::{
     IdentifierError, PgTimestamp, QualifiedTable, classify_sqlx_error, validate_pg_identifier,
@@ -31,6 +29,26 @@ pub enum PgPaymentError {
     Corrupt(#[from] DataIntegrityError),
     #[error("PostgreSQL payment error: {0}")]
     Database(#[from] sqlx::Error),
+}
+
+impl From<PgPaymentError> for svrkit_core::ApplicationError {
+    fn from(err: PgPaymentError) -> Self {
+        use svrkit_core::{ErrorKind, RetryClass};
+        match err {
+            PgPaymentError::Payment(err) => Self::from(err),
+            PgPaymentError::Corrupt(fact) => Self::corrupt_fact(fact),
+            PgPaymentError::Database(raw) => match svrkit_postgres::classify_sqlx_error(&raw) {
+                RetryClass::Transient => {
+                    Self::unavailable("DATABASE_UNAVAILABLE", "Database temporarily unavailable")
+                        .with_source(PgPaymentError::Database(raw))
+                }
+                RetryClass::Permanent | RetryClass::UnknownOutcome => {
+                    Self::new(ErrorKind::Internal, "DATABASE_ERROR", "Database error")
+                        .with_source(PgPaymentError::Database(raw))
+                }
+            },
+        }
+    }
 }
 
 impl ClassifyRetry for PgPaymentError {
@@ -169,7 +187,7 @@ CREATE TABLE IF NOT EXISTS {ev} (
             now,
         )?;
         if let Some(existing) = self
-            .load_payment_by_trade_no(tx, merchant_trade_no, false)
+            .load_payment_by_trade_no_inner(tx, merchant_trade_no, false)
             .await?
         {
             if existing.provider == provider
@@ -215,6 +233,26 @@ CREATE TABLE IF NOT EXISTS {ev} (
         self.load_payment_inner(tx, intent_id, false).await
     }
 
+    /// Loads a [`PaymentIntent`] by `merchant_trade_no`.
+    pub async fn load_payment_by_trade_no(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        merchant_trade_no: &str,
+    ) -> Result<Option<PaymentIntent>, PgPaymentError> {
+        self.load_payment_by_trade_no_inner(tx, merchant_trade_no, false)
+            .await
+    }
+
+    /// Loads a [`RefundIntent`] by `merchant_refund_no`.
+    pub async fn load_refund_by_no(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        merchant_refund_no: &str,
+    ) -> Result<Option<RefundIntent>, PgPaymentError> {
+        self.load_refund_by_no_inner(tx, merchant_refund_no, false)
+            .await
+    }
+
     /// **Tx2**: Records the outcome of the lock-free `create_charge` RPC (`FOR UPDATE`).
     pub async fn record_charge_submission(
         &self,
@@ -225,7 +263,7 @@ CREATE TABLE IF NOT EXISTS {ev} (
         now: EpochMs,
     ) -> Result<PaymentConvergence, PgPaymentError> {
         let Some(current) = self
-            .load_payment_by_trade_no(tx, merchant_trade_no, true)
+            .load_payment_by_trade_no_inner(tx, merchant_trade_no, true)
             .await?
         else {
             return Err(PgPaymentError::Payment(PaymentError::PaymentNotFound {
@@ -277,7 +315,7 @@ CREATE TABLE IF NOT EXISTS {ev} (
         now: EpochMs,
     ) -> Result<PaymentConvergence, PgPaymentError> {
         let Some(current) = self
-            .load_payment_by_trade_no(tx, &snapshot.merchant_trade_no, true)
+            .load_payment_by_trade_no_inner(tx, &snapshot.merchant_trade_no, true)
             .await?
         else {
             return Err(PgPaymentError::Payment(PaymentError::PaymentNotFound {
@@ -311,7 +349,7 @@ CREATE TABLE IF NOT EXISTS {ev} (
         };
 
         if let Some(existing) = self
-            .load_refund_by_no(tx, merchant_refund_no, false)
+            .load_refund_by_no_inner(tx, merchant_refund_no, false)
             .await?
         {
             if existing.payment_intent_id == payment_intent_id && existing.amount == amount {
@@ -381,7 +419,7 @@ CREATE TABLE IF NOT EXISTS {ev} (
                 )
             })?;
         let refund = self
-            .load_refund_by_no(tx, merchant_refund_no, true)
+            .load_refund_by_no_inner(tx, merchant_refund_no, true)
             .await?
             .ok_or_else(|| {
                 DataIntegrityError::new(
@@ -429,7 +467,7 @@ CREATE TABLE IF NOT EXISTS {ev} (
                 )
             })?;
         let refund = self
-            .load_refund_by_no(tx, &snapshot.merchant_refund_no, true)
+            .load_refund_by_no_inner(tx, &snapshot.merchant_refund_no, true)
             .await?
             .ok_or_else(|| {
                 DataIntegrityError::new(
@@ -471,7 +509,7 @@ CREATE TABLE IF NOT EXISTS {ev} (
         row.map(parse_pg_payment_row).transpose()
     }
 
-    async fn load_payment_by_trade_no(
+    async fn load_payment_by_trade_no_inner(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         merchant_trade_no: &str,
@@ -506,7 +544,7 @@ CREATE TABLE IF NOT EXISTS {ev} (
         Ok(id)
     }
 
-    async fn load_refund_by_no(
+    async fn load_refund_by_no_inner(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         merchant_refund_no: &str,

@@ -8,7 +8,8 @@
 
 use std::sync::Arc;
 
-use svrkit_core::{CurrencyCode, EpochMs, NonNegativeMinorAmount};
+use svrkit_core::EpochMs;
+use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
 use svrkit_payment::{
     PaymentError, PgPaymentError, PgPaymentStore, ProviderChargeSnapshot, ProviderChargeStatus,
 };

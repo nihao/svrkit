@@ -40,6 +40,28 @@ pub enum PgWorkflowError {
     Database(#[from] sqlx::Error),
 }
 
+impl From<PgWorkflowError> for svrkit_core::ApplicationError {
+    fn from(err: PgWorkflowError) -> Self {
+        use svrkit_core::{ErrorKind, RetryClass};
+        match err {
+            PgWorkflowError::VersionConflict { .. } => {
+                Self::conflict("WORKFLOW_VERSION_CONFLICT", err.to_string())
+            }
+            PgWorkflowError::Corrupt(fact) => Self::corrupt_fact(fact),
+            PgWorkflowError::Database(raw) => match svrkit_postgres::classify_sqlx_error(&raw) {
+                RetryClass::Transient => {
+                    Self::unavailable("DATABASE_UNAVAILABLE", "Database temporarily unavailable")
+                        .with_source(PgWorkflowError::Database(raw))
+                }
+                RetryClass::Permanent | RetryClass::UnknownOutcome => {
+                    Self::new(ErrorKind::Internal, "DATABASE_ERROR", "Database error")
+                        .with_source(PgWorkflowError::Database(raw))
+                }
+            },
+        }
+    }
+}
+
 impl ClassifyRetry for PgWorkflowError {
     fn retry_class(&self) -> RetryClass {
         if contains_corrupt_fact(self) {

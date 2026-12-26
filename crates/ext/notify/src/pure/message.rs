@@ -4,7 +4,8 @@ use core::fmt;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use svrkit_core::{ClassifyRetry, EpochMs, MAX_ID_LEN, RetryClass, is_valid_token};
+use svrkit_core::id::MAX_ID_LEN;
+use svrkit_core::{ClassifyRetry, EpochMs, RetryClass, is_valid_token};
 
 /// Maximum UTF-8 byte length for a notification recipient address or target identifier.
 pub const MAX_NOTIFICATION_RECIPIENT_LEN: usize = 320;
@@ -213,6 +214,37 @@ pub enum NotificationError {
     Transient(String),
     #[error("permanent notification delivery failure: {0}")]
     Permanent(String),
+}
+
+impl From<NotificationError> for svrkit_core::ApplicationError {
+    fn from(err: NotificationError) -> Self {
+        use svrkit_core::ErrorKind;
+        match &err {
+            NotificationError::InvalidMessage(_) => {
+                Self::bad_request("INVALID_NOTIFICATION", "Invalid notification message")
+                    .with_detail(err.to_string())
+            }
+            NotificationError::ChannelNotFound(_) => Self::not_found(
+                "NOTIFICATION_CHANNEL_NOT_FOUND",
+                "Notification channel not found",
+            )
+            .with_source(err),
+            NotificationError::RateLimited { .. } | NotificationError::Transient(_) => {
+                Self::unavailable(
+                    "NOTIFICATION_UNAVAILABLE",
+                    "Notification service temporarily unavailable",
+                )
+                .with_source(err)
+            }
+            NotificationError::AuthFailed(_) | NotificationError::Permanent(_) => Self::new(
+                ErrorKind::BadGateway,
+                "NOTIFICATION_DELIVERY_FAILED",
+                "Notification delivery failed",
+            )
+            .with_source(err),
+            NotificationError::PolicyDenied(_) => Self::internal_with_source(err),
+        }
+    }
 }
 
 impl ClassifyRetry for NotificationError {

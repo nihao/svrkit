@@ -3,9 +3,6 @@
 //! `svrkit-http`).
 
 pub mod message;
-pub mod policy {
-    pub use svrkit_http::{OutboundUrlError, OutboundUrlPolicy};
-}
 pub mod signing;
 pub mod template;
 
@@ -14,9 +11,12 @@ pub use message::{
     MAX_NOTIFICATION_SUBJECT_LEN, NotificationDeliveryResult, NotificationError,
     NotificationMessage, NotificationSeverity,
 };
-pub use signing::{
-    WebhookSignatureError, sign_dingtalk_timestamp, sign_feishu_timestamp, sign_webhook_payload,
-    verify_webhook_signature,
-};
+pub use signing::{sign_dingtalk_timestamp, sign_feishu_timestamp};
 pub use svrkit_http::{OutboundUrlError, OutboundUrlPolicy};
-pub use template::{DEFAULT_MAX_TEMPLATE_BYTES, TemplateError, TemplateEscape, render_template};
+#[expect(
+    deprecated,
+    reason = "re-export deprecated TemplateError alias until 0.5"
+)]
+pub use template::{
+    DEFAULT_MAX_TEMPLATE_BYTES, NotifyTemplateError, TemplateError, TemplateEscape, render_template,
+};

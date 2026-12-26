@@ -13,7 +13,8 @@ use core::fmt;
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use svrkit_core::{EpochMs, MAX_ID_LEN, is_valid_token};
+use svrkit_core::id::MAX_ID_LEN;
+use svrkit_core::{EpochMs, is_valid_token};
 
 /// Approval step voting mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +352,25 @@ pub enum ApprovalError {
     },
     #[error("step deadline has not been reached")]
     DeadlineNotReached,
+}
+
+impl From<ApprovalError> for svrkit_core::ApplicationError {
+    fn from(err: ApprovalError) -> Self {
+        match &err {
+            ApprovalError::InvalidPolicy(_) | ApprovalError::InvalidDelegation { .. } => {
+                Self::bad_request("INVALID_APPROVAL_REQUEST", err.to_string())
+            }
+            ApprovalError::UnauthorizedActor { .. }
+            | ApprovalError::SelfApprovalForbidden { .. } => {
+                Self::forbidden("APPROVAL_FORBIDDEN", err.to_string())
+            }
+            ApprovalError::NotPending { .. }
+            | ApprovalError::AlreadyVoted { .. }
+            | ApprovalError::DeadlineNotReached => {
+                Self::conflict("APPROVAL_CONFLICT", err.to_string())
+            }
+        }
+    }
 }
 
 impl ApprovalInstance {

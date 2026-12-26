@@ -1,7 +1,8 @@
 //! Pure `Hold -> Capture / Release` reservation lifecycle planning and invariants.
 
 use serde::{Deserialize, Serialize};
-use svrkit_core::{CurrencyCode, DataIntegrityError, EpochMs, NonNegativeMinorAmount};
+use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
+use svrkit_core::{DataIntegrityError, EpochMs};
 
 use super::model::{
     AccountBalancePolicy, JournalDraft, LedgerAccount, LedgerError, PostingLine, ValidatedJournal,

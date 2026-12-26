@@ -4,10 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use svrkit_core::{
-    CurrencyCode, DataIntegrityError, EpochMs, MAX_ID_LEN, NonNegativeMinorAmount,
-    compute_payload_sha256, is_valid_token,
-};
+use svrkit_core::id::MAX_ID_LEN;
+use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
+use svrkit_core::{DataIntegrityError, EpochMs, compute_payload_sha256, is_valid_token};
 
 /// Accounting normal balance direction of a ledger account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -190,6 +189,36 @@ pub enum LedgerError {
     ArithmeticOverflow,
     #[error("corrupt ledger state: {0}")]
     Corrupt(#[from] DataIntegrityError),
+}
+
+impl From<LedgerError> for svrkit_core::ApplicationError {
+    fn from(err: LedgerError) -> Self {
+        match err {
+            LedgerError::InvalidIdentifier { .. }
+            | LedgerError::TooFewLines
+            | LedgerError::ZeroAmount
+            | LedgerError::UnbalancedJournal { .. }
+            | LedgerError::CurrencyMismatch { .. }
+            | LedgerError::CaptureExceedsHold { .. }
+            | LedgerError::SameCounterAccount { .. } => {
+                Self::bad_request("INVALID_LEDGER_OPERATION", err.to_string())
+            }
+            LedgerError::AccountNotFound { .. }
+            | LedgerError::JournalNotFound { .. }
+            | LedgerError::HoldNotFound { .. } => {
+                Self::not_found("LEDGER_RESOURCE_NOT_FOUND", err.to_string())
+            }
+            LedgerError::AccountAlreadyExists { .. }
+            | LedgerError::InsufficientAvailableFunds { .. }
+            | LedgerError::IdempotencyConflict { .. }
+            | LedgerError::JournalAlreadyReversed { .. }
+            | LedgerError::InvalidHoldState { .. } => {
+                Self::conflict("LEDGER_CONFLICT", err.to_string())
+            }
+            LedgerError::ArithmeticOverflow => Self::internal_with_source(err),
+            LedgerError::Corrupt(fact) => Self::corrupt_fact(fact),
+        }
+    }
 }
 
 /// Validated specification for creating a new ledger account.

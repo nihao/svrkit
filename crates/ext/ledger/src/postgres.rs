@@ -1,4 +1,4 @@
-//! Schema-qualified PostgreSQL persistence adapter for [`crate::pure`] double-entry ledgers and
+//! Schema-qualified PostgreSQL persistence adapter for double-entry ledgers and
 //! balance holds.
 //!
 //! All mutating methods take `&mut sqlx::Transaction<'_, Postgres>` and lock accounts strictly in
@@ -7,10 +7,8 @@
 
 use std::collections::BTreeMap;
 
-use svrkit_core::{
-    ClassifyRetry, CurrencyCode, DataIntegrityError, EpochMs, NonNegativeMinorAmount, RetryClass,
-    contains_corrupt_fact,
-};
+use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
+use svrkit_core::{ClassifyRetry, DataIntegrityError, EpochMs, RetryClass, contains_corrupt_fact};
 use svrkit_postgres::sqlx::{self, Postgres, Transaction};
 use svrkit_postgres::{
     IdentifierError, PgTimestamp, QualifiedTable, classify_sqlx_error, validate_pg_identifier,
@@ -33,6 +31,26 @@ pub enum PgLedgerError {
     Corrupt(#[from] DataIntegrityError),
     #[error("PostgreSQL ledger error: {0}")]
     Database(#[from] sqlx::Error),
+}
+
+impl From<PgLedgerError> for svrkit_core::ApplicationError {
+    fn from(err: PgLedgerError) -> Self {
+        use svrkit_core::{ErrorKind, RetryClass};
+        match err {
+            PgLedgerError::Ledger(err) => Self::from(err),
+            PgLedgerError::Corrupt(fact) => Self::corrupt_fact(fact),
+            PgLedgerError::Database(raw) => match svrkit_postgres::classify_sqlx_error(&raw) {
+                RetryClass::Transient => {
+                    Self::unavailable("DATABASE_UNAVAILABLE", "Database temporarily unavailable")
+                        .with_source(PgLedgerError::Database(raw))
+                }
+                RetryClass::Permanent | RetryClass::UnknownOutcome => {
+                    Self::new(ErrorKind::Internal, "DATABASE_ERROR", "Database error")
+                        .with_source(PgLedgerError::Database(raw))
+                }
+            },
+        }
+    }
 }
 
 impl ClassifyRetry for PgLedgerError {
@@ -365,6 +383,25 @@ CREATE TABLE IF NOT EXISTS {hold} (
             .execute(&mut **tx)
             .await?;
         Ok(plan.hold)
+    }
+
+    /// Loads a [`LedgerHold`] by `hold_id`.
+    pub async fn load_hold(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        hold_id: &str,
+    ) -> Result<Option<LedgerHold>, PgLedgerError> {
+        let qh = self.q_holds();
+        let sql = format!(
+            "SELECT hold_id, hold_key, account_id, currency, amount_minor,
+                    captured_minor, released_minor, status, expires_at, created_at, updated_at
+             FROM {qh} WHERE hold_id = $1"
+        );
+        let row: Option<PgHoldRow> = sqlx::query_as(&sql)
+            .bind(hold_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+        row.map(parse_pg_hold_row).transpose()
     }
 
     /// Atomically captures `capture_amount` (`<= hold.amount`) from an active hold inside `tx`,

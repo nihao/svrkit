@@ -1,14 +1,12 @@
-//! In-transaction SQLite persistence adapter for [`crate::pure`] payment/refund intents and
+//! In-transaction SQLite persistence adapter for payment/refund intents and
 //! atomic `provider_event_id` deduplication.
 //!
 //! Callers execute mutating methods inside `SqlitePool::write_tx` (`BEGIN IMMEDIATE`) so
 //! three-phase lock-free RPC persistence, business domain updates, ledger entries, and outbox
 //! jobs commit atomically without holding SQLite write locks during outbound network I/O.
 
-use svrkit_core::{
-    ClassifyRetry, CurrencyCode, DataIntegrityError, EpochMs, NonNegativeMinorAmount, RetryClass,
-    contains_corrupt_fact,
-};
+use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
+use svrkit_core::{ClassifyRetry, DataIntegrityError, EpochMs, RetryClass, contains_corrupt_fact};
 use svrkit_sqlite::rusqlite::{self, OptionalExtension as _, Transaction, params};
 use svrkit_sqlite::{Migration, SqliteError, classify_sqlite_error_chain};
 
@@ -21,6 +19,7 @@ use crate::pure::{
 };
 
 /// Explicit SQLite DDL for payment intents, refund intents, and deduplicated provider events.
+#[deprecated(since = "0.4.0", note = "use `SqlitePaymentStore::schema_ddl` instead")]
 pub const PAYMENT_SCHEMA_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS payment_intents (
     intent_id TEXT PRIMARY KEY,
@@ -70,12 +69,16 @@ CREATE TABLE IF NOT EXISTS payment_provider_events (
 /// Constructs an explicit [`Migration`] creating the payment tables at `version`.
 #[must_use]
 pub const fn payment_schema_migration(version: i64) -> Migration {
-    Migration::new(version, "create_payment_tables", PAYMENT_SCHEMA_DDL)
+    SqlitePaymentStore::new().migration(version)
 }
 
-/// Explicitly executes [`PAYMENT_SCHEMA_DDL`] inside `tx`.
+/// Explicitly executes the payment schema DDL inside `tx`.
+#[deprecated(
+    since = "0.4.0",
+    note = "use `SqlitePaymentStore::new().migration(version)` or `schema_ddl()` instead"
+)]
 pub fn ensure_payment_tables(tx: &Transaction<'_>) -> Result<(), SqliteError> {
-    tx.execute_batch(PAYMENT_SCHEMA_DDL)
+    tx.execute_batch(SqlitePaymentStore::new().schema_ddl())
         .map_err(SqliteError::from)
 }
 
@@ -88,6 +91,16 @@ pub enum SqlitePaymentError {
     Corrupt(#[from] DataIntegrityError),
     #[error("SQLite payment error: {0}")]
     Sqlite(#[from] SqliteError),
+}
+
+impl From<SqlitePaymentError> for svrkit_core::ApplicationError {
+    fn from(err: SqlitePaymentError) -> Self {
+        match err {
+            SqlitePaymentError::Payment(err) => Self::from(err),
+            SqlitePaymentError::Corrupt(fact) => Self::corrupt_fact(fact),
+            SqlitePaymentError::Sqlite(err) => Self::from(err),
+        }
+    }
 }
 
 impl From<rusqlite::Error> for SqlitePaymentError {
@@ -113,6 +126,25 @@ impl ClassifyRetry for SqlitePaymentError {
 pub struct SqlitePaymentStore;
 
 impl SqlitePaymentStore {
+    /// Creates a [`SqlitePaymentStore`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Returns explicit, idempotent DDL creating the SQLite payment tables and indices.
+    #[must_use]
+    pub const fn schema_ddl(&self) -> &'static str {
+        #[expect(deprecated, reason = "backs schema_ddl until 0.5")]
+        PAYMENT_SCHEMA_DDL
+    }
+
+    /// Constructs an explicit [`Migration`] creating the payment tables at `version`.
+    #[must_use]
+    pub const fn migration(&self, version: i64) -> Migration {
+        Migration::new(version, "create_payment_tables", self.schema_ddl())
+    }
+
     /// **Tx1**: Idempotently creates a [`PaymentIntent`] in `PendingSubmission` with an immutable
     /// `merchant_trade_no`. Release the transaction before invoking outbound `create_charge`.
     pub fn create_payment_intent(

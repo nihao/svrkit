@@ -18,6 +18,10 @@ use crate::pure::{
 pub use crate::pure::{WORKFLOW_EVENTS_TABLE, WORKFLOW_INSTANCES_TABLE};
 
 /// Explicit DDL for `workflow_instances` and `workflow_events` tables and indexes.
+#[deprecated(
+    since = "0.4.0",
+    note = "use `SqliteWorkflowStore::schema_ddl` instead"
+)]
 pub const WORKFLOW_SCHEMA_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS workflow_instances (
     instance_id TEXT PRIMARY KEY,
@@ -50,12 +54,16 @@ CREATE TABLE IF NOT EXISTS workflow_events (
 /// Constructs an explicit [`Migration`] creating the workflow tables at `version`.
 #[must_use]
 pub const fn workflow_schema_migration(version: i64) -> Migration {
-    Migration::new(version, "create_workflow_tables", WORKFLOW_SCHEMA_DDL)
+    SqliteWorkflowStore::new().migration(version)
 }
 
-/// Explicitly executes [`WORKFLOW_SCHEMA_DDL`] inside `tx`.
+/// Explicitly executes the workflow schema DDL inside `tx`.
+#[deprecated(
+    since = "0.4.0",
+    note = "use `SqliteWorkflowStore::new().migration(version)` or `schema_ddl()` instead"
+)]
 pub fn ensure_workflow_tables(tx: &Transaction<'_>) -> Result<(), SqliteError> {
-    tx.execute_batch(WORKFLOW_SCHEMA_DDL)
+    tx.execute_batch(SqliteWorkflowStore::new().schema_ddl())
         .map_err(SqliteError::from)
 }
 
@@ -73,6 +81,18 @@ pub enum SqliteWorkflowError {
     Corrupt(#[from] DataIntegrityError),
     #[error("SQLite workflow error: {0}")]
     Sqlite(#[from] SqliteError),
+}
+
+impl From<SqliteWorkflowError> for svrkit_core::ApplicationError {
+    fn from(err: SqliteWorkflowError) -> Self {
+        match err {
+            SqliteWorkflowError::VersionConflict { .. } => {
+                Self::conflict("WORKFLOW_VERSION_CONFLICT", err.to_string())
+            }
+            SqliteWorkflowError::Corrupt(fact) => Self::corrupt_fact(fact),
+            SqliteWorkflowError::Sqlite(err) => Self::from(err),
+        }
+    }
 }
 
 impl From<rusqlite::Error> for SqliteWorkflowError {
@@ -99,6 +119,25 @@ impl ClassifyRetry for SqliteWorkflowError {
 pub struct SqliteWorkflowStore;
 
 impl SqliteWorkflowStore {
+    /// Creates a [`SqliteWorkflowStore`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Returns explicit, idempotent DDL creating the SQLite workflow tables and indices.
+    #[must_use]
+    pub const fn schema_ddl(&self) -> &'static str {
+        #[expect(deprecated, reason = "backs schema_ddl until 0.5")]
+        WORKFLOW_SCHEMA_DDL
+    }
+
+    /// Constructs an explicit [`Migration`] creating workflow tables at `version`.
+    #[must_use]
+    pub const fn migration(&self, version: i64) -> Migration {
+        Migration::new(version, "create_workflow_tables", self.schema_ddl())
+    }
+
     /// Persists a newly created [`ApprovalTransition`] (from [`ApprovalInstance::start`]).
     pub fn create_instance(
         tx: &Transaction<'_>,

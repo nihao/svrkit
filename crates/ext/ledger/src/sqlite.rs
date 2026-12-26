@@ -1,4 +1,4 @@
-//! In-transaction SQLite persistence adapter for [`crate::pure`] double-entry ledgers and holds.
+//! In-transaction SQLite persistence adapter for double-entry ledgers and holds.
 //!
 //! All mutating operations take a caller-owned `&rusqlite::Transaction<'_>` (recommended via
 //! `SqlitePool::write_tx` using `BEGIN IMMEDIATE`) so business state, ledger entries, and outbox
@@ -6,10 +6,8 @@
 
 use std::collections::BTreeMap;
 
-use svrkit_core::{
-    ClassifyRetry, CurrencyCode, DataIntegrityError, EpochMs, NonNegativeMinorAmount, RetryClass,
-    contains_corrupt_fact,
-};
+use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
+use svrkit_core::{ClassifyRetry, DataIntegrityError, EpochMs, RetryClass, contains_corrupt_fact};
 use svrkit_sqlite::rusqlite::{self, OptionalExtension as _, Transaction, params};
 use svrkit_sqlite::{Migration, SqliteError, classify_sqlite_error_chain};
 
@@ -22,6 +20,7 @@ use crate::pure::{
 };
 
 /// Explicit SQLite DDL for double-entry ledger tables and integrity constraints.
+#[deprecated(since = "0.4.0", note = "use `SqliteLedgerStore::schema_ddl` instead")]
 pub const LEDGER_SCHEMA_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS ledger_accounts (
     account_id TEXT PRIMARY KEY,
@@ -77,12 +76,16 @@ CREATE TABLE IF NOT EXISTS ledger_holds (
 /// Constructs an explicit [`Migration`] creating the ledger tables at `version`.
 #[must_use]
 pub const fn ledger_schema_migration(version: i64) -> Migration {
-    Migration::new(version, "create_ledger_tables", LEDGER_SCHEMA_DDL)
+    SqliteLedgerStore::new().migration(version)
 }
 
-/// Explicitly executes [`LEDGER_SCHEMA_DDL`] inside `tx`.
+/// Explicitly executes the ledger schema DDL inside `tx`.
+#[deprecated(
+    since = "0.4.0",
+    note = "use `SqliteLedgerStore::new().migration(version)` or `schema_ddl()` instead"
+)]
 pub fn ensure_ledger_tables(tx: &Transaction<'_>) -> Result<(), SqliteError> {
-    tx.execute_batch(LEDGER_SCHEMA_DDL)
+    tx.execute_batch(SqliteLedgerStore::new().schema_ddl())
         .map_err(SqliteError::from)
 }
 
@@ -95,6 +98,16 @@ pub enum SqliteLedgerError {
     Corrupt(#[from] DataIntegrityError),
     #[error("SQLite ledger error: {0}")]
     Sqlite(#[from] SqliteError),
+}
+
+impl From<SqliteLedgerError> for svrkit_core::ApplicationError {
+    fn from(err: SqliteLedgerError) -> Self {
+        match err {
+            SqliteLedgerError::Ledger(err) => Self::from(err),
+            SqliteLedgerError::Corrupt(fact) => Self::corrupt_fact(fact),
+            SqliteLedgerError::Sqlite(err) => Self::from(err),
+        }
+    }
 }
 
 impl From<rusqlite::Error> for SqliteLedgerError {
@@ -120,6 +133,25 @@ impl ClassifyRetry for SqliteLedgerError {
 pub struct SqliteLedgerStore;
 
 impl SqliteLedgerStore {
+    /// Creates a [`SqliteLedgerStore`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Returns explicit, idempotent DDL creating the SQLite ledger tables and indices.
+    #[must_use]
+    pub const fn schema_ddl(&self) -> &'static str {
+        #[expect(deprecated, reason = "backs schema_ddl until 0.5")]
+        LEDGER_SCHEMA_DDL
+    }
+
+    /// Constructs an explicit [`Migration`] creating the ledger tables at `version`.
+    #[must_use]
+    pub const fn migration(&self, version: i64) -> Migration {
+        Migration::new(version, "create_ledger_tables", self.schema_ddl())
+    }
+
     /// Creates a new ledger account with zero balance and zero holds.
     pub fn create_account(
         tx: &Transaction<'_>,

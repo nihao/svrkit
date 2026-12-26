@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 use svrkit_core::SecretString;
+use svrkit_http::webhook::sign_hmac_webhook_payload;
 use svrkit_http_client::{HttpBaseUrl, JsonTransport, RequestOptions};
 use svrkit_runtime::EpochClock;
 
@@ -9,7 +10,7 @@ use crate::channel::AsyncNotificationChannel;
 use crate::providers::map_transport_error;
 use crate::pure::{
     ChannelKind, NotificationDeliveryResult, NotificationError, NotificationMessage,
-    OutboundUrlPolicy, sign_webhook_payload,
+    OutboundUrlPolicy,
 };
 
 /// Configuration for [`WebhookChannel`].
@@ -134,7 +135,7 @@ impl AsyncNotificationChannel for WebhookChannel {
             let payload_bytes = serde_json::to_vec(&envelope)
                 .map_err(|err| NotificationError::Permanent(err.to_string()))?;
             let now_secs = self.config.clock.now().to_secs();
-            let sig = sign_webhook_payload(secret, now_secs, &payload_bytes);
+            let sig = sign_hmac_webhook_payload(secret, now_secs, &payload_bytes);
             opts = opts
                 .with_header("x-webhook-timestamp", now_secs.as_secs().to_string())
                 .with_header("x-webhook-signature", sig);
@@ -160,7 +161,9 @@ mod tests {
     use svrkit_http_client::TransportConfig;
 
     use super::*;
-    use crate::pure::verify_webhook_signature;
+    use svrkit_http::webhook::{
+        DEFAULT_WEBHOOK_SIGNATURE_HEADER, ReplayWindow, verify_hmac_webhook_header,
+    };
 
     #[tokio::test]
     async fn webhook_channel_signs_exact_payload_and_forwards_idempotency_key() {
@@ -229,8 +232,15 @@ mod tests {
             .expect("captured webhook");
         assert_eq!(req.idem, "order:42:pending");
         assert!(
-            verify_webhook_signature(&secret, &req.sig, &req.body, EpochSecs(1_700_000_010), 300)
-                .is_ok()
+            verify_hmac_webhook_header(
+                core::slice::from_ref(&secret),
+                DEFAULT_WEBHOOK_SIGNATURE_HEADER,
+                &req.sig,
+                &req.body,
+                EpochSecs(1_700_000_010).to_ms(),
+                ReplayWindow::from_secs(300),
+            )
+            .is_ok()
         );
     }
 }
