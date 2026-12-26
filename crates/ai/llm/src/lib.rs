@@ -76,4 +76,4 @@ pub use protocol::openai::{
 pub use protocol::{
     GeminiCodec, LlmWireCodec, OpenAiChatCodec, PreparedProviderRequest, ProviderAuthScheme,
 };
-pub use sse::{DEFAULT_MAX_SSE_EVENT_BYTES, SseDataDecoder, SseDataFrame};
+pub use sse::{SseDataDecoder, SseDataFrame};

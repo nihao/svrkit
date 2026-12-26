@@ -522,6 +522,29 @@ pub enum ProtocolError {
     InvalidToolArguments,
 }
 
+impl From<ProtocolError> for svrkit_core::ApplicationError {
+    fn from(err: ProtocolError) -> Self {
+        use svrkit_core::ErrorKind;
+        match &err {
+            ProtocolError::InvalidUrl(_) | ProtocolError::InvalidModel => {
+                Self::bad_request("INVALID_LLM_REQUEST", "Invalid LLM request parameters")
+                    .with_source(err)
+            }
+            ProtocolError::InvalidUtf8
+            | ProtocolError::SseEventTooLarge { .. }
+            | ProtocolError::InvalidJson
+            | ProtocolError::EmptyResponse
+            | ProtocolError::MissingField(_)
+            | ProtocolError::InvalidToolArguments => Self::new(
+                ErrorKind::BadGateway,
+                "LLM_PROTOCOL_ERROR",
+                "Upstream LLM returned an invalid response",
+            )
+            .with_source(err),
+        }
+    }
+}
+
 /// Strips optional Markdown code fences (```` ```json ... ``` ```` or ```` ``` ... ``` ````)
 /// surrounding a JSON payload, supporting both LF and CRLF line endings.
 #[must_use]

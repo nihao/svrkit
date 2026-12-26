@@ -2,11 +2,11 @@
 //! SHA-256 helpers, and [`svrkit_runtime::ReadinessRegistry`] probe integration.
 
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use svrkit_core::BoxFuture;
 use svrkit_runtime::readiness::{ProbeSpec, ReadinessRegistrationError, ReadinessRegistry};
 use tokio::sync::Semaphore;
 
@@ -25,9 +25,9 @@ pub const DEFAULT_MAX_RANGE_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_CONCURRENT_READS: usize = 32;
 pub const DEFAULT_MAX_CONCURRENT_WRITES: usize = 16;
 
-/// Boxed `Send` future alias keeping [`ObjectStorage`] dyn-compatible (`Arc<dyn ObjectStorage>`).
-pub type BoxStorageFuture<'a, T> =
-    Pin<Box<dyn Future<Output = Result<T, StorageError>> + Send + 'a>>;
+/// Deprecated alias for [`svrkit_core::BoxFuture`]`<'a, Result<T, StorageError>>`.
+#[deprecated(since = "0.4.0", note = "use `svrkit_core::BoxFuture` instead")]
+pub type BoxStorageFuture<'a, T> = BoxFuture<'a, Result<T, StorageError>>;
 
 /// Concurrency bulkhead limits for [`crate::LocalFsStorage`] and [`crate::S3Storage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +164,62 @@ pub enum StorageError {
     Io(String),
 }
 
+impl From<StorageError> for svrkit_core::ApplicationError {
+    fn from(err: StorageError) -> Self {
+        use svrkit_core::ErrorKind;
+        match &err {
+            StorageError::NotFound => Self::not_found("OBJECT_NOT_FOUND", "Object not found"),
+            StorageError::InvalidInput(_)
+            | StorageError::InvalidRange(_)
+            | StorageError::RangeOutOfBounds { .. }
+            | StorageError::InvalidCursor(_)
+            | StorageError::PathSecurity(_) => {
+                Self::bad_request("INVALID_STORAGE_REQUEST", "Invalid object storage request")
+                    .with_source(err)
+            }
+            StorageError::ObjectTooLarge { .. } => Self::new(
+                ErrorKind::PayloadTooLarge,
+                "OBJECT_TOO_LARGE",
+                "Object size exceeds limit",
+            )
+            .with_source(err),
+            StorageError::DigestMismatch { .. } => Self::new(
+                ErrorKind::PreconditionFailed,
+                "OBJECT_DIGEST_MISMATCH",
+                "Object digest verification failed",
+            )
+            .with_source(err),
+            StorageError::Timeout { .. } => Self::new(
+                ErrorKind::GatewayTimeout,
+                "STORAGE_TIMEOUT",
+                "Object storage request timed out",
+            )
+            .with_source(err),
+            StorageError::Cancelled => {
+                Self::unavailable("STORAGE_CANCELLED", "Object storage request cancelled")
+                    .with_source(err)
+            }
+            StorageError::HttpStatus { status, .. } if *status == 429 || *status == 503 => {
+                Self::unavailable(
+                    "STORAGE_UNAVAILABLE",
+                    "Object storage temporarily unavailable",
+                )
+                .with_source(err)
+            }
+            StorageError::UnexpectedRedirect { .. }
+            | StorageError::InvalidServerResponse(_)
+            | StorageError::HttpStatus { .. }
+            | StorageError::Transport(_) => Self::new(
+                ErrorKind::BadGateway,
+                "STORAGE_BACKEND_ERROR",
+                "Object storage backend failed",
+            )
+            .with_source(err),
+            StorageError::InvalidConfig(_) | StorageError::Io(_) => Self::internal_with_source(err),
+        }
+    }
+}
+
 /// Async object storage abstraction implemented by [`crate::LocalFsStorage`] and
 /// [`crate::S3Storage`].
 pub trait ObjectStorage: Send + Sync {
@@ -174,7 +230,7 @@ pub trait ObjectStorage: Send + Sync {
         key: &'a ObjectKey,
         data: Bytes,
         options: PutOptions,
-    ) -> BoxStorageFuture<'a, ObjectMeta>;
+    ) -> BoxFuture<'a, Result<ObjectMeta, StorageError>>;
 
     /// Reads the entire object at `key` up to the backend's configured `max_object_bytes`.
     /// If `expected_sha256` is set, verifies the read bytes match before returning.
@@ -182,7 +238,7 @@ pub trait ObjectStorage: Send + Sync {
         &'a self,
         key: &'a ObjectKey,
         expected_sha256: Option<Sha256Digest>,
-    ) -> BoxStorageFuture<'a, ObjectData>;
+    ) -> BoxFuture<'a, Result<ObjectData, StorageError>>;
 
     /// Reads an exact inclusive byte range from `key`.
     ///
@@ -192,22 +248,22 @@ pub trait ObjectStorage: Send + Sync {
         &'a self,
         key: &'a ObjectKey,
         range: ByteRange,
-    ) -> BoxStorageFuture<'a, RangeRead>;
+    ) -> BoxFuture<'a, Result<RangeRead, StorageError>>;
 
     /// Retrieves object metadata (`size`, optional `etag`/`content_type`) without reading body.
-    fn head<'a>(&'a self, key: &'a ObjectKey) -> BoxStorageFuture<'a, ObjectMeta>;
+    fn head<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<ObjectMeta, StorageError>>;
 
     /// Deletes the object at `key` idempotently (deleting a non-existent key returns `Ok(())`).
-    fn delete<'a>(&'a self, key: &'a ObjectKey) -> BoxStorageFuture<'a, ()>;
+    fn delete<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), StorageError>>;
 
     /// Lists objects matching `options.prefix` in lexicographic key order with cursor pagination.
     fn list_prefix<'a>(
         &'a self,
         options: &'a ListObjectsOptions,
-    ) -> BoxStorageFuture<'a, ListObjectsPage>;
+    ) -> BoxFuture<'a, Result<ListObjectsPage, StorageError>>;
 
     /// Performs a bounded readiness check suitable for [`ReadinessRegistry`].
-    fn check_readiness<'a>(&'a self) -> BoxStorageFuture<'a, ()>;
+    fn check_readiness<'a>(&'a self) -> BoxFuture<'a, Result<(), StorageError>>;
 }
 
 /// Rust 2024 native `async fn` / RPITIT counterpart to [`ObjectStorage`].
@@ -272,7 +328,7 @@ impl<T: AsyncObjectStorage> ObjectStorage for T {
         key: &'a ObjectKey,
         data: Bytes,
         options: PutOptions,
-    ) -> BoxStorageFuture<'a, ObjectMeta> {
+    ) -> BoxFuture<'a, Result<ObjectMeta, StorageError>> {
         Box::pin(AsyncObjectStorage::put(self, key, data, options))
     }
 
@@ -280,7 +336,7 @@ impl<T: AsyncObjectStorage> ObjectStorage for T {
         &'a self,
         key: &'a ObjectKey,
         expected_sha256: Option<Sha256Digest>,
-    ) -> BoxStorageFuture<'a, ObjectData> {
+    ) -> BoxFuture<'a, Result<ObjectData, StorageError>> {
         Box::pin(AsyncObjectStorage::get(self, key, expected_sha256))
     }
 
@@ -288,26 +344,26 @@ impl<T: AsyncObjectStorage> ObjectStorage for T {
         &'a self,
         key: &'a ObjectKey,
         range: ByteRange,
-    ) -> BoxStorageFuture<'a, RangeRead> {
+    ) -> BoxFuture<'a, Result<RangeRead, StorageError>> {
         Box::pin(AsyncObjectStorage::get_range(self, key, range))
     }
 
-    fn head<'a>(&'a self, key: &'a ObjectKey) -> BoxStorageFuture<'a, ObjectMeta> {
+    fn head<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<ObjectMeta, StorageError>> {
         Box::pin(AsyncObjectStorage::head(self, key))
     }
 
-    fn delete<'a>(&'a self, key: &'a ObjectKey) -> BoxStorageFuture<'a, ()> {
+    fn delete<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(AsyncObjectStorage::delete(self, key))
     }
 
     fn list_prefix<'a>(
         &'a self,
         options: &'a ListObjectsOptions,
-    ) -> BoxStorageFuture<'a, ListObjectsPage> {
+    ) -> BoxFuture<'a, Result<ListObjectsPage, StorageError>> {
         Box::pin(AsyncObjectStorage::list_prefix(self, options))
     }
 
-    fn check_readiness<'a>(&'a self) -> BoxStorageFuture<'a, ()> {
+    fn check_readiness<'a>(&'a self) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(AsyncObjectStorage::check_readiness(self))
     }
 }

@@ -38,6 +38,15 @@ pub enum LlmError {
     Protocol(#[from] ProtocolError),
 }
 
+impl From<LlmError> for svrkit_core::ApplicationError {
+    fn from(err: LlmError) -> Self {
+        match err {
+            LlmError::Transport(err) => Self::from(err),
+            LlmError::Protocol(err) => Self::from(err),
+        }
+    }
+}
+
 impl LlmError {
     /// Returns `true` when the call was preempted by a [`CancellationToken`].
     #[must_use]

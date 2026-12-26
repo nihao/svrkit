@@ -1,7 +1,6 @@
 //! Incremental, zero-I/O Server-Sent Events (`text/event-stream`) `data:` frame decoder backed by
 //! [`svrkit_http::sse::SseDecoder`].
 
-pub use svrkit_http::sse::DEFAULT_MAX_SSE_EVENT_BYTES;
 use svrkit_http::sse::{SseDecodeError, SseDecoder, SseItem};
 
 use crate::chat::ProtocolError;
@@ -49,7 +48,7 @@ impl Default for SseDataDecoder {
 }
 
 impl SseDataDecoder {
-    /// Creates a decoder with [`DEFAULT_MAX_SSE_EVENT_BYTES`].
+    /// Creates a decoder with [`svrkit_http::sse::DEFAULT_MAX_SSE_EVENT_BYTES`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
