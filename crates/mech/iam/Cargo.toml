@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Zero-I/O pure identity, access decision, and optional password hashing primitives for svrkit"
 
+[package.metadata.svrkit]
+role = "mechanism"
+
 [features]
 default = []
 access = ["dep:svrkit-core"]

@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Composable Axum HTTP middleware, headers, CORS, observation, and admission primitives for svrkit"
 
+[package.metadata.svrkit]
+role = "infra"
+
 [features]
 default = []
 auth = ["dep:svrkit-auth"]

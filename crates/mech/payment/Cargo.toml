@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Zero-Tokio channel-neutral payment & refund intent state machine, reconciliation kernel, async gateway port, and optional SQL persistence adapters for svrkit"
 
+[package.metadata.svrkit]
+role = "mechanism"
+
 [features]
 default = []
 sqlite = ["dep:svrkit-sqlite"]

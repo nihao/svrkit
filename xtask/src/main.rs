@@ -8,6 +8,7 @@ mod audit;
 mod dag;
 mod ergonomics;
 mod matrix;
+mod roles;
 mod sloc;
 
 use std::env;
@@ -319,6 +320,15 @@ fn run_verify() -> Result<(), String> {
 
     log_stdout("==> [Ergonomics] Auditing G1-G6 cognitive-ergonomics structural gates");
     ergonomics::verify_ergonomics_gates(&root, &metadata, &library_files)?;
+
+    log_stdout("==> [Roles] Auditing R1-R5 role-tier DAG, driver DDL allowlist & README version");
+    let mut role_summary = roles::verify_role_dag(&metadata)?;
+    role_summary.r5_debt = roles::verify_driver_ddl_allowlist(&root, &library_files)?;
+    roles::verify_readme_version_sync(&root, &metadata)?;
+    log_stdout(&format!(
+        "  ok: R1-R5 role gates passed (S5/S6 transitional debt: R2={}, R3={}, R4={}, R5={})",
+        role_summary.r2_debt, role_summary.r3_debt, role_summary.r4_debt, role_summary.r5_debt
+    ));
 
     log_stdout("==> [Isolation] Auditing cargo tree -e normal dependency boundaries");
     matrix::verify_cargo_tree_isolation(&root, run_cargo_output)?;

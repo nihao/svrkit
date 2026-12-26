@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Zero-Tokio, framework-agnostic synchronous HTTP protocol semantics for svrkit"
 
+[package.metadata.svrkit]
+role = "kernel"
+
 [dependencies]
 percent-encoding.workspace = true
 serde.workspace = true

@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Streamable HTTP MCP security gateway, RFC 9728 metadata, and JSON-RPC error mapping for svrkit"
 
+[package.metadata.svrkit]
+role = "mechanism"
+
 [dependencies]
 axum.workspace = true
 http-body = "1"

@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Graceful Axum HTTP server host, bootstrap context, and explicit telemetry/TLS helpers for svrkit"
 
+[package.metadata.svrkit]
+role = "host"
+
 [features]
 default = []
 telemetry = ["dep:tracing-subscriber", "dep:svrkit-config"]

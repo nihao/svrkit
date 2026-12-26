@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Hardened PostgreSQL pool, migrations, and advisory-lock idempotency adapter for svrkit"
 
+[package.metadata.svrkit]
+role = "infra"
+
 [features]
 default = []
 iam-identity = ["dep:svrkit-auth", "dep:svrkit-iam", "svrkit-iam/identity"]

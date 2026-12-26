@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "OpenAPI 3.1 JSON-AST audit kernel and optional framework adapters for svrkit"
 
+[package.metadata.svrkit]
+role = "infra"
+
 [features]
 default = []
 fs = []

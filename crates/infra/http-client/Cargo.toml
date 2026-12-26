@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Outbound bounded HTTP/JSON transport, strict syntactic URL hygiene, and HTTP retry classification for svrkit"
 
+[package.metadata.svrkit]
+role = "infra"
+
 [features]
 default = []
 oidc = ["dep:oauth2"]

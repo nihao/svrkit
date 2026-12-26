@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Multi-protocol streaming LLM client (OpenAI Chat Completions & Google Gemini) for svrkit"
 
+[package.metadata.svrkit]
+role = "mechanism"
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

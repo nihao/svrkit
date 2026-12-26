@@ -279,6 +279,10 @@ pub fn is_pure_core_source_path(rel: &Path) -> bool {
                 _,
                 ["protocol", ..]
                 | ["protocol.rs"]
+                | ["proto", ..]
+                | ["proto.rs"]
+                | ["port.rs"]
+                | ["engine.rs"]
                 | ["pure", ..]
                 | ["pure.rs"]
                 | ["model", ..]
@@ -289,7 +293,7 @@ pub fn is_pure_core_source_path(rel: &Path) -> bool {
         if src_rel
             .iter()
             .take(src_rel.len().saturating_sub(1))
-            .any(|&seg| matches!(seg, "protocol" | "pure" | "model"))
+            .any(|&seg| matches!(seg, "protocol" | "proto" | "pure" | "model"))
         {
             return true;
         }
@@ -297,7 +301,7 @@ pub fn is_pure_core_source_path(rel: &Path) -> bool {
 
     matches!(
         rel.file_name().and_then(|n| n.to_str()),
-        Some("pure.rs" | "model.rs")
+        Some("pure.rs" | "model.rs" | "port.rs" | "engine.rs")
     )
 }
 

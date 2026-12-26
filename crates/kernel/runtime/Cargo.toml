@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Clock, cooperative cancellation, lifecycle, readiness, and task supervision for svrkit"
 
+[package.metadata.svrkit]
+role = "kernel"
+
 [features]
 default = []
 tokio = ["dep:tokio", "dep:tokio-util", "dep:tracing"]

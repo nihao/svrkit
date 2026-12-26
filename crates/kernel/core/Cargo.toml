@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Zero-I/O pure core primitives for svrkit"
 
+[package.metadata.svrkit]
+role = "kernel"
+
 [dependencies]
 base64 = "0.22"
 hmac = "0.12"

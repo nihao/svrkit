@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Pure synchronous SigV4 presigning and object storage primitives for svrkit"
 
+[package.metadata.svrkit]
+role = "infra"
+
 [features]
 default = []
 backend = [

@@ -1,4 +1,8 @@
-#![expect(clippy::indexing_slicing, reason = "test suite assertions and helpers")]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "test suite assertions and helpers"
+)]
 //! Compatibility contracts for `sport` through the root `svrkit` facade.
 //!
 //! Submodules are grouped by `#[cfg(feature = ...)]` at module entry so `--no-default-features`,

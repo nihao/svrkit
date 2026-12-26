@@ -332,7 +332,11 @@ pub struct Package {
     pub id: String,
     pub name: String,
     #[serde(default)]
+    pub version: String,
+    #[serde(default)]
     pub manifest_path: PathBuf,
+    #[serde(default)]
+    pub metadata: Option<serde_json::Value>,
     #[serde(default)]
     pub dependencies: Vec<Dependency>,
     #[serde(default)]

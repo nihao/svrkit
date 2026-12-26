@@ -6,6 +6,9 @@ rust-version.workspace = true
 publish = false
 description = "Workspace architecture invariant and verification runner for svrkit"
 
+[package.metadata.svrkit]
+role = "tooling"
+
 [dependencies]
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"

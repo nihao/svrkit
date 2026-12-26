@@ -126,6 +126,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Safe, lightweight Rust HTTP server foundation kit"
 
+[package.metadata.svrkit]
+role = "host"
+
 [features]
 default = ["server"]
 runtime = ["svrkit-runtime/tokio"]

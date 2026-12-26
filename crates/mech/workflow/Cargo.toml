@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Zero-Tokio pure finite state machine, multi-mode approval workflow engine, and optional SQL persistence adapters for svrkit"
 
+[package.metadata.svrkit]
+role = "mechanism"
+
 [features]
 default = []
 sqlite = ["dep:svrkit-sqlite"]

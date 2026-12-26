@@ -1,4 +1,4 @@
-# `svrkit` (`0.3.0`)
+# `svrkit` (`0.4.0`)
 
 安全、轻量、可渐进组合的 Rust HTTP 服务端基础套件（Edition 2024，`#![forbid(unsafe_code)]`）。
 

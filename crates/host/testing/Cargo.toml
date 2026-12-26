@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "In-process HTTP test context, client, and request/SSE assertion helpers for svrkit"
 
+[package.metadata.svrkit]
+role = "host"
+
 [features]
 default = []
 auth = ["svrkit-axum/auth"]

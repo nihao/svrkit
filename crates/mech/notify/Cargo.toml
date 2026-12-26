@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Zero-Tokio multi-channel notification core, bounded templates, HMAC webhook signing, and optional HTTP channel providers for svrkit"
 
+[package.metadata.svrkit]
+role = "mechanism"
+
 [features]
 default = []
 http = [

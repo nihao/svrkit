@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Config-first settings loader, AST env interpolation, and secret guardrails for svrkit"
 
+[package.metadata.svrkit]
+role = "kernel"
+
 [features]
 default = []
 dotenv = ["dep:dotenvy"]
