@@ -324,6 +324,17 @@ impl HttpBaseUrl {
         }
         url
     }
+
+    /// Returns the exact canonical `path[?query]` wire request-target produced by
+    /// [`Self::with_query_pairs`] (for example `"/v3/orders?mchid=123"` or `"/"`).
+    ///
+    /// Outbound signers use this method so signed request targets match the bytes transmitted by
+    /// [`crate::JsonTransport`] identically.
+    #[must_use]
+    pub fn canonical_path_and_query(&self, pairs: &[(String, String)]) -> String {
+        let full = self.with_query_pairs(pairs);
+        full[url::Position::BeforePath..].to_owned()
+    }
 }
 
 fn strip_http_scheme_prefix(raw: &str) -> Option<&str> {
@@ -436,6 +447,15 @@ mod tests {
 
         let joined = u1.join_path("/items").expect("join clean suffix");
         assert_eq!(joined.as_str(), "https://api.example.com/v1/items");
+        assert_eq!(joined.canonical_path_and_query(&[]), "/v1/items");
+        assert_eq!(
+            joined.canonical_path_and_query(&[
+                ("mchid".to_owned(), "1900000109".to_owned()),
+                ("filter".to_owned(), "a b".to_owned()),
+            ]),
+            "/v1/items?mchid=1900000109&filter=a+b"
+        );
+        assert_eq!(u2.canonical_path_and_query(&[]), "/");
     }
 
     #[test]

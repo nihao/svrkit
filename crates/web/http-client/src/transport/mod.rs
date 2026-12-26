@@ -32,6 +32,68 @@ use config::has_header;
 use config::parse_content_length_header;
 use stream::{RawChunkSource, RawResponseHead, wait_for_cancel};
 
+/// Bounded raw HTTP response returned by [`JsonTransport::send_raw`].
+///
+/// Covers all received HTTP status codes (including non-2xx) so signed gateway adapters can
+/// inspect provider error codes and verify response signature headers over exact body bytes.
+/// [`fmt::Debug`] is redacted and never prints raw header values or response body contents.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RawHttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Bytes,
+}
+
+impl fmt::Debug for RawHttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawHttpResponse")
+            .field("status", &self.status)
+            .field("header_count", &self.headers.len())
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
+impl RawHttpResponse {
+    #[must_use]
+    pub const fn status(&self) -> u16 {
+        self.status
+    }
+
+    #[must_use]
+    pub const fn is_success(&self) -> bool {
+        matches!(self.status, 200..=299)
+    }
+
+    #[must_use]
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[must_use]
+    pub const fn body(&self) -> &Bytes {
+        &self.body
+    }
+
+    #[must_use]
+    pub fn into_body(self) -> Bytes {
+        self.body
+    }
+
+    /// Deserializes the bounded raw body bytes as JSON.
+    pub fn json<T: DeserializeOwned>(&self) -> Result<T, TransportError> {
+        serde_json::from_slice(&self.body).map_err(|_| TransportError::ResponseDeserialization)
+    }
+}
+
 #[derive(Clone)]
 enum TransportBackend {
     Reqwest(reqwest::Client),
@@ -285,6 +347,27 @@ impl JsonTransport {
         .await
     }
 
+    /// Sends an arbitrary HTTP request with optional raw body bytes and collects a bounded
+    /// [`RawHttpResponse`] (`{ status, headers, body }`) for any received HTTP status code.
+    ///
+    /// Transport, timeout, cancellation, and response-size errors remain sanitized via
+    /// [`TransportError`].
+    pub async fn send_raw(
+        &self,
+        method: HttpMethod,
+        url: &HttpBaseUrl,
+        body: Option<Bytes>,
+        options: &RequestOptions,
+    ) -> Result<RawHttpResponse, TransportError> {
+        let stream = self.dispatch(method, url, body, options, false).await?;
+        let (status, headers, body) = stream.into_raw_parts().await?;
+        Ok(RawHttpResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+
     async fn dispatch(
         &self,
         method: HttpMethod,
@@ -339,8 +422,7 @@ impl JsonTransport {
             });
         }
 
-        if is_success
-            && let Some(content_len) = raw_head.content_length
+        if let Some(content_len) = raw_head.content_length
             && content_len > u64::try_from(max_response_bytes).unwrap_or(u64::MAX)
         {
             return Err(TransportError::ResponseTooLarge {
@@ -437,8 +519,7 @@ impl JsonTransport {
             TransportBackend::Router(router) => {
                 use tower::ServiceExt as _;
 
-                let full_url = url.with_query_pairs(&options.query);
-                let path_and_query = &full_url[url::Position::BeforePath..];
+                let path_and_query = url.canonical_path_and_query(&options.query);
                 let uri: axum::http::Uri =
                     path_and_query
                         .parse()
@@ -1041,6 +1122,88 @@ mod tests {
                 .await
                 .expect("delete");
             assert!(del_text.contains("DELETE"));
+        }
+
+        #[tokio::test]
+        async fn send_raw_returns_headers_and_bounded_bytes_for_2xx_and_4xx_with_redacted_debug() {
+            let app = axum::Router::new()
+                .route(
+                    "/v3/orders",
+                    get(|uri: axum::http::Uri| async move {
+                        (
+                            StatusCode::OK,
+                            [("x-provider-sig", "sig-secret-abc")],
+                            Json(json!({ "target": uri.path_and_query().map_or("", |p| p.as_str()) })),
+                        )
+                    }),
+                )
+                .route(
+                    "/v3/charge",
+                    post(|| async {
+                        (
+                            StatusCode::CONFLICT,
+                            [("x-provider-sig", "sig-err-xyz")],
+                            Json(json!({ "code": "ORDERPAID", "secret_hint": "do-not-log" })),
+                        )
+                    }),
+                )
+                .route(
+                    "/v3/oversized-err",
+                    get(|| async { (StatusCode::BAD_GATEWAY, "0123456789abcdef") }),
+                );
+
+            let transport = JsonTransport::from_router(
+                TransportConfig::default().with_max_response_bytes(1024),
+                app,
+            );
+
+            let base = HttpBaseUrl::parse("https://api.gateway.example/v3/orders").expect("url");
+            let opts = RequestOptions::new().with_query_param("mchid", "1900000109");
+            let expected_target = base.canonical_path_and_query(&opts.query);
+            let ok_resp = transport
+                .send_raw(HttpMethod::Get, &base, None, &opts)
+                .await
+                .expect("send_raw 200");
+            assert_eq!(ok_resp.status(), 200);
+            assert!(ok_resp.is_success());
+            assert_eq!(ok_resp.header("X-Provider-Sig"), Some("sig-secret-abc"));
+            let ok_json: Value = ok_resp.json().expect("json");
+            assert_eq!(ok_json["target"], expected_target);
+
+            let charge_url =
+                HttpBaseUrl::parse("https://api.gateway.example/v3/charge").expect("url");
+            let err_resp = transport
+                .send_raw(
+                    HttpMethod::Post,
+                    &charge_url,
+                    Some(Bytes::from_static(br#"{"out_trade_no":"ord-1"}"#)),
+                    &RequestOptions::new(),
+                )
+                .await
+                .expect("send_raw 409");
+            assert_eq!(err_resp.status(), 409);
+            assert!(!err_resp.is_success());
+            assert_eq!(err_resp.header("x-provider-sig"), Some("sig-err-xyz"));
+            let err_json: Value = err_resp.json().expect("err json");
+            assert_eq!(err_json["code"], "ORDERPAID");
+            let dbg = format!("{err_resp:?}");
+            assert!(!dbg.contains("do-not-log"));
+            assert!(!dbg.contains("sig-err-xyz"));
+
+            let oversized_url =
+                HttpBaseUrl::parse("https://api.gateway.example/v3/oversized-err").expect("url");
+            let too_big = transport
+                .send_raw(
+                    HttpMethod::Get,
+                    &oversized_url,
+                    None,
+                    &RequestOptions::new().with_max_response_bytes(8),
+                )
+                .await;
+            assert_eq!(
+                too_big,
+                Err(TransportError::ResponseTooLarge { max_bytes: 8 })
+            );
         }
     }
 }

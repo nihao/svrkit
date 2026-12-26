@@ -117,6 +117,12 @@ impl StreamResponse {
         self.status
     }
 
+    /// Returns all response headers as `(name, value)` pairs.
+    #[must_use]
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
     /// Returns the first response header matching `name` (ASCII case-insensitive).
     #[must_use]
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -213,6 +219,17 @@ impl StreamResponse {
             buf.extend_from_slice(&chunk);
         }
         Ok(Bytes::from(buf))
+    }
+
+    /// Incrementally collects the status, response headers, and bounded raw body bytes.
+    pub(crate) async fn into_raw_parts(
+        mut self,
+    ) -> Result<(u16, Vec<(String, String)>, Bytes), TransportError> {
+        let mut buf = Vec::new();
+        while let Some(chunk) = self.next_chunk().await? {
+            buf.extend_from_slice(&chunk);
+        }
+        Ok((self.status, self.headers, Bytes::from(buf)))
     }
 
     /// Incrementally collects the full response body into a UTF-8 [`String`].
