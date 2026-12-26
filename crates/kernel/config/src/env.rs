@@ -1,6 +1,6 @@
 //! Process environment variable parsing and `.env` loading helpers.
 
-use crate::pure::{self, EnvError};
+use crate::env_policy::{self, EnvError};
 use crate::template::{ConfigTemplateError, try_expand_env_template};
 
 /// Expands `${...}` placeholders against process environment variables (`std::env::var`),
@@ -27,7 +27,7 @@ pub fn parse_optional_env(
     raw: Result<String, std::env::VarError>,
 ) -> Result<Option<String>, EnvError> {
     match raw {
-        Ok(value) => Ok(pure::parse_optional_trimmed(Some(value))),
+        Ok(value) => Ok(env_policy::parse_optional_trimmed(Some(value))),
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => Err(EnvError::InvalidUnicode { name }),
     }
@@ -51,7 +51,7 @@ pub fn parse_optional_u64(
     raw: Result<String, std::env::VarError>,
 ) -> Result<u64, EnvError> {
     let val = parse_optional_env(name, raw)?;
-    pure::parse_u64_option(name, default, val)
+    env_policy::parse_u64_option(name, default, val)
 }
 
 /// Parses an optional strictly positive `u32` environment variable (`>= 1`).
@@ -61,7 +61,7 @@ pub fn parse_positive_u32(
     raw: Result<String, std::env::VarError>,
 ) -> Result<u32, String> {
     let val = parse_optional_env(name, raw).map_err(|err| err.to_string())?;
-    pure::parse_positive_u32_option(name, default, val)
+    env_policy::parse_positive_u32_option(name, default, val)
 }
 
 /// Parses an optional boolean environment variable (`1|true|yes|on` vs `0|false|no|off`).
@@ -71,7 +71,7 @@ pub fn parse_bool_env(
     raw: Result<String, std::env::VarError>,
 ) -> Result<bool, EnvError> {
     let val = parse_optional_env(name, raw)?;
-    pure::parse_bool_option(name, default, val)
+    env_policy::parse_bool_option(name, default, val)
 }
 
 /// Loads `.env` from the current or ancestor directories if present (existing env vars win).

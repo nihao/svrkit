@@ -9,6 +9,7 @@
 //! - RFC 5987 / RFC 6266 safe `Content-Disposition: attachment` formatting ([`disposition`])
 //! - WHATWG Server-Sent Events wire encoding and incremental byte-stream decoding ([`sse`])
 
+pub mod auth_header;
 pub mod csrf;
 pub mod disposition;
 pub mod etag;
@@ -20,6 +21,11 @@ pub mod sse;
 pub mod url;
 pub mod webhook;
 
+pub use auth_header::{
+    BasicAuthError, BearerTokenError, MAX_BASIC_AUTH_HEADER_LEN, MAX_BEARER_TOKEN_LEN,
+    decode_basic_component, parse_basic_auth_str, parse_bearer_authorization,
+    valid_ascii_header_token,
+};
 pub use csrf::{
     BASE64URL_256BIT_LEN, CsrfBindingFormat, CsrfConfigError, CsrfError, CsrfPolicy,
     MAX_CSRF_BINDING_LEN, MAX_CSRF_DOMAIN_LEN, derive_csrf_token, is_base64url_256bit_token,

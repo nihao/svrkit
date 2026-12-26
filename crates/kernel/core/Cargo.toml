@@ -7,6 +7,7 @@ description = "Zero-I/O pure core primitives for svrkit"
 
 [package.metadata.svrkit]
 role = "kernel"
+pure = true
 
 [features]
 default = []

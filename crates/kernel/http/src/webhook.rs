@@ -258,7 +258,7 @@ pub fn verify_hmac_webhook_header(
         });
     }
 
-    let ts_secs = EpochSecs(ts);
+    let ts_secs = EpochSecs::from_secs(ts);
     replay_window.check_epoch_secs(ts_secs, now)?;
 
     let sig_lower = sig_hex.to_ascii_lowercase();
@@ -381,7 +381,7 @@ mod tests {
             .with_event_id_header("x-event-id")
             .with_replay_window(ReplayWindow::from_secs(300));
 
-        let ts = EpochSecs(1_700_000_000);
+        let ts = EpochSecs::from_secs(1_700_000_000);
         let body = br#"{"type":"charge.succeeded"}"#;
         let sig = sign_hmac_webhook_payload(&rotated, ts, body);
 

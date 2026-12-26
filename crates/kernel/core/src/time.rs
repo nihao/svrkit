@@ -31,6 +31,34 @@ pub struct EpochMs(i64);
 #[serde(transparent)]
 pub struct EpochMicros(pub i64);
 
+/// Pure, zero-I/O wall-clock time source abstraction injected into engines and pure orchestration.
+///
+/// Implementations supply millisecond (and optional finer/coarser) UTC epoch timestamps without
+/// forcing a concrete runtime clock into `svrkit-core` (`SK-AR-02`).
+pub trait Clock: Send + Sync {
+    /// Returns the current UTC timestamp in milliseconds since UNIX epoch.
+    fn now_ms(&self) -> EpochMs;
+
+    /// Returns the current UTC timestamp in whole seconds since UNIX epoch.
+    fn now_secs(&self) -> EpochSecs {
+        self.now_ms().to_secs()
+    }
+
+    /// Returns the current UTC timestamp in microseconds since UNIX epoch.
+    fn now_micros(&self) -> EpochMicros {
+        self.now_ms().to_micros()
+    }
+}
+
+impl<F> Clock for F
+where
+    F: Fn() -> EpochMs + Send + Sync,
+{
+    fn now_ms(&self) -> EpochMs {
+        self()
+    }
+}
+
 fn duration_secs_i64(duration: Duration) -> i64 {
     i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
 }
@@ -49,8 +77,29 @@ impl EpochSecs {
     pub const MAX: Self = Self(i64::MAX);
 
     #[must_use]
+    pub const fn from_secs(secs: i64) -> Self {
+        Self(secs)
+    }
+
+    #[must_use]
     pub const fn as_secs(self) -> i64 {
         self.0
+    }
+
+    #[must_use]
+    pub const fn checked_add(self, delta_secs: i64) -> Option<Self> {
+        match self.0.checked_add(delta_secs) {
+            Some(s) => Some(Self(s)),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn checked_sub(self, delta_secs: i64) -> Option<Self> {
+        match self.0.checked_sub(delta_secs) {
+            Some(s) => Some(Self(s)),
+            None => None,
+        }
     }
 
     #[must_use]
@@ -257,8 +306,29 @@ impl EpochMicros {
     pub const MAX: Self = Self(i64::MAX);
 
     #[must_use]
+    pub const fn from_micros(micros: i64) -> Self {
+        Self(micros)
+    }
+
+    #[must_use]
     pub const fn as_micros(self) -> i64 {
         self.0
+    }
+
+    #[must_use]
+    pub const fn checked_add(self, delta_micros: i64) -> Option<Self> {
+        match self.0.checked_add(delta_micros) {
+            Some(us) => Some(Self(us)),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn checked_sub(self, delta_micros: i64) -> Option<Self> {
+        match self.0.checked_sub(delta_micros) {
+            Some(us) => Some(Self(us)),
+            None => None,
+        }
     }
 
     #[must_use]
@@ -444,15 +514,42 @@ mod tests {
 
     #[test]
     fn epoch_types_serialize_transparently_as_integers() {
-        assert_eq!(serde_json::to_string(&EpochSecs(42)).unwrap(), "42");
-        assert_eq!(serde_json::to_string(&EpochMs(42_000)).unwrap(), "42000");
         assert_eq!(
-            serde_json::to_string(&EpochMicros(42_000_000)).unwrap(),
+            serde_json::to_string(&EpochSecs::from_secs(42)).unwrap(),
+            "42"
+        );
+        assert_eq!(
+            serde_json::to_string(&EpochMs::from_millis(42_000)).unwrap(),
+            "42000"
+        );
+        assert_eq!(
+            serde_json::to_string(&EpochMicros::from_micros(42_000_000)).unwrap(),
             "42000000"
         );
         assert_eq!(
             serde_json::from_str::<EpochMs>("1700000000000").unwrap(),
-            EpochMs(1_700_000_000_000)
+            EpochMs::from_millis(1_700_000_000_000)
         );
+    }
+
+    #[test]
+    fn clock_trait_blanket_closure_impl_and_checked_ops() {
+        let fixed = || EpochMs::from_millis(1_700_000_001_500);
+        assert_eq!(fixed.now_ms(), EpochMs::from_millis(1_700_000_001_500));
+        assert_eq!(fixed.now_secs(), EpochSecs::from_secs(1_700_000_001));
+        assert_eq!(
+            fixed.now_micros(),
+            EpochMicros::from_micros(1_700_000_001_500_000)
+        );
+        assert_eq!(
+            EpochSecs::from_secs(10).checked_add(5),
+            Some(EpochSecs::from_secs(15))
+        );
+        assert_eq!(EpochSecs::MAX.checked_add(1), None);
+        assert_eq!(
+            EpochMicros::from_micros(10).checked_sub(4),
+            Some(EpochMicros::from_micros(6))
+        );
+        assert_eq!(EpochMicros::MIN.checked_sub(1), None);
     }
 }

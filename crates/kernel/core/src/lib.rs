@@ -49,4 +49,4 @@ pub use retry::{
     classify_io_error, classify_io_error_in_phase, contains_corrupt_fact,
 };
 pub use secret::{Secret, SecretString, deserialize_optional_secret};
-pub use time::{EpochMicros, EpochMs, EpochSecs};
+pub use time::{Clock, EpochMicros, EpochMs, EpochSecs};
