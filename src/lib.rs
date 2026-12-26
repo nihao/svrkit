@@ -4,10 +4,12 @@
 //! Public APIs are organized strictly by namespaced module re-exports gated by Cargo features:
 //!
 //! - **Zero-Tokio core** (always enabled): [`core`] (semantic errors, idempotency, pagination,
-//!   crypto, retry classification, typed IDs/timestamps), [`config`] (settings validation,
-//!   `${ENV}` templates, redacted secrets, optional `toml`/`dotenv`), and [`runtime`]
-//!   (`EpochClock`, `CancellationToken`, pure readiness; enable `runtime` for Tokio lifecycle,
-//!   `ReadinessRegistry`, `TaskSupervisor`, and bounded blocking executors).
+//!   crypto, retry classification, typed IDs/timestamps; opt-in `money` for exact minor-unit
+//!   arithmetic and `outbox` for transactional outbox domain model, worker, and SQL stores),
+//!   [`config`] (settings validation, `${ENV}` templates, redacted secrets, optional
+//!   `toml`/`dotenv`), and [`runtime`] (`EpochClock`, `CancellationToken`, pure readiness; enable
+//!   `runtime` for Tokio lifecycle, `ReadinessRegistry`, `TaskSupervisor`, and bounded blocking
+//!   executors).
 //! - **Pure HTTP protocol** (`http`, zero Axum/Tokio): RFC 9457 Problem Details and HTTP status
 //!   projection, `409`/`422` idempotency mismatch mapping, origin/cookie rules, ETags, and safe
 //!   `Content-Disposition` formatting.

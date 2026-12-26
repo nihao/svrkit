@@ -78,7 +78,9 @@
 | `sqlite` | 否 | `svrkit-sqlite`（1 写 N 读 WAL 池、SHA-256 迁移器、`SqliteIdempotencyStore`、对称 `iam-access`/`iam-identity` `SqliteIamStore`，零 HTTP 依赖） | 否 | 嵌入式或单节点 SQLite 持久化 |
 | `postgres` | 否 | `svrkit-postgres`（硬化 `PgPool`、角色/迁移校验、`assert_unnest_bounds!`、`advisory_lock` 幂等、`sqlstate` 与事务重试，零 HTTP 依赖） | 否 | 生产级 PostgreSQL 持久化 |
 | `mcp-gateway` | 否 | `axum` + `svrkit-mcp-gateway`（无状态 Streamable HTTP 安全网关、零分配拒绝快路径、`AsyncBearerVerifier`、RFC 9728 元数据、`rmcp::ErrorData` 脱敏映射） | 否 | 无状态 MCP HTTP 接入网关 |
-| `ledger` | 否 | `svrkit-ledger`（复式分录守恒/冲正/Hold-Capture-Release；与 `sqlite`/`postgres` 组合时自动启用 `SqliteLedgerStore`/`PgLedgerStore`） | 单独是 | 零 Tokio 复式记账与余额冻结 |
+| `ledger` | 否 | `money` + `svrkit-ledger`（复式分录守恒/冲正/Hold-Capture-Release；与 `sqlite`/`postgres` 组合时自动启用 `SqliteLedgerStore`/`PgLedgerStore`） | 单独是 | 零 Tokio 复式记账与余额冻结 |
+| `money` | 否 | `svrkit-core/money`（ISO 4217 最小货币单位算术与 100% 守恒分摊） | 是 | 零 Tokio 精确货币计算 |
+| `outbox` | 否 | `runtime` + `svrkit-core/outbox` + `svrkit-runtime/outbox` + `svrkit-sqlite?/outbox` + `svrkit-postgres?/outbox`（事务 Outbox 模型、Worker 与 SQL 存储） | 否 | 事务发件箱异步投递 |
 | `notify` | 否 | `svrkit-notify`（校验消息、上下文转义模板、飞书/钉钉签名、`ChannelRouter`，复用 `svrkit-http` 出站策略） | 是 | 零 Tokio 多通道通知核心 |
 | `notify-http` | 否 | `notify` + `http-client` + `svrkit-notify/http`（`WebhookChannel`、`ImWebhookChannel`、`HttpEmailChannel`） | 否 | Webhook / IM / HTTP 邮件外发 |
 | `payment` | 否 | `svrkit-payment`（支付/退款意图状态机、乱序收敛、结算对账、`AsyncPaymentGateway`；与 `sqlite`/`postgres` 组合时自动启用 SQL 适配器） | 单独是 | 渠道中立支付/退款编排与持久化 |

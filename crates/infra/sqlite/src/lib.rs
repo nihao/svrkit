@@ -59,6 +59,7 @@ pub mod error;
 pub mod iam;
 pub mod idempotency;
 pub mod migrations;
+#[cfg(feature = "outbox")]
 pub mod outbox;
 pub mod pool;
 mod pure;
@@ -80,6 +81,7 @@ pub use idempotency::{
     SCOPED_IDEMPOTENCY_RECEIPTS_TABLE, SqliteIdempotencyReceipt, SqliteIdempotencyStore,
 };
 pub use migrations::{SCHEMA_MIGRATIONS_TABLE, apply_migrations_in_tx, load_applied_migrations};
+#[cfg(feature = "outbox")]
 pub use outbox::{
     OUTBOX_JOBS_TABLE, SqliteOutboxError, SqliteOutboxStore, SqlitePoolOutboxStore,
     outbox_jobs_migration,

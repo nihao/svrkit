@@ -17,7 +17,9 @@ pub mod error;
 pub mod future;
 pub mod id;
 pub mod idempotency;
+#[cfg(feature = "money")]
 pub mod money;
+#[cfg(feature = "outbox")]
 pub mod outbox;
 pub mod pagination;
 pub mod retry;

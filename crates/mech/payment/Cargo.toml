@@ -16,7 +16,7 @@ postgres = ["dep:svrkit-postgres"]
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-svrkit-core.workspace = true
+svrkit-core = { workspace = true, features = ["money"] }
 thiserror.workspace = true
 
 svrkit-postgres = { workspace = true, optional = true }

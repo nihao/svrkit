@@ -132,6 +132,14 @@ role = "host"
 [features]
 default = ["server"]
 runtime = ["svrkit-runtime/tokio"]
+money = ["svrkit-core/money"]
+outbox = [
+    "runtime",
+    "svrkit-core/outbox",
+    "svrkit-runtime/outbox",
+    "svrkit-sqlite?/outbox",
+    "svrkit-postgres?/outbox",
+]
 http = ["dep:svrkit-http"]
 auth = ["dep:svrkit-auth", "svrkit-axum?/auth", "svrkit-testing?/auth"]
 iam-access = [
@@ -179,10 +187,10 @@ postgres = [
     "svrkit-payment?/postgres",
 ]
 mcp-gateway = ["axum", "dep:svrkit-mcp-gateway"]
-ledger = ["dep:svrkit-ledger"]
+ledger = ["money", "dep:svrkit-ledger"]
 notify = ["dep:svrkit-notify"]
 notify-http = ["notify", "http-client", "svrkit-notify/http"]
-payment = ["dep:svrkit-payment"]
+payment = ["money", "dep:svrkit-payment"]
 workflow = ["dep:svrkit-workflow"]
 dotenv = ["svrkit-config/dotenv"]
 toml = ["svrkit-config/toml"]

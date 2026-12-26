@@ -8,6 +8,11 @@ description = "Zero-I/O pure core primitives for svrkit"
 [package.metadata.svrkit]
 role = "kernel"
 
+[features]
+default = []
+money = []
+outbox = []
+
 [dependencies]
 base64 = "0.22"
 hmac = "0.12"

@@ -8,6 +8,7 @@ pub mod error;
 pub mod iam;
 pub mod idempotency;
 pub mod migrations;
+#[cfg(feature = "outbox")]
 pub mod outbox;
 pub mod pool;
 mod pure;
@@ -32,6 +33,7 @@ pub use idempotency::{
 pub use migrations::{
     expected_migrations_from_migrator, load_applied_migrations, verify_migration_inventory,
 };
+#[cfg(feature = "outbox")]
 pub use outbox::{
     OUTBOX_JOBS_TABLE, PgOutboxError, PgOutboxFailure, PgOutboxStore, PgPoolOutboxStore,
 };

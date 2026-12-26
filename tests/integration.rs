@@ -1302,6 +1302,7 @@ LLM_API_KEY=
 
 #[cfg(all(
     feature = "workflow",
+    feature = "outbox",
     feature = "sqlite",
     feature = "notify-http",
     feature = "http-client-router"
@@ -1471,7 +1472,7 @@ async fn workflow_outbox_notify_end_to_end_contract() {
     .expect("commit approval");
 }
 
-#[cfg(all(feature = "axum", feature = "http-client-router"))]
+#[cfg(all(feature = "money", feature = "axum", feature = "http-client-router"))]
 #[tokio::test]
 async fn money_outbound_policy_send_raw_and_verified_webhook_contract() {
     use std::sync::Arc;
@@ -1586,7 +1587,12 @@ async fn money_outbound_policy_send_raw_and_verified_webhook_contract() {
     assert_eq!(bad_json["code"], "WEBHOOK_SIGNATURE_INVALID");
 }
 
-#[cfg(all(feature = "ledger", feature = "payment", feature = "sqlite"))]
+#[cfg(all(
+    feature = "ledger",
+    feature = "payment",
+    feature = "outbox",
+    feature = "sqlite"
+))]
 #[tokio::test]
 async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contract() {
     use std::sync::Arc;

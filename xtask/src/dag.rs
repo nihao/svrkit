@@ -277,6 +277,15 @@ const FORBIDDEN_DEFAULT_FACADE_TARGETS: &[&str] = &[
     "svrkit-sqlite?/workflow",
     "svrkit-postgres/workflow",
     "svrkit-postgres?/workflow",
+    "money",
+    "svrkit-core/money",
+    "outbox",
+    "svrkit-core/outbox",
+    "svrkit-runtime/outbox",
+    "svrkit-sqlite/outbox",
+    "svrkit-sqlite?/outbox",
+    "svrkit-postgres/outbox",
+    "svrkit-postgres?/outbox",
 ];
 
 const ROOT_IAM_EXACT_FEATURES: &[(&str, &[&str])] = &[

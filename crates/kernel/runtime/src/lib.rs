@@ -12,7 +12,7 @@ pub mod timer;
 pub mod blocking;
 #[cfg(feature = "tokio")]
 pub mod lifecycle;
-#[cfg(feature = "tokio")]
+#[cfg(feature = "outbox")]
 pub mod outbox;
 #[cfg(feature = "tokio")]
 pub mod supervisor;
@@ -33,7 +33,7 @@ pub use blocking::{
 };
 #[cfg(feature = "tokio")]
 pub use lifecycle::{Lifecycle, ShutdownListener, ShutdownSignal};
-#[cfg(feature = "tokio")]
+#[cfg(feature = "outbox")]
 pub use outbox::{AsyncOutboxStore, OutboxStore, OutboxWorker, OutboxWorkerConfig};
 #[cfg(feature = "tokio")]
 pub use readiness::ReadinessRegistry;

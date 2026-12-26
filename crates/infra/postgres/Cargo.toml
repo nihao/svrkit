@@ -10,6 +10,7 @@ role = "infra"
 
 [features]
 default = []
+outbox = ["svrkit-core/outbox", "svrkit-runtime/outbox"]
 iam-identity = ["dep:svrkit-auth", "dep:svrkit-iam", "svrkit-iam/identity"]
 iam-access = ["dep:svrkit-iam", "svrkit-iam/access"]
 iam = ["iam-identity", "iam-access"]

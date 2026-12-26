@@ -74,6 +74,11 @@ pub const NO_DEFAULT_SUBCRATES: &[&str] = &[
 /// Isolated sub-crate single-feature runs verifying sub-crate unit tests without workspace
 /// `--all-features` unification.
 pub const SUBCRATE_ISOLATED_FEATURES: &[(&str, &str)] = &[
+    ("svrkit-core", "money"),
+    ("svrkit-core", "outbox"),
+    ("svrkit-runtime", "outbox"),
+    ("svrkit-sqlite", "outbox"),
+    ("svrkit-postgres", "outbox"),
     ("svrkit-iam", "access"),
     ("svrkit-iam", "identity"),
     ("svrkit-iam", "password"),

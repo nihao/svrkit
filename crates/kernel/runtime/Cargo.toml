@@ -11,6 +11,7 @@ role = "kernel"
 [features]
 default = []
 tokio = ["dep:tokio", "dep:tokio-util", "dep:tracing"]
+outbox = ["tokio", "svrkit-core/outbox"]
 
 [dependencies]
 svrkit-core.workspace = true
