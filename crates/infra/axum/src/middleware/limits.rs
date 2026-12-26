@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Request};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse as _, Response};
 use http_body::Body as _;
@@ -16,6 +16,7 @@ use http_body_util::Limited;
 use svrkit_core::ApplicationError;
 
 use crate::headers::PROBLEM_JSON_CONTENT_TYPE;
+use crate::health::{HEALTH_LIVE_PATH, HEALTH_READY_PATH};
 use crate::middleware::admission::{AdmittedSlot, ConcurrencyBudget};
 use crate::response::ApiError;
 
@@ -40,6 +41,11 @@ fn payload_too_large_response(max_bytes: usize) -> Response {
     .into_response()
 }
 
+/// Private response extension marker set by [`apply_timeout_layer`] so an outer
+/// [`ConcurrencyBudget`] releases the slot immediately when the inner handler timed out.
+#[derive(Clone, Copy)]
+struct RequestTimedOut;
+
 fn request_timeout_response(status: StatusCode) -> Response {
     let api_error = match status {
         StatusCode::REQUEST_TIMEOUT => ApiError::new(ApplicationError::timeout(
@@ -56,7 +62,9 @@ fn request_timeout_response(status: StatusCode) -> Response {
         ))
         .with_status(other),
     };
-    api_error.into_response()
+    let mut response = api_error.into_response();
+    response.extensions_mut().insert(RequestTimedOut);
+    response
 }
 
 async fn problem_not_found_handler() -> Response {
@@ -177,8 +185,39 @@ impl http_body::Body for SlotHoldingBody {
     }
 }
 
+fn concurrency_exhausted_response() -> Response {
+    let mut response = ApiError::new(ApplicationError::service_not_ready(
+        "Concurrency budget exhausted",
+    ))
+    .with_no_store()
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+}
+
+fn is_exempt_health_probe(req: &Request) -> bool {
+    matches!(*req.method(), Method::GET | Method::HEAD)
+        && matches!(req.uri().path(), HEALTH_LIVE_PATH | HEALTH_READY_PATH)
+}
+
+async fn run_with_admitted_slot(req: Request, next: Next, slot: AdmittedSlot) -> Response {
+    let (mut parts, body) = next.run(req).await.into_parts();
+    let timed_out = parts.extensions.remove::<RequestTimedOut>().is_some();
+    if timed_out || body.is_end_stream() {
+        drop(slot);
+        return Response::from_parts(parts, body);
+    }
+    let tracked = Body::new(SlotHoldingBody {
+        inner: body,
+        slot: Some(slot),
+    });
+    Response::from_parts(parts, tracked)
+}
+
 /// Applies a per-router/per-group [`ConcurrencyBudget`] admission layer returning fail-closed
-/// `503 SERVICE_NOT_READY` `application/problem+json` when saturated.
+/// `503 SERVICE_NOT_READY` `application/problem+json` with `Retry-After: 1` when saturated.
 ///
 /// The acquired concurrency slot is held through handler execution AND the full response body
 /// lifetime (including streaming / SSE bodies) until EOF, stream error, or body drop. Empty
@@ -201,23 +240,34 @@ where
                 None => budget.try_acquire().ok(),
             };
             let Some(slot) = slot else {
-                return ApiError::new(ApplicationError::service_not_ready(
-                    "Concurrency budget exhausted",
-                ))
-                .with_no_store()
-                .into_response();
+                return concurrency_exhausted_response();
             };
+            run_with_admitted_slot(req, next, slot).await
+        }
+    }))
+}
 
-            let (parts, body) = next.run(req).await.into_parts();
-            if body.is_end_stream() {
-                drop(slot);
-                return Response::from_parts(parts, body);
+/// Applies a global immediate-reject [`ConcurrencyBudget`] guardrail returning `503
+/// SERVICE_NOT_READY` + `Retry-After: 1` when saturated, while exempting standard `GET`/`HEAD`
+/// liveness and readiness probe endpoints (`/health/live`, `/health/ready`).
+pub(crate) fn apply_global_concurrency_budget_layer<S>(
+    router: Router<S>,
+    max_in_flight: usize,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let budget = ConcurrencyBudget::new(max_in_flight);
+    router.layer(middleware::from_fn(move |req: Request, next: Next| {
+        let budget = budget.clone();
+        async move {
+            if is_exempt_health_probe(&req) {
+                return next.run(req).await;
             }
-            let tracked = Body::new(SlotHoldingBody {
-                inner: body,
-                slot: Some(slot),
-            });
-            Response::from_parts(parts, tracked)
+            let Ok(slot) = budget.try_acquire() else {
+                return concurrency_exhausted_response();
+            };
+            run_with_admitted_slot(req, next, slot).await
         }
     }))
 }

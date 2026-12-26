@@ -69,9 +69,13 @@ fn join_prefix(prefix: &str, path: &str) -> String {
     }
 }
 
-/// Applies per-route/per-group request body limit, body-lifetime concurrency budget, and
-/// time-to-response-headers timeout in canonical order (innermost -> outermost):
-/// `body_limit` -> `concurrency_budget` -> `header_timeout`.
+/// Applies per-route/per-group request body limit, time-to-response-headers timeout, and
+/// body-lifetime concurrency budget in canonical order (innermost -> outermost):
+/// `body_limit` -> `header_timeout` -> `concurrency_budget`.
+///
+/// Placing `concurrency_budget` outside `header_timeout` guarantees deterministic admission
+/// (`503`) vs handler execution timeout (`408`) semantics when a group configures a bounded
+/// `acquire_timeout`.
 pub(super) fn apply_route_limits_and_timeout(
     mut router: Router,
     body_limit: Option<Option<usize>>,
@@ -81,11 +85,11 @@ pub(super) fn apply_route_limits_and_timeout(
     if let Some(limit) = body_limit {
         router = apply_body_limit_layer(router, limit);
     }
-    if let Some((budget, acquire_timeout)) = concurrency_budget {
-        router = apply_concurrency_budget_layer(router, budget, acquire_timeout);
-    }
     if let Some((status, duration)) = timeout {
         router = apply_timeout_layer(router, status, duration);
+    }
+    if let Some((budget, acquire_timeout)) = concurrency_budget {
+        router = apply_concurrency_budget_layer(router, budget, acquire_timeout);
     }
     router
 }

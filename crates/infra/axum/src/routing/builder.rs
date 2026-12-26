@@ -5,6 +5,7 @@ use axum::routing::MethodRouter;
 use svrkit_core::{DiagnosticRedactor, IdempotencyPolicy};
 use svrkit_http::ProblemPolicy;
 
+use crate::middleware::limits::apply_global_concurrency_budget_layer;
 use crate::middleware::{
     RateLimitLayer, RateLimiter, SecurityHeadersConfig, SecurityHeadersLayer,
     with_problem_fallbacks,
@@ -266,17 +267,20 @@ where
     ///    single `http.request` span when no [`ObservationConfig`] is installed
     /// 2. Global [`SecurityHeadersConfig`] (explicit override or [`HttpDefaults::security_headers`])
     /// 3. Global CORS from [`HttpDefaults::cors`]
-    /// 4. Global [`RateLimiter`]
-    /// 5. Problem fallbacks (`404`/`405`, preserving non-empty custom fallbacks and `Allow`)
-    /// 6. Global [`IdempotencyPolicy`] (overridden inside any [`RouteGroup`] that sets its own
+    /// 4. Global in-flight concurrency cap from [`HttpDefaults::max_in_flight`] (`503` +
+    ///    `Retry-After: 1`, exempting `/health/live` and `/health/ready`)
+    /// 5. Global [`RateLimiter`]
+    /// 6. Problem fallbacks (`404`/`405`, preserving non-empty custom fallbacks and `Allow`)
+    /// 7. Global [`IdempotencyPolicy`] (overridden inside any [`RouteGroup`] that sets its own
     ///    [`RouteGroup::with_idempotency_policy`])
-    /// 7. Ungrouped routes and per-group routers (header timeout -> body-lifetime concurrency
-    ///    budget -> body limit -> group idempotency policy -> group custom `.layer(...)`);
+    /// 8. Ungrouped routes and per-group routers (body-lifetime concurrency budget -> header
+    ///    timeout -> body limit -> group idempotency policy -> group custom `.layer(...)`);
     ///    per-group body limit and timeout override [`HttpDefaults`] (including disabling them
     ///    via `None`).
     pub fn build_with_state(self, state: S) -> Router {
         let (
             global_body_limit,
+            global_max_in_flight,
             global_timeout,
             global_cors,
             defaults_security_headers,
@@ -284,12 +288,13 @@ where
         ) = match self.defaults {
             Some(defaults) => (
                 Some(defaults.max_body_bytes),
+                defaults.max_in_flight,
                 defaults.request_timeout,
                 defaults.cors,
                 defaults.security_headers,
                 defaults.trace,
             ),
-            None => (None, None, None, None, false),
+            None => (None, None, None, None, None, false),
         };
 
         let mut ungrouped = self.router.with_state(state.clone());
@@ -320,6 +325,10 @@ where
 
         if let Some(limiter) = self.rate_limiter {
             combined = combined.layer(RateLimitLayer::new(limiter));
+        }
+
+        if let Some(max_in_flight) = global_max_in_flight {
+            combined = apply_global_concurrency_budget_layer(combined, max_in_flight);
         }
 
         if let Some(cors) = global_cors {
@@ -386,7 +395,8 @@ mod tests {
     use crate::middleware::SecurityHeadersConfig;
     use crate::observation::ObservationConfig;
     use crate::stack::{
-        DEFAULT_MAX_BODY_BYTES, DEFAULT_REQUEST_TIMEOUT, DEFAULT_TIMEOUT_STATUS, HttpDefaults,
+        DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IN_FLIGHT, DEFAULT_REQUEST_TIMEOUT,
+        DEFAULT_TIMEOUT_STATUS, HttpDefaults,
     };
 
     use super::*;
@@ -404,6 +414,7 @@ mod tests {
         for builder in [RouterBuilder::<()>::new(), RouterBuilder::<()>::default()] {
             let defaults = builder.defaults.as_ref().expect("defaults enabled");
             assert_eq!(defaults.max_body_bytes, Some(DEFAULT_MAX_BODY_BYTES));
+            assert_eq!(defaults.max_in_flight, Some(DEFAULT_MAX_IN_FLIGHT));
             assert_eq!(
                 defaults.request_timeout,
                 Some((DEFAULT_TIMEOUT_STATUS, DEFAULT_REQUEST_TIMEOUT))

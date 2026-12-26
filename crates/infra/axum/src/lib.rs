@@ -4,9 +4,10 @@
 //! `headers`, `health`, `observation`, `stack`).
 //!
 //! Recommended composition entry points:
-//! - [`routing::RouterBuilder::new`] for production defaults (1 MiB body limit, 15s header
-//!   timeout, single `http.request` trace span, baseline [`middleware::SecurityHeadersConfig`],
-//!   and unified `404`/`405` RFC 9457 Problem Details fallbacks)
+//! - [`routing::RouterBuilder::new`] for production defaults (1 MiB body limit, 512 global
+//!   in-flight cap with health-probe exemption, 15s header timeout, single `http.request` trace
+//!   span, baseline [`middleware::SecurityHeadersConfig`], and unified `404`/`405` RFC 9457
+//!   Problem Details fallbacks)
 //! - [`routing::RouterBuilder::bare`] for raw native Axum composition with recommended
 //!   middleware and implicit fallbacks disabled
 //! - [`stack::HttpDefaults`] to customize global defaults via

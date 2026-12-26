@@ -3,6 +3,7 @@
     clippy::indexing_slicing,
     reason = "test suite assertions and helpers"
 )]
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -12,10 +13,14 @@ use axum::http::{HeaderValue, Method, Request, StatusCode, header};
 use axum::routing::{get, post};
 use http_body_util::BodyExt as _;
 use svrkit_axum::headers::PROBLEM_JSON_CONTENT_TYPE;
+use svrkit_axum::health::health_router;
+use svrkit_axum::middleware::admission::ConcurrencyBudget;
 use svrkit_axum::middleware::{HstsConfig, SecurityHeadersConfig};
 use svrkit_axum::response::{SseConfig, SseFrame, spawn_sse_response};
 use svrkit_axum::routing::{RouteGroup, RouterBuilder};
 use svrkit_axum::stack::{DEFAULT_MAX_BODY_BYTES, HttpDefaults};
+use svrkit_runtime::{Lifecycle, ReadinessRegistry};
+use tokio::sync::{Barrier, Notify};
 use tower::ServiceExt as _;
 
 async fn body_json(resp: axum::response::Response) -> serde_json::Value {
@@ -694,4 +699,286 @@ async fn default_15s_header_timeout_fires_on_new_and_default_but_not_on_bare() {
         .await
         .unwrap();
     assert_eq!(bare_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn default_max_in_flight_saturates_with_503_retry_after_releases_and_exempts_health_probes() {
+    let entered = Arc::new(Barrier::new(3));
+    let release = Arc::new(Notify::new());
+
+    let lifecycle = Lifecycle::default();
+    let registry = ReadinessRegistry::new(lifecycle.signal());
+    registry
+        .register_critical("db", Duration::from_secs(1), || async {
+            Ok::<(), &'static str>(())
+        })
+        .expect("register probe");
+    let _ = registry.refresh_all().await;
+
+    let entered_route = Arc::clone(&entered);
+    let release_route = Arc::clone(&release);
+    let app = RouterBuilder::new()
+        .route(
+            "/work",
+            get(move || {
+                let entered = Arc::clone(&entered_route);
+                let release = Arc::clone(&release_route);
+                async move {
+                    entered.wait().await;
+                    release.notified().await;
+                    "done"
+                }
+            }),
+        )
+        .route("/fast", get(|| async { "ok" }))
+        .merge_stateless(health_router("demo-api", "0.4.0", registry))
+        .with_defaults(
+            HttpDefaults::default()
+                .with_max_in_flight(Some(2))
+                .with_trace(false),
+        )
+        .build();
+
+    let h1 = tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.oneshot(Request::builder().uri("/work").body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+    });
+    let h2 = tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.oneshot(Request::builder().uri("/work").body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+    });
+
+    // Wait until both permits are actively held inside the handler.
+    entered.wait().await;
+
+    // 3rd request is immediately shed with 503 SERVICE_NOT_READY + Retry-After + no-store.
+    let shed = app
+        .clone()
+        .oneshot(Request::builder().uri("/fast").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(is_problem_json(&shed));
+    assert_eq!(
+        shed.headers().get(header::RETRY_AFTER),
+        Some(&HeaderValue::from_static("1"))
+    );
+    assert_eq!(
+        shed.headers().get(header::CACHE_CONTROL),
+        Some(&HeaderValue::from_static("no-store"))
+    );
+    assert_eq!(
+        shed.headers().get(header::X_CONTENT_TYPE_OPTIONS),
+        Some(&HeaderValue::from_static("nosniff"))
+    );
+    assert_eq!(body_json(shed).await["code"], "SERVICE_NOT_READY");
+
+    // Health probes remain exempt and return 200 OK even while global concurrency is saturated.
+    let live = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health/live")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live.status(), StatusCode::OK);
+
+    let ready = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health/ready")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready.status(), StatusCode::OK);
+
+    // Release both in-flight requests and drain their response bodies so permits drop.
+    release.notify_waiters();
+    let r1 = h1.await.unwrap();
+    let r2 = h2.await.unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r2.status(), StatusCode::OK);
+    let _ = to_bytes(r1.into_body(), 64).await.unwrap();
+    let _ = to_bytes(r2.into_body(), 64).await.unwrap();
+
+    // Permits are now released and normal traffic succeeds again.
+    let after = app
+        .oneshot(Request::builder().uri("/fast").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(after.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn global_max_in_flight_releases_permit_when_request_future_is_dropped_mid_flight() {
+    let entered = Arc::new(Notify::new());
+    let entered_route = Arc::clone(&entered);
+
+    let app = RouterBuilder::new()
+        .route(
+            "/hang",
+            get(move || {
+                let entered = Arc::clone(&entered_route);
+                async move {
+                    entered.notify_one();
+                    std::future::pending::<&'static str>().await
+                }
+            }),
+        )
+        .route("/fast", get(|| async { "ok" }))
+        .with_defaults(
+            HttpDefaults::default()
+                .with_max_in_flight(Some(1))
+                .with_trace(false),
+        )
+        .build();
+
+    let inflight = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let _ = app
+                .oneshot(Request::builder().uri("/hang").body(Body::empty()).unwrap())
+                .await;
+        }
+    });
+    entered.notified().await;
+
+    // Saturated while the single request is in-flight.
+    let shed = app
+        .clone()
+        .oneshot(Request::builder().uri("/fast").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Abort / drop the in-flight request future mid-flight: RAII permit must drop immediately.
+    inflight.abort();
+    let _ = inflight.await;
+
+    let recovered = app
+        .oneshot(Request::builder().uri("/fast").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(recovered.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn bare_and_max_in_flight_none_disable_global_concurrency_guardrail() {
+    for app in [
+        RouterBuilder::bare()
+            .route("/fast", get(|| async { "ok" }))
+            .build(),
+        RouterBuilder::new()
+            .route("/fast", get(|| async { "ok" }))
+            .with_defaults(
+                HttpDefaults::default()
+                    .with_max_in_flight(None)
+                    .with_trace(false),
+            )
+            .build(),
+    ] {
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let app = app.clone();
+            handles.push(tokio::spawn(async move {
+                app.oneshot(Request::builder().uri("/fast").body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }));
+        }
+        for handle in handles {
+            assert_eq!(handle.await.unwrap(), StatusCode::OK);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn route_group_concurrency_budget_and_header_timeout_have_deterministic_503_vs_408_semantics()
+{
+    let budget = ConcurrencyBudget::new(1);
+    let app = RouterBuilder::new()
+        .group(
+            RouteGroup::new("/work")
+                .route(
+                    "/slow",
+                    get(|| async {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        "too-slow"
+                    }),
+                )
+                .route("/fast", get(|| async { "ok" }))
+                // acquire_timeout (60ms) > request_timeout (25ms): because concurrency_budget sits
+                // outside header_timeout, admission exhaustion deterministically returns 503
+                // instead of racing with 408.
+                .with_concurrency_budget_timeout(budget.clone(), Duration::from_millis(60))
+                .with_request_timeout(Some((
+                    StatusCode::REQUEST_TIMEOUT,
+                    Duration::from_millis(25),
+                ))),
+        )
+        .with_defaults(HttpDefaults::default().with_trace(false))
+        .build();
+
+    // Hold the single permit so admission times out at 60ms -> deterministic 503 + Retry-After.
+    let held = budget.try_acquire().expect("acquire sole slot");
+    let rejected = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/work/fast")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(is_problem_json(&rejected));
+    assert_eq!(
+        rejected.headers().get(header::RETRY_AFTER),
+        Some(&HeaderValue::from_static("1"))
+    );
+    assert_eq!(body_json(rejected).await["code"], "SERVICE_NOT_READY");
+
+    // Release the slot: slow handler is admitted and deterministically hits inner 408 at 25ms.
+    drop(held);
+    let timed_out = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/work/slow")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(timed_out.status(), StatusCode::REQUEST_TIMEOUT);
+    assert!(is_problem_json(&timed_out));
+    assert_eq!(body_json(timed_out).await["code"], "REQUEST_TIMEOUT");
+
+    // Once the 408 response body is consumed/dropped, the concurrency slot is released cleanly.
+    let recovered = app
+        .oneshot(
+            Request::builder()
+                .uri("/work/fast")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered.status(), StatusCode::OK);
 }

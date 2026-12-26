@@ -9,6 +9,8 @@ use crate::middleware::SecurityHeadersConfig;
 
 /// Default maximum request body size (1 MiB).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Default global maximum in-flight concurrent requests (`512`).
+pub const DEFAULT_MAX_IN_FLIGHT: usize = 512;
 /// Default per-request time-to-response-headers timeout duration (15 seconds).
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default HTTP status returned on request timeout (`408 Request Timeout`).
@@ -19,6 +21,8 @@ pub const DEFAULT_TIMEOUT_STATUS: StatusCode = StatusCode::REQUEST_TIMEOUT;
 ///
 /// [`HttpDefaults::default`] enables:
 /// - `1 MiB` request body limit (`413 PAYLOAD_TOO_LARGE` Problem Details),
+/// - `512` global in-flight concurrency guardrail (`503 SERVICE_NOT_READY` + `Retry-After`,
+///   exempting `/health/live` and `/health/ready` probes),
 /// - `15s` time-to-response-headers timeout (`408 REQUEST_TIMEOUT` Problem Details),
 /// - baseline [`SecurityHeadersConfig::default()`] (`nosniff`, `DENY`, `no-referrer`),
 /// - single `http.request` tracing span (`trace: true`),
@@ -29,6 +33,7 @@ pub const DEFAULT_TIMEOUT_STATUS: StatusCode = StatusCode::REQUEST_TIMEOUT;
 #[derive(Debug, Clone)]
 pub struct HttpDefaults {
     pub max_body_bytes: Option<usize>,
+    pub max_in_flight: Option<usize>,
     pub request_timeout: Option<(StatusCode, Duration)>,
     pub cors: Option<CorsLayer>,
     pub security_headers: Option<SecurityHeadersConfig>,
@@ -39,6 +44,7 @@ impl Default for HttpDefaults {
     fn default() -> Self {
         Self {
             max_body_bytes: Some(DEFAULT_MAX_BODY_BYTES),
+            max_in_flight: Some(DEFAULT_MAX_IN_FLIGHT),
             request_timeout: Some((DEFAULT_TIMEOUT_STATUS, DEFAULT_REQUEST_TIMEOUT)),
             cors: None,
             security_headers: Some(SecurityHeadersConfig::default()),
@@ -48,8 +54,9 @@ impl Default for HttpDefaults {
 }
 
 impl HttpDefaults {
-    /// Creates an [`HttpDefaults`] with recommended settings (1 MiB limit, 15s `408` header
-    /// timeout, baseline security headers, single `http.request` tracing span enabled).
+    /// Creates an [`HttpDefaults`] with recommended settings (1 MiB limit, 512 global in-flight
+    /// cap, 15s `408` header timeout, baseline security headers, single `http.request` tracing
+    /// span enabled).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -62,6 +69,17 @@ impl HttpDefaults {
     #[must_use]
     pub const fn with_max_body_bytes(mut self, max_body_bytes: Option<usize>) -> Self {
         self.max_body_bytes = max_body_bytes;
+        self
+    }
+
+    /// Configures or disables (`None`) the global maximum in-flight concurrency guardrail.
+    ///
+    /// When set, requests beyond the limit are immediately rejected with `503 SERVICE_NOT_READY`
+    /// and `Retry-After: 1` (except `GET`/`HEAD` health probes at `/health/live` and
+    /// `/health/ready`, which are always exempt).
+    #[must_use]
+    pub const fn with_max_in_flight(mut self, max_in_flight: Option<usize>) -> Self {
+        self.max_in_flight = max_in_flight;
         self
     }
 
@@ -125,6 +143,7 @@ mod tests {
     fn http_defaults_exposes_expected_recommended_values() {
         let defaults = HttpDefaults::default();
         assert_eq!(defaults.max_body_bytes, Some(DEFAULT_MAX_BODY_BYTES));
+        assert_eq!(defaults.max_in_flight, Some(DEFAULT_MAX_IN_FLIGHT));
         assert_eq!(
             defaults.request_timeout,
             Some((DEFAULT_TIMEOUT_STATUS, DEFAULT_REQUEST_TIMEOUT))
