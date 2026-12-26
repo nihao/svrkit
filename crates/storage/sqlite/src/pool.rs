@@ -62,10 +62,6 @@ pub struct SqlitePoolConfig {
     pub clock: EpochClock,
 }
 
-/// Deprecated alias for [`SqlitePoolConfig`].
-#[deprecated(since = "0.4.0", note = "use `SqlitePoolConfig` instead")]
-pub type SqliteConfig = SqlitePoolConfig;
-
 impl Default for SqlitePoolConfig {
     fn default() -> Self {
         Self {

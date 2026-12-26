@@ -70,15 +70,11 @@ pub use pure::{
 
 // Async object-storage contract and helpers (`backend` feature).
 #[cfg(feature = "backend")]
-#[expect(
-    deprecated,
-    reason = "re-export deprecated BoxStorageFuture alias until 0.5"
-)]
 pub use storage::{
-    AsyncObjectStorage, BoxStorageFuture, DEFAULT_MAX_CONCURRENT_READS,
-    DEFAULT_MAX_CONCURRENT_WRITES, DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, ObjectData,
-    ObjectMeta, ObjectStorage, PutOptions, RangeRead, StorageConcurrency, StorageError,
-    get_content_addressed, put_content_addressed, register_storage_readiness,
+    AsyncObjectStorage, DEFAULT_MAX_CONCURRENT_READS, DEFAULT_MAX_CONCURRENT_WRITES,
+    DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, ObjectData, ObjectMeta, ObjectStorage,
+    PutOptions, RangeRead, StorageConcurrency, StorageError, get_content_addressed,
+    put_content_addressed, register_storage_readiness,
 };
 
 // Local filesystem backend (`backend` feature).

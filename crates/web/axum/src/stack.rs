@@ -116,8 +116,8 @@ mod tests {
     use axum::routing::{get, post};
     use tower::ServiceExt as _;
 
-    use crate::cors::CorsPolicy;
     use crate::routing::RouterBuilder;
+    use crate::security::cors::CorsPolicy;
 
     use super::*;
 

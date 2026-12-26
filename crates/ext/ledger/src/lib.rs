@@ -24,14 +24,7 @@ pub use pure::{
 };
 
 #[cfg(feature = "sqlite")]
-#[expect(
-    deprecated,
-    reason = "re-export deprecated DDL/ensure helpers until 0.5"
-)]
-pub use sqlite::{
-    LEDGER_SCHEMA_DDL, SqliteLedgerError, SqliteLedgerStore, ensure_ledger_tables,
-    ledger_schema_migration,
-};
+pub use sqlite::{SqliteLedgerError, SqliteLedgerStore, ledger_schema_migration};
 
 #[cfg(feature = "postgres")]
 pub use postgres::{PgLedgerError, PgLedgerStore};

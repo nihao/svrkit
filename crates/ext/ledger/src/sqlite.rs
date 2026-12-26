@@ -20,8 +20,7 @@ use crate::pure::{
 };
 
 /// Explicit SQLite DDL for double-entry ledger tables and integrity constraints.
-#[deprecated(since = "0.4.0", note = "use `SqliteLedgerStore::schema_ddl` instead")]
-pub const LEDGER_SCHEMA_DDL: &str = "\
+const LEDGER_SCHEMA_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS ledger_accounts (
     account_id TEXT PRIMARY KEY,
     currency TEXT NOT NULL,
@@ -79,16 +78,6 @@ pub const fn ledger_schema_migration(version: i64) -> Migration {
     SqliteLedgerStore::new().migration(version)
 }
 
-/// Explicitly executes the ledger schema DDL inside `tx`.
-#[deprecated(
-    since = "0.4.0",
-    note = "use `SqliteLedgerStore::new().migration(version)` or `schema_ddl()` instead"
-)]
-pub fn ensure_ledger_tables(tx: &Transaction<'_>) -> Result<(), SqliteError> {
-    tx.execute_batch(SqliteLedgerStore::new().schema_ddl())
-        .map_err(SqliteError::from)
-}
-
 /// Protocol-agnostic errors returned by SQLite ledger persistence operations.
 #[derive(Debug, thiserror::Error)]
 pub enum SqliteLedgerError {
@@ -142,7 +131,6 @@ impl SqliteLedgerStore {
     /// Returns explicit, idempotent DDL creating the SQLite ledger tables and indices.
     #[must_use]
     pub const fn schema_ddl(&self) -> &'static str {
-        #[expect(deprecated, reason = "backs schema_ddl until 0.5")]
         LEDGER_SCHEMA_DDL
     }
 

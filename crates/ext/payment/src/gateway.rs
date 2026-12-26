@@ -11,10 +11,6 @@ use svrkit_core::{BoxFuture, ClassifyRetry, EpochMs, RetryClass};
 
 use crate::pure::{ProviderChargeSnapshot, ProviderRefundSnapshot, ProviderRefundStatus};
 
-/// Deprecated alias for [`svrkit_core::BoxFuture`].
-#[deprecated(since = "0.4.0", note = "use `svrkit_core::BoxFuture` instead")]
-pub type BoxPaymentFuture<'a, T> = BoxFuture<'a, T>;
-
 /// Channel-neutral client invocation instruction returned by [`PaymentGateway::create_charge`].
 ///
 /// [`fmt::Debug`] is redacted so sensitive tokens (for example SDK pay signatures or client

@@ -24,10 +24,6 @@ pub enum ConfigTemplateError {
     NonUnicodeEnv { name: String },
 }
 
-/// Deprecated alias for [`ConfigTemplateError`].
-#[deprecated(since = "0.4.0", note = "use `ConfigTemplateError` instead")]
-pub type TemplateError = ConfigTemplateError;
-
 fn format_missing_required(name: &str, message: Option<&str>) -> String {
     match message {
         Some(detail) if !detail.is_empty() => {

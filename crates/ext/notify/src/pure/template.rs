@@ -31,10 +31,6 @@ pub enum NotifyTemplateError {
     OutputLimitExceeded { max_bytes: usize },
 }
 
-/// Deprecated alias for [`NotifyTemplateError`].
-#[deprecated(since = "0.4.0", note = "use `NotifyTemplateError` instead")]
-pub type TemplateError = NotifyTemplateError;
-
 impl From<NotifyTemplateError> for svrkit_core::ApplicationError {
     fn from(err: NotifyTemplateError) -> Self {
         Self::bad_request("INVALID_NOTIFICATION_TEMPLATE", err.to_string())

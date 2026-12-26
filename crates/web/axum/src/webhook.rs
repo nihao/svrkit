@@ -18,7 +18,7 @@ use svrkit_http::{VerifiedWebhookMeta, WebhookHeaders, WebhookVerificationError,
 use svrkit_runtime::clock::EpochClock;
 use tower::{Layer, Service};
 
-use crate::admission::is_length_limit_error;
+use crate::middleware::admission::is_length_limit_error;
 use crate::response::ApiError;
 
 /// Default maximum inbound webhook body size (`256 KiB`).

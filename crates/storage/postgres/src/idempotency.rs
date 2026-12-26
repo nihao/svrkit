@@ -122,10 +122,6 @@ pub struct PgIdempotencyReceipt {
     pub receipt_payload: Option<serde_json::Value>,
 }
 
-/// Deprecated alias for [`PgIdempotencyReceipt`].
-#[deprecated(since = "0.4.0", note = "use `PgIdempotencyReceipt` instead")]
-pub type IdempotencyReceipt = PgIdempotencyReceipt;
-
 /// Validated replay match returned when an existing receipt matches `(resource_kind, command_digest)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdempotencyReplay {
@@ -219,13 +215,6 @@ impl PgIdempotencyStore {
         )
     }
 
-    /// Deprecated alias for [`Self::schema_ddl`].
-    #[deprecated(since = "0.4.0", note = "use `schema_ddl` instead")]
-    #[must_use]
-    pub fn create_table_ddl(&self) -> String {
-        self.schema_ddl()
-    }
-
     /// Acquires a transaction-scoped advisory lock (`pg_catalog.pg_advisory_xact_lock`) for
     /// `(scope, resource_kind, idempotency_key)` within `tx`.
     pub async fn lock(
@@ -307,30 +296,6 @@ impl PgIdempotencyStore {
             .await?;
         // Statement 2: separate SELECT ensures a fresh READ COMMITTED MVCC snapshot.
         self.evaluate_replay(tx, scope, req).await
-    }
-
-    /// Checks for an existing replay inside `tx` without acquiring an advisory lock, returning a
-    /// non-error [`IdempotencyOutcome`].
-    #[deprecated(since = "0.4.0", note = "use `evaluate_replay` instead")]
-    pub async fn replay(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        scope: &IdempotencyScope,
-        req: &IdempotencyRequest<'_>,
-    ) -> Result<IdempotencyOutcome<IdempotencyReplay>, PgIdempotencyError> {
-        self.evaluate_replay(tx, scope, req).await
-    }
-
-    /// Acquires the transaction-scoped advisory lock and evaluates any committed receipt in a
-    /// **separate SQL statement**, returning a non-error [`IdempotencyOutcome`].
-    #[deprecated(since = "0.4.0", note = "use `lock_and_evaluate` instead")]
-    pub async fn lock_and_replay(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        scope: &IdempotencyScope,
-        req: &IdempotencyRequest<'_>,
-    ) -> Result<IdempotencyOutcome<IdempotencyReplay>, PgIdempotencyError> {
-        self.lock_and_evaluate(tx, scope, req).await
     }
 
     /// Convenience wrapper around [`Self::lock_and_evaluate`] decoding a required JSONB payload

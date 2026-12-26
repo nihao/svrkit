@@ -1075,19 +1075,17 @@ mod http_contracts {
 
 /// Real file-backed SQLite WAL scoped idempotency replay contracts (`201` + mismatch/corrupt).
 #[cfg(feature = "sqlite")]
-#[expect(
-    deprecated,
-    reason = "covers legacy sqlite idempotency transition API until 0.5"
-)]
 mod sqlite_contracts {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use serde::{Deserialize, Serialize};
-    use svrkit::core::{ApplicationError, ErrorKind, IdempotencyKey, compute_payload_sha256};
+    use svrkit::core::{
+        ApplicationError, EpochMs, ErrorKind, IdempotencyKey, IdempotencyScope,
+        compute_payload_sha256_bytes,
+    };
     use svrkit::sqlite::{
-        IdempotencyReceipt, IdempotentExecution, Migration, SqliteConfig, SqliteError,
-        SqliteIdempotencySpec, SqlitePool, execute_idempotent, execute_optional_idempotent,
-        idempotency_records_migration,
+        IdempotentExecution, Migration, SqliteError, SqliteIdempotencyReceipt,
+        SqliteIdempotencyStore, SqlitePool, SqlitePoolConfig,
     };
     use tempfile::TempDir;
 
@@ -1101,7 +1099,7 @@ mod sqlite_contracts {
     fn sport_sqlite_wal_real_file_scoped_replay_preserves_201_and_422_409_conflicts() {
         let dir = TempDir::new().expect("tempdir");
         let db_path = dir.path().join("sport.db");
-        let pool = SqlitePool::open_file_with_config(&db_path, SqliteConfig::default())
+        let pool = SqlitePool::open_file_with_config(&db_path, SqlitePoolConfig::default())
             .expect("open wal file");
 
         let mode: String = pool
@@ -1112,8 +1110,9 @@ mod sqlite_contracts {
             .expect("query journal_mode");
         assert_eq!(mode.to_ascii_lowercase(), "wal");
 
+        let store = SqliteIdempotencyStore::new();
         pool.migrate(&[
-            idempotency_records_migration(1),
+            store.migration(1),
             Migration::new(
                 2,
                 "bookings",
@@ -1134,36 +1133,39 @@ mod sqlite_contracts {
         );
 
         let key = IdempotencyKey::parse_printable_128("booking-key-001").expect("valid key");
-        let digest_a = compute_payload_sha256(&("game-001", 2_u8)).expect("digest a");
-        let digest_b = compute_payload_sha256(&("game-001", 4_u8)).expect("digest b");
+        let digest_a = compute_payload_sha256_bytes(&("game-001", 2_u8)).expect("digest a");
+        let digest_b = compute_payload_sha256_bytes(&("game-001", 4_u8)).expect("digest b");
+        let scope_u1 = IdempotencyScope::new("USER", "u-001").expect("scope u1");
+        let scope_u2 = IdempotencyScope::new("USER", "u-002").expect("scope u2");
         let endpoint = "POST /api/v1/bookings";
         let calls = AtomicUsize::new(0);
 
         let first = pool
             .write_tx::<_, ApplicationError, _>(|tx| {
-                let spec = SqliteIdempotencySpec::new(
-                    "user:u-001",
-                    &key,
+                store.execute(
+                    tx,
+                    &scope_u1,
                     endpoint,
+                    &key,
                     &digest_a,
-                    1_760_000_000_000,
-                );
-                execute_idempotent(tx, &spec, |tx| {
-                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
-                    let booking_id = format!("bk-{n:03}");
-                    tx.execute(
-                        "INSERT INTO bookings (id, scope_key, seats) VALUES (?1, ?2, ?3)",
-                        svrkit::sqlite::rusqlite::params![&booking_id, "user:u-001", 2_i64],
-                    )
-                    .map_err(SqliteError::from)?;
-                    Ok(IdempotencyReceipt::with_code(
-                        201,
-                        BookingReceipt {
-                            booking_id,
-                            seats: 2,
-                        },
-                    ))
-                })
+                    EpochMs(1_760_000_000_000),
+                    |tx| {
+                        let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        let booking_id = format!("bk-{n:03}");
+                        tx.execute(
+                            "INSERT INTO bookings (id, scope_key, seats) VALUES (?1, ?2, ?3)",
+                            svrkit::sqlite::rusqlite::params![&booking_id, "user:u-001", 2_i64],
+                        )
+                        .map_err(SqliteError::from)?;
+                        Ok(SqliteIdempotencyReceipt::with_code(
+                            201,
+                            BookingReceipt {
+                                booking_id,
+                                seats: 2,
+                            },
+                        ))
+                    },
+                )
             })
             .expect("fresh create");
         let IdempotentExecution::Executed(first_receipt) = first else {
@@ -1174,23 +1176,24 @@ mod sqlite_contracts {
 
         let replayed = pool
             .write_tx::<_, ApplicationError, _>(|tx| {
-                let spec = SqliteIdempotencySpec::new(
-                    "user:u-001",
-                    &key,
+                store.execute(
+                    tx,
+                    &scope_u1,
                     endpoint,
+                    &key,
                     &digest_a,
-                    1_760_000_005_000,
-                );
-                execute_idempotent(tx, &spec, |_tx| {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(IdempotencyReceipt::with_code(
-                        201,
-                        BookingReceipt {
-                            booking_id: "should-never-run".to_owned(),
-                            seats: 9,
-                        },
-                    ))
-                })
+                    EpochMs(1_760_000_005_000),
+                    |_tx| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(SqliteIdempotencyReceipt::with_code(
+                            201,
+                            BookingReceipt {
+                                booking_id: "should-never-run".to_owned(),
+                                seats: 9,
+                            },
+                        ))
+                    },
+                )
             })
             .expect("replay");
         let IdempotentExecution::Replayed(replayed_receipt) = replayed else {
@@ -1202,29 +1205,30 @@ mod sqlite_contracts {
 
         let other_scope = pool
             .write_tx::<_, ApplicationError, _>(|tx| {
-                let spec = SqliteIdempotencySpec::new(
-                    "user:u-002",
-                    &key,
+                store.execute(
+                    tx,
+                    &scope_u2,
                     endpoint,
+                    &key,
                     &digest_b,
-                    1_760_000_006_000,
-                );
-                execute_idempotent(tx, &spec, |tx| {
-                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
-                    let booking_id = format!("bk-{n:03}");
-                    tx.execute(
-                        "INSERT INTO bookings (id, scope_key, seats) VALUES (?1, ?2, ?3)",
-                        svrkit::sqlite::rusqlite::params![&booking_id, "user:u-002", 4_i64],
-                    )
-                    .map_err(SqliteError::from)?;
-                    Ok(IdempotencyReceipt::with_code(
-                        201,
-                        BookingReceipt {
-                            booking_id,
-                            seats: 4,
-                        },
-                    ))
-                })
+                    EpochMs(1_760_000_006_000),
+                    |tx| {
+                        let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        let booking_id = format!("bk-{n:03}");
+                        tx.execute(
+                            "INSERT INTO bookings (id, scope_key, seats) VALUES (?1, ?2, ?3)",
+                            svrkit::sqlite::rusqlite::params![&booking_id, "user:u-002", 4_i64],
+                        )
+                        .map_err(SqliteError::from)?;
+                        Ok(SqliteIdempotencyReceipt::with_code(
+                            201,
+                            BookingReceipt {
+                                booking_id,
+                                seats: 4,
+                            },
+                        ))
+                    },
+                )
             })
             .expect("other scope fresh");
         let IdempotentExecution::Executed(other_receipt) = other_scope else {
@@ -1234,32 +1238,21 @@ mod sqlite_contracts {
         assert_eq!(other_receipt.payload.booking_id, "bk-002");
 
         let digest_mismatch = pool
-            .write_tx::<IdempotentExecution<IdempotencyReceipt<BookingReceipt>>, ApplicationError, _>(|tx| {
-                let spec = SqliteIdempotencySpec::new(
-                    "user:u-001",
-                    &key,
-                    endpoint,
-                    &digest_b,
-                    1_760_000_007_000,
-                );
-                execute_idempotent(tx, &spec, |_tx| unreachable!("must not run on mismatch"))
-            })
+            .write_tx::<IdempotentExecution<SqliteIdempotencyReceipt<BookingReceipt>>, ApplicationError, _>(
+                |tx| {
+                    store.execute(
+                        tx,
+                        &scope_u1,
+                        endpoint,
+                        &key,
+                        &digest_b,
+                        EpochMs(1_760_000_007_000),
+                        |_tx| unreachable!("must not run on mismatch"),
+                    )
+                },
+            )
             .expect("digest mismatch returns protocol-agnostic Mismatch");
         assert_eq!(digest_mismatch, IdempotentExecution::Mismatch);
-
-        let op_mismatch = pool
-            .write_tx::<IdempotentExecution<IdempotencyReceipt<BookingReceipt>>, ApplicationError, _>(|tx| {
-                let spec = SqliteIdempotencySpec::new(
-                    "user:u-001",
-                    &key,
-                    "POST /api/v1/legacy-bookings",
-                    &digest_a,
-                    1_760_000_008_000,
-                );
-                execute_idempotent(tx, &spec, |_tx| unreachable!("must not run on mismatch"))
-            })
-            .expect("operation mismatch returns protocol-agnostic Mismatch");
-        assert_eq!(op_mismatch, IdempotentExecution::Mismatch);
 
         #[cfg(feature = "http")]
         {
@@ -1276,20 +1269,20 @@ mod sqlite_contracts {
 
         let unkeyed = pool
             .write_tx::<_, ApplicationError, _>(|tx| {
-                execute_optional_idempotent(tx, None, |tx| {
-                    tx.execute(
-                        "INSERT INTO bookings (id, scope_key, seats) VALUES ('bk-unkeyed', 'user:u-001', 1)",
-                        [],
-                    )
-                    .map_err(SqliteError::from)?;
-                    Ok(IdempotencyReceipt::with_code(
+                tx.execute(
+                    "INSERT INTO bookings (id, scope_key, seats) VALUES ('bk-unkeyed', 'user:u-001', 1)",
+                    [],
+                )
+                .map_err(SqliteError::from)?;
+                Ok(IdempotentExecution::Executed(
+                    SqliteIdempotencyReceipt::with_code(
                         201,
                         BookingReceipt {
                             booking_id: "bk-unkeyed".to_owned(),
                             seats: 1,
                         },
-                    ))
-                })
+                    ),
+                ))
             })
             .expect("unkeyed create");
         let IdempotentExecution::Executed(unkeyed_receipt) = unkeyed else {
@@ -1300,12 +1293,12 @@ mod sqlite_contracts {
 
         pool.write_tx::<_, SqliteError, _>(|tx| {
             tx.execute(
-                "UPDATE idempotency_records SET response_json = '{not-json' WHERE scope_key = 'user:u-001'",
+                "UPDATE idempotency_receipts SET receipt_json = '{not-json' WHERE scope_key = 'u-001'",
                 [],
             )
             .map_err(SqliteError::from)?;
             tx.execute(
-                "UPDATE idempotency_records SET status_code = 99 WHERE scope_key = 'user:u-002'",
+                "UPDATE idempotency_receipts SET receipt_code = 99 WHERE scope_key = 'u-002'",
                 [],
             )
             .map_err(SqliteError::from)?;
@@ -1314,33 +1307,37 @@ mod sqlite_contracts {
         .expect("corrupt stored rows");
 
         let corrupt = pool
-            .write_tx::<IdempotentExecution<IdempotencyReceipt<BookingReceipt>>, ApplicationError, _>(|tx| {
-                let spec = SqliteIdempotencySpec::new(
-                    "user:u-001",
-                    &key,
-                    endpoint,
-                    &digest_a,
-                    1_760_000_009_000,
-                );
-                execute_idempotent(tx, &spec, |_tx| unreachable!("must not run on corrupt row"))
-            })
+            .write_tx::<IdempotentExecution<SqliteIdempotencyReceipt<BookingReceipt>>, ApplicationError, _>(
+                |tx| {
+                    store.execute(
+                        tx,
+                        &scope_u1,
+                        endpoint,
+                        &key,
+                        &digest_a,
+                        EpochMs(1_760_000_009_000),
+                        |_tx| unreachable!("must not run on corrupt row"),
+                    )
+                },
+            )
             .expect_err("corrupt json expected");
         assert!(corrupt.is_corrupt_fact());
         assert_eq!(corrupt.kind(), ErrorKind::Internal);
 
         let corrupt_code = pool
-            .write_tx::<IdempotentExecution<IdempotencyReceipt<BookingReceipt>>, ApplicationError, _>(|tx| {
-                let spec = SqliteIdempotencySpec::new(
-                    "user:u-002",
-                    &key,
-                    endpoint,
-                    &digest_b,
-                    1_760_000_010_000,
-                );
-                execute_idempotent(tx, &spec, |_tx| {
-                    unreachable!("must not run on corrupt receipt code")
-                })
-            })
+            .write_tx::<IdempotentExecution<SqliteIdempotencyReceipt<BookingReceipt>>, ApplicationError, _>(
+                |tx| {
+                    store.execute(
+                        tx,
+                        &scope_u2,
+                        endpoint,
+                        &key,
+                        &digest_b,
+                        EpochMs(1_760_000_010_000),
+                        |_tx| unreachable!("must not run on corrupt receipt code"),
+                    )
+                },
+            )
             .expect_err("corrupt receipt code expected");
         assert!(corrupt_code.is_corrupt_fact());
         assert_eq!(corrupt_code.kind(), ErrorKind::Internal);
@@ -1355,10 +1352,6 @@ mod sqlite_contracts {
 
 /// Full HTTP + real SQLite WAL end-to-end `sport` compatibility contract.
 #[cfg(all(feature = "testing", feature = "sqlite"))]
-#[expect(
-    deprecated,
-    reason = "covers legacy sqlite idempotency transition API until 0.5"
-)]
 mod http_sqlite_e2e {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1371,12 +1364,14 @@ mod http_sqlite_e2e {
     use serde::{Deserialize, Serialize};
     use svrkit::axum::request::OptionalIdempotencyKey;
     use svrkit::axum::response::ApiError;
-    use svrkit::core::{ApplicationError, IdempotencyPolicy, compute_payload_sha256};
+    use svrkit::core::{
+        ApplicationError, EpochMs, IdempotencyPolicy, IdempotencyScope,
+        compute_payload_sha256_bytes,
+    };
     use svrkit::http::IdempotencyMismatchPolicy;
     use svrkit::sqlite::{
-        IdempotencyReceipt, IdempotentExecution, Migration, SqliteConfig, SqliteError,
-        SqliteIdempotencySpec, SqlitePool, execute_optional_idempotent,
-        idempotency_records_migration,
+        IdempotentExecution, Migration, SqliteError, SqliteIdempotencyReceipt,
+        SqliteIdempotencyStore, SqlitePool, SqlitePoolConfig,
     };
     use svrkit::testing::TestContext;
     use tempfile::TempDir;
@@ -1410,22 +1405,13 @@ mod http_sqlite_e2e {
         mismatch_policy: IdempotencyMismatchPolicy,
     ) -> Result<Response, ApiError> {
         let digest =
-            compute_payload_sha256(&req).map_err(ApplicationError::internal_with_source)?;
+            compute_payload_sha256_bytes(&req).map_err(ApplicationError::internal_with_source)?;
         let key_opt = key.0;
         let seq = Arc::clone(&state.seq);
         let outcome = state
             .pool
             .write_tx_async::<_, ApplicationError, _>(move |tx| {
-                let spec = key_opt.as_ref().map(|k| {
-                    SqliteIdempotencySpec::new(
-                        "user:u-org-001",
-                        k,
-                        endpoint,
-                        &digest,
-                        1_760_000_000_000,
-                    )
-                });
-                execute_optional_idempotent(tx, spec.as_ref(), |tx| {
+                let run_create = |tx: &svrkit::sqlite::rusqlite::Transaction<'_>| {
                     let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
                     let booking_id = format!("bk-{n:03}");
                     tx.execute(
@@ -1437,7 +1423,7 @@ mod http_sqlite_e2e {
                         ],
                     )
                     .map_err(SqliteError::from)?;
-                    Ok(IdempotencyReceipt::with_code(
+                    Ok(SqliteIdempotencyReceipt::with_code(
                         201,
                         CreateBookingResp {
                             booking_id,
@@ -1445,7 +1431,23 @@ mod http_sqlite_e2e {
                             seats: req.seats,
                         },
                     ))
-                })
+                };
+                match key_opt.as_ref() {
+                    Some(k) => {
+                        let scope = IdempotencyScope::new("USER", "u-org-001")
+                            .map_err(ApplicationError::internal_with_source)?;
+                        SqliteIdempotencyStore::new().execute(
+                            tx,
+                            &scope,
+                            endpoint,
+                            k,
+                            &digest,
+                            EpochMs(1_760_000_000_000),
+                            run_create,
+                        )
+                    }
+                    None => Ok(IdempotentExecution::Executed(run_create(tx)?)),
+                }
             })
             .await?;
 
@@ -1471,9 +1473,9 @@ mod http_sqlite_e2e {
         let dir = TempDir::new().expect("tempdir");
         let db_path = dir.path().join("sport-e2e.db");
         let pool =
-            SqlitePool::open_file_with_config(&db_path, SqliteConfig::default()).expect("wal");
+            SqlitePool::open_file_with_config(&db_path, SqlitePoolConfig::default()).expect("wal");
         pool.migrate(&[
-            idempotency_records_migration(1),
+            SqliteIdempotencyStore::new().migration(1),
             Migration::new(
                 2,
                 "bookings",

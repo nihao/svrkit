@@ -14,10 +14,6 @@ use crate::clamp_timer_duration;
 use crate::clock::EpochClock;
 use crate::lifecycle::ShutdownSignal;
 
-/// Deprecated alias for [`svrkit_core::BoxFuture`].
-#[deprecated(since = "0.4.0", note = "use `svrkit_core::BoxFuture` instead")]
-pub type BoxOutboxFuture<'a, T> = BoxFuture<'a, T>;
-
 /// Configuration for [`OutboxWorker`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxWorkerConfig {

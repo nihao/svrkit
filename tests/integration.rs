@@ -219,7 +219,7 @@ fn zero_io_core_contracts_work_without_default_features() {
     };
     let corrupt_err = evaluate_idempotency_replay::<Payload>("POST /pay", &h, Some(corrupt_record))
         .expect_err("corrupt stored receipt must return DataIntegrityError");
-    assert_eq!(corrupt_err.entity, "idempotency_records");
+    assert_eq!(corrupt_err.entity, "idempotency_receipts");
 
     let raw_digest = compute_payload_sha256_bytes(&Payload { amount: 100 }).expect("bytes hash");
     assert_eq!(

@@ -11,7 +11,7 @@ use axum::http::request::Parts;
 use serde::de::DeserializeOwned;
 use svrkit_core::ApplicationError;
 
-use crate::admission::is_length_limit_error;
+use crate::middleware::admission::is_length_limit_error;
 use crate::response::ApiError;
 
 /// Local Problem-JSON [`axum::Json`] extractor mapping invalid media type -> `415`, oversized body

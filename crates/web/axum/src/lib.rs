@@ -51,10 +51,6 @@ pub mod security;
 pub mod stack;
 pub mod webhook;
 
-#[deprecated(since = "0.4.0", note = "use `middleware::admission` instead")]
-pub use middleware::admission;
-#[deprecated(since = "0.4.0", note = "use `security::cors` instead")]
-pub use security::cors;
 pub use webhook::{
     DEFAULT_MAX_WEBHOOK_BODY_BYTES, VerifiedWebhook, WebhookVerifyConfig, WebhookVerifyLayer,
     WebhookVerifyService,

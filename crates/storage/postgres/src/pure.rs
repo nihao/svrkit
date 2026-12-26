@@ -341,10 +341,6 @@ pub struct PgAppliedMigration {
     pub checksum: Vec<u8>,
 }
 
-/// Deprecated alias for [`PgAppliedMigration`].
-#[deprecated(since = "0.4.0", note = "use `PgAppliedMigration` instead")]
-pub type AppliedMigration = PgAppliedMigration;
-
 /// Structured mismatch detected while auditing applied migrations against expected inventory.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MigrationDrift {

@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 #![expect(
-    deprecated,
-    reason = "covers legacy idempotency_records transition API until 0.5"
-)]
-#![expect(
     clippy::expect_used,
     clippy::indexing_slicing,
     reason = "test suite assertions and helpers"
@@ -18,16 +14,15 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use svrkit_core::{
-    ApplicationError, ClassifyRetry, ErrorExposure, ErrorKind, IdempotencyKey, IdempotencyScope,
-    RetryClass, compute_payload_sha256,
+    ApplicationError, ClassifyRetry, EpochMs, ErrorExposure, ErrorKind, IdempotencyKey,
+    IdempotencyScope, RetryClass, compute_payload_sha256_bytes,
 };
 use svrkit_runtime::{EpochClock, Lifecycle, ReadinessCode, ReadinessRegistry};
 use svrkit_sqlite::rusqlite::params;
 use svrkit_sqlite::{
-    IDEMPOTENCY_RECORDS_TABLE, IdempotencyReceipt, IdempotentExecution, Migration, SqliteConfig,
-    SqliteError, SqliteIdempotencySpec, SqlitePool, SynchronousMode, execute_idempotent,
-    execute_optional_idempotent, idempotency_record_exists, idempotency_records_migration,
-    scope_key_from_scope,
+    IdempotentExecution, Migration, SCOPED_IDEMPOTENCY_RECEIPTS_TABLE, SqliteError,
+    SqliteIdempotencyReceipt, SqliteIdempotencyStore, SqlitePool, SqlitePoolConfig,
+    SynchronousMode,
 };
 
 struct TempDbDir {
@@ -73,7 +68,7 @@ struct OrderResp {
 }
 
 const APP_MIGRATIONS: &[Migration] = &[
-    idempotency_records_migration(1),
+    SqliteIdempotencyStore::new().migration(1),
     Migration::new(
         2,
         "create_counters_and_orders",
@@ -88,7 +83,7 @@ fn file_mode_multi_thread_barrier_concurrent_writes_and_lock_wait_stats() {
     let temp = TempDbDir::new("concurrent_writes");
     let pool = SqlitePool::open_file_with_config(
         temp.db_path("writes.db"),
-        SqliteConfig::new()
+        SqlitePoolConfig::new()
             .with_read_pool_size(3)
             .with_synchronous(SynchronousMode::Normal),
     )
@@ -148,7 +143,7 @@ fn file_mode_wal_reader_snapshot_visibility_and_non_blocking_during_immediate_wr
     let temp = TempDbDir::new("wal_snapshot");
     let pool = SqlitePool::open_file_with_config(
         temp.db_path("snapshot.db"),
-        SqliteConfig::new().with_read_pool_size(2),
+        SqlitePoolConfig::new().with_read_pool_size(2),
     )
     .expect("open file pool");
     pool.migrate(APP_MIGRATIONS).expect("migrate");
@@ -258,13 +253,13 @@ fn file_mode_round_robin_readers_and_query_only_accidental_write_rejection() {
     // 0 readers in file mode is rejected cleanly.
     let bad_cfg = SqlitePool::open_file_with_config(
         temp.db_path("bad_cfg.db"),
-        SqliteConfig::new().with_read_pool_size(0),
+        SqlitePoolConfig::new().with_read_pool_size(0),
     );
     assert!(matches!(bad_cfg, Err(SqliteError::InvalidConfig(_))));
 
     let pool = SqlitePool::open_file_with_config(
         temp.db_path("ro.db"),
-        SqliteConfig::new().with_read_pool_size(3),
+        SqlitePoolConfig::new().with_read_pool_size(3),
     )
     .expect("open file pool");
     pool.migrate(APP_MIGRATIONS).expect("migrate");
@@ -326,7 +321,9 @@ fn file_mode_same_key_idempotency_race_applies_only_once() {
     let clock = EpochClock::fixed_millis(1_700_000_000_000);
     let pool = SqlitePool::open_file_with_config(
         temp.db_path("race.db"),
-        SqliteConfig::new().with_read_pool_size(2).with_clock(clock),
+        SqlitePoolConfig::new()
+            .with_read_pool_size(2)
+            .with_clock(clock),
     )
     .expect("open file pool");
     pool.migrate(APP_MIGRATIONS).expect("migrate");
@@ -335,9 +332,10 @@ fn file_mode_same_key_idempotency_race_applies_only_once() {
         sku: "bike".to_owned(),
         qty: 4,
     };
-    let hash = compute_payload_sha256(&req).expect("hash");
+    let digest = compute_payload_sha256_bytes(&req).expect("hash");
     let key = IdempotencyKey::parse_printable_128("idem-race-key-01").expect("key");
-    let scope_key = scope_key_from_scope(&IdempotencyScope::new("TENANT", "t-1").expect("scope"));
+    let scope = IdempotencyScope::new("TENANT", "t-1").expect("scope");
+    let store = SqliteIdempotencyStore::new();
 
     let threads = 8_usize;
     let barrier = Arc::new(Barrier::new(threads));
@@ -349,19 +347,16 @@ fn file_mode_same_key_idempotency_race_applies_only_once() {
         let b = Arc::clone(&barrier);
         let counter = Arc::clone(&applied_count);
         let key = key.clone();
-        let hash = hash.clone();
-        let scope_key = scope_key.clone();
+        let scope = scope.clone();
         let sku = req.sku.clone();
         let qty = req.qty;
 
         handles.push(thread::spawn(move || {
             b.wait();
-            let now_ms = p.clock().now_millis();
-            p.write_tx::<IdempotentExecution<IdempotencyReceipt<OrderResp>>, ApplicationError, _>(
+            let now = EpochMs(p.clock().now_millis());
+            p.write_tx::<IdempotentExecution<SqliteIdempotencyReceipt<OrderResp>>, ApplicationError, _>(
                 |tx| {
-                    let spec =
-                        SqliteIdempotencySpec::new(&scope_key, &key, "create_order", &hash, now_ms);
-                    execute_idempotent(tx, &spec, |tx| {
+                    store.execute(tx, &scope, "create_order", &key, &digest, now, |tx| {
                         let seq = counter.fetch_add(1, Ordering::AcqRel) + 1;
                         let order_id = format!("ord-{seq}");
                         tx.execute(
@@ -369,7 +364,7 @@ fn file_mode_same_key_idempotency_race_applies_only_once() {
                             params![order_id, sku, i64::from(qty)],
                         )
                         .map_err(SqliteError::from)?;
-                        Ok(IdempotencyReceipt::with_code(
+                        Ok(SqliteIdempotencyReceipt::with_code(
                             201,
                             OrderResp { order_id, qty },
                         ))
@@ -380,7 +375,7 @@ fn file_mode_same_key_idempotency_race_applies_only_once() {
         }));
     }
 
-    let results: Vec<IdempotentExecution<IdempotencyReceipt<OrderResp>>> = handles
+    let results: Vec<IdempotentExecution<SqliteIdempotencyReceipt<OrderResp>>> = handles
         .into_iter()
         .map(|h| h.join().expect("thread joined"))
         .collect();
@@ -421,6 +416,7 @@ fn file_mode_transaction_rollback_and_idempotency_rollback() {
     let temp = TempDbDir::new("rollback");
     let pool = SqlitePool::open_file(temp.db_path("rollback.db")).expect("open file pool");
     pool.migrate(APP_MIGRATIONS).expect("migrate");
+    let store = SqliteIdempotencyStore::new();
 
     // 1. Plain write_tx error rolls back cleanly.
     let err = pool
@@ -445,38 +441,48 @@ fn file_mode_transaction_rollback_and_idempotency_rollback() {
 
     // 2. Failing idempotent closure rolls back both business row AND receipt row (no leaked intermediate data).
     let key = IdempotencyKey::parse_printable_128("rollback-key").expect("key");
-    let hash = compute_payload_sha256(&OrderReq {
+    let digest = compute_payload_sha256_bytes(&OrderReq {
         sku: "ball".to_owned(),
         qty: 2,
     })
     .expect("hash");
+    let scope = IdempotencyScope::new("USER", "1").expect("scope");
 
     let err = pool
-        .write_tx::<IdempotentExecution<IdempotencyReceipt<OrderResp>>, ApplicationError, _>(|tx| {
-            let spec = SqliteIdempotencySpec::new(
-                "user:1",
-                &key,
-                "create_order",
-                &hash,
-                1_700_000_000_000,
-            );
-            execute_idempotent(tx, &spec, |tx| {
-                tx.execute(
-                    "INSERT INTO orders (id, sku, qty) VALUES ('ord-fail', 'ball', 2)",
-                    [],
+        .write_tx::<IdempotentExecution<SqliteIdempotencyReceipt<OrderResp>>, ApplicationError, _>(
+            |tx| {
+                store.execute(
+                    tx,
+                    &scope,
+                    "create_order",
+                    &key,
+                    &digest,
+                    EpochMs(1_700_000_000_000),
+                    |tx| {
+                        tx.execute(
+                            "INSERT INTO orders (id, sku, qty) VALUES ('ord-fail', 'ball', 2)",
+                            [],
+                        )
+                        .map_err(SqliteError::from)?;
+                        Err(ApplicationError::validation("OUT_OF_STOCK", "Out of stock"))
+                    },
                 )
-                .map_err(SqliteError::from)?;
-                Err(ApplicationError::validation("OUT_OF_STOCK", "Out of stock"))
-            })
-        })
+            },
+        )
         .expect_err("closure failure rolls back");
     assert_eq!(err.kind(), ErrorKind::Validation);
     assert!(!err.is_internal());
 
-    let exists = pool
-        .write_tx::<bool, SqliteError, _>(|tx| idempotency_record_exists(tx, "user:1", &key))
-        .expect("check exists");
-    assert!(!exists);
+    let receipt_count: i64 = pool
+        .read::<_, SqliteError, _>(|conn| {
+            Ok(
+                conn.query_row("SELECT COUNT(*) FROM idempotency_receipts", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .expect("count receipts");
+    assert_eq!(receipt_count, 0);
 
     let count: i64 = pool
         .read::<_, SqliteError, _>(|conn| {
@@ -488,28 +494,31 @@ fn file_mode_transaction_rollback_and_idempotency_rollback() {
     // 3. Receipt storage failure (e.g. out-of-range receipt code) after intermediate business write
     //    rolls back both the intermediate business row and the receipt row.
     let bad_code_err = pool
-        .write_tx::<IdempotentExecution<IdempotencyReceipt<OrderResp>>, SqliteError, _>(|tx| {
-            let spec = SqliteIdempotencySpec::new(
-                "user:1",
-                &key,
-                "create_order",
-                &hash,
-                1_700_000_000_250,
-            );
-            execute_idempotent(tx, &spec, |tx| {
-                tx.execute(
-                    "INSERT INTO orders (id, sku, qty) VALUES ('ord-bad-code', 'ball', 2)",
-                    [],
-                )?;
-                Ok(IdempotencyReceipt::with_code(
-                    999,
-                    OrderResp {
-                        order_id: "ord-bad-code".to_owned(),
-                        qty: 2,
+        .write_tx::<IdempotentExecution<SqliteIdempotencyReceipt<OrderResp>>, SqliteError, _>(
+            |tx| {
+                store.execute(
+                    tx,
+                    &scope,
+                    "create_order",
+                    &key,
+                    &digest,
+                    EpochMs(1_700_000_000_250),
+                    |tx| {
+                        tx.execute(
+                            "INSERT INTO orders (id, sku, qty) VALUES ('ord-bad-code', 'ball', 2)",
+                            [],
+                        )?;
+                        Ok(SqliteIdempotencyReceipt::with_code(
+                            999,
+                            OrderResp {
+                                order_id: "ord-bad-code".to_owned(),
+                                qty: 2,
+                            },
+                        ))
                     },
-                ))
-            })
-        })
+                )
+            },
+        )
         .expect_err("invalid receipt code must fail and roll back");
     assert!(matches!(
         bad_code_err,
@@ -523,158 +532,175 @@ fn file_mode_transaction_rollback_and_idempotency_rollback() {
         })
         .expect("count after bad code");
     assert_eq!(count_after_bad_code, 0);
-    assert!(
-        !pool
-            .write_tx::<bool, SqliteError, _>(|tx| idempotency_record_exists(tx, "user:1", &key))
-            .expect("check exists")
-    );
+    let receipt_count_after_bad: i64 = pool
+        .read::<_, SqliteError, _>(|conn| {
+            Ok(
+                conn.query_row("SELECT COUNT(*) FROM idempotency_receipts", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .expect("count receipts");
+    assert_eq!(receipt_count_after_bad, 0);
 
     // 4. Follow-up retry with the exact same key now succeeds fresh.
     let ok = pool
-        .write_tx::<IdempotentExecution<IdempotencyReceipt<OrderResp>>, ApplicationError, _>(|tx| {
-            let spec = SqliteIdempotencySpec::new(
-                "user:1",
-                &key,
-                "create_order",
-                &hash,
-                1_700_000_000_500,
-            );
-            execute_idempotent(tx, &spec, |tx| {
-                tx.execute(
-                    "INSERT INTO orders (id, sku, qty) VALUES ('ord-ok', 'ball', 2)",
-                    [],
-                )
-                .map_err(SqliteError::from)?;
-                Ok(IdempotencyReceipt::with_code(
-                    201,
-                    OrderResp {
-                        order_id: "ord-ok".to_owned(),
-                        qty: 2,
+        .write_tx::<IdempotentExecution<SqliteIdempotencyReceipt<OrderResp>>, ApplicationError, _>(
+            |tx| {
+                store.execute(
+                    tx,
+                    &scope,
+                    "create_order",
+                    &key,
+                    &digest,
+                    EpochMs(1_700_000_000_500),
+                    |tx| {
+                        tx.execute(
+                            "INSERT INTO orders (id, sku, qty) VALUES ('ord-ok', 'ball', 2)",
+                            [],
+                        )
+                        .map_err(SqliteError::from)?;
+                        Ok(SqliteIdempotencyReceipt::with_code(
+                            201,
+                            OrderResp {
+                                order_id: "ord-ok".to_owned(),
+                                qty: 2,
+                            },
+                        ))
                     },
-                ))
-            })
-        })
+                )
+            },
+        )
         .expect("retry succeeds fresh");
     assert!(ok.is_executed());
     assert_eq!(ok.receipt().expect("receipt").code, 201);
 }
 
 #[test]
-fn file_mode_idempotency_legacy_replay_mismatches_and_corrupt_facts() {
+fn file_mode_idempotency_replay_mismatches_and_corrupt_facts() {
     let temp = TempDbDir::new("idem_replay_conflict");
     let pool = SqlitePool::open_file(temp.db_path("idem.db")).expect("open file pool");
     pool.migrate(APP_MIGRATIONS).expect("migrate");
+    let store = SqliteIdempotencyStore::new();
 
     let req = OrderReq {
         sku: "racket".to_owned(),
         qty: 3,
     };
-    let hash_a = compute_payload_sha256(&req).expect("hash a");
-    let hash_b = compute_payload_sha256(&OrderReq {
+    let digest_a = compute_payload_sha256_bytes(&req).expect("hash a");
+    let digest_b = compute_payload_sha256_bytes(&OrderReq {
         sku: "racket".to_owned(),
         qty: 9,
     })
     .expect("hash b");
-    let key = IdempotencyKey::parse_printable_128("legacy-key-201").expect("key");
+    let key = IdempotencyKey::parse_printable_128("receipt-key-201").expect("key");
+    let scope_a = IdempotencyScope::new("ACCT", "a").expect("scope a");
+    let scope_other = IdempotencyScope::new("ACCT", "other").expect("scope other");
+    let scope_corrupt = IdempotencyScope::new("ACCT", "corrupt").expect("scope corrupt");
 
-    // Pre-seed legacy idempotency_records row directly (simulating pre-existing DB data).
+    // Pre-seed idempotency_receipts row directly.
     pool.write_tx::<_, SqliteError, _>(|tx| {
         tx.execute(
-            "INSERT INTO idempotency_records \
-             (scope_key, idempotency_key, endpoint, request_hash, status_code, response_json, created_at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO idempotency_receipts \
+             (scope_kind, scope_key, resource_kind, idempotency_key, command_digest, receipt_code, receipt_json, created_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
-                "acct:legacy",
-                key.as_str(),
+                scope_a.scope_kind(),
+                scope_a.scope_key(),
                 "POST /v1/orders",
-                &hash_a,
+                key.as_str(),
+                &digest_a[..],
                 201_i64,
-                r#"{"order_id":"ord-legacy","qty":3}"#,
+                r#"{"order_id":"ord-seeded","qty":3}"#,
                 1_650_000_000_000_i64,
             ],
         )?;
         Ok(())
     })
-    .expect("seed legacy row");
+    .expect("seed receipt row");
 
-    // 1. Legacy replay preserves receipt code 201 verbatim and does NOT execute closure.
+    // 1. Replay preserves receipt code 201 verbatim and does NOT execute closure.
     let called = Arc::new(AtomicUsize::new(0));
     let called_c = Arc::clone(&called);
     let replay = pool
-        .write_tx::<IdempotentExecution<IdempotencyReceipt<OrderResp>>, ApplicationError, _>(|tx| {
-            let spec = SqliteIdempotencySpec::new(
-                "acct:legacy",
-                &key,
-                "POST /v1/orders",
-                &hash_a,
-                1_700_000_000_000,
-            );
-            execute_idempotent(tx, &spec, |_tx| {
-                called_c.fetch_add(1, Ordering::AcqRel);
-                Ok(IdempotencyReceipt::new(OrderResp {
-                    order_id: "should-not-run".to_owned(),
-                    qty: 0,
-                }))
-            })
-        })
-        .expect("legacy replay succeeds");
+        .write_tx::<IdempotentExecution<SqliteIdempotencyReceipt<OrderResp>>, ApplicationError, _>(
+            |tx| {
+                store.execute(
+                    tx,
+                    &scope_a,
+                    "POST /v1/orders",
+                    &key,
+                    &digest_a,
+                    EpochMs(1_700_000_000_000),
+                    |_tx| {
+                        called_c.fetch_add(1, Ordering::AcqRel);
+                        Ok(SqliteIdempotencyReceipt::new(OrderResp {
+                            order_id: "should-not-run".to_owned(),
+                            qty: 0,
+                        }))
+                    },
+                )
+            },
+        )
+        .expect("replay succeeds");
     assert_eq!(
         replay,
-        IdempotentExecution::Replayed(IdempotencyReceipt::with_code(
+        IdempotentExecution::Replayed(SqliteIdempotencyReceipt::with_code(
             201,
             OrderResp {
-                order_id: "ord-legacy".to_owned(),
+                order_id: "ord-seeded".to_owned(),
                 qty: 3,
             },
         ))
     );
     assert_eq!(called.load(Ordering::Acquire), 0);
 
-    // 2. Mismatch on different request_digest returns protocol-agnostic Mismatch without running callback.
+    // 2. Mismatch on different command_digest returns protocol-agnostic Mismatch without running callback.
     let mismatch_digest = pool
-        .write_tx::<IdempotentExecution<IdempotencyReceipt<OrderResp>>, ApplicationError, _>(|tx| {
-            let spec = SqliteIdempotencySpec::new(
-                "acct:legacy",
-                &key,
-                "POST /v1/orders",
-                &hash_b,
-                1_700_000_000_000,
-            );
-            execute_idempotent(tx, &spec, |_tx| {
-                unreachable!("must not execute on digest mismatch")
-            })
-        })
+        .write_tx::<IdempotentExecution<SqliteIdempotencyReceipt<OrderResp>>, ApplicationError, _>(
+            |tx| {
+                store.execute(
+                    tx,
+                    &scope_a,
+                    "POST /v1/orders",
+                    &key,
+                    &digest_b,
+                    EpochMs(1_700_000_000_000),
+                    |_tx| unreachable!("must not execute on digest mismatch"),
+                )
+            },
+        )
         .expect("mismatch returns typed outcome");
     assert_eq!(mismatch_digest, IdempotentExecution::Mismatch);
     assert!(mismatch_digest.is_mismatch());
     assert!(mismatch_digest.receipt().is_none());
 
-    // 3. Mismatch on different operation returns protocol-agnostic Mismatch without running callback,
-    //    and caller-initiated abort rolls back any pre-check intermediate write without leaking rows.
+    // 3. Caller-initiated abort on mismatch rolls back any pre-check intermediate write without leaking rows.
     let mismatch_abort = pool
-        .write_tx::<IdempotentExecution<IdempotencyReceipt<OrderResp>>, ApplicationError, _>(|tx| {
-            tx.execute(
-                "INSERT INTO orders (id, sku, qty) VALUES ('ord-pre-mismatch', 'racket', 9)",
-                [],
-            )
-            .map_err(SqliteError::from)?;
-            let spec = SqliteIdempotencySpec::new(
-                "acct:legacy",
-                &key,
-                "POST /v1/other",
-                &hash_a,
-                1_700_000_000_000,
-            );
-            match execute_idempotent::<OrderResp, ApplicationError, _>(tx, &spec, |_tx| {
-                unreachable!("must not execute on operation mismatch")
-            })? {
-                IdempotentExecution::Mismatch => Err(ApplicationError::conflict(
-                    "IDEMPOTENCY_KEY_REUSED",
-                    "Idempotency key already used for another operation",
-                )),
-                other => Ok(other),
-            }
-        })
+        .write_tx::<IdempotentExecution<SqliteIdempotencyReceipt<OrderResp>>, ApplicationError, _>(
+            |tx| {
+                tx.execute(
+                    "INSERT INTO orders (id, sku, qty) VALUES ('ord-pre-mismatch', 'racket', 9)",
+                    [],
+                )
+                .map_err(SqliteError::from)?;
+                match store.execute::<OrderResp, ApplicationError, _>(
+                    tx,
+                    &scope_a,
+                    "POST /v1/orders",
+                    &key,
+                    &digest_b,
+                    EpochMs(1_700_000_000_000),
+                    |_tx| unreachable!("must not execute on digest mismatch"),
+                )? {
+                    IdempotentExecution::Mismatch => Err(ApplicationError::conflict(
+                        "IDEMPOTENCY_KEY_REUSED",
+                        "Idempotency key already used with different digest",
+                    )),
+                    other => Ok(other),
+                }
+            },
+        )
         .expect_err("caller aborts transaction on mismatch");
     assert_eq!(mismatch_abort.kind(), ErrorKind::Conflict);
     let leaked: i64 = pool
@@ -686,106 +712,98 @@ fn file_mode_idempotency_legacy_replay_mismatches_and_corrupt_facts() {
 
     // 4. Original receipt remains intact after mismatches.
     let replay_again = pool
-        .write_tx::<IdempotentExecution<IdempotencyReceipt<OrderResp>>, ApplicationError, _>(|tx| {
-            let spec = SqliteIdempotencySpec::new(
-                "acct:legacy",
-                &key,
-                "POST /v1/orders",
-                &hash_a,
-                1_700_000_000_000,
-            );
-            execute_idempotent(tx, &spec, |_tx| unreachable!("must replay"))
-        })
+        .write_tx::<IdempotentExecution<SqliteIdempotencyReceipt<OrderResp>>, ApplicationError, _>(
+            |tx| {
+                store.execute(
+                    tx,
+                    &scope_a,
+                    "POST /v1/orders",
+                    &key,
+                    &digest_a,
+                    EpochMs(1_700_000_000_000),
+                    |_tx| unreachable!("must replay"),
+                )
+            },
+        )
         .expect("original replay still intact");
     assert!(replay_again.is_replayed());
     assert_eq!(replay_again.receipt().expect("receipt").code, 201);
 
-    // 5. Different scope_key with same idempotency_key is isolated and runs fresh, round-tripping code 202.
+    // 5. Different scope with same idempotency_key is isolated and runs fresh, round-tripping code 202.
     let other_scope = pool
-        .write_tx::<IdempotentExecution<IdempotencyReceipt<OrderResp>>, ApplicationError, _>(|tx| {
-            let spec = SqliteIdempotencySpec::new(
-                "acct:other",
-                &key,
-                "POST /v1/orders",
-                &hash_b,
-                1_700_000_000_000,
-            );
-            execute_idempotent(tx, &spec, |_tx| {
-                Ok(IdempotencyReceipt::with_code(
-                    202,
-                    OrderResp {
-                        order_id: "ord-other-scope".to_owned(),
-                        qty: 9,
+        .write_tx::<IdempotentExecution<SqliteIdempotencyReceipt<OrderResp>>, ApplicationError, _>(
+            |tx| {
+                store.execute(
+                    tx,
+                    &scope_other,
+                    "POST /v1/orders",
+                    &key,
+                    &digest_b,
+                    EpochMs(1_700_000_000_000),
+                    |_tx| {
+                        Ok(SqliteIdempotencyReceipt::with_code(
+                            202,
+                            OrderResp {
+                                order_id: "ord-other-scope".to_owned(),
+                                qty: 9,
+                            },
+                        ))
                     },
-                ))
-            })
-        })
+                )
+            },
+        )
         .expect("other scope succeeds");
     assert!(other_scope.is_executed());
     assert_eq!(other_scope.receipt().expect("receipt").code, 202);
 
-    // 6. Optional idempotency with None executes without touching idempotency_records.
-    let opt = pool
-        .write_tx::<IdempotentExecution<IdempotencyReceipt<OrderResp>>, ApplicationError, _>(|tx| {
-            execute_optional_idempotent(tx, None, |_tx| {
-                Ok(IdempotencyReceipt::new(OrderResp {
-                    order_id: "ord-opt".to_owned(),
-                    qty: 1,
-                }))
-            })
-        })
-        .expect("optional none executes");
-    assert!(opt.is_executed());
-    assert_eq!(opt.receipt().expect("receipt").code, 200);
-
-    // 7. Corrupt persisted records -> DataIntegrityError (Internal, CorruptFact, Permanent).
-    let corrupt_cases: [(&str, &str, &str, rusqlite_val); 5] = [
-        (
-            "corrupt-json",
-            "POST /v1/orders",
-            "{bad json",
-            rusqlite_val::Int(201),
-        ),
+    // 6. Corrupt persisted records -> DataIntegrityError (Internal, CorruptFact, Permanent).
+    let corrupt_cases: [(&str, &str, rusqlite_val); 4] = [
+        ("corrupt-json", "{bad json", rusqlite_val::Int(201)),
         (
             "corrupt-status-high",
-            "POST /v1/orders",
             r#"{"order_id":"x","qty":1}"#,
             rusqlite_val::Int(999),
         ),
         (
             "corrupt-status-low",
-            "POST /v1/orders",
             r#"{"order_id":"x","qty":1}"#,
             rusqlite_val::Int(0),
         ),
         (
-            "corrupt-blank-ep",
-            "   ",
-            r#"{"order_id":"x","qty":1}"#,
-            rusqlite_val::Int(201),
-        ),
-        (
             "corrupt-col-type",
-            "POST /v1/orders",
             r#"{"order_id":"x","qty":1}"#,
             rusqlite_val::Text("not-an-int"),
         ),
     ];
 
-    for (raw_key, ep, json, status_val) in corrupt_cases {
+    for (raw_key, json, status_val) in corrupt_cases {
         pool.write_tx::<_, SqliteError, _>(|tx| {
             match status_val {
                 rusqlite_val::Int(s) => tx.execute(
-                    "INSERT INTO idempotency_records \
-                     (scope_key, idempotency_key, endpoint, request_hash, status_code, response_json, created_at_ms) \
-                     VALUES ('acct:corrupt', ?1, ?2, ?3, ?4, ?5, 1)",
-                    params![raw_key, ep, &hash_a, s, json],
+                    "INSERT INTO idempotency_receipts \
+                     (scope_kind, scope_key, resource_kind, idempotency_key, command_digest, receipt_code, receipt_json, created_at_ms) \
+                     VALUES (?1, ?2, 'POST /v1/orders', ?3, ?4, ?5, ?6, 1)",
+                    params![
+                        scope_corrupt.scope_kind(),
+                        scope_corrupt.scope_key(),
+                        raw_key,
+                        &digest_a[..],
+                        s,
+                        json,
+                    ],
                 )?,
                 rusqlite_val::Text(s) => tx.execute(
-                    "INSERT INTO idempotency_records \
-                     (scope_key, idempotency_key, endpoint, request_hash, status_code, response_json, created_at_ms) \
-                     VALUES ('acct:corrupt', ?1, ?2, ?3, ?4, ?5, 1)",
-                    params![raw_key, ep, &hash_a, s, json],
+                    "INSERT INTO idempotency_receipts \
+                     (scope_kind, scope_key, resource_kind, idempotency_key, command_digest, receipt_code, receipt_json, created_at_ms) \
+                     VALUES (?1, ?2, 'POST /v1/orders', ?3, ?4, ?5, ?6, 1)",
+                    params![
+                        scope_corrupt.scope_kind(),
+                        scope_corrupt.scope_key(),
+                        raw_key,
+                        &digest_a[..],
+                        s,
+                        json,
+                    ],
                 )?,
             };
             Ok(())
@@ -794,18 +812,17 @@ fn file_mode_idempotency_legacy_replay_mismatches_and_corrupt_facts() {
 
         let k = IdempotencyKey::parse_printable_128(raw_key).expect("key");
         let err = pool
-            .write_tx::<IdempotentExecution<IdempotencyReceipt<OrderResp>>, ApplicationError, _>(
+            .write_tx::<IdempotentExecution<SqliteIdempotencyReceipt<OrderResp>>, ApplicationError, _>(
                 |tx| {
-                    let spec = SqliteIdempotencySpec::new(
-                        "acct:corrupt",
-                        &k,
+                    store.execute(
+                        tx,
+                        &scope_corrupt,
                         "POST /v1/orders",
-                        &hash_a,
-                        1_700_000_000_000,
-                    );
-                    execute_idempotent(tx, &spec, |_tx| {
-                        unreachable!("must fail with DataIntegrityError")
-                    })
+                        &k,
+                        &digest_a,
+                        EpochMs(1_700_000_000_000),
+                        |_tx| unreachable!("must fail with DataIntegrityError"),
+                    )
                 },
             )
             .expect_err("corrupt row must return DataIntegrityError");
@@ -834,7 +851,9 @@ fn file_mode_migrations_strict_order_atomicity_and_corrupt_history_detection() {
     let clock = EpochClock::fixed_millis(1_700_123_456_789);
     let pool = SqlitePool::open_file_with_config(
         &db_path,
-        SqliteConfig::new().with_read_pool_size(2).with_clock(clock),
+        SqlitePoolConfig::new()
+            .with_read_pool_size(2)
+            .with_clock(clock),
     )
     .expect("open file pool");
 
@@ -844,7 +863,7 @@ fn file_mode_migrations_strict_order_atomicity_and_corrupt_history_detection() {
         .read::<_, SqliteError, _>(|conn| {
             Ok(conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                params![IDEMPOTENCY_RECORDS_TABLE],
+                params![SCOPED_IDEMPOTENCY_RECEIPTS_TABLE],
                 |r| r.get(0),
             )?)
         })
@@ -982,8 +1001,9 @@ fn file_mode_migrations_strict_order_atomicity_and_corrupt_history_detection() {
 #[test]
 fn in_memory_single_connection_mode_supports_writes_reads_query_only_and_idempotency() {
     let clock = EpochClock::fixed_millis(1_700_500_000_000);
-    let pool = SqlitePool::open_in_memory_with_config(SqliteConfig::new().with_clock(clock))
+    let pool = SqlitePool::open_in_memory_with_config(SqlitePoolConfig::new().with_clock(clock))
         .expect("open in-memory pool");
+    let store = SqliteIdempotencyStore::new();
 
     assert!(pool.is_in_memory());
     assert_eq!(pool.reader_count(), 1);
@@ -1011,51 +1031,57 @@ fn in_memory_single_connection_mode_supports_writes_reads_query_only_and_idempot
 
     // Subsequent write_tx succeeds because PRAGMA query_only was restored by guard.
     let key = IdempotencyKey::parse_printable_128("mem-key-1").expect("key");
-    let hash = compute_payload_sha256(&OrderReq {
+    let digest = compute_payload_sha256_bytes(&OrderReq {
         sku: "ball".to_owned(),
         qty: 5,
     })
     .expect("hash");
 
     let first = pool
-        .write_tx::<IdempotentExecution<IdempotencyReceipt<OrderResp>>, ApplicationError, _>(|tx| {
-            let spec = SqliteIdempotencySpec::new(
-                "GLOBAL",
-                &key,
-                "create_order",
-                &hash,
-                pool.clock().now_millis(),
-            );
-            execute_idempotent(tx, &spec, |tx| {
-                tx.execute(
-                    "INSERT INTO orders (id, sku, qty) VALUES ('mem-1', 'ball', 5)",
-                    [],
-                )
-                .map_err(SqliteError::from)?;
-                Ok(IdempotencyReceipt::with_code(
-                    201,
-                    OrderResp {
-                        order_id: "mem-1".to_owned(),
-                        qty: 5,
+        .write_tx::<IdempotentExecution<SqliteIdempotencyReceipt<OrderResp>>, ApplicationError, _>(
+            |tx| {
+                store.execute(
+                    tx,
+                    &IdempotencyScope::GLOBAL,
+                    "create_order",
+                    &key,
+                    &digest,
+                    EpochMs(pool.clock().now_millis()),
+                    |tx| {
+                        tx.execute(
+                            "INSERT INTO orders (id, sku, qty) VALUES ('mem-1', 'ball', 5)",
+                            [],
+                        )
+                        .map_err(SqliteError::from)?;
+                        Ok(SqliteIdempotencyReceipt::with_code(
+                            201,
+                            OrderResp {
+                                order_id: "mem-1".to_owned(),
+                                qty: 5,
+                            },
+                        ))
                     },
-                ))
-            })
-        })
+                )
+            },
+        )
         .expect("fresh in-memory idempotent write");
     assert!(first.is_executed());
     assert_eq!(first.receipt().expect("receipt").code, 201);
 
     let replay = pool
-        .write_tx::<IdempotentExecution<IdempotencyReceipt<OrderResp>>, ApplicationError, _>(|tx| {
-            let spec = SqliteIdempotencySpec::new(
-                "GLOBAL",
-                &key,
-                "create_order",
-                &hash,
-                pool.clock().now_millis(),
-            );
-            execute_idempotent(tx, &spec, |_tx| unreachable!("must replay"))
-        })
+        .write_tx::<IdempotentExecution<SqliteIdempotencyReceipt<OrderResp>>, ApplicationError, _>(
+            |tx| {
+                store.execute(
+                    tx,
+                    &IdempotencyScope::GLOBAL,
+                    "create_order",
+                    &key,
+                    &digest,
+                    EpochMs(pool.clock().now_millis()),
+                    |_tx| unreachable!("must replay"),
+                )
+            },
+        )
         .expect("in-memory replay");
     assert!(replay.is_replayed());
     let replay_receipt = replay.receipt().expect("receipt");
@@ -1162,7 +1188,7 @@ async fn async_offload_runs_on_blocking_thread_propagates_tracing_and_wires_read
     let temp = TempDbDir::new("async_ready");
     let pool = SqlitePool::open_file_with_config(
         temp.db_path("async.db"),
-        SqliteConfig::new().with_read_pool_size(2),
+        SqlitePoolConfig::new().with_read_pool_size(2),
     )
     .expect("open file pool");
 

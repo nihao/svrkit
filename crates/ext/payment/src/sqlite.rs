@@ -19,8 +19,7 @@ use crate::pure::{
 };
 
 /// Explicit SQLite DDL for payment intents, refund intents, and deduplicated provider events.
-#[deprecated(since = "0.4.0", note = "use `SqlitePaymentStore::schema_ddl` instead")]
-pub const PAYMENT_SCHEMA_DDL: &str = "\
+const PAYMENT_SCHEMA_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS payment_intents (
     intent_id TEXT PRIMARY KEY,
     merchant_trade_no TEXT NOT NULL UNIQUE,
@@ -70,16 +69,6 @@ CREATE TABLE IF NOT EXISTS payment_provider_events (
 #[must_use]
 pub const fn payment_schema_migration(version: i64) -> Migration {
     SqlitePaymentStore::new().migration(version)
-}
-
-/// Explicitly executes the payment schema DDL inside `tx`.
-#[deprecated(
-    since = "0.4.0",
-    note = "use `SqlitePaymentStore::new().migration(version)` or `schema_ddl()` instead"
-)]
-pub fn ensure_payment_tables(tx: &Transaction<'_>) -> Result<(), SqliteError> {
-    tx.execute_batch(SqlitePaymentStore::new().schema_ddl())
-        .map_err(SqliteError::from)
 }
 
 /// Protocol-agnostic errors returned by SQLite payment persistence operations.
@@ -135,7 +124,6 @@ impl SqlitePaymentStore {
     /// Returns explicit, idempotent DDL creating the SQLite payment tables and indices.
     #[must_use]
     pub const fn schema_ddl(&self) -> &'static str {
-        #[expect(deprecated, reason = "backs schema_ddl until 0.5")]
         PAYMENT_SCHEMA_DDL
     }
 

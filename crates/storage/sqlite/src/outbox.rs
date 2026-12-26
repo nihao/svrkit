@@ -2,7 +2,7 @@
 //! [`svrkit_core::outbox::decide_outbox_failure`].
 //!
 //! # Contract
-//! - **Caller-owned schema**: explicitly include [`OUTBOX_JOBS_DDL`] or
+//! - **Caller-owned schema**: explicitly include [`SqliteOutboxStore::schema_ddl`] or
 //!   [`outbox_jobs_migration`] in application migrations; no hidden DDL runs on open.
 //! - **Atomic business + outbox write**: call [`SqliteOutboxStore::enqueue`] inside the same
 //!   [`rusqlite::Transaction`] as the domain write.
@@ -28,8 +28,7 @@ use crate::pure::Migration;
 pub const OUTBOX_JOBS_TABLE: &str = "outbox_jobs";
 
 /// Explicit DDL for the `outbox_jobs` table and due/dedup indexes.
-#[deprecated(since = "0.4.0", note = "use `SqliteOutboxStore::schema_ddl` instead")]
-pub const OUTBOX_JOBS_DDL: &str = "\
+const OUTBOX_JOBS_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS outbox_jobs (
     job_id TEXT PRIMARY KEY,
     topic TEXT NOT NULL,
@@ -55,16 +54,6 @@ CREATE INDEX IF NOT EXISTS idx_outbox_jobs_due
 #[must_use]
 pub const fn outbox_jobs_migration(version: i64) -> Migration {
     SqliteOutboxStore::new().migration(version)
-}
-
-/// Explicitly executes the `outbox_jobs` DDL inside `tx`.
-#[deprecated(
-    since = "0.4.0",
-    note = "use `SqliteOutboxStore::new().migration(version)` or `schema_ddl()` instead"
-)]
-pub fn ensure_outbox_jobs_table(tx: &Transaction<'_>) -> Result<(), SqliteError> {
-    tx.execute_batch(SqliteOutboxStore::new().schema_ddl())
-        .map_err(SqliteError::from)
 }
 
 /// Protocol-agnostic error returned by SQLite outbox operations.
@@ -123,7 +112,6 @@ impl SqliteOutboxStore {
     /// Returns explicit, idempotent DDL creating the SQLite `outbox_jobs` table and indices.
     #[must_use]
     pub const fn schema_ddl(&self) -> &'static str {
-        #[expect(deprecated, reason = "backs schema_ddl until 0.5")]
         OUTBOX_JOBS_DDL
     }
 

@@ -240,7 +240,7 @@ pub async fn create_order_handler(
 }
 ```
 
-> 注：实际生产建表应通过 `svrkit::sqlite::Migration::new(...)` 与 `idempotency_records_migration(...)` 纳入迁移清单，并将写冲突（如唯一键冲突）在映射层精确转为 `ApplicationError::conflict(...)`。
+> 注：实际生产建表应通过 `svrkit::sqlite::Migration::new(...)` 与 `SqliteIdempotencyStore::new().migration(...)` 纳入迁移清单，并将写冲突（如唯一键冲突）在映射层精确转为 `ApplicationError::conflict(...)`。
 
 ### 3.4 仓库内可运行示例
 

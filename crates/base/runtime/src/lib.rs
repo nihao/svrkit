@@ -34,13 +34,7 @@ pub use blocking::{
 #[cfg(feature = "tokio")]
 pub use lifecycle::{Lifecycle, ShutdownListener, ShutdownSignal};
 #[cfg(feature = "tokio")]
-#[expect(
-    deprecated,
-    reason = "re-export deprecated BoxOutboxFuture alias until 0.5"
-)]
-pub use outbox::{
-    AsyncOutboxStore, BoxOutboxFuture, OutboxStore, OutboxWorker, OutboxWorkerConfig,
-};
+pub use outbox::{AsyncOutboxStore, OutboxStore, OutboxWorker, OutboxWorkerConfig};
 #[cfg(feature = "tokio")]
 pub use readiness::ReadinessRegistry;
 #[cfg(feature = "tokio")]

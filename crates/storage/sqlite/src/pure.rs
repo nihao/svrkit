@@ -35,10 +35,6 @@ pub struct SqliteAppliedMigration {
     pub applied_at_ms: i64,
 }
 
-/// Deprecated alias for [`SqliteAppliedMigration`].
-#[deprecated(since = "0.4.0", note = "use `SqliteAppliedMigration` instead")]
-pub type AppliedMigration = SqliteAppliedMigration;
-
 /// Summary returned after running a migration batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MigrationReport {

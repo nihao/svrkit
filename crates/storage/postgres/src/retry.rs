@@ -256,10 +256,6 @@ impl<E: Error + Send + Sync + 'static> ClassifyRetry for TxRetryError<E> {
     }
 }
 
-/// Deprecated alias for [`svrkit_core::BoxFuture`]`<'tx, Result<T, E>>`.
-#[deprecated(since = "0.4.0", note = "use `svrkit_core::BoxFuture` instead")]
-pub type BoxTxFuture<'tx, T, E> = svrkit_core::BoxFuture<'tx, Result<T, E>>;
-
 /// Executes a full PostgreSQL transaction with fail-closed retry semantics.
 ///
 /// - Only retries when `replayability` is [`TxReplayability::ReadOnly`] or

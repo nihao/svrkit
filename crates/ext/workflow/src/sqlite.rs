@@ -2,7 +2,7 @@
 //! and structured [`crate::ApprovalEvent`] audit trails.
 //!
 //! # Contract
-//! - **Caller-owned schema**: explicitly include [`WORKFLOW_SCHEMA_DDL`] or
+//! - **Caller-owned schema**: explicitly include [`SqliteWorkflowStore::schema_ddl`] or
 //!   [`workflow_schema_migration`] in application migrations; no hidden DDL runs on open.
 //! - **Optimistic concurrency**: [`SqliteWorkflowStore::commit_transition`] checks
 //!   `version = expected_version` before updating and returns [`SqliteWorkflowError::VersionConflict`]
@@ -18,11 +18,7 @@ use crate::pure::{
 pub use crate::pure::{WORKFLOW_EVENTS_TABLE, WORKFLOW_INSTANCES_TABLE};
 
 /// Explicit DDL for `workflow_instances` and `workflow_events` tables and indexes.
-#[deprecated(
-    since = "0.4.0",
-    note = "use `SqliteWorkflowStore::schema_ddl` instead"
-)]
-pub const WORKFLOW_SCHEMA_DDL: &str = "\
+const WORKFLOW_SCHEMA_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS workflow_instances (
     instance_id TEXT PRIMARY KEY,
     workflow_kind TEXT NOT NULL,
@@ -55,16 +51,6 @@ CREATE TABLE IF NOT EXISTS workflow_events (
 #[must_use]
 pub const fn workflow_schema_migration(version: i64) -> Migration {
     SqliteWorkflowStore::new().migration(version)
-}
-
-/// Explicitly executes the workflow schema DDL inside `tx`.
-#[deprecated(
-    since = "0.4.0",
-    note = "use `SqliteWorkflowStore::new().migration(version)` or `schema_ddl()` instead"
-)]
-pub fn ensure_workflow_tables(tx: &Transaction<'_>) -> Result<(), SqliteError> {
-    tx.execute_batch(SqliteWorkflowStore::new().schema_ddl())
-        .map_err(SqliteError::from)
 }
 
 /// Protocol-agnostic errors returned by SQLite workflow persistence operations.
@@ -128,7 +114,6 @@ impl SqliteWorkflowStore {
     /// Returns explicit, idempotent DDL creating the SQLite workflow tables and indices.
     #[must_use]
     pub const fn schema_ddl(&self) -> &'static str {
-        #[expect(deprecated, reason = "backs schema_ddl until 0.5")]
         WORKFLOW_SCHEMA_DDL
     }
 

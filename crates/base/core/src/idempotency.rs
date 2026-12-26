@@ -516,21 +516,21 @@ pub fn evaluate_idempotency_replay<T: DeserializeOwned>(
 
     if record.operation.trim().is_empty() {
         return Err(DataIntegrityError::new(
-            "idempotency_records",
+            "idempotency_receipts",
             "operation",
             "stored operation is blank",
         ));
     }
     if record.request_digest.trim().is_empty() {
         return Err(DataIntegrityError::new(
-            "idempotency_records",
+            "idempotency_receipts",
             "request_digest",
             "stored request digest is blank",
         ));
     }
     if record.payload_json.trim().is_empty() {
         return Err(DataIntegrityError::new(
-            "idempotency_records",
+            "idempotency_receipts",
             "payload_json",
             "stored payload is blank",
         ));
@@ -543,7 +543,7 @@ pub fn evaluate_idempotency_replay<T: DeserializeOwned>(
     }
 
     let receipt: T = serde_json::from_str(record.payload_json)
-        .map_err(|err| DataIntegrityError::decode("idempotency_records", "payload_json", err))?;
+        .map_err(|err| DataIntegrityError::decode("idempotency_receipts", "payload_json", err))?;
 
     Ok(IdempotencyOutcome::Replay(receipt))
 }
@@ -851,7 +851,7 @@ mod tests {
             let err =
                 evaluate_idempotency_replay::<Resp>("create_order", "digest-a", Some(bad_rec))
                     .unwrap_err();
-            assert_eq!(err.entity, "idempotency_records");
+            assert_eq!(err.entity, "idempotency_receipts");
             assert_eq!(err.retry_class(), RetryClass::Permanent);
             let app = ApplicationError::from(err);
             assert!(app.is_corrupt_fact());

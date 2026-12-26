@@ -75,38 +75,21 @@ pub use iam::MAX_AUTHZ_AUDIT_LIST_LIMIT;
 pub use iam::{NewSqliteSession, SqliteRefreshOutcome};
 #[cfg(any(feature = "iam-identity", feature = "iam-access"))]
 pub use iam::{SqliteIamError, SqliteIamStore};
-#[expect(deprecated, reason = "re-export legacy idempotency items until 0.5")]
 pub use idempotency::{
-    DEFAULT_RECEIPT_CODE, IDEMPOTENCY_RECORDS_DDL, IDEMPOTENCY_RECORDS_TABLE, IdempotencyReceipt,
-    MAX_RECEIPT_CODE, MIN_RECEIPT_CODE, SCOPED_IDEMPOTENCY_RECEIPTS_DDL,
-    SCOPED_IDEMPOTENCY_RECEIPTS_TABLE, SqliteIdempotencyReceipt, SqliteIdempotencySpec,
-    SqliteIdempotencyStore, ensure_idempotency_records_table, execute_idempotent,
-    execute_optional_idempotent, idempotency_record_exists, idempotency_records_migration,
-    lookup_idempotency_record, store_idempotency_record,
+    DEFAULT_RECEIPT_CODE, MAX_RECEIPT_CODE, MIN_RECEIPT_CODE, SCOPED_IDEMPOTENCY_RECEIPTS_DDL,
+    SCOPED_IDEMPOTENCY_RECEIPTS_TABLE, SqliteIdempotencyReceipt, SqliteIdempotencyStore,
 };
 pub use migrations::{SCHEMA_MIGRATIONS_TABLE, apply_migrations_in_tx, load_applied_migrations};
-#[expect(
-    deprecated,
-    reason = "re-export deprecated DDL/ensure helpers until 0.5"
-)]
 pub use outbox::{
-    OUTBOX_JOBS_DDL, OUTBOX_JOBS_TABLE, SqliteOutboxError, SqliteOutboxStore,
-    SqlitePoolOutboxStore, ensure_outbox_jobs_table, outbox_jobs_migration,
+    OUTBOX_JOBS_TABLE, SqliteOutboxError, SqliteOutboxStore, SqlitePoolOutboxStore,
+    outbox_jobs_migration,
 };
-#[expect(
-    deprecated,
-    reason = "re-export deprecated SqliteConfig alias until 0.5"
-)]
 pub use pool::{
-    DEFAULT_BUSY_TIMEOUT, DEFAULT_READ_POOL_SIZE, SqliteConfig, SqlitePool, SqlitePoolConfig,
-    SynchronousMode, WriteLockWaitStats,
+    DEFAULT_BUSY_TIMEOUT, DEFAULT_READ_POOL_SIZE, SqlitePool, SqlitePoolConfig, SynchronousMode,
+    WriteLockWaitStats,
 };
-#[expect(
-    deprecated,
-    reason = "re-export deprecated AppliedMigration alias until 0.5"
-)]
 pub use pure::{
-    AppliedMigration, Migration, MigrationReport, SqliteAppliedMigration,
-    migration_checksum_sha256, plan_migrations, scope_key_from_scope,
+    Migration, MigrationReport, SqliteAppliedMigration, migration_checksum_sha256, plan_migrations,
+    scope_key_from_scope,
 };
 pub use svrkit_core::IdempotentExecution;

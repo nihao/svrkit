@@ -25,10 +25,6 @@ pub const DEFAULT_MAX_RANGE_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_CONCURRENT_READS: usize = 32;
 pub const DEFAULT_MAX_CONCURRENT_WRITES: usize = 16;
 
-/// Deprecated alias for [`svrkit_core::BoxFuture`]`<'a, Result<T, StorageError>>`.
-#[deprecated(since = "0.4.0", note = "use `svrkit_core::BoxFuture` instead")]
-pub type BoxStorageFuture<'a, T> = BoxFuture<'a, Result<T, StorageError>>;
-
 /// Concurrency bulkhead limits for [`crate::LocalFsStorage`] and [`crate::S3Storage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageConcurrency {

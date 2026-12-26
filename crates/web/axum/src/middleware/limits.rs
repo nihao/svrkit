@@ -15,8 +15,8 @@ use http_body::Body as _;
 use http_body_util::Limited;
 use svrkit_core::ApplicationError;
 
-use crate::admission::{AdmittedSlot, ConcurrencyBudget};
 use crate::headers::PROBLEM_JSON_CONTENT_TYPE;
+use crate::middleware::admission::{AdmittedSlot, ConcurrencyBudget};
 use crate::response::ApiError;
 
 fn is_problem_json(response: &Response) -> bool {

@@ -24,14 +24,7 @@ pub use pure::{
 };
 
 #[cfg(feature = "sqlite")]
-#[expect(
-    deprecated,
-    reason = "re-export deprecated DDL/ensure helpers until 0.5"
-)]
-pub use sqlite::{
-    SqliteWorkflowError, SqliteWorkflowStore, WORKFLOW_SCHEMA_DDL, ensure_workflow_tables,
-    workflow_schema_migration,
-};
+pub use sqlite::{SqliteWorkflowError, SqliteWorkflowStore, workflow_schema_migration};
 
 #[cfg(feature = "postgres")]
 pub use postgres::{PgWorkflowError, PgWorkflowStore};

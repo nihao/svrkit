@@ -18,14 +18,9 @@ mod pure;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 
-#[expect(
-    deprecated,
-    reason = "re-export deprecated BoxPaymentFuture alias until 0.5"
-)]
 pub use gateway::{
-    AsyncPaymentGateway, BoxPaymentFuture, ChargeCreated, CreateChargeRequest, CreateRefundRequest,
-    GatewayError, NextAction, PaymentGateway, QueryChargeRequest, QueryRefundRequest,
-    RefundCreated,
+    AsyncPaymentGateway, ChargeCreated, CreateChargeRequest, CreateRefundRequest, GatewayError,
+    NextAction, PaymentGateway, QueryChargeRequest, QueryRefundRequest, RefundCreated,
 };
 pub use pure::{
     ConvergenceEffect, LocalSettlementRecord, PAYMENT_INTENTS_TABLE, PAYMENT_PROVIDER_EVENTS_TABLE,
@@ -38,14 +33,7 @@ pub use pure::{
 };
 
 #[cfg(feature = "sqlite")]
-#[expect(
-    deprecated,
-    reason = "re-export deprecated DDL/ensure helpers until 0.5"
-)]
-pub use sqlite::{
-    PAYMENT_SCHEMA_DDL, SqlitePaymentError, SqlitePaymentStore, ensure_payment_tables,
-    payment_schema_migration,
-};
+pub use sqlite::{SqlitePaymentError, SqlitePaymentStore, payment_schema_migration};
 
 #[cfg(feature = "postgres")]
 pub use postgres::{PgPaymentError, PgPaymentStore};

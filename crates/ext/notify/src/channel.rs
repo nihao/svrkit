@@ -10,10 +10,6 @@ use crate::pure::{
     ChannelKind, NotificationDeliveryResult, NotificationError, NotificationMessage,
 };
 
-/// Deprecated alias for [`svrkit_core::BoxFuture`].
-#[deprecated(since = "0.4.0", note = "use `svrkit_core::BoxFuture` instead")]
-pub type BoxNotifyFuture<'a, T> = BoxFuture<'a, T>;
-
 /// Object-safe notification delivery provider contract.
 pub trait NotificationChannel: Send + Sync {
     /// Logical channel kind implemented by this provider.

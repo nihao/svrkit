@@ -10,13 +10,12 @@
 //! errors, and passes through raw status/headers/body for 2xx and non-2xx OAuth responses.
 //!
 //! Syntactic URL validation alone is not full SSRF/egress authorization; products assemble
-//! outbound allowlists via [`OidcHttpClient::with_outbound_policy`] or network egress controls.
+//! outbound allowlists via [`OidcHttpClient::with_outbound_url_policy`] or network egress controls.
 
 use std::fmt;
 use std::future::Future;
 use std::net::Ipv4Addr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 
 use oauth2::{AsyncHttpClient, HttpRequest, HttpResponse};
@@ -233,25 +232,19 @@ fn parse_and_validate_request_uri(
     Ok(url)
 }
 
-type OutboundPolicyFn = Arc<dyn Fn(&Url) -> bool + Send + Sync>;
-
 /// Bounded `reqwest` 0.13 raw HTTP client implementing `oauth2` v5 [`AsyncHttpClient`].
 #[derive(Clone)]
 pub struct OidcHttpClient {
     client: reqwest::Client,
     config: OidcHttpConfig,
     outbound_url_policy: Option<OutboundUrlPolicy>,
-    outbound_policy: Option<OutboundPolicyFn>,
 }
 
 impl fmt::Debug for OidcHttpClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OidcHttpClient")
             .field("config", &self.config)
-            .field(
-                "has_outbound_policy",
-                &(self.outbound_url_policy.is_some() || self.outbound_policy.is_some()),
-            )
+            .field("has_outbound_policy", &self.outbound_url_policy.is_some())
             .finish()
     }
 }
@@ -271,7 +264,6 @@ impl OidcHttpClient {
             client,
             config,
             outbound_url_policy: None,
-            outbound_policy: None,
         })
     }
 
@@ -285,21 +277,6 @@ impl OidcHttpClient {
     #[must_use]
     pub fn with_outbound_url_policy(mut self, policy: OutboundUrlPolicy) -> Self {
         self.outbound_url_policy = Some(policy);
-        self
-    }
-
-    /// Attaches a product-assembled outbound allowlist evaluated after built-in URL validation
-    /// and before any network I/O.
-    #[deprecated(
-        since = "0.4.0",
-        note = "use `with_outbound_url_policy(OutboundUrlPolicy)` for unified outbound authorization"
-    )]
-    #[must_use]
-    pub fn with_outbound_policy<F>(mut self, policy: F) -> Self
-    where
-        F: Fn(&Url) -> bool + Send + Sync + 'static,
-    {
-        self.outbound_policy = Some(Arc::new(policy));
         self
     }
 
@@ -318,13 +295,6 @@ impl OidcHttpClient {
 
         if let Some(policy) = &self.outbound_url_policy
             && policy.check_url(url.as_str()).is_err()
-        {
-            return Err(OidcHttpError::Boundary {
-                violation: OidcBoundaryViolation::OutboundPolicyDenied,
-            });
-        }
-        if let Some(policy) = &self.outbound_policy
-            && !policy(&url)
         {
             return Err(OidcHttpError::Boundary {
                 violation: OidcBoundaryViolation::OutboundPolicyDenied,
@@ -385,6 +355,7 @@ fn classify_oidc_reqwest_error(err: reqwest::Error) -> OidcHttpError {
 #[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use std::net::SocketAddr;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use oauth2::http::{HeaderValue, Method, Request, StatusCode, header};

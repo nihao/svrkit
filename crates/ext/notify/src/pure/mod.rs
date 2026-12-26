@@ -13,10 +13,6 @@ pub use message::{
 };
 pub use signing::{sign_dingtalk_timestamp, sign_feishu_timestamp};
 pub use svrkit_http::{OutboundUrlError, OutboundUrlPolicy};
-#[expect(
-    deprecated,
-    reason = "re-export deprecated TemplateError alias until 0.5"
-)]
 pub use template::{
-    DEFAULT_MAX_TEMPLATE_BYTES, NotifyTemplateError, TemplateError, TemplateEscape, render_template,
+    DEFAULT_MAX_TEMPLATE_BYTES, NotifyTemplateError, TemplateEscape, render_template,
 };

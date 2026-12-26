@@ -31,10 +31,4 @@ pub use pure::{
     validate_secret_env_template,
 };
 pub use svrkit_core::secret::{Secret, SecretString, deserialize_optional_secret};
-#[expect(
-    deprecated,
-    reason = "re-export deprecated TemplateError alias until 0.5"
-)]
-pub use template::{
-    ConfigTemplateError, TemplateError, expand_env_template, try_expand_env_template,
-};
+pub use template::{ConfigTemplateError, expand_env_template, try_expand_env_template};
