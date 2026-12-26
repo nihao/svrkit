@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
-//! Modular FCIS (`3+1` vertical slice) API example combining:
-//! - `model.rs`: pure `decide_*` rules and strong typed IDs (zero SQL/HTTP coupling)
-//! - `commands.rs`: atomic SQLite `IdempotencyReceipt`/`IdempotentExecution` + handler-boundary
-//!   `IdempotencyMismatchPolicy` (`422`/`409`) + `If-Match` optimistic locking
-//! - `queries.rs`: read-only views and bounded keyset cursor pagination
+//! Modular FCIS (`3+1` vertical slice) API example over unified `svrkit::db` (`sqlx 0.8`),
+//! seamlessly switching between `sqlite::memory:`, `sqlite://app.db` (WAL 1W+NR), and
+//! `postgres://...` via `DATABASE_URL` with zero business-code changes:
+//! - `model.rs`: pure `decide_*` rules, `ItemId`, and `EpochMs` (zero SQL/HTTP coupling)
+//! - `commands.rs`: atomic `DbIdempotencyStore::execute_optional` + route-scoped
+//!   `IdempotencyMismatchPolicy` + `If-Match` optimistic locking + `.into_api()?`
+//! - `queries.rs`: `Path<ItemId>` + `CursorQuery<ItemCursor, 20, 50>` zero-boilerplate pagination
 
 mod commands;
 mod model;
@@ -14,40 +16,44 @@ use std::time::Duration;
 
 use axum::routing::{get, patch, post};
 use svrkit::core::IdempotencyPolicy;
+use svrkit::db::{Db, DbConfig, DbIdempotencyStore, Migration};
 use svrkit::http::IdempotencyMismatchPolicy;
 use svrkit::prelude::*;
 use svrkit::runtime::EpochClock;
-use svrkit::sqlite::{Migration, SqliteIdempotencyStore, SqlitePool};
 
 #[derive(Clone)]
 pub struct AppState {
-    pub pool: SqlitePool,
+    pub db: Db,
     pub clock: EpochClock,
-    pub idempotency_mismatch_policy: IdempotencyMismatchPolicy,
 }
 
 fn migrations() -> Vec<Migration> {
     vec![
-        SqliteIdempotencyStore::new().migration(1),
+        DbIdempotencyStore::new().migration(1),
         Migration::new(
             2,
             "create_items",
             "CREATE TABLE items (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
-                version INTEGER NOT NULL,
-                created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL
+                version BIGINT NOT NULL,
+                created_at_ms BIGINT NOT NULL,
+                updated_at_ms BIGINT NOT NULL
             );
             CREATE INDEX idx_items_created_id ON items (created_at_ms ASC, id ASC);",
         ),
     ]
 }
 
-fn configure_app(app: RouterBuilder<AppState>) -> RouterBuilder<AppState> {
+fn configure_app(
+    app: RouterBuilder<AppState>,
+    readiness: &ReadinessRegistry,
+    mismatch_policy: IdempotencyMismatchPolicy,
+) -> RouterBuilder<AppState> {
     let items_group = RouteGroup::new("/v1")
         .with_max_body_bytes(Some(64 * 1024))
         .with_idempotency_policy(IdempotencyPolicy::OPTIONAL_128_PRINTABLE)
+        .with_idempotency_mismatch_policy(mismatch_policy)
         .route(
             "/items",
             post(commands::create_item).get(queries::list_items),
@@ -55,29 +61,33 @@ fn configure_app(app: RouterBuilder<AppState>) -> RouterBuilder<AppState> {
         .route("/items/{id}", get(queries::get_item))
         .route("/items/{id}", patch(commands::rename_item));
 
-    app.group(items_group)
+    app.with_health("modular-fcis-api", env!("CARGO_PKG_VERSION"), readiness)
+        .group(items_group)
         .with_problem_policy(ProblemPolicy::new("urn:example:problem:"))
-}
-
-fn build_app(state: AppState) -> axum::Router {
-    configure_app(RouterBuilder::new()).build_with_state(state)
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind: SocketAddr = "127.0.0.1:8081".parse()?;
-    let pool = SqlitePool::open_in_memory()?;
-    pool.migrate(&migrations())?;
-
-    let state = AppState {
-        pool,
-        clock: EpochClock::system(),
-        idempotency_mismatch_policy: IdempotencyMismatchPolicy::Rejected422,
-    };
+    let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite::memory:".to_owned());
+    let db = Db::connect(&DbConfig::new(db_url)).await?;
+    db.migrate(&migrations()).await?;
 
     Server::new(bind)
         .with_drain_timeout(Duration::from_secs(5))
-        .serve(build_app(state))
+        .run(move |ctx| async move {
+            let state = AppState {
+                db,
+                clock: EpochClock::system(),
+            };
+            let router = configure_app(
+                RouterBuilder::new(),
+                &ctx.readiness,
+                IdempotencyMismatchPolicy::Rejected422,
+            )
+            .build_with_state(state);
+            Ok::<_, String>(ServerParts::from_router(router))
+        })
         .await?;
 
     Ok(())
@@ -87,7 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use axum::http::StatusCode;
     use serde_json::json;
-    use svrkit::sqlite::SqliteError;
+    use svrkit::db::DbQuery;
     use svrkit::testing::{TestClient, TestContext};
 
     use crate::model::Item;
@@ -95,45 +105,50 @@ mod tests {
 
     use super::*;
 
-    fn setup_host(
+    async fn setup_host(
         mismatch_policy: IdempotencyMismatchPolicy,
-    ) -> (TestContext, TestClient, SqlitePool) {
+    ) -> (TestContext, TestClient, Db) {
         let ctx = TestContext::new(1_760_000_000_000);
-        let pool = SqlitePool::open_in_memory().expect("in-memory sqlite");
-        pool.migrate(&migrations()).expect("migrate");
-        pool.write_tx::<_, SqliteError, _>(|tx| {
-            tx.execute_batch(
-                "CREATE TABLE test_insert_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL);
-                 CREATE TRIGGER trg_items_insert_audit AFTER INSERT ON items
-                 BEGIN
-                     INSERT INTO test_insert_audit (item_id) VALUES (NEW.id);
-                 END;",
-            )?;
-            Ok(())
-        })
-        .expect("install audit trigger");
+        let db = ctx.open_in_memory_db().await.expect("in-memory sqlite");
+        db.migrate(&migrations()).await.expect("migrate");
+        {
+            let mut tx = db.begin().await.expect("begin audit trigger tx");
+            tx.execute(DbQuery::new(
+                "CREATE TABLE test_insert_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL)",
+            ))
+            .await
+            .expect("create audit table");
+            tx.execute(DbQuery::new(
+                "CREATE TRIGGER trg_items_insert_audit AFTER INSERT ON items \
+                 BEGIN INSERT INTO test_insert_audit (item_id) VALUES (NEW.id); END",
+            ))
+            .await
+            .expect("create audit trigger");
+            tx.commit().await.expect("commit audit trigger");
+        }
 
         let state = AppState {
-            pool: pool.clone(),
+            db: db.clone(),
             clock: ctx.clock().clone(),
-            idempotency_mismatch_policy: mismatch_policy,
         };
-        let client = ctx.build_app(|_ctx, app| (state, configure_app(app)));
-        (ctx, client, pool)
+        let client =
+            ctx.build_app(|ctx, app| (state, configure_app(app, ctx.readiness(), mismatch_policy)));
+        (ctx, client, db)
     }
 
-    fn count_rows(pool: &SqlitePool, table: &str) -> i64 {
+    async fn count_rows(db: &Db, table: &str) -> i64 {
         let sql = format!("SELECT COUNT(*) FROM {table}");
-        pool.read::<_, SqliteError, _>(|conn| {
-            conn.query_row(&sql, [], |row| row.get(0))
-                .map_err(SqliteError::from)
-        })
-        .expect("count rows")
+        let mut tx = db.begin_read().await.expect("begin read");
+        tx.fetch_one(DbQuery::new(&sql))
+            .await
+            .expect("count rows")
+            .try_get_at(0)
+            .expect("i64 count")
     }
 
     #[tokio::test]
     async fn idempotent_create_replays_identical_requests_and_rejects_payload_mismatch_422() {
-        let (_ctx, client, pool) = setup_host(IdempotencyMismatchPolicy::Rejected422);
+        let (_ctx, client, db) = setup_host(IdempotencyMismatchPolicy::Rejected422).await;
 
         let created = client
             .post_json("/v1/items", &json!({ "id": "ord-1", "title": "First" }))
@@ -146,8 +161,8 @@ mod tests {
         assert_eq!(created.header_str("location"), Some("/v1/items/ord-1"));
         assert!(!created.is_idempotency_replayed());
         let first_item: Item = created.json().expect("item json");
-        assert_eq!(count_rows(&pool, "items"), 1);
-        assert_eq!(count_rows(&pool, "test_insert_audit"), 1);
+        assert_eq!(count_rows(&db, "items").await, 1);
+        assert_eq!(count_rows(&db, "test_insert_audit").await, 1);
 
         // Exact retry replays original 201 + body with Idempotency-Replayed: true and 0 extra writes.
         let replayed = client
@@ -160,7 +175,7 @@ mod tests {
         assert!(replayed.is_idempotency_replayed());
         let replay_item: Item = replayed.json().expect("replay json");
         assert_eq!(replay_item, first_item);
-        assert_eq!(count_rows(&pool, "test_insert_audit"), 1);
+        assert_eq!(count_rows(&db, "test_insert_audit").await, 1);
 
         // Same key with tampered title fails closed (422) without executing side effects.
         client
@@ -179,9 +194,9 @@ mod tests {
             .send()
             .await
             .assert_problem(StatusCode::UNPROCESSABLE_ENTITY, "IDEMPOTENCY_KEY_REUSED");
-        assert_eq!(count_rows(&pool, "items"), 1);
-        assert_eq!(count_rows(&pool, "idempotency_receipts"), 1);
-        assert_eq!(count_rows(&pool, "test_insert_audit"), 1);
+        assert_eq!(count_rows(&db, "items").await, 1);
+        assert_eq!(count_rows(&db, "idempotency_receipts").await, 1);
+        assert_eq!(count_rows(&db, "test_insert_audit").await, 1);
 
         client
             .get("/v1/items/ord-2")
@@ -198,11 +213,12 @@ mod tests {
             .json()
             .expect("persisted item");
         assert_eq!(fetched, first_item);
+        db.close().await;
     }
 
     #[tokio::test]
     async fn idempotency_mismatch_policy_maps_same_key_different_params_to_409_conflict() {
-        let (_ctx, client, pool) = setup_host(IdempotencyMismatchPolicy::Conflict409);
+        let (_ctx, client, db) = setup_host(IdempotencyMismatchPolicy::Conflict409).await;
 
         let created = client
             .post_json("/v1/items", &json!({ "id": "ord-10", "title": "Alpha" }))
@@ -212,7 +228,7 @@ mod tests {
             .await;
         created.assert_status(StatusCode::CREATED);
         let original: Item = created.json().expect("original item");
-        assert_eq!(count_rows(&pool, "test_insert_audit"), 1);
+        assert_eq!(count_rows(&db, "test_insert_audit").await, 1);
 
         // Same key with different parameters returns 409 Conflict and triggers zero side effects.
         client
@@ -222,8 +238,8 @@ mod tests {
             .send()
             .await
             .assert_problem(StatusCode::CONFLICT, "IDEMPOTENCY_KEY_REUSED");
-        assert_eq!(count_rows(&pool, "items"), 1);
-        assert_eq!(count_rows(&pool, "test_insert_audit"), 1);
+        assert_eq!(count_rows(&db, "items").await, 1);
+        assert_eq!(count_rows(&db, "test_insert_audit").await, 1);
 
         // Original request still replays cleanly after the rejected mismatch.
         let replayed = client
@@ -235,12 +251,13 @@ mod tests {
         replayed.assert_status(StatusCode::CREATED);
         assert!(replayed.is_idempotency_replayed());
         assert_eq!(replayed.json::<Item>().expect("replayed item"), original);
-        assert_eq!(count_rows(&pool, "test_insert_audit"), 1);
+        assert_eq!(count_rows(&db, "test_insert_audit").await, 1);
+        db.close().await;
     }
 
     #[tokio::test]
     async fn if_match_optimistic_lock_rejects_missing_stale_and_concurrent_writes() {
-        let (ctx, client, _pool) = setup_host(IdempotencyMismatchPolicy::Rejected422);
+        let (ctx, client, db) = setup_host(IdempotencyMismatchPolicy::Rejected422).await;
 
         client
             .post_json("/v1/items", &json!({ "id": "doc-1", "title": "v1" }))
@@ -287,7 +304,7 @@ mod tests {
             .await
             .assert_problem(StatusCode::PRECONDITION_FAILED, "VERSION_CONFLICT");
 
-        // Matching version 2 succeeds -> ETag "v3" and persists to SQLite.
+        // Matching version 2 succeeds -> ETag "v3" and persists.
         let v3 = client
             .patch_json("/v1/items/doc-1", &json!({ "title": "final" }))
             .expect("json")
@@ -303,11 +320,12 @@ mod tests {
         let item: Item = persisted.json().expect("persisted item");
         assert_eq!(item.title, "final");
         assert_eq!(item.version, 3);
+        db.close().await;
     }
 
     #[tokio::test]
     async fn cursor_pagination_traverses_all_items_deterministically() {
-        let (ctx, client, _pool) = setup_host(IdempotencyMismatchPolicy::Rejected422);
+        let (ctx, client, db) = setup_host(IdempotencyMismatchPolicy::Rejected422).await;
 
         for idx in 1..=5 {
             ctx.advance_clock(Duration::from_millis(10));
@@ -348,5 +366,6 @@ mod tests {
             collected,
             vec!["item-1", "item-2", "item-3", "item-4", "item-5"]
         );
+        db.close().await;
     }
 }

@@ -1,20 +1,19 @@
-//! Thin imperative command shell: atomic SQLite idempotency + `If-Match` optimistic locking.
-//!
-//! All database work executes synchronously inside `SqlitePool::write_tx_async` so write locks
-//! are never held across `.await` points. SQLite returns protocol-agnostic `IdempotentExecution`
-//! outcomes, and the HTTP handler boundary projects `Mismatch` via `IdempotencyMismatchPolicy`.
+//! Thin imperative command shell over unified `svrkit::db` (`sqlx 0.8`, portable across SQLite
+//! and PostgreSQL): atomic idempotency via `DbIdempotencyStore::execute_optional`, route-scoped
+//! `IdempotencyMismatchPolicy` via `ReplyWithEtag::from_idempotent_auto`, and `If-Match`
+//! optimistic locking.
 
 use axum::extract::State;
 use axum::http::StatusCode;
 use svrkit::axum::request::{IfMatchVersion, OptionalIdempotencyKey, ParsedJson, Path};
 use svrkit::axum::response::ReplyWithEtag;
-use svrkit::core::{DataIntegrityError, EpochMs, IdempotencyScope, compute_payload_sha256_bytes};
+use svrkit::core::{
+    Clock as _, DataIntegrityError, EpochMs, IdempotencyReceipt, IdempotencyScope,
+    compute_payload_sha256_bytes,
+};
+use svrkit::db::{DbIdempotencyStore, DbQuery, DbRow, DbTx};
 use svrkit::http::format_version_etag;
 use svrkit::prelude::*;
-use svrkit::sqlite::rusqlite::{OptionalExtension as _, Transaction, params};
-use svrkit::sqlite::{
-    IdempotentExecution, SqliteError, SqliteIdempotencyReceipt, SqliteIdempotencyStore,
-};
 
 use crate::AppState;
 use crate::model::{
@@ -24,56 +23,50 @@ use crate::model::{
 
 const CREATE_OPERATION: &str = "POST /v1/items";
 
-fn load_item_in_tx(tx: &Transaction<'_>, id: &ItemId) -> Result<Option<Item>, ApplicationError> {
-    let row = tx
-        .query_row(
-            "SELECT id, title, version, created_at_ms, updated_at_ms FROM items WHERE id = ?1",
-            params![id.as_str()],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(|err| ApplicationError::from(SqliteError::from(err)))?;
-
-    let Some((raw_id, title, raw_version, created_at_ms, updated_at_ms)) = row else {
-        return Ok(None);
-    };
-    let parsed_id = ItemId::parse(&raw_id)
-        .map_err(|err| DataIntegrityError::new("items", "id", err.to_string()))?;
+pub(crate) fn decode_item_row(row: &DbRow) -> Result<Item, ApplicationError> {
+    let id: ItemId = row.try_get_at(0)?;
+    let title: String = row.try_get_at(1)?;
+    let raw_version: i64 = row.try_get_at(2)?;
+    let created_at: EpochMs = row.try_get_at(3)?;
+    let updated_at: EpochMs = row.try_get_at(4)?;
     let version = u64::try_from(raw_version)
         .map_err(|_| DataIntegrityError::new("items", "version", "negative version"))?;
-
-    Ok(Some(Item {
-        id: parsed_id,
+    Ok(Item {
+        id,
         title,
         version,
-        created_at_ms,
-        updated_at_ms,
-    }))
+        created_at,
+        updated_at,
+    })
 }
 
-fn insert_item_in_tx(tx: &Transaction<'_>, item: &Item) -> Result<(), ApplicationError> {
+async fn load_item_in_tx(tx: &mut DbTx<'_>, id: &ItemId) -> Result<Option<Item>, ApplicationError> {
+    let row = tx
+        .fetch_optional(
+            DbQuery::new(
+                "SELECT id, title, version, created_at_ms, updated_at_ms FROM items WHERE id = $1",
+            )
+            .bind(id),
+        )
+        .await?;
+    row.as_ref().map(decode_item_row).transpose()
+}
+
+async fn insert_item_in_tx(tx: &mut DbTx<'_>, item: &Item) -> Result<(), ApplicationError> {
     let version = i64::try_from(item.version)
         .map_err(|_| ApplicationError::internal("INTERNAL_ERROR", "item version overflow"))?;
     tx.execute(
-        "INSERT INTO items (id, title, version, created_at_ms, updated_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            item.id.as_str(),
-            &item.title,
-            version,
-            item.created_at_ms,
-            item.updated_at_ms,
-        ],
+        DbQuery::new(
+            "INSERT INTO items (id, title, version, created_at_ms, updated_at_ms) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(&item.id)
+        .bind(item.title.as_str())
+        .bind(version)
+        .bind(item.created_at)
+        .bind(item.updated_at),
     )
-    .map_err(|err| ApplicationError::from(SqliteError::from(err)))?;
+    .await?;
     Ok(())
 }
 
@@ -85,39 +78,36 @@ pub async fn create_item(
 ) -> Result<ReplyWithEtag<Item>, ApiError> {
     let cmd = parsed.into_inner();
     let digest = compute_payload_sha256_bytes(&cmd)
-        .map_err(|err| ApiError::new(ApplicationError::internal_with_source(err)))?;
-    let now_ms = state.clock.now_millis();
+        .map_err(ApplicationError::internal_with_source)
+        .into_api()?;
+    let now = state.clock.now_ms();
 
-    let execution = state
-        .pool
-        .write_tx_async(move |tx| {
-            let store = SqliteIdempotencyStore::new();
-            let work = |tx: &Transaction<'_>| {
-                let existing = load_item_in_tx(tx, &cmd.id)?;
-                let created = decide_create(&cmd, existing.as_ref(), now_ms)?;
-                insert_item_in_tx(tx, &created)?;
-                Ok::<_, ApplicationError>(SqliteIdempotencyReceipt::with_code(
-                    StatusCode::CREATED.as_u16(),
-                    created,
-                ))
-            };
-            match idem_key.as_ref() {
-                Some(key) => store.execute(
-                    tx,
-                    &IdempotencyScope::GLOBAL,
-                    CREATE_OPERATION,
-                    key,
-                    &digest,
-                    EpochMs::from_millis(now_ms),
-                    work,
-                ),
-                None => Ok(IdempotentExecution::Executed(work(tx)?)),
-            }
-        })
+    let mut tx = state.db.begin().await.into_api()?;
+    let execution = DbIdempotencyStore::new()
+        .execute_optional(
+            &mut tx,
+            &IdempotencyScope::GLOBAL,
+            CREATE_OPERATION,
+            idem_key.as_ref(),
+            &digest,
+            now,
+            |tx| {
+                Box::pin(async move {
+                    let existing = load_item_in_tx(tx, &cmd.id).await?;
+                    let created = decide_create(&cmd, existing.as_ref(), now)?;
+                    insert_item_in_tx(tx, &created).await?;
+                    Ok::<_, ApplicationError>(IdempotencyReceipt::with_code(
+                        StatusCode::CREATED.as_u16(),
+                        created,
+                    ))
+                })
+            },
+        )
         .await
-        .map_err(ApiError::new)?;
+        .into_api()?;
+    tx.commit().await.into_api()?;
 
-    ReplyWithEtag::from_idempotent(execution, state.idempotency_mismatch_policy, |receipt| {
+    ReplyWithEtag::from_idempotent_auto(execution, |receipt| {
         let status = StatusCode::from_u16(receipt.code).unwrap_or(StatusCode::CREATED);
         let item = receipt.payload;
         let location = format!("/v1/items/{}", item.id);
@@ -129,77 +119,68 @@ pub async fn create_item(
 /// `PATCH /v1/items/{id}` — optimistic-locked rename requiring `If-Match: "v<N>"`.
 pub async fn rename_item(
     State(state): State<AppState>,
-    Path(raw_id): Path<String>,
+    Path(item_id): Path<ItemId>,
     IfMatchVersion(expected_version): IfMatchVersion,
     parsed: ParsedJson<RenameItemRequest, RenameItemCommand>,
 ) -> Result<ReplyWithEtag<Item>, ApiError> {
     let cmd = parsed.into_inner();
-    let item_id = ItemId::parse(&raw_id).map_err(|err| {
-        ApiError::new(
-            ApplicationError::bad_request("INVALID_ITEM_ID", "Invalid item identifier")
-                .with_detail(err.to_string()),
+    let now = state.clock.now_ms();
+
+    let mut tx = state.db.begin().await.into_api()?;
+    let existing = load_item_in_tx(&mut tx, &item_id).await.into_api()?;
+    let next = decide_rename(existing.as_ref(), expected_version, &cmd, now).into_api()?;
+    let next_v = i64::try_from(next.version)
+        .map_err(|_| ApplicationError::internal("INTERNAL_ERROR", "item version overflow"))
+        .into_api()?;
+    let expected_v = i64::try_from(expected_version)
+        .map_err(|_| ApplicationError::internal("INTERNAL_ERROR", "expected version overflow"))
+        .into_api()?;
+
+    let res = tx
+        .execute(
+            DbQuery::new(
+                "UPDATE items \
+                 SET title = $1, version = $2, updated_at_ms = $3 \
+                 WHERE id = $4 AND version = $5",
+            )
+            .bind(next.title.as_str())
+            .bind(next_v)
+            .bind(next.updated_at)
+            .bind(&next.id)
+            .bind(expected_v),
         )
-    })?;
-    let now_ms = state.clock.now_millis();
-
-    let updated = state
-        .pool
-        .write_tx_async(move |tx| {
-            let existing = load_item_in_tx(tx, &item_id)?;
-            let next = decide_rename(existing.as_ref(), expected_version, &cmd, now_ms)?;
-            let next_v = i64::try_from(next.version).map_err(|_| {
-                ApplicationError::internal("INTERNAL_ERROR", "item version overflow")
-            })?;
-            let expected_v = i64::try_from(expected_version).map_err(|_| {
-                ApplicationError::internal("INTERNAL_ERROR", "expected version overflow")
-            })?;
-
-            let rows = tx
-                .execute(
-                    "UPDATE items
-                     SET title = ?1, version = ?2, updated_at_ms = ?3
-                     WHERE id = ?4 AND version = ?5",
-                    params![
-                        &next.title,
-                        next_v,
-                        next.updated_at_ms,
-                        next.id.as_str(),
-                        expected_v,
-                    ],
-                )
-                .map_err(|err| ApplicationError::from(SqliteError::from(err)))?;
-            if rows != 1 {
-                return Err(ApplicationError::precondition_failed(
-                    "VERSION_CONFLICT",
-                    "Item was concurrently modified",
-                ));
-            }
-            Ok::<_, ApplicationError>(next)
-        })
         .await
-        .map_err(ApiError::new)?;
+        .into_api()?;
+    if res.rows_affected() != 1 {
+        return Err(ApiError::new(ApplicationError::precondition_failed(
+            "VERSION_CONFLICT",
+            "Item was concurrently modified",
+        )));
+    }
+    tx.commit().await.into_api()?;
 
-    let version = updated.version;
-    Ok(ReplyWithEtag::ok_version(updated, version))
+    let version = next.version;
+    Ok(ReplyWithEtag::ok_version(next, version))
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use svrkit::core::IdempotentExecution;
+    use svrkit::db::Db;
     use svrkit::http::{IdempotencyMismatchPolicy, status_code};
-    use svrkit::sqlite::SqlitePool;
 
     use crate::migrations;
 
     use super::*;
 
-    #[test]
-    fn sqlite_idempotency_runs_side_effect_once_across_replay_and_mismatch() {
-        let pool = SqlitePool::open_in_memory().expect("in-memory sqlite");
-        pool.migrate(&migrations()).expect("migrate");
+    #[tokio::test]
+    async fn db_idempotency_runs_side_effect_once_across_replay_and_mismatch() {
+        let db = Db::open_in_memory().await.expect("in-memory sqlite");
+        db.migrate(&migrations()).await.expect("migrate");
 
-        let store = SqliteIdempotencyStore::new();
+        let store = DbIdempotencyStore::new();
         let key = IdempotencyKey::parse_printable_128("idem-tx-1").expect("valid key");
         let cmd_a = CreateItemCommand {
             id: ItemId::parse("ord-1").expect("id"),
@@ -214,70 +195,104 @@ mod tests {
 
         let side_effects = AtomicUsize::new(0);
 
-        let first = pool
-            .write_tx::<_, ApplicationError, _>(|tx| {
-                store.execute(
-                    tx,
+        let first = {
+            let mut tx = db.begin().await.expect("begin");
+            let out = store
+                .execute(
+                    &mut tx,
                     &IdempotencyScope::GLOBAL,
                     CREATE_OPERATION,
                     &key,
                     &digest_a,
                     EpochMs::from_millis(1_000),
                     |tx| {
-                        side_effects.fetch_add(1, Ordering::AcqRel);
-                        let existing = load_item_in_tx(tx, &cmd_a.id)?;
-                        let created = decide_create(&cmd_a, existing.as_ref(), 1_000)?;
-                        insert_item_in_tx(tx, &created)?;
-                        Ok(SqliteIdempotencyReceipt::with_code(201, created))
+                        let cmd = cmd_a.clone();
+                        let side_effects = &side_effects;
+                        Box::pin(async move {
+                            side_effects.fetch_add(1, Ordering::AcqRel);
+                            let existing = load_item_in_tx(tx, &cmd.id).await?;
+                            let created = decide_create(
+                                &cmd,
+                                existing.as_ref(),
+                                EpochMs::from_millis(1_000),
+                            )?;
+                            insert_item_in_tx(tx, &created).await?;
+                            Ok::<_, ApplicationError>(IdempotencyReceipt::with_code(201, created))
+                        })
                     },
                 )
-            })
-            .expect("first execution");
+                .await
+                .expect("first execution");
+            tx.commit().await.expect("commit");
+            out
+        };
         assert!(first.is_executed());
         assert_eq!(side_effects.load(Ordering::Acquire), 1);
 
-        let replayed = pool
-            .write_tx::<_, ApplicationError, _>(|tx| {
-                store.execute(
-                    tx,
+        let replayed = {
+            let mut tx = db.begin().await.expect("begin");
+            let out = store
+                .execute(
+                    &mut tx,
                     &IdempotencyScope::GLOBAL,
                     CREATE_OPERATION,
                     &key,
                     &digest_a,
                     EpochMs::from_millis(2_000),
                     |tx| {
-                        side_effects.fetch_add(1, Ordering::AcqRel);
-                        let existing = load_item_in_tx(tx, &cmd_a.id)?;
-                        let created = decide_create(&cmd_a, existing.as_ref(), 2_000)?;
-                        insert_item_in_tx(tx, &created)?;
-                        Ok(SqliteIdempotencyReceipt::with_code(201, created))
+                        let cmd = cmd_a.clone();
+                        let side_effects = &side_effects;
+                        Box::pin(async move {
+                            side_effects.fetch_add(1, Ordering::AcqRel);
+                            let existing = load_item_in_tx(tx, &cmd.id).await?;
+                            let created = decide_create(
+                                &cmd,
+                                existing.as_ref(),
+                                EpochMs::from_millis(2_000),
+                            )?;
+                            insert_item_in_tx(tx, &created).await?;
+                            Ok::<_, ApplicationError>(IdempotencyReceipt::with_code(201, created))
+                        })
                     },
                 )
-            })
-            .expect("replay execution");
+                .await
+                .expect("replay execution");
+            tx.commit().await.expect("commit");
+            out
+        };
         assert!(replayed.is_replayed());
         assert_eq!(replayed.receipt(), first.receipt());
         assert_eq!(side_effects.load(Ordering::Acquire), 1);
 
-        let mismatch = pool
-            .write_tx::<_, ApplicationError, _>(|tx| {
-                store.execute(
-                    tx,
+        let mismatch = {
+            let mut tx = db.begin().await.expect("begin");
+            store
+                .execute(
+                    &mut tx,
                     &IdempotencyScope::GLOBAL,
                     CREATE_OPERATION,
                     &key,
                     &digest_b,
                     EpochMs::from_millis(3_000),
                     |tx| {
-                        side_effects.fetch_add(1, Ordering::AcqRel);
-                        let existing = load_item_in_tx(tx, &cmd_b.id)?;
-                        let created = decide_create(&cmd_b, existing.as_ref(), 3_000)?;
-                        insert_item_in_tx(tx, &created)?;
-                        Ok(SqliteIdempotencyReceipt::with_code(201, created))
+                        let cmd = cmd_b.clone();
+                        let side_effects = &side_effects;
+                        Box::pin(async move {
+                            side_effects.fetch_add(1, Ordering::AcqRel);
+                            let existing = load_item_in_tx(tx, &cmd.id).await?;
+                            let created = decide_create(
+                                &cmd,
+                                existing.as_ref(),
+                                EpochMs::from_millis(3_000),
+                            )?;
+                            insert_item_in_tx(tx, &created).await?;
+                            Ok::<_, ApplicationError>(IdempotencyReceipt::with_code(201, created))
+                        })
                     },
                 )
-            })
-            .expect("mismatch outcome");
+                .await
+                .expect("mismatch outcome")
+        };
         assert_eq!(mismatch, IdempotentExecution::Mismatch);
         assert_eq!(side_effects.load(Ordering::Acquire), 1);
 
@@ -289,5 +304,6 @@ mod tests {
             status_code(&IdempotencyMismatchPolicy::Conflict409.to_application_error()),
             409
         );
+        db.close().await;
     }
 }

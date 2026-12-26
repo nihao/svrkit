@@ -283,4 +283,11 @@ impl TestContext {
             self.cookies.clone(),
         )
     }
+
+    /// Opens an isolated, keep-alive in-memory SQLite [`svrkit_db::Db`] handle suitable for fast
+    /// transactional integration tests.
+    #[cfg(feature = "sqlite")]
+    pub async fn open_in_memory_db(&self) -> Result<svrkit_db::Db, svrkit_db::DbError> {
+        svrkit_db::Db::open_in_memory().await
+    }
 }

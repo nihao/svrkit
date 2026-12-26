@@ -1132,25 +1132,15 @@ mod http_csrf_contracts {
     }
 }
 
-/// PostgreSQL resource-ID + optional JSONB payload binding model contracts (live PG runs in `postgres`).
+/// PostgreSQL role/privilege policy & unified `DbIdempotencyStore` model contracts (legacy UUID
+/// batch idempotency retired in 0.6.0 per `D0.6-2`).
 #[cfg(feature = "postgres")]
 mod postgres_model_contracts {
-    use serde::{Deserialize, Serialize};
-    use serde_json::json;
-    use svrkit::core::{
-        ApplicationError, ClassifyRetry as _, DataIntegrityError, EpochMicros, ErrorKind,
-        IdempotencyScope, RetryClass, compute_payload_sha256_bytes,
-    };
-    use svrkit::postgres::sqlx::types::Uuid;
-    use svrkit::postgres::{
-        DbPrivilegePolicy, IdempotencyReplay, IdempotencyRequest, NewIdempotencyReceipt,
-        PgIdempotencyError, PgIdempotencyStore, TablePrivilegeRule, TablePrivileges,
-        advisory_lock_resource_kind, canonical_batch_lock_keys, is_valid_resource_kind,
-        is_valid_storage_idempotency_key,
-    };
+    use svrkit::db::postgres::{DbPrivilegePolicy, TablePrivilegeRule, TablePrivileges};
+    use svrkit::db::{DbIdempotencyStore, Migration};
 
     #[test]
-    fn tproject_pg_declarative_table_privilege_policy_supports_insert_update_tier() {
+    fn tproject_pg_declarative_table_privilege_policy_and_unified_idempotency_migration() {
         let policy = DbPrivilegePolicy::new()
             .with_managed_schemas(["database", "erp"])
             .with_required_usage_schemas(["database", "erp"])
@@ -1166,120 +1156,9 @@ mod postgres_model_contracts {
                 TablePrivilegeRule::new("erp.status_cache", TablePrivileges::MUTABLE),
             ]
         );
-    }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    struct SyntheticCreateReceiptPayload {
-        version: u64,
-        location: String,
-    }
-
-    #[test]
-    fn tproject_pg_idempotency_resource_id_and_optional_payload_binding_model() {
-        let store = PgIdempotencyStore::default_database_table();
-        let ddl = store.schema_ddl();
-        assert!(ddl.contains("database.idempotency_receipts"));
-        assert!(
-            ddl.contains("PRIMARY KEY (scope_kind, scope_key, resource_kind, idempotency_key)")
-        );
-        assert!(ddl.contains("command_digest bytea NOT NULL"));
-        assert!(ddl.contains("resource_id uuid NOT NULL"));
-        assert!(ddl.contains("receipt_payload jsonb"));
-
-        assert_eq!(
-            advisory_lock_resource_kind(&IdempotencyScope::GLOBAL, "entity"),
-            ""
-        );
-        let unit_scope =
-            IdempotencyScope::new("CONSOLIDATION_UNIT", "cu-0001").expect("valid scope");
-        assert_eq!(advisory_lock_resource_kind(&unit_scope, "entity"), "entity");
-
-        let forward = canonical_batch_lock_keys(
-            &unit_scope,
-            &[("entity", "k-2"), ("entity", "k-1"), ("entity", "k-2")],
-        );
-        let reversed =
-            canonical_batch_lock_keys(&unit_scope, &[("entity", "k-1"), ("entity", "k-2")]);
-        assert_eq!(forward, reversed);
-        assert_eq!(forward.len(), 2);
-
-        assert!(is_valid_storage_idempotency_key(&"k".repeat(160)));
-        assert!(!is_valid_storage_idempotency_key(&"k".repeat(161)));
-        assert!(!is_valid_storage_idempotency_key("   "));
-        assert!(is_valid_resource_kind(&"r".repeat(96)));
-        assert!(!is_valid_resource_kind(&"r".repeat(97)));
-
-        let resource_id = Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0042);
-        let digest = compute_payload_sha256_bytes(&json!({ "code": "ENT-01" })).expect("digest");
-        let without_payload = NewIdempotencyReceipt {
-            request: IdempotencyRequest {
-                idempotency_key: "cmd:ent:001",
-                command_digest: digest,
-                resource_kind: "entity",
-            },
-            resource_id,
-            created_at: EpochMicros::from_micros(1_760_000_000_000_000),
-            receipt_payload: None,
-        };
-        assert!(without_payload.receipt_payload.is_none());
-
-        let replay_with_payload = IdempotencyReplay {
-            resource_id,
-            receipt_payload: Some(json!({
-                "version": 1,
-                "location": "/rest/v1/entities/01900000-0000-7000-8000-000000000042"
-            })),
-        };
-        let (decoded_id, decoded_payload): (Uuid, SyntheticCreateReceiptPayload) =
-            replay_with_payload
-                .decode_payload()
-                .expect("decode typed payload");
-        assert_eq!(decoded_id, resource_id);
-        assert_eq!(decoded_payload.version, 1);
-
-        let missing_raw = IdempotencyReplay {
-            resource_id,
-            receipt_payload: None,
-        }
-        .decode_payload::<SyntheticCreateReceiptPayload>()
-        .expect_err("missing payload");
-        assert_eq!(missing_raw.retry_class(), RetryClass::Permanent);
-        let PgIdempotencyError::Corrupt(missing_fact) = missing_raw else {
-            panic!("expected PgIdempotencyError::Corrupt for missing payload");
-        };
-        let missing_err = ApplicationError::from(missing_fact);
-        assert!(missing_err.is_corrupt_fact());
-        assert_eq!(missing_err.kind(), ErrorKind::Internal);
-        assert_eq!(missing_err.retry_class(), RetryClass::Permanent);
-
-        let conflict_raw = PgIdempotencyError::KeyConflict;
-        assert_eq!(conflict_raw.retry_class(), RetryClass::Permanent);
-
-        let corrupt_raw = PgIdempotencyError::Corrupt(DataIntegrityError::new(
-            "idempotency_receipts",
-            "command_digest",
-            "unexpected length",
-        ));
-        assert_eq!(corrupt_raw.retry_class(), RetryClass::Permanent);
-        let PgIdempotencyError::Corrupt(corrupt_fact) = corrupt_raw else {
-            panic!("expected PgIdempotencyError::Corrupt");
-        };
-        let corrupt_err = ApplicationError::from(corrupt_fact);
-        assert!(corrupt_err.is_corrupt_fact());
-        assert_eq!(corrupt_err.kind(), ErrorKind::Internal);
-
-        #[cfg(feature = "http")]
-        {
-            use svrkit::http::{IdempotencyMismatchPolicy, status_code};
-
-            let conflict_err = IdempotencyMismatchPolicy::Conflict409.to_application_error();
-            assert_eq!(status_code(&conflict_err), 409);
-            assert_eq!(conflict_err.code(), "IDEMPOTENCY_KEY_REUSED");
-            let key_conflict_app: ApplicationError = conflict_raw.into();
-            assert_eq!(status_code(&key_conflict_app), 409);
-            assert_eq!(status_code(&missing_err), 500);
-            assert_eq!(status_code(&corrupt_err), 500);
-        }
+        let mig: Migration = DbIdempotencyStore::new().migration(1);
+        assert_eq!(mig.version, 1);
     }
 }
 

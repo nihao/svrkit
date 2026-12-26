@@ -68,11 +68,11 @@ fn configure_router(
     let greeting = cfg.service.greeting.clone();
     let env_name = cfg.runtime.env.as_str();
 
-    app.merge_stateless(health_router(
+    app.with_health(
         cfg.service.name.clone(),
         env!("CARGO_PKG_VERSION"),
-        readiness,
-    ))
+        &readiness,
+    )
     .route(
         "/v1/hello",
         get(move || {

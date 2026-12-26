@@ -693,9 +693,9 @@ async fn default_server_one_shot_composition_and_full_prelude_work_together() {
 
     // Verify all 15 recommended prelude symbols resolve cleanly with default `server` feature.
     use svrkit::prelude::{
-        ApiError, ApplicationError, CancellationToken, IdempotencyKey, ProblemPolicy,
-        ReadinessRegistry, RouteGroup, RouterBuilder, RuntimeEnv, Server, ServerError, ServerParts,
-        StartupContext, TaskSupervisor, health_router,
+        ApiError, ApplicationError, CancellationToken, IdempotencyKey, IntoApiResult,
+        ProblemPolicy, ReadinessRegistry, RouteGroup, RouterBuilder, RuntimeEnv, Server,
+        ServerError, ServerParts, StartupContext, TaskSupervisor,
     };
 
     let env: RuntimeEnv = "production".parse().expect("env");
@@ -707,6 +707,7 @@ async fn default_server_one_shot_composition_and_full_prelude_work_together() {
 
     fn assert_server_error_type(_: Result<(), ServerError>) {}
     assert_server_error_type(Ok(()));
+    let _ok: Result<(), ApiError> = Ok::<(), ApplicationError>(()).into_api();
 
     // Compare `RouterBuilder::new()` (secure defaults + Problem fallback) vs `RouterBuilder::bare()`.
     let default_app = RouterBuilder::new()
@@ -815,7 +816,7 @@ async fn default_server_one_shot_composition_and_full_prelude_work_together() {
                     });
 
                     let router = RouterBuilder::new()
-                        .merge_stateless(health_router("demo-svc", "0.3.0", ctx.readiness))
+                        .with_health("demo-svc", "0.6.0", &ctx.readiness)
                         .with_problem_policy(ProblemPolicy::new("urn:demo:problem:"))
                         .build();
 
@@ -1150,8 +1151,8 @@ async fn openapi_audited_router_composes_into_router_builder() {
 
 #[cfg(feature = "postgres")]
 #[test]
-fn postgres_sqlstate_classification_lives_in_postgres_adapter() {
-    use svrkit::postgres::{classify_sqlstate, classify_sqlstate_in_phase};
+fn postgres_sqlstate_classification_lives_in_db_adapter() {
+    use svrkit::db::{classify_sqlstate, classify_sqlstate_in_phase};
 
     assert_eq!(classify_sqlstate("40001"), RetryClass::Transient);
     assert_eq!(classify_sqlstate("40P01"), RetryClass::Transient);
@@ -1317,6 +1318,7 @@ async fn workflow_outbox_notify_end_to_end_contract() {
     use axum::routing::post;
     use svrkit::core::outbox::{OutboxDispatchOutcome, OutboxJob, OutboxJobSpec, OutboxTopic};
     use svrkit::core::{ClassifyRetry, EpochMs, EpochSecs};
+    use svrkit::db::{Db, DbOutboxPoolStore, DbOutboxStore, outbox_jobs_migration};
     use svrkit::http::webhook::{
         DEFAULT_WEBHOOK_SIGNATURE_HEADER, ReplayWindow, verify_hmac_webhook_header,
     };
@@ -1325,21 +1327,17 @@ async fn workflow_outbox_notify_end_to_end_contract() {
         ChannelRouter, NotificationMessage, OutboundUrlPolicy, WebhookChannel, WebhookChannelConfig,
     };
     use svrkit::runtime::{OutboxWorker, OutboxWorkerConfig};
-    use svrkit::sqlite::{
-        SqliteOutboxError, SqliteOutboxPoolStore, SqliteOutboxStore, SqlitePool,
-        outbox_jobs_migration,
-    };
+    use svrkit::workflow::sql::SqlWorkflowStore;
     use svrkit::workflow::{
         ApprovalCommand, ApprovalInstance, ApprovalPolicy, ApprovalStatus, ApprovalStepMode,
-        ApprovalStepSpec, SqliteWorkflowError, SqliteWorkflowStore,
+        ApprovalStepSpec,
     };
 
-    let pool = SqlitePool::open_in_memory().expect("open sqlite");
-    pool.migrate(&[
-        outbox_jobs_migration(1),
-        SqliteWorkflowStore::new().migration(2),
-    ])
-    .expect("migrate");
+    let db = Db::open_in_memory().await.expect("open sqlite");
+    let wf_store = SqlWorkflowStore::new();
+    db.migrate(&[outbox_jobs_migration(1), wf_store.migration(2)])
+        .await
+        .expect("migrate");
 
     let now = EpochMs::from_millis(1_700_000_000_000);
     let policy = ApprovalPolicy::new(vec![ApprovalStepSpec::new(
@@ -1365,12 +1363,16 @@ async fn workflow_outbox_notify_end_to_end_contract() {
     .with_dedup_key("apr-e2e-1:v1")
     .expect("dedup");
 
-    pool.write_tx::<_, SqliteOutboxError, _>(|tx| {
-        SqliteWorkflowStore::create_instance(tx, &created).expect("create wf");
-        SqliteOutboxStore::enqueue(tx, "job-e2e-1", &outbox_spec, now)?;
-        Ok(())
-    })
-    .expect("atomic commit");
+    {
+        let mut tx = db.begin().await.expect("begin tx");
+        SqlWorkflowStore::create_instance(&mut tx, &created)
+            .await
+            .expect("create wf");
+        DbOutboxStore::enqueue(&mut tx, "job-e2e-1", &outbox_spec, now)
+            .await
+            .expect("enqueue outbox");
+        tx.commit().await.expect("atomic commit");
+    }
 
     // 2. Capture signed webhook delivery over zero-port in-memory router.
     type CapturedDelivery = (String, Vec<u8>);
@@ -1409,7 +1411,7 @@ async fn workflow_outbox_notify_end_to_end_contract() {
 
     // 3. Drive OutboxWorker once -> delivers signed webhook & acks outbox job.
     let worker = OutboxWorker::new(
-        SqliteOutboxPoolStore::new(pool.clone()),
+        DbOutboxPoolStore::new(db.clone()),
         {
             let router = Arc::clone(&router);
             move |job: OutboxJob| {
@@ -1442,27 +1444,30 @@ async fn workflow_outbox_notify_end_to_end_contract() {
     assert_eq!(summary.claimed, 1);
     assert_eq!(summary.acked, 1);
 
-    let deliveries = received.lock().expect("lock");
-    assert_eq!(deliveries.len(), 1);
-    assert!(
-        verify_hmac_webhook_header(
-            core::slice::from_ref(&secret),
-            DEFAULT_WEBHOOK_SIGNATURE_HEADER,
-            &deliveries[0].0,
-            &deliveries[0].1,
-            EpochSecs::from_secs(1_700_000_005).to_ms(),
-            ReplayWindow::from_secs(300),
-        )
-        .is_ok()
-    );
+    {
+        let deliveries = received.lock().expect("lock");
+        assert_eq!(deliveries.len(), 1);
+        assert!(
+            verify_hmac_webhook_header(
+                core::slice::from_ref(&secret),
+                DEFAULT_WEBHOOK_SIGNATURE_HEADER,
+                &deliveries[0].0,
+                &deliveries[0].1,
+                EpochSecs::from_secs(1_700_000_005).to_ms(),
+                ReplayWindow::from_secs(300),
+            )
+            .is_ok()
+        );
+    }
 
     // 4. Approve the workflow instance and verify optimistic-concurrency commit.
-    let loaded = pool
-        .read_tx::<_, SqliteWorkflowError, _>(|tx| {
-            SqliteWorkflowStore::load_instance(tx, "apr-e2e-1")
-        })
-        .expect("load")
-        .expect("exists");
+    let loaded = {
+        let mut tx = db.begin_read().await.expect("begin read");
+        SqlWorkflowStore::load_instance(&mut tx, "apr-e2e-1")
+            .await
+            .expect("load")
+            .expect("exists")
+    };
     let approved = loaded
         .apply(ApprovalCommand::Approve {
             actor_id: "approver-1".to_owned(),
@@ -1471,10 +1476,14 @@ async fn workflow_outbox_notify_end_to_end_contract() {
         })
         .expect("approve");
     assert_eq!(approved.next.status, ApprovalStatus::Approved);
-    pool.write_tx::<_, SqliteWorkflowError, _>(|tx| {
-        SqliteWorkflowStore::commit_transition(tx, loaded.version, &approved)
-    })
-    .expect("commit approval");
+    {
+        let mut tx = db.begin().await.expect("begin write");
+        SqlWorkflowStore::commit_transition(&mut tx, loaded.version, &approved)
+            .await
+            .expect("commit approval");
+        tx.commit().await.expect("commit");
+    }
+    db.close().await;
 }
 
 #[cfg(all(feature = "money", feature = "axum", feature = "http-client-router"))]
@@ -1605,19 +1614,20 @@ async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contra
     use svrkit::core::money::{CurrencyCode, NonNegativeMinorAmount};
     use svrkit::core::outbox::{OutboxJobSpec, OutboxTopic};
     use svrkit::core::{ClassifyRetry, EpochMs, RetryClass, contains_corrupt_fact};
+    use svrkit::db::{Db, DbOutboxStore, DbQuery, outbox_jobs_migration};
+    use svrkit::ledger::sql::SqlLedgerStore;
     use svrkit::ledger::{
         AccountBalancePolicy, JournalDraft, NewLedgerAccount, NormalBalance, PostingLine,
-        SqliteLedgerError, SqliteLedgerStore,
     };
+    use svrkit::payment::sql::SqlPaymentStore;
     use svrkit::payment::{
         ChargeCreated, ConvergenceEffect, CreateChargeRequest, CreateRefundRequest,
         DynPaymentGateway, GatewayError, LocalSettlementRecord, NextAction, PaymentDomainEvent,
         PaymentGateway, PaymentStatus, ProviderChargeSnapshot, ProviderChargeStatus,
         ProviderEventReceipt, ProviderRefundSnapshot, ProviderRefundStatus,
         ProviderSettlementRecord, QueryChargeRequest, QueryRefundRequest, RefundCreated,
-        SqlitePaymentError, SqlitePaymentStore, reconcile_settlements,
+        reconcile_settlements,
     };
-    use svrkit::sqlite::{SqliteOutboxStore, SqlitePool, outbox_jobs_migration};
 
     /// Deterministic in-memory gateway exercising RPITIT `PaymentGateway` -> `Arc<dyn DynPaymentGateway>`.
     struct StubGateway;
@@ -1677,21 +1687,23 @@ async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contra
         }
     }
 
-    let pool = SqlitePool::open_in_memory().expect("open");
-    pool.migrate(&[
+    let db = Db::open_in_memory().await.expect("open");
+    db.migrate(&[
         outbox_jobs_migration(1),
-        SqliteLedgerStore::new().migration(2),
-        SqlitePaymentStore::new().migration(3),
+        SqlLedgerStore::new().migration(2),
+        SqlPaymentStore::new().migration(3),
     ])
+    .await
     .expect("migrate");
 
     let t0 = EpochMs::from_millis(1_700_000_000_000);
     let amt = NonNegativeMinorAmount::new(2_500).expect("2500");
 
     // Seed accounts + Tx1: create PaymentIntent in PendingSubmission and release DB lock.
-    pool.write_tx::<_, SqlitePaymentError, _>(|tx| {
-        SqliteLedgerStore::create_account(
-            tx,
+    {
+        let mut tx = db.begin().await.expect("tx1 begin");
+        SqlLedgerStore::create_account(
+            &mut tx,
             &NewLedgerAccount::new(
                 "asset:gateway_clearing",
                 CurrencyCode::CNY,
@@ -1701,9 +1713,10 @@ async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contra
             .expect("clearing"),
             t0,
         )
+        .await
         .expect("create clearing");
-        SqliteLedgerStore::create_account(
-            tx,
+        SqlLedgerStore::create_account(
+            &mut tx,
             &NewLedgerAccount::new(
                 "liability:merchant_payable",
                 CurrencyCode::CNY,
@@ -1713,19 +1726,21 @@ async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contra
             .expect("payable"),
             t0,
         )
+        .await
         .expect("create payable");
-        SqlitePaymentStore::create_payment_intent(
-            tx,
+        SqlPaymentStore::create_payment_intent(
+            &mut tx,
             "pi-e2e-1",
             "mtn-e2e-1",
             "stub-gw",
             CurrencyCode::CNY,
             amt,
             t0,
-        )?;
-        Ok(())
-    })
-    .expect("tx1");
+        )
+        .await
+        .expect("create payment intent");
+        tx.commit().await.expect("tx1 commit");
+    }
 
     // Lock-free outbound RPC via object-safe Arc<dyn DynPaymentGateway>.
     let gw: Arc<dyn DynPaymentGateway> = Arc::new(StubGateway);
@@ -1744,18 +1759,20 @@ async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contra
     assert_eq!(charge_err.retry_class(), RetryClass::UnknownOutcome);
 
     // Tx2: record OutcomeUnknown.
-    pool.write_tx::<_, SqlitePaymentError, _>(|tx| {
-        let conv = SqlitePaymentStore::record_charge_submission(
-            tx,
+    {
+        let mut tx = db.begin().await.expect("tx2 begin");
+        let conv = SqlPaymentStore::record_charge_submission(
+            &mut tx,
             "mtn-e2e-1",
             None,
             true,
             EpochMs::from_millis(t0.as_millis() + 1_000),
-        )?;
+        )
+        .await
+        .expect("record submission");
         assert_eq!(conv.next.status(), PaymentStatus::OutcomeUnknown);
-        Ok(())
-    })
-    .expect("tx2");
+        tx.commit().await.expect("tx2 commit");
+    }
 
     // Recover by querying with merchant_trade_no (provider_trade_no is None).
     let snap = gw
@@ -1767,18 +1784,23 @@ async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contra
         .expect("query_charge");
     let _ = NextAction::None;
 
-    // Single atomic write_tx: provider_event_id dedup + payment convergence + ledger journal + outbox!
-    pool.write_tx::<_, SqlitePaymentError, _>(|tx| {
-        let receipt = SqlitePaymentStore::record_provider_event_once(
-            tx,
+    // Single atomic DbTx: provider_event_id dedup + payment convergence + ledger journal + outbox!
+    {
+        let mut tx = db.begin().await.expect("tx3 begin");
+        let receipt = SqlPaymentStore::record_provider_event_once(
+            &mut tx,
             "stub-gw",
             "evt-pay-1",
             "sha256-demo",
             snap.occurred_at,
-        )?;
+        )
+        .await
+        .expect("record provider event");
         assert_eq!(receipt, ProviderEventReceipt::FirstSeen);
 
-        let conv = SqlitePaymentStore::converge_payment(tx, &snap, snap.occurred_at)?;
+        let conv = SqlPaymentStore::converge_payment(&mut tx, &snap, snap.occurred_at)
+            .await
+            .expect("converge payment");
         assert_eq!(conv.effect, ConvergenceEffect::Transitioned);
         assert!(matches!(
             conv.event,
@@ -1798,7 +1820,9 @@ async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contra
             ],
             snap.occurred_at,
         );
-        SqliteLedgerStore::post_journal(tx, &journal).expect("ledger post");
+        SqlLedgerStore::post_journal(&mut tx, &journal)
+            .await
+            .expect("ledger post");
 
         let spec = OutboxJobSpec::new(
             OutboxTopic::parse("payment.succeeded").expect("topic"),
@@ -1807,10 +1831,13 @@ async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contra
         )
         .with_dedup_key("pi-e2e-1:succeeded")
         .expect("dedup");
-        SqliteOutboxStore::enqueue(tx, "ob-pay-1", &spec, snap.occurred_at).expect("outbox");
-        Ok(())
-    })
-    .expect("atomic convergence + ledger + outbox");
+        DbOutboxStore::enqueue(&mut tx, "ob-pay-1", &spec, snap.occurred_at)
+            .await
+            .expect("outbox");
+        tx.commit()
+            .await
+            .expect("atomic convergence + ledger + outbox");
+    }
 
     // Reconcile local vs provider statement -> clean.
     let report = reconcile_settlements(
@@ -1832,19 +1859,28 @@ async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contra
     assert_eq!(report.matched_count, 1);
 
     // CorruptFact short-circuit: tamper status column directly -> DataIntegrityError + RetryClass::Permanent.
-    pool.write_tx::<_, SqliteLedgerError, _>(|tx| {
-        tx.execute("PRAGMA ignore_check_constraints = ON", [])?;
+    {
+        let mut tx = db.begin().await.expect("corrupt tx");
+        tx.execute(DbQuery::new("PRAGMA ignore_check_constraints = ON"))
+            .await
+            .expect("pragma");
         tx.execute(
-            "UPDATE payment_intents SET captured_minor = 999 WHERE intent_id = 'pi-e2e-1'",
-            [],
-        )?;
-        Ok(())
-    })
-    .expect("inject corrupt row");
+            DbQuery::new("UPDATE payment_intents SET captured_minor = $1 WHERE intent_id = $2")
+                .bind(999_i64)
+                .bind("pi-e2e-1"),
+        )
+        .await
+        .expect("corrupt row");
+        tx.commit().await.expect("commit corrupt");
+    }
 
-    let err = pool
-        .read_tx::<_, SqlitePaymentError, _>(|tx| SqlitePaymentStore::load_payment(tx, "pi-e2e-1"))
-        .expect_err("corrupt row must fail closed");
+    let err = {
+        let mut tx = db.begin_read().await.expect("read tx");
+        SqlPaymentStore::load_payment(&mut tx, "pi-e2e-1")
+            .await
+            .expect_err("corrupt row must fail closed")
+    };
     assert!(contains_corrupt_fact(&err));
     assert_eq!(err.retry_class(), RetryClass::Permanent);
+    db.close().await;
 }

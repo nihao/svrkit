@@ -7,8 +7,6 @@ members = [
     "crates/kernel/runtime",
     "crates/kernel/http",
     "crates/infra/db",
-    "crates/infra/sqlite",
-    "crates/infra/postgres",
     "crates/infra/object-store",
     "crates/infra/axum",
     "crates/infra/http-client",
@@ -87,10 +85,8 @@ svrkit-notify = { path = "crates/mech/notify", version = "0.5.0", default-featur
 svrkit-object-store = { path = "crates/infra/object-store", version = "0.5.0" }
 svrkit-openapi = { path = "crates/infra/openapi", version = "0.5.0" }
 svrkit-payment = { path = "crates/mech/payment", version = "0.5.0", default-features = false }
-svrkit-postgres = { path = "crates/infra/postgres", version = "0.5.0" }
 svrkit-runtime = { path = "crates/kernel/runtime", version = "0.5.0", default-features = false }
 svrkit-server = { path = "crates/host/server", version = "0.5.0" }
-svrkit-sqlite = { path = "crates/infra/sqlite", version = "0.5.0" }
 svrkit-testing = { path = "crates/host/testing", version = "0.5.0" }
 svrkit-workflow = { path = "crates/mech/workflow", version = "0.5.0", default-features = false }
 
@@ -136,13 +132,12 @@ pure = false
 [features]
 default = ["server"]
 runtime = ["svrkit-runtime/tokio", "svrkit-iam?/runtime"]
-money = ["svrkit-core/money"]
+money = ["svrkit-core/money", "svrkit-db?/money"]
 outbox = [
     "runtime",
     "svrkit-core/outbox",
     "svrkit-runtime/outbox",
-    "svrkit-sqlite?/outbox",
-    "svrkit-postgres?/outbox",
+    "svrkit-db?/outbox",
 ]
 http = ["dep:svrkit-http"]
 iam-access = ["dep:svrkit-iam", "svrkit-iam/access"]
@@ -176,14 +171,17 @@ openapi-schemars = [
 ]
 openapi-scalar = ["openapi-axum", "svrkit-openapi/scalar"]
 sqlite = [
-    "dep:svrkit-sqlite",
+    "dep:svrkit-db",
+    "svrkit-db/sqlite",
     "svrkit-iam?/sqlite",
     "svrkit-workflow?/sqlite",
     "svrkit-ledger?/sqlite",
     "svrkit-payment?/sqlite",
+    "svrkit-testing?/sqlite",
 ]
 postgres = [
-    "dep:svrkit-postgres",
+    "dep:svrkit-db",
+    "svrkit-db/postgres",
     "svrkit-iam?/postgres",
     "svrkit-workflow?/postgres",
     "svrkit-ledger?/postgres",
@@ -205,6 +203,7 @@ svrkit-core.workspace = true
 svrkit-runtime.workspace = true
 
 svrkit-axum = { workspace = true, optional = true }
+svrkit-db = { workspace = true, optional = true }
 svrkit-http = { workspace = true, optional = true }
 svrkit-http-client = { workspace = true, optional = true }
 svrkit-iam = { workspace = true, optional = true }
@@ -215,9 +214,7 @@ svrkit-notify = { workspace = true, optional = true }
 svrkit-object-store = { workspace = true, optional = true }
 svrkit-openapi = { workspace = true, optional = true }
 svrkit-payment = { workspace = true, optional = true }
-svrkit-postgres = { workspace = true, optional = true }
 svrkit-server = { workspace = true, optional = true }
-svrkit-sqlite = { workspace = true, optional = true }
 svrkit-testing = { workspace = true, optional = true }
 svrkit-workflow = { workspace = true, optional = true }
 

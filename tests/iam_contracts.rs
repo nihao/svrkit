@@ -560,78 +560,90 @@ mod iam_axum_contracts {
 #[cfg(all(feature = "iam-identity", feature = "sqlite"))]
 mod iam_sqlite_contracts {
     use svrkit::core::EpochMs;
+    use svrkit::db::Db;
     use svrkit::iam::account::{AccountStatus, ExternalIdentityLink};
     use svrkit::iam::identity::{IdentityBinding, RefreshRotationPolicy};
-    use svrkit::iam::sqlite::{
-        NewSqliteSession, SqliteIamError, SqliteRefreshOutcome, bind_external_identity,
-        create_account, iam_schema_migration, insert_session, resolve_external_identity,
-        rotate_refresh_token_hash, update_account_status, verify_access_token_hash,
-    };
+    use svrkit::iam::sql::{NewSqlSession, SqlIamStore, SqlRefreshOutcome};
     use svrkit::iam::{PrincipalId, PrincipalKind, PrincipalSource};
-    use svrkit::sqlite::SqlitePool;
 
-    #[test]
-    fn sqlite_iam_account_session_and_rfc9700_rotation_contract() {
-        let pool = SqlitePool::open_in_memory().expect("in-memory pool");
-        let migrations = [iam_schema_migration(1)];
-        pool.migrate(&migrations).expect("migrate iam");
+    #[tokio::test]
+    async fn sqlite_iam_account_session_and_rfc9700_rotation_contract() {
+        let db = Db::open_in_memory().await.expect("in-memory db");
+        let store = SqlIamStore::new();
+        db.migrate(&[store.identity_migration(1)])
+            .await
+            .expect("migrate iam");
 
         let uid = PrincipalId::parse("u-sqlite-1").expect("valid id");
         let link = ExternalIdentityLink::new("wechat", "mini-app", "wx-sub-1").expect("valid link");
         let binding = IdentityBinding::new("https://idp.example", "core-api", "prod");
 
-        let uid_c = uid.clone();
-        let link_c = link.clone();
-        pool.write_tx(move |tx| -> Result<(), SqliteIamError> {
-            let created = create_account(
-                tx,
-                uid_c.clone(),
-                PrincipalKind::User,
-                EpochMs::from_millis(1_000),
-            )?;
-            bind_external_identity(tx, &link_c, &uid_c, EpochMs::from_millis(1_000))?;
-            insert_session(
-                tx,
-                &NewSqliteSession {
-                    session_id: "sess-sq-1",
-                    principal_id: &uid_c,
-                    binding,
-                    auth_version: created.account.auth_version,
-                    access_token_hash: "acc_hash_1",
-                    refresh_token_hash: Some("ref_hash_1"),
-                    issued_at: EpochMs::from_millis(1_000),
-                    access_expires_at: EpochMs::from_millis(10_000),
-                    refresh_expires_at: Some(EpochMs::from_millis(50_000)),
-                    absolute_expires_at: Some(EpochMs::from_millis(100_000)),
-                },
-            )?;
-            Ok(())
-        })
-        .expect("tx 1");
+        {
+            let mut tx = db.begin().await.expect("begin tx 1");
+            let created = store
+                .create_account(
+                    &mut tx,
+                    uid.clone(),
+                    PrincipalKind::User,
+                    EpochMs::from_millis(1_000),
+                )
+                .await
+                .expect("create account");
+            store
+                .bind_external_identity(&mut tx, &link, &uid, EpochMs::from_millis(1_000))
+                .await
+                .expect("bind external");
+            store
+                .insert_session(
+                    &mut tx,
+                    &NewSqlSession {
+                        session_id: "sess-sq-1",
+                        principal_id: &uid,
+                        binding,
+                        auth_version: created.account.auth_version,
+                        access_token_hash: "acc_hash_1",
+                        refresh_token_hash: Some("ref_hash_1"),
+                        issued_at: EpochMs::from_millis(1_000),
+                        access_expires_at: EpochMs::from_millis(10_000),
+                        refresh_expires_at: Some(EpochMs::from_millis(50_000)),
+                        absolute_expires_at: Some(EpochMs::from_millis(100_000)),
+                    },
+                )
+                .await
+                .expect("insert session");
+            tx.commit().await.expect("tx 1 commit");
+        }
 
-        let resolved = pool
-            .read(move |conn| resolve_external_identity(conn, &link))
-            .expect("read");
+        let resolved = {
+            let mut tx = db.begin_read().await.expect("read tx");
+            store
+                .resolve_external_identity(&mut tx, &link)
+                .await
+                .expect("read")
+        };
         assert_eq!(resolved, Some(uid.clone()));
 
-        let verified = pool
-            .read(move |conn| {
-                verify_access_token_hash(
-                    conn,
+        let verified = {
+            let mut tx = db.begin_read().await.expect("read tx");
+            store
+                .verify_access_token_hash(
+                    &mut tx,
                     "acc_hash_1",
                     binding,
                     PrincipalSource::OpaqueSession,
                     EpochMs::from_millis(2_000),
                 )
-            })
-            .expect("read");
+                .await
+                .expect("read")
+        };
         assert_eq!(verified.principal().id, uid);
 
         let policy = RefreshRotationPolicy::new(10_000, 50_000).expect("valid policy");
-        let outcome = pool
-            .write_tx(move |tx| {
-                rotate_refresh_token_hash(
-                    tx,
+        let outcome = {
+            let mut tx = db.begin().await.expect("tx rotate");
+            let out = store
+                .rotate_refresh_token_hash(
+                    &mut tx,
                     "ref_hash_1",
                     "acc_hash_2",
                     "ref_hash_2",
@@ -639,15 +651,19 @@ mod iam_sqlite_contracts {
                     policy,
                     EpochMs::from_millis(3_000),
                 )
-            })
-            .expect("tx rotate");
-        assert!(matches!(outcome, SqliteRefreshOutcome::Rotated { .. }));
+                .await
+                .expect("rotate");
+            tx.commit().await.expect("commit rotate");
+            out
+        };
+        assert!(matches!(outcome, SqlRefreshOutcome::Rotated { .. }));
 
         // Replay of ref_hash_1 triggers RFC 9700 family revocation and persists across commit.
-        let replay = pool
-            .write_tx(move |tx| {
-                rotate_refresh_token_hash(
-                    tx,
+        let replay = {
+            let mut tx = db.begin().await.expect("tx replay");
+            let out = store
+                .rotate_refresh_token_hash(
+                    &mut tx,
                     "ref_hash_1",
                     "acc_hash_3",
                     "ref_hash_3",
@@ -655,50 +671,61 @@ mod iam_sqlite_contracts {
                     policy,
                     EpochMs::from_millis(4_000),
                 )
-            })
-            .expect("tx replay");
-        assert!(matches!(replay, SqliteRefreshOutcome::FamilyRevoked { .. }));
+                .await
+                .expect("replay");
+            tx.commit().await.expect("commit replay");
+            out
+        };
+        assert!(matches!(replay, SqlRefreshOutcome::FamilyRevoked { .. }));
 
-        let post_replay = pool.read(move |conn| {
-            verify_access_token_hash(
-                conn,
-                "acc_hash_2",
-                binding,
-                PrincipalSource::OpaqueSession,
-                EpochMs::from_millis(4_001),
-            )
-        });
+        let post_replay = {
+            let mut tx = db.begin_read().await.expect("read tx");
+            store
+                .verify_access_token_hash(
+                    &mut tx,
+                    "acc_hash_2",
+                    binding,
+                    PrincipalSource::OpaqueSession,
+                    EpochMs::from_millis(4_001),
+                )
+                .await
+        };
         assert!(post_replay.is_err());
 
         // Disabling account increments version & auth_version.
-        let uid_d = uid.clone();
-        let disabled = pool
-            .write_tx(move |tx| {
-                update_account_status(
-                    tx,
-                    &uid_d,
+        let disabled = {
+            let mut tx = db.begin().await.expect("tx disable");
+            let out = store
+                .update_account_status(
+                    &mut tx,
+                    &uid,
                     1,
                     AccountStatus::Disabled,
                     EpochMs::from_millis(5_000),
                 )
-            })
-            .expect("tx disable");
+                .await
+                .expect("disable");
+            tx.commit().await.expect("commit disable");
+            out
+        };
         assert_eq!(disabled.account.auth_version, 2);
+        db.close().await;
     }
 }
 
 #[cfg(all(feature = "iam-access", feature = "sqlite"))]
 mod iam_sqlite_access_contracts {
     use svrkit::core::EpochMs;
+    use svrkit::db::Db;
     use svrkit::iam::audit::{AuthzAuditRecord, AuthzOutcome};
-    use svrkit::iam::sqlite::{SqliteIamError, SqliteIamStore, authz_audit_schema_migration};
-    use svrkit::sqlite::SqlitePool;
+    use svrkit::iam::sql::SqlIamStore;
 
-    #[test]
-    fn sqlite_iam_access_authz_audit_contract() {
-        let store = SqliteIamStore::new();
-        let pool = SqlitePool::open_in_memory().expect("in-memory pool");
-        pool.migrate(&[authz_audit_schema_migration(1)])
+    #[tokio::test]
+    async fn sqlite_iam_access_authz_audit_contract() {
+        let store = SqlIamStore::new();
+        let db = Db::open_in_memory().await.expect("in-memory db");
+        db.migrate(&[store.authz_audit_migration(1)])
+            .await
             .expect("migrate audit table");
 
         let allow = AuthzAuditRecord {
@@ -724,21 +751,30 @@ mod iam_sqlite_access_contracts {
             ..allow.clone()
         };
 
-        let allow_c = allow.clone();
-        let deny_c = deny.clone();
-        pool.write_tx(move |tx| -> Result<(), SqliteIamError> {
-            store.insert_authz_audit_event(tx, "evt-1", &allow_c)?;
-            store.insert_authz_audit_event(tx, "evt-2", &deny_c)?;
-            Ok(())
-        })
-        .expect("insert audit events");
+        {
+            let mut tx = db.begin().await.expect("begin tx");
+            store
+                .insert_authz_audit_event(&mut tx, "evt-1", &allow)
+                .await
+                .expect("insert allow");
+            store
+                .insert_authz_audit_event(&mut tx, "evt-2", &deny)
+                .await
+                .expect("insert deny");
+            tx.commit().await.expect("commit audit events");
+        }
 
-        let events = pool
-            .read(|conn| store.list_authz_audit_events_for_actor(conn, "u-access-1", 10))
-            .expect("list audit events");
+        let events = {
+            let mut tx = db.begin_read().await.expect("read tx");
+            store
+                .list_authz_audit_events_for_actor(&mut tx, "u-access-1", 10)
+                .await
+                .expect("list audit events")
+        };
         assert_eq!(
             events,
             vec![("evt-2".to_owned(), deny), ("evt-1".to_owned(), allow)]
         );
+        db.close().await;
     }
 }

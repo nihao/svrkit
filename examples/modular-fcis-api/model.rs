@@ -1,10 +1,10 @@
 //! Pure domain model and deterministic `decide_*` rules for the modular FCIS example.
 //!
-//! Zero I/O, zero SQLite/Axum/HTTP runtime calls: every invariant is expressed as pure types and
-//! functions operating on loaded facts + explicit timestamps.
+//! Zero I/O, zero SQL/Axum/HTTP runtime calls: every invariant is expressed as pure types and
+//! functions operating on loaded facts + explicit [`EpochMs`] timestamps.
 
 use serde::{Deserialize, Serialize};
-use svrkit::core::{ValidationErrors, define_id_type};
+use svrkit::core::{EpochMs, ValidationErrors, define_id_type};
 use svrkit::prelude::*;
 
 define_id_type!(
@@ -18,8 +18,8 @@ pub struct Item {
     pub id: ItemId,
     pub title: String,
     pub version: u64,
-    pub created_at_ms: i64,
-    pub updated_at_ms: i64,
+    pub created_at: EpochMs,
+    pub updated_at: EpochMs,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -94,7 +94,7 @@ pub struct ItemCursor {
 pub fn decide_create(
     cmd: &CreateItemCommand,
     existing: Option<&Item>,
-    now_ms: i64,
+    now: EpochMs,
 ) -> Result<Item, ApplicationError> {
     if existing.is_some() {
         return Err(
@@ -106,8 +106,8 @@ pub fn decide_create(
         id: cmd.id.clone(),
         title: cmd.title.clone(),
         version: 1,
-        created_at_ms: now_ms,
-        updated_at_ms: now_ms,
+        created_at: now,
+        updated_at: now,
     })
 }
 
@@ -117,7 +117,7 @@ pub fn decide_rename(
     existing: Option<&Item>,
     expected_version: u64,
     cmd: &RenameItemCommand,
-    now_ms: i64,
+    now: EpochMs,
 ) -> Result<Item, ApplicationError> {
     let Some(current) = existing else {
         return Err(ApplicationError::not_found(
@@ -139,8 +139,8 @@ pub fn decide_rename(
         id: current.id.clone(),
         title: cmd.title.clone(),
         version: current.version.saturating_add(1),
-        created_at_ms: current.created_at_ms,
-        updated_at_ms: now_ms,
+        created_at: current.created_at,
+        updated_at: now,
     })
 }
 
@@ -165,21 +165,24 @@ mod tests {
             title: " Initial ".into(),
         })
         .expect("valid create");
-        let created = decide_create(&cmd, None, 1_000).expect("created");
+        let created = decide_create(&cmd, None, EpochMs::from_millis(1_000)).expect("created");
         assert_eq!(created.version, 1);
         assert_eq!(created.title, "Initial");
 
-        let dup = decide_create(&cmd, Some(&created), 2_000).expect_err("duplicate");
+        let dup =
+            decide_create(&cmd, Some(&created), EpochMs::from_millis(2_000)).expect_err("dup");
         assert_eq!(dup.kind(), ErrorKind::Conflict);
 
         let rename = RenameItemCommand::try_from(RenameItemRequest {
             title: "Updated".into(),
         })
         .expect("valid rename");
-        let stale = decide_rename(Some(&created), 99, &rename, 3_000).expect_err("stale");
+        let stale = decide_rename(Some(&created), 99, &rename, EpochMs::from_millis(3_000))
+            .expect_err("stale");
         assert_eq!(stale.kind(), ErrorKind::PreconditionFailed);
 
-        let updated = decide_rename(Some(&created), 1, &rename, 3_000).expect("renamed");
+        let updated =
+            decide_rename(Some(&created), 1, &rename, EpochMs::from_millis(3_000)).expect("ok");
         assert_eq!(updated.version, 2);
         assert_eq!(updated.title, "Updated");
     }

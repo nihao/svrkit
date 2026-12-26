@@ -32,13 +32,14 @@
 //!   `http-client-oidc` for bounded `oauth2` v5 `AsyncHttpClient` transport at
 //!   `http_client::oidc`), `notify` (zero-Tokio
 //!   multi-channel core; enable `notify-http` for Webhook/IM/HTTP-Email providers), `workflow`
-//!   (zero-Tokio FSM & approval engine; automatically enables `svrkit::workflow::{sqlite,postgres}`
-//!   when combined with `sqlite`/`postgres`), `ledger` (zero-Tokio double-entry ledger & holds with
+//!   (zero-Tokio FSM & approval engine; automatically enables `svrkit::workflow::sql` when
+//!   combined with `sqlite`/`postgres`), `ledger` (zero-Tokio double-entry ledger & holds with
 //!   weak-dep `sqlite`/`postgres`), `payment` (zero-Tokio channel-neutral payment/refund FSM,
 //!   gateway port & reconciliation with weak-dep `sqlite`/`postgres`), `llm`, `s3-presign`
 //!   (exposes `object_store` with zero-Tokio SigV4; add `object-store` for async storage backends),
 //!   `openapi` (plus `openapi-export`, `openapi-axum`, `openapi-utoipa`, `openapi-schemars`,
-//!   `openapi-scalar`), `sqlite`, `postgres`, and `mcp-gateway` (exposes `mcp_gateway`).
+//!   `openapi-scalar`), `sqlite` / `postgres` (unified `svrkit::db` powered by `sqlx 0.8`), and
+//!   `mcp-gateway` (exposes `mcp_gateway`).
 //! - **Selective prelude**: import [`prelude`] for the 15 highest-frequency names matching active
 //!   features without glob-exporting third-party crates.
 #![cfg_attr(
@@ -54,6 +55,8 @@ pub use svrkit_runtime as runtime;
 
 #[cfg(feature = "axum")]
 pub use svrkit_axum as axum;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub use svrkit_db as db;
 #[cfg(feature = "http")]
 pub use svrkit_http as http;
 #[cfg(feature = "http-client")]
@@ -78,12 +81,8 @@ pub use svrkit_object_store as object_store;
 pub use svrkit_openapi as openapi;
 #[cfg(feature = "payment")]
 pub use svrkit_payment as payment;
-#[cfg(feature = "postgres")]
-pub use svrkit_postgres as postgres;
 #[cfg(feature = "server")]
 pub use svrkit_server as server;
-#[cfg(feature = "sqlite")]
-pub use svrkit_sqlite as sqlite;
 #[cfg(feature = "testing")]
 pub use svrkit_testing as testing;
 #[cfg(feature = "workflow")]

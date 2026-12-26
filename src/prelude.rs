@@ -15,9 +15,7 @@ pub use crate::runtime::{ReadinessRegistry, TaskSupervisor};
 pub use crate::http::ProblemPolicy;
 
 #[cfg(feature = "axum")]
-pub use crate::axum::health::health_router;
-#[cfg(feature = "axum")]
-pub use crate::axum::response::ApiError;
+pub use crate::axum::response::{ApiError, IntoApiResult};
 #[cfg(feature = "axum")]
 pub use crate::axum::routing::{RouteGroup, RouterBuilder};
 
