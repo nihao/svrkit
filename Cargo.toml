@@ -38,6 +38,7 @@ reqwest = { version = "0.13", default-features = false, features = [
     "rustls-no-provider",
     "json",
 ] }
+ring = "0.17"
 rustls = { version = "0.23.43", default-features = false, features = [
     "ring",
     "logging",

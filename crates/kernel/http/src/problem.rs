@@ -79,11 +79,14 @@ pub fn resolve_status_code(err: &ApplicationError, status_override: Option<u16>)
 
 /// Structured invalid-parameter entry for RFC 9457 Problem Details validation responses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ProblemInvalidParam {
     pub name: String,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_values: Vec<String>,
 }
 
 impl From<InvalidParameter> for ProblemInvalidParam {
@@ -91,6 +94,7 @@ impl From<InvalidParameter> for ProblemInvalidParam {
         Self {
             name: param.name.into_owned(),
             reason: param.reason.into_owned(),
+            allowed_values: param.allowed_values,
         }
     }
 }
@@ -508,6 +512,7 @@ mod tests {
             ProblemInvalidParam {
                 name: "email".into(),
                 reason: "must be valid".into(),
+                allowed_values: Vec::new(),
             }
         );
     }

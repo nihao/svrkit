@@ -12,6 +12,8 @@
 //! - Exact minor-unit monetary arithmetic and allocation ([`money`])
 //! - Transactional outbox domain model and backoff policy ([`outbox`])
 
+#[cfg(feature = "aead")]
+pub mod aead;
 pub mod crypto;
 pub mod error;
 pub mod future;

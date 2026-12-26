@@ -11,6 +11,7 @@ pure = true
 
 [features]
 default = []
+aead = ["dep:ring"]
 money = []
 outbox = []
 utoipa = ["dep:utoipa"]
@@ -19,6 +20,7 @@ schemars = ["dep:schemars"]
 [dependencies]
 base64 = "0.22"
 hmac = "0.12"
+ring = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }
 secrecy.workspace = true
 serde.workspace = true
