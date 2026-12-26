@@ -1,6 +1,6 @@
 # SvrKit — Agent Engineering Specification
 
-`svrkit` 是安全、轻量、按 Feature 渐进组合的 Rust HTTP 服务端基础套件，设计基准对齐 `http` / `tower` / `quinn-proto`：**最小概念表面积、零成本正交组合、默认有界且边界自洽**。
+`svrkit` 是安全、轻量、按 Feature 渐进组合的 Rust HTTP 服务端基础套件与平台底座。底层基础套件的设计基准对齐 `http` / `tower` / `quinn-proto`， 平台底座`crates/mech/*`承载跨产品复用的平台级功能。核心设计准确：**最小概念表面积、零成本正交组合、默认有界且边界自洽**。
 
 **架构裁决序（冲突时自左向右优先）：**
 `安全性与取消安全 > 正交机制边界与分层隔离 > 标准词源一致性 > 最小依赖与可加 Feature > API 人体工程学（DX）`
@@ -8,7 +8,7 @@
 ## 1. Architectural Principles
 
 * **正交机制切片与三级词源**：
-  * **拓扑解耦**：工作区按四级角色分层（`crates/{kernel,infra,mech,host}/*`，另设不发布契约仓 `compat/`），遵循 `R1–R5` 强约束（`kernel` 零 I/O 内核、`infra` 零领域适配基座、`mech` 机制纵向切片且同层零耦合、适配器与端口归属机制自身、驱动包仅保留基础设施表）；模块边界（职责与 `Non-Goals`）以源码顶部 `//!` 契约注释及 Crate 拓扑为唯一事实源（SSoT）。
+  * **拓扑解耦**：工作区按四级角色分层（`crates/{kernel,infra,mech,host}/*`，遵循强约束（`kernel` 零 I/O 内核、`infra` 零领域适配基座、`mech` 机制纵向切片且同层零耦合、适配器与端口归属机制自身、驱动包仅保留基础设施表）；模块边界（职责与 `Non-Goals`）以源码顶部 `//!` 契约注释及 Crate 拓扑为唯一事实源（SSoT）。
   * **词源寻址**：公开概念严格按「权威协议标准（IETF RFC / W3C / OTel） -> Rust 系统生态原语（`std` / `http` / `tower`） -> 仓内既有公开词根」逐级对齐，禁止自创业务别名或同义词漂移。
   * **概念压缩与架构证伪**：优先通过既有原语正交组合满足需求。涉及新增 Crate、外部依赖、新一级机制，或发现需求/既有代码存在跨层泄漏、背压截断等结构隐患时，**必须先指出根因并对齐重构方案**，拒绝顺从式打补丁。
 * **Sans-IO 纯核 + Tower/RAII 异步壳**：

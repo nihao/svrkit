@@ -1,6 +1,6 @@
-# `sport` 服务端渐进迁移指南（`svrkit` 0.5）
+# `sport` 服务端渐进迁移指南（`svrkit` 0.6）
 
-本文档面向 `sport` 仓库，给出从 `svrkit` 0.2 消费基线对齐至 `svrkit` 0.5 的模块/类型对应表、行为与脱敏差异、分阶段升级顺序及每步独立回滚策略。分层实践与反例见 [`docs/dop-fcis-guide.md`](../dop-fcis-guide.md)。
+本文档面向 `sport` 仓库，给出从 `svrkit` 0.2 消费基线对齐至 `svrkit` 0.6 的模块/类型对应表、行为与脱敏差异、分阶段升级顺序及每步独立回滚策略。分层实践与反例见 [`docs/dop-fcis-guide.md`](../dop-fcis-guide.md)。
 
 > **核心原则：不要求任何领域层依赖 `svrkit`。**
 > `crates/core`（`sport_core`）、`crates/club`、`crates/billing`、`crates/game`、`crates/commerce`、`crates/competition`、`crates/community`、`crates/venue`、`crates/media`、`crates/capture`、`crates/ffi` 等纯业务/领域与边缘端 crate **全部保持零 `svrkit` 依赖**；仅在 `apps/server` 组合根与极少数平台适配层按需对齐。
@@ -25,13 +25,13 @@
 | `apps/server/src/{app,main}.rs`（原 `0.2` `AppBuilder` / `HttpStack` / `ServerHost` / `health_router`） | `svrkit::axum::routing::{RouterBuilder, RouteGroup}` + `svrkit::axum::stack::HttpDefaults` + `svrkit::axum::health::health_router` + `svrkit::server::{Server, StartupContext, ServerParts}` | `server`（默认） | `RouterBuilder::new()` 默认启用推荐管线（`bare()` 退出）；`Server::run` 预分配并自动管理 `ctx.readiness`（启动单次刷新 + 周期刷新），挂载 `/health/live` & `/health/ready` 或按需兼容旧 `/health` |
 | `apps/server/tests/*`（原 `0.2` `test-support` / `TestHost`） | `svrkit::testing::{TestContext, TestClient}` | `testing`（dev-dep） | 零 `svrkit-server` 依赖，`TestContext::readiness()` 与应用共享可控 `EpochClock` |
 
-### 1.2 SQLite WAL 与幂等（原 `0.2` `db-sqlite` → `0.3` `sqlite`）
+### 1.2 SQLite WAL 与幂等（统一 `svrkit::db`，`sqlite` Feature）
 
-| `sport` 现行落点 / `0.2` 消费面 | `svrkit` 0.5 对应模块 / 类型 | 所需 Feature | 说明 |
+| `sport` 现行落点 / `0.2` 消费面 | `svrkit` 0.6 对应模块 / 类型 | 所需 Feature | 说明 |
 | :--- | :--- | :--- | :--- |
-| SQLite 连接池与写锁观测（原 `0.2` `svrkit::db_sqlite::{SqlitePool, SqliteConfig, WriteLockWaitStats}`） | `svrkit::sqlite::{SqlitePool, SqliteConfig, WriteLockWaitStats}` | `sqlite` | 1 专用 `IMMEDIATE` 写连接 + N 只读 WAL 读连接（`PRAGMA query_only = ON`）与 `:memory:` 测试模式；支持 `SqlitePool::register_readiness_probe` 接入 `ctx.readiness` |
-| SQLite 迁移器（原 `0.2` `svrkit::db_sqlite::{Migration, migrate}`） | `svrkit::sqlite::{Migration, SqlitePool::migrate, apply_migrations_in_tx}` | `sqlite` | SHA-256 校验 `_schema_migrations`，篡改历史 SQL 返回 `DataIntegrityError`（`ErrorExposure::CorruptFact`） |
-| `apps/server/src/platform/idempotency.rs`（原 `0.2` `db_sqlite` 幂等外壳 + `core::IdempotencyMismatchPolicy`） | `svrkit::sqlite::{SqliteIdempotencyStore, SqliteIdempotencyReceipt, IdempotentExecution}` + `svrkit::core::{IdempotencyScope, compute_payload_sha256_bytes}` + `svrkit::http::IdempotencyMismatchPolicy` | `sqlite`, `http` | `svrkit::sqlite` **只做事务内存取并返回协议无关决策** `IdempotentExecution::{Executed, Replayed, Mismatch}`；HTTP 边缘再经 `svrkit::http::IdempotencyMismatchPolicy`（默认 `Rejected422`，旧路由可选 `Conflict409`）投影；通过 `SqliteIdempotencyStore::migration` 创建 `idempotency_receipts` 表 |
+| SQLite 连接池与写锁观测（原 `0.2` `svrkit::db_sqlite::{SqlitePool, SqliteConfig, WriteLockWaitStats}`） | `svrkit::db::{Db, DbConfig, SqlitePoolConfig, WriteLockWaitStats}` | `sqlite` | 100% `sqlx 0.8`：1 专用 `IMMEDIATE` 写池 + N 只读 WAL 读池（`PRAGMA query_only = ON`）与 `:memory:` 保活模式；支持 `Db::register_readiness_probe` 接入 `ctx.readiness` |
+| SQLite 迁移器（原 `0.2` `svrkit::db_sqlite::{Migration, migrate}`） | `svrkit::db::{Migration, Db::migrate}` | `sqlite` | SHA-256 校验 `_schema_migrations`，篡改历史 SQL 返回 `DataIntegrityError`（`ErrorExposure::CorruptFact`） |
+| `apps/server/src/platform/idempotency.rs`（原 `0.2` `db_sqlite` 幂等外壳 + `core::IdempotencyMismatchPolicy`） | `svrkit::db::DbIdempotencyStore` + `svrkit::core::{IdempotencyReceipt, IdempotentExecution, IdempotencyScope, compute_payload_sha256_bytes}` + `svrkit::http::IdempotencyMismatchPolicy` | `sqlite`, `http` | `svrkit::db` **只做事务内存取并返回协议无关决策** `IdempotentExecution::{Executed, Replayed, Mismatch}`；HTTP 边缘可通过 `RouteGroup::with_idempotency_mismatch_policy` + `ReplyWithEtag::from_idempotent_auto` 自动投影 `422`/`409` |
 
 ### 1.3 Config、对象存储预签名与出站 HTTP / LLM 客户端
 
@@ -90,7 +90,7 @@ impl svrkit::iam::credential::ExpiringClaims for PrincipalClaims {
 
 1. **所有非白名单 `5xx` 统一 Fail-Closed 收紧**：`sport` 现状对 `503 Unavailable` 透传原 `code`/`title`/`detail`；`svrkit::http::render_problem` 对除 `DataIntegrityError`（`500 corrupt_fact`）与 `ApplicationError::service_not_ready`（`503 SERVICE_NOT_READY`）外的所有 `5xx` 均强制脱敏并剥离 `detail`/`hint`/`invalidParams`。
 2. **`DataIntegrityError` 触发与日志脱敏**：`svrkit` 不按字符串 `"CORRUPT_FACT"` 猜测，边缘转换 `sport_core::ApplicationError -> svrkit::core::ApplicationError` 须显式构造 `ApplicationError::corrupt_fact(DataIntegrityError::new(...))`（或挂入 `.source()` 链）。0.3 已移除旧兼容 `ErrorChain`，日志侧统一使用默认 Fail-Closed 的 `svrkit::core::SafeDiagnostic`（`DataIntegrityError` 仅记录 `corrupt_fact(entity.field)`，未命中 `DiagnosticRedactor` 时回退 `"redacted_diagnostic"`）。
-3. **幂等决策与 HTTP 投影解耦 + 统一 `LlmError`**：`svrkit::sqlite::execute_idempotent` 只返回 `IdempotentExecution::{Executed, Replayed, Mismatch}`，旧 `apps/server/src/platform/idempotency.rs` 的 `409` 与新路径默认 `422 IDEMPOTENCY_KEY_REUSED` 均由边缘层按路由显式选用 `svrkit::http::IdempotencyMismatchPolicy::{Rejected422, Conflict409}`。出站 LLM 统一采用 `svrkit::llm::{LlmClient, LlmError}`。
+3. **幂等决策与 HTTP 投影解耦 + 统一 `LlmError`**：`svrkit::db::DbIdempotencyStore::execute_optional` 只返回 `IdempotentExecution::{Executed, Replayed, Mismatch}`，旧 `apps/server/src/platform/idempotency.rs` 的 `409` 与新路径默认 `422 IDEMPOTENCY_KEY_REUSED` 均由边缘层按路由显式选用 `RouteGroup::with_idempotency_mismatch_policy`（`Rejected422` / `Conflict409`）。出站 LLM 统一采用 `svrkit::llm::{LlmClient, LlmError}`。
 4. **验收边界**：`svrkit` 兼容性测试仅覆盖显式声明的契约子集，**不代表外部 `sport` 仓库已完成迁移或端到端集成验收**。
 
 ---
@@ -115,7 +115,7 @@ impl svrkit::iam::credential::ExpiringClaims for PrincipalClaims {
 | **Phase 1：配置与预签名 Feature 对齐** | `apps/server/src/{config,platform/s3_presign}.rs` | `Cargo.toml` 切换为 `s3-presign,toml,dotenv`，预签名调用对齐 `svrkit::object_store::presign_url_unix` | 切回 `0.2` `s3_presign` 路径，外部接口不变 |
 | **Phase 2：出站 HTTP 与 LLM 拆包对齐** | `apps/server/src/platform/llm_client.rs` | 移除旧 `ai-client`/`client` 别名，改用 `llm`（自动启用 `http-client`），`OpenAiCompatibleCoach` 内部对齐 `LlmClient` / `JsonTransport` / `LlmError`，保留 `MultimodalCoach` Trait 与业务 Prompt/Schema 校验 | 还原 `OpenAiCompatibleCoach` 内部发送封装，`MultimodalCoach` 上层零改动 |
 | **Phase 3：认证纯核对齐** | `apps/server/src/platform/auth.rs`、`crates/platform/identity` | 切换 `iam-identity` 特性，`SPT1` 签验通过 DTO 边界转换 `exp_epoch_s` 对齐 `SignedTokenCodec` / `ExpiringClaims`；会话与刷新纯决策继续委托 `svrkit::iam::identity` | 保留公开类型与签名，回退内部委托调用即可 |
-| **Phase 4：SQLite 池与幂等投影解耦** | `apps/server` SQLite 适配与 `platform/idempotency.rs` | 将旧 `db-sqlite` / `svrkit::db_sqlite` 切换为 `sqlite` / `svrkit::sqlite`；幂等冲突由 HTTP 边缘按 `svrkit::http::IdempotencyMismatchPolicy` 显式投影 `422`/`409`，通过 `SqliteIdempotencyStore` 迁移至 `idempotency_receipts` 表 | 回退 `apps/server` SQLite 与幂等边缘封装，恢复原有迁移清单 |
+| **Phase 4：SQLite 池与幂等投影解耦** | `apps/server` SQLite 适配与 `platform/idempotency.rs` | 将旧 `db-sqlite` / `svrkit::db_sqlite` 切换为 `sqlite` / `svrkit::db`（统一 `sqlx 0.8`）；幂等冲突由路由级 `with_idempotency_mismatch_policy` 投影 `422`/`409`，通过 `DbIdempotencyStore` 迁移至 `idempotency_receipts` 表 | 回退 `apps/server` SQLite 与幂等边缘封装，恢复原有迁移清单 |
 | **Phase 5：HTTP 观测、错误、Server 宿主与测试** | `apps/server/src/{error,app,main}.rs`、`apps/server/tests/*` | 切换默认 `server`（含 `axum`/`http`/`runtime`，按需独立加 `telemetry` / `rustls-ring`）；错误映射对齐 `DataIntegrityError` / `SafeDiagnostic` / `ProblemPolicy`；宿主切换 `RouterBuilder::new()` + `HttpDefaults` + `Server`（`ctx.readiness` 自动刷新）；测试切换 dev-only `testing`（`TestContext`/`TestClient`） | 保留 `apps/server/src/error.rs::AppError` 外壳，回退 `app.rs` / `main.rs` 与测试 harness 装配 |
 | **Phase 6：OpenAPI 契约审计** | `apps/server/src/contracts/openapi.rs` | 启用 `openapi-schemars`，在 `tests/openapi_and_routes.rs` 启用 `audit_openapi_31_with_policy` 与 `audit_security_closure` | 仅移除测试中的审计断言即可回滚 |
 

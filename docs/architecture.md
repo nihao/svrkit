@@ -1,14 +1,14 @@
-# `svrkit` (`0.5.0`) 架构设计规范
+# `svrkit` (`0.6.0`) 架构设计规范
 
-本文档定义 `svrkit` `0.5.0` 工作区的四级角色拓扑（`kernel / infra / mech / host`）、依赖与归属规则（`R1–R5`）、架构不变量（`SK-AR-01..08` 与 `G1–G7` 认知结构门禁）、异步端口双轨范式、机制与策略边界、HTTP 请求与服务宿主生命周期、超时/取消与资源所有权语义、真实安全保证及验证边界。
+本文档定义 `svrkit` `0.6.0` 工作区的四级角色拓扑（`kernel / infra / mech / host`）、依赖与归属规则（`R1–R5`）、架构不变量（`SK-AR-01..08` 与 `G1–G7` 认知结构门禁）、异步端口双轨范式、机制与策略边界、HTTP 请求与服务宿主生命周期、超时/取消与资源所有权语义、真实安全保证及验证边界。
 
-> **Version Migration（`0.4.0 → 0.5.0`）**：`0.5.0` 统一全仓薄门面同构、编译期领域状态不变量、`<Port>`/`Dyn<Port>` 双轨范式与秒级静态门禁 `xtask check-arch`（零 `#[deprecated]` 残留）；完整升级映射见 [docs/migration/0.4-to-0.5.md](migration/0.4-to-0.5.md)（历史 `0.3 → 0.4` 见 [docs/migration/0.3-to-0.4.md](migration/0.3-to-0.4.md)）。
+> **Version Migration（`0.5.0 → 0.6.0`）**：`0.6.0` 淘汰 `rusqlite` 统一数据库驱动为 `svrkit-db`（100% `sqlx 0.8`）、合并持久化机制为单份 `src/sql/`、补齐 Axum/IAM/ObjectStore/OpenAPI 调用侧 DX 并新增共享 SQL `$1..$N` 位置绑定 AST 门禁；完整升级映射见 [docs/migration/0.5-to-0.6.md](migration/0.5-to-0.6.md)（历史见 [0.4 → 0.5](migration/0.4-to-0.5.md)）。
 
 ---
 
 ## 1. 四级角色拓扑与依赖规则（`R1–R5`）
 
-工作区包含 **19 个库子包**，按 `[package.metadata.svrkit].role` 显式声明角色并归入 `crates/{kernel,infra,mech,host}/<pkg>`（分组目录不设 `Cargo.toml`），另于根目录保留门面 `svrkit`（`role = "host"`）、验证器 `xtask` 与不发布下游契约包 `compat/`（`svrkit-compat`）。
+工作区包含 **18 个库子包**，按 `[package.metadata.svrkit].role` 显式声明角色并归入 `crates/{kernel,infra,mech,host}/<pkg>`（分组目录不设 `Cargo.toml`），另于根目录保留门面 `svrkit`（`role = "host"`）、验证器 `xtask` 与不发布下游契约包 `compat/`（`svrkit-compat`）。
 
 | 规则 | 强约束定义（由 [xtask/src/roles.rs](../xtask/src/roles.rs) 机械门禁锁定） |
 | :--- | :--- |
@@ -16,7 +16,7 @@
 | **`R2`** | **`infra` 只依赖 `kernel`（允许 `object-store → http-client` 基础设施组合），禁止依赖任何 `mechanism`**。基础设施包对领域完全无知。 |
 | **`R3`** | **`mechanism` 默认只依赖 `kernel`**；对 `infra` 的依赖只能出现在显式适配器 Feature 下（如 `sqlite`、`postgres`、`axum`、`http`、`http-client`）。 |
 | **`R4`** | **`mechanism` 之间零直接依赖**：同层机制完全正交解耦，跨机制协同（如 MCP 网关注入 IAM 校验器）由应用组合根通过端口装配。 |
-| **`R5`** | **驱动包 DDL 白名单**：`svrkit-sqlite` 与 `svrkit-postgres` 源码中的 `CREATE TABLE` 仅允许出现基础设施表（`_schema_migrations`、`idempotency_receipts`、`outbox_jobs`），领域表一律归属各自机制包的参考 SQL 适配器。 |
+| **`R5`** | **驱动包 DDL 白名单**：`svrkit-db` 源码中的 `CREATE TABLE` 仅允许出现基础设施表（`_schema_migrations`、`idempotency_receipts`、`outbox_jobs`），领域表一律归属各自机制包的参考 SQL 适配器。 |
 
 ### 1.1 工作区实际直接依赖 DAG
 
@@ -29,13 +29,12 @@ svrkit-http        (crates/kernel/http)         → svrkit-core；零 Tokio / �
 svrkit-config      (crates/kernel/config)       → svrkit-core；配置校验、env_policy 与脱敏；opt: toml, dotenv
 svrkit-runtime     (crates/kernel/runtime)      → svrkit-core；默认零 Tokio（EpochClock impl Clock / CancellationToken / readiness::state）；opt: tokio, outbox (OutboxStore + DynOutboxStore), telemetry(TracingConfig::new(LogFormat), 零 config 依赖), rustls-ring
 
-# crates/infra/（6 个子包：零领域基础设施适配基座，R2 禁依赖 mechanism）
-svrkit-axum        (crates/infra/axum)          → svrkit-core, svrkit-http, svrkit-runtime[tokio]（包根重导出 RouterBuilder/HttpDefaults/RouteGroup/ApiError/ReplyWithEtag::from_idempotent/health_router/SSE/限流/安全头/Webhook）
+# crates/infra/（5 个子包：零领域基础设施适配基座，R2 禁依赖 mechanism）
+svrkit-axum        (crates/infra/axum)          → svrkit-core, svrkit-http, svrkit-runtime[tokio]（包根重导出 RouterBuilder/HttpDefaults/RouteGroup/ApiError/IntoApiResult/CursorQuery/NumberedQuery/ReplyWithEtag::from_idempotent_auto/health_router/SSE/限流/安全头/Webhook）
 svrkit-http-client (crates/infra/http-client)   → svrkit-core, svrkit-http, svrkit-runtime[tokio]（有界 HTTP/JSON + OutboundUrlPolicy，不暴露 reqwest；opt: router, oidc）
 svrkit-openapi     (crates/infra/openapi)       → svrkit-core（JSON-AST 3.1 审计、Canonical JSON、安全闭合；opt: fs, axum, scalar, utoipa, schemars）
-svrkit-sqlite      (crates/infra/sqlite)        → svrkit-core, svrkit-runtime[tokio]（WAL 池、迁移器、idempotency_receipts；opt: outbox 含 SqliteOutboxPoolStore）
-svrkit-postgres    (crates/infra/postgres)      → svrkit-core, svrkit-runtime[tokio]（硬化 sqlx 0.8 池、sqlstate、idempotency_receipts；opt: outbox 含 PgOutboxPoolStore）
-svrkit-object-store(crates/infra/object-store)  → svrkit-core, svrkit-runtime[tokio] (opt: backend), svrkit-http-client (opt: backend)（默认零 Tokio EpochSecs SigV4；backend 含 ObjectStorage + DynObjectStorage）
+svrkit-db          (crates/infra/db)            → svrkit-core, svrkit-config, svrkit-runtime[tokio]（100% sqlx 0.8 统一 Db/DbTx/DbQuery/DbRow、SQLite 1W+NR WAL 池与 :memory: 保活、PG 硬化池与 search_path/角色校验、SHA-256 迁移器、DbIdempotencyStore、sqlstate 与重试；default = []；opt: sqlite, postgres, outbox, money）
+svrkit-object-store(crates/infra/object-store)  → svrkit-core, svrkit-config (opt: backend), svrkit-runtime[tokio] (opt: backend), svrkit-http-client (opt: backend)（默认零 Tokio SigV4；backend 含统一枚举 ObjectStore (LocalFs | S3) + ObjectStorage + DynObjectStorage）
 
 # crates/mech/（7 个子包：正交机制切片；默认零 I/O 纯核 + port.rs，适配器归机制自身，R4 零互依）
 svrkit-iam         (crates/mech/iam)            → svrkit-core（principal/credential/identity/access/audit + port.rs + engine.rs[core::Clock]；default = []；opt: access, identity, password, testing, sqlite, postgres, tower[IdentityAuthenticator + DynIdentityAuthenticator], axum）
@@ -66,10 +65,10 @@ crates/mech/iam/src/
 ├── port.rs         # AccountStore / SessionStore / GrantStore / AuditSink（原子操作，RPITIT + Send）
 ├── engine.rs       # 运行时无关编排：加载 → 裁决 → 持久化（显式注入 svrkit_core::Clock）
 ├── testing/        # [testing] MemoryIamStore + 共享 contract::run_* 契约套件
-├── sqlite/         # [sqlite] SqliteIamStore + SqliteIamPoolStore（实现端口并运行共享契约）
-├── postgres/       # [postgres] PgIamStore + PgIamPoolStore（实现端口并运行共享契约）
-├── tower.rs        # [tower] IdentityAuthenticator + DynIdentityAuthenticator + AuthenticateLayer<A, F>
-└── axum.rs         # [axum] 提取器 + IamErrorPolicy + Axum 集成
+├── sql/            # [sqlite|postgres] 统一 SqlIamStore (&mut DbTx) + SqlIamPoolStore（双端共享契约）
+├── password_service.rs # [password + runtime] 基于 BlockingExecutor 的异步 PasswordService
+├── tower.rs        # [tower] IdentityAuthenticator + OpaqueSessionAuthenticator + SignedTokenAuthenticator + AuthenticateLayer<A, F>
+└── axum.rs         # [axum] 提取器 + IamErrorPolicy + require_access_for_request + Axum 集成
 ```
 
 根门面 IAM Feature 组合边界（全部非默认，由 `svrkit-iam?/{axum,sqlite,postgres}` 正向按需启用）：
@@ -104,7 +103,8 @@ crates/mech/iam/src/
 | **`SK-AR-01`** | **无环 DAG 与 Feature 门控**：无环拓扑校验、适配器与 `svrkit-testing` 禁依赖 `svrkit-server`、机制包默认空特性、根包仅 3 个常驻依赖（`core`/`config`/`runtime`）、禁止已移除旧 Feature 别名回流。 | 机械门禁 | [xtask/src/dag.rs](../xtask/src/dag.rs) + [xtask/src/matrix.rs](../xtask/src/matrix.rs) |
 | **`SK-AR-02`** | **纯核与纯协议零副作用（Fail-Closed 元数据驱动）**：所有库包须在 `Cargo.toml` 的 `[package.metadata.svrkit]` 显式声明 `pure = true`、`pure_default = true` + `io_modules` 或 `pure = false` + `pure_modules`；受控纯核生产源码禁止引用异步/I/O/隐式 RNG crate、`std::{fs,net,env}`、`SystemTime`/`Instant`。 | 机械门禁 | [xtask/src/dag.rs](../xtask/src/dag.rs) + [xtask/src/audit/purity.rs](../xtask/src/audit/purity.rs) |
 | **Core 协议纯洁性** | `crates/kernel/core/src/**` 禁止公开任何 HTTP 状态码、RFC 9457 Problem、`IdempotencyMismatchPolicy`、`classify_http_status`、`SQLSTATE`、`WebOrigin` 或 `EntityTag` 符号。 | 机械门禁 | [xtask/src/audit/mod.rs](../xtask/src/audit/mod.rs) |
-| **DB HTTP 隔离** | `crates/infra/{sqlite,postgres}/src/**` 与 `crates/mech/*/src/{sqlite,postgres}*` 禁止依赖或引用 `svrkit-http`/`svrkit-axum`/`axum` 及 HTTP/Problem 策略符号。 | 机械门禁 | [xtask/src/audit/mod.rs](../xtask/src/audit/mod.rs) |
+| **DB HTTP 隔离** | `crates/infra/db/src/**` 与 `crates/mech/*/src/sql*` 禁止依赖或引用 `svrkit-http`/`svrkit-axum`/`axum` 及 HTTP/Problem 策略符号。 | 机械门禁 | [xtask/src/audit/mod.rs](../xtask/src/audit/mod.rs) |
+| **双端 SQL 占位符审计** | `crates/infra/db/src/**`（除专属驱动模块）与 `crates/mech/*/src/sql*` 禁止 SQLite 专属 `?`/`?N`，要求 `$1..$N` 首次出现严格连续升序，保障 SQLite/PG 位置绑定 100% 等价。 | 机械门禁 | [xtask/src/audit/sql.rs](../xtask/src/audit/sql.rs) |
 | **Prelude 符号预算** | 根 [src/prelude.rs](../src/prelude.rs) 公开导出符号数 `<= 15`，禁止 glob 重导出。 | 机械门禁 | [xtask/src/audit/mod.rs](../xtask/src/audit/mod.rs) |
 | **单文件 SLOC 护栏** | 单个生产 `.rs` 文件去注释/测试后 AST 代码行数 `<= 1400`。 | 机械门禁 | [xtask/src/audit/mod.rs](../xtask/src/audit/mod.rs) + [xtask/src/sloc.rs](../xtask/src/sloc.rs) |
 | **`SK-AR-03`** | **数据策略与静态泛型优先**：跨项目差异以值类型建模；热路径中间件（`iam::tower::AuthenticateLayer<A, F>`、`mcp_gateway::McpGatewayLayer<V = ErasedBearerVerifier>`）优先静态泛型单态化，仅在调用方主动擦除类型时退化为 `Arc<dyn ...>`。 | 人工评审 | 公共 API 评审 |
@@ -118,17 +118,17 @@ crates/mech/iam/src/
 
 ### 2.1 能力归属总览
 
-| 能力 | 内核 / 纯核（零 Tokio） | 运行时 / 协议适配 | SQLite 参考实现 | PostgreSQL 参考实现 |
-| :--- | :--- | :--- | :--- | :--- |
-| **Idempotency** | `svrkit::core::idempotency` | `svrkit::http::idempotency` / `axum::request` | `svrkit::sqlite::SqliteIdempotencyStore` | `svrkit::postgres::PgIdempotencyStore` |
-| **Outbox** | `svrkit::core::outbox` (`outbox`) | `svrkit::runtime::outbox::{OutboxStore,DynOutboxStore,OutboxWorker}` | `svrkit::sqlite::{SqliteOutboxStore,SqliteOutboxPoolStore}` | `svrkit::postgres::{PgOutboxStore,PgOutboxPoolStore}` |
-| **IAM** | `svrkit::iam::{principal,credential,identity,access,audit,port,engine}` | `svrkit::iam::{tower,axum}` | `svrkit::iam::sqlite::{SqliteIamStore,SqliteIamPoolStore}` | `svrkit::iam::postgres::{PgIamStore,PgIamPoolStore}` |
-| **Ledger** | `svrkit::ledger::{journal,hold,port}` | — | `svrkit::ledger::{SqliteLedgerStore,SqliteLedgerPoolStore}` | `svrkit::ledger::{PgLedgerStore,PgLedgerPoolStore}` |
-| **Payment** | `svrkit::payment::{intent,reconcile,port}` | — | `svrkit::payment::{SqlitePaymentStore,SqlitePaymentPoolStore}` | `svrkit::payment::{PgPaymentStore,PgPaymentPoolStore}` |
-| **Workflow** | `svrkit::workflow::{fsm,approval,port}` | — | `svrkit::workflow::{SqliteWorkflowStore,SqliteWorkflowPoolStore}` | `svrkit::workflow::{PgWorkflowStore,PgWorkflowPoolStore}` |
-| **Notify** | `svrkit::notify::{message,template,signing,port}` | `svrkit::notify::providers` (`notify-http`) | — | — |
-| **LLM** | `svrkit::llm::{chat,codec,port}` | `svrkit::llm::LlmClient` (`http-client`) | — | — |
-| **CSRF / Webhook / SSE / URL** | `svrkit::http::{csrf,webhook,sse,url,outbound}` | `svrkit::axum::{security,webhook,response}` | — | — |
+| 能力 | 内核 / 纯核（零 Tokio） | 运行时 / 协议适配 | 统一 SQLite + PostgreSQL 参考实现（`sqlx 0.8`） |
+| :--- | :--- | :--- | :--- |
+| **Idempotency** | `svrkit::core::idempotency` | `svrkit::http::idempotency` / `axum::request` | `svrkit::db::DbIdempotencyStore` |
+| **Outbox** | `svrkit::core::outbox` (`outbox`) | `svrkit::runtime::outbox::{OutboxStore,DynOutboxStore,OutboxWorker}` | `svrkit::db::{DbOutboxStore,DbOutboxPoolStore}` |
+| **IAM** | `svrkit::iam::{principal,credential,identity,access,audit,port,engine}` | `svrkit::iam::{tower,axum,password_service}` | `svrkit::iam::sql::{SqlIamStore,SqlIamPoolStore}` |
+| **Ledger** | `svrkit::ledger::{journal,hold,port}` | — | `svrkit::ledger::sql::{SqlLedgerStore,SqlLedgerPoolStore}` |
+| **Payment** | `svrkit::payment::{intent,reconcile,port}` | — | `svrkit::payment::sql::{SqlPaymentStore,SqlPaymentPoolStore}` |
+| **Workflow** | `svrkit::workflow::{fsm,approval,port}` | — | `svrkit::workflow::sql::{SqlWorkflowStore,SqlWorkflowPoolStore}` |
+| **Notify** | `svrkit::notify::{message,template,signing,port}` | `svrkit::notify::providers` (`notify-http`) | — |
+| **LLM** | `svrkit::llm::{chat,codec,port}` | `svrkit::llm::LlmClient` (`http-client`) | — |
+| **CSRF / Webhook / SSE / URL** | `svrkit::http::{csrf,webhook,sse,url,outbound}` | `svrkit::axum::{security,webhook,response}` | — |
 
 ---
 
@@ -222,10 +222,9 @@ crates/mech/iam/src/
 
 ### 6.3 持久化契约、所有权与 PG 一次性库纪律
 
-- **`svrkit-sqlite`**（[crates/infra/sqlite/src/lib.rs](../crates/infra/sqlite/src/lib.rs)）：文件模式 `1` 专用 `IMMEDIATE` 写连接 + `N` 只读 WAL 连接（`PRAGMA query_only = ON`）；仅包含 `_schema_migrations`、`idempotency_receipts` 与可选 `outbox_jobs`（`outbox` 特性），幂等表 DDL 由应用通过 `SqliteIdempotencyStore::new().schema_ddl()` / `.migration(version)` 显式纳入。
-- **`svrkit-postgres`**（[crates/infra/postgres/src/lib.rs](../crates/infra/postgres/src/lib.rs)）：`PgPoolConfig::hardened` 强制 `SET search_path = pg_catalog` 与连接超时钳制；仅包含基础设施表及 `sqlstate` 纯分类与只读/幂等事务重试辅助。
+- **`svrkit-db`**（[crates/infra/db/src/lib.rs](../crates/infra/db/src/lib.rs)）：100% `sqlx 0.8` 统一数据库基座，支持正交开启 `sqlite` 与 `postgres`。SQLite 文件模式维护 `1` 专用 `IMMEDIATE` 写池 + `N` 只读 WAL 池（`PRAGMA query_only = ON`），`:memory:` 退化为单连接保活池；PostgreSQL 硬化池强制 `SET search_path = pg_catalog, "{app_schema}"`（或纯 `pg_catalog`）与超时钳制及 `after_release` 脏连接驱逐。仅保留 `_schema_migrations`、`idempotency_receipts` 与可选 `outbox_jobs` 三张基础设施表，共享同一个 `&mut DbTx` 支撑跨业务表与多机制单事务原子提交。
 - **三态重试分类**：`DataIntegrityError` 首行短路为 `RetryClass::Permanent`；提交期不确定失败归类 `RetryClass::UnknownOutcome`，严禁盲重试。
-- **PG 一次性测试库纪律**：`xtask verify` 在注入 `SVRKIT_TEST_PG_URL` 时通过表驱动 `PG_GATE_TARGETS` 覆盖全部 5 个 PG 契约目标：`svrkit-postgres --all-features`、`svrkit-iam --features identity,access,postgres,testing`、`svrkit-ledger --features postgres,testing`、`svrkit-payment --features postgres,testing`、`svrkit-workflow --features postgres,testing`。所有测试必须仅指向专用一次性测试数据库；未设变量时显式记为 `skipped (SVRKIT_TEST_PG_URL unset)`。
+- **PG 一次性测试库纪律**：`xtask verify` 在注入 `SVRKIT_TEST_PG_URL` 时通过表驱动 `PG_GATE_TARGETS` 覆盖全部 5 个 PG 契约目标：`svrkit-db --all-features`、`svrkit-iam --features identity,access,postgres,testing`、`svrkit-ledger --features postgres,testing`、`svrkit-payment --features postgres,testing`、`svrkit-workflow --features postgres,testing`。所有测试必须仅指向专用一次性测试数据库；未设变量时显式记为 `skipped (SVRKIT_TEST_PG_URL unset)`。
 
 ### 6.4 出站传输、OIDC、LLM、对象存储与 MCP 安全边界
 

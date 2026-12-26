@@ -1,6 +1,6 @@
-# `tproject` 服务端渐进迁移指南（`svrkit` 0.5）
+# `tproject` 服务端渐进迁移指南（`svrkit` 0.6）
 
-本文档面向 `tproject` 仓库，给出从平台层自研基础设施渐进替换为 `svrkit` 0.5 的模块/类型对应表、脱敏与行为差异、未覆盖边界、分阶段替换顺序及每步独立回滚策略。分层实践与反例见 [`docs/dop-fcis-guide.md`](../dop-fcis-guide.md)。
+本文档面向 `tproject` 仓库，给出从平台层自研基础设施渐进替换为 `svrkit` 0.6 的模块/类型对应表、脱敏与行为差异、未覆盖边界、分阶段替换顺序及每步独立回滚策略。分层实践与反例见 [`docs/dop-fcis-guide.md`](../dop-fcis-guide.md)。
 
 > **核心原则：不要求任何领域层依赖 `svrkit`。**
 > `crates/foundation/{primitives,document,spreadsheet}`、`crates/erp/*`、`crates/epm/*`、`crates/datahub/*` 及 `crates/platform/{access,lineage,metrics,settings,workflow}` 等业务/领域 crate **全部保持零 `svrkit` 依赖**；仅在 `crates/platform/{transport,database,storage,agent::llm}`、`crates/foundation/security` 适配点及 `apps/server` 组合根按需替换。
@@ -31,13 +31,13 @@
 | `crates/platform/transport/src/sse.rs`：有界 SSE 流与取消令牌 | `svrkit::axum::response::{SseConfig, SseBackpressure, SseFrame, SequencedSseHub, spawn_sse_response, spawn_sequenced_sse_response, ManualSseClock}` + `svrkit::runtime::CancellationToken` | `axum` | 强制有界背压、生产者/订阅者解耦、可控时钟心跳、`no-store` + `x-accel-buffering: no` |
 | `crates/platform/transport/src/openapi/{mod,validate,security}.rs`：`merge_owned`, `validate_openapi`, `assert_all_local_refs_resolve`, `assert_openapi_security_closure`, `PublicOpenApiPath`, Scalar UI | `svrkit::openapi::{UtoipaMerger, merge_utoipa_documents, audit_openapi_31_with_policy, audit_security_closure, PublicOpenApiPath, verify_or_export_openapi, scalar_docs_router}` | `openapi-utoipa`, `openapi-scalar` | 正确处理顶层 `security` 继承、Operation 覆盖、`security: []` 与含 `{}` 可选匿名语义 |
 
-### 1.2 Database（PostgreSQL）、阻塞执行器舱壁与幂等
+### 1.2 Database（统一 `svrkit::db` / PostgreSQL）、阻塞执行器舱壁与幂等
 
-| `tproject` 现有模块 / 类型 | `svrkit` 0.5 对应模块 / 类型 | 所需 Feature | 说明 |
+| `tproject` 现有模块 / 类型 | `svrkit` 0.6 对应模块 / 类型 | 所需 Feature | 说明 |
 | :--- | :--- | :--- | :--- |
-| `crates/platform/database/src/connection/{pool,roles,migrations,sql}.rs`：硬化 `PgPool`、角色校验、迁移校验、批量 `UNNEST` 边界检查 | `svrkit::postgres::{PgPoolConfig, PgSessionConfig, connect_pool, connect_pool_with_role_check, verify_runtime_role, RuntimeRolePolicy, DbPrivilegePolicy, TablePrivilegeRule, TablePrivileges, verify_migration_inventory, database_readiness_probe, register_database_readiness_probe, assert_unnest_bounds!}` | `postgres` | 强制 `search_path = pg_catalog`、`statement_timeout`/`lock_timeout`/`idle_in_transaction_session_timeout` 与 `after_release` 脏事务检查；`RuntimeRolePolicy`（别名 `DbPrivilegePolicy`）支持声明式 `TablePrivilegeRule` / `with_insert_update_tables`（`SELECT+INSERT+UPDATE` 禁 `DELETE`）；`register_database_readiness_probe` 可直接注册到 `ctx.readiness`（使用 `PgIamStore` 时须将 `iam_accounts` / `iam_sessions` 纳入 `mutable_tables` 或 `TablePrivileges::MUTABLE`） |
-| `crates/platform/database/src/idempotency.rs`：`IdempotencyScope`, `pg_advisory_xact_lock` 单条与批量收据存储 | `svrkit::core::IdempotencyScope` + `svrkit::postgres::{PgIdempotencyStore, IdempotencyRequest, IdempotencyReceipt, IdempotencyReplay, NewIdempotencyReceipt, PgIdempotencyError}` + `svrkit::http::IdempotencyMismatchPolicy` | `postgres`, `http` | 锁与 `SELECT` 分立两条语句保证 `READ COMMITTED` 新鲜快照，批量按规范序加锁防死锁；**PG 适配器只做存取与协议无关裁决**（`PgIdempotencyError::Mismatch`/`Corrupt`），HTTP 422/409 由边缘 `IdempotencyMismatchPolicy` 投影 |
-| `crates/platform/database/src/retry.rs`：`RetryClass`, `ClassifyRetry`, `is_temporary`, SQLSTATE 分类 | `svrkit::core::{RetryClass, ClassifyRetry, CommitPhase}` + `svrkit::postgres::{classify_sqlstate_in_phase, classify_sqlx_error, classify_sqlx_error_in_phase, PgSqlxError, retry_read_only_tx, retry_idempotent_tx, retry_transaction}` | `postgres` | **注意**：遵循孤儿规则，不直接 `impl ClassifyRetry for sqlx::Error`，改用 `classify_sqlx_error` / `PgSqlxError`；支持三态 `RetryClass::UnknownOutcome` |
+| `crates/platform/database/src/connection/{pool,roles,migrations,sql}.rs`：硬化 `PgPool`、角色校验、迁移校验 | `svrkit::db::{Db, DbConfig, PgPoolConfig, PgSessionConfig, Migration}` + `svrkit::db::postgres::{verify_runtime_role, RuntimeRolePolicy, DbPrivilegePolicy, TablePrivilegeRule, TablePrivileges}` | `postgres` | 强制 `search_path = pg_catalog, "{app_schema}"`（或纯 `pg_catalog`）、`statement_timeout`/`lock_timeout`/`idle_in_transaction_session_timeout` 与 `after_release` 脏事务驱逐；`RuntimeRolePolicy` 支持声明式 `TablePrivilegeRule` / `with_insert_update_tables`；`Db::register_readiness_probe` 直接接入 `ctx.readiness` |
+| `crates/platform/database/src/idempotency.rs`：`IdempotencyScope`, `pg_advisory_xact_lock` 收据存储 | `svrkit::core::{IdempotencyScope, IdempotencyReceipt, IdempotentExecution}` + `svrkit::db::DbIdempotencyStore` + `svrkit::http::IdempotencyMismatchPolicy` | `postgres`, `http` | `0.6.0` 已按 `D0.6-2` 彻底退役原 `resource_id uuid NOT NULL` `UNNEST` 批量特化表，统一收口至跨后端标准 `DbIdempotencyStore`（PG 内置事务咨询锁）；`tproject` 需在后续整改中对齐标准收据表 |
+| `crates/platform/database/src/retry.rs`：`RetryClass`, `ClassifyRetry`, `is_temporary`, SQLSTATE 分类 | `svrkit::core::{RetryClass, ClassifyRetry, CommitPhase}` + `svrkit::db::{classify_sqlstate_in_phase, classify_sqlx_error, classify_sqlx_error_in_phase, DbSqlxError, retry_read_only_tx, retry_idempotent_tx, retry_transaction}` | `postgres` | 遵循孤儿规则，使用 `classify_sqlx_error` / `DbSqlxError`；支持三态 `RetryClass::UnknownOutcome` |
 | `crates/platform/database/src/admission.rs`：CPU 并发信号量舱壁 | `svrkit::runtime::{BlockingExecutor, BlockingExecutorConfig, BlockingContext, BlockingOptions, BlockingError}` | `runtime`（`axum`/`server` 已含） | `OwnedSemaphorePermit` 移入 `spawn_blocking` 闭包持有至退出/panic，防过载；支持 `BlockingContext::checkpoint()` 协作取消与排队统计 |
 
 ### 1.3 Config、Object Store、出站 HTTP / LLM 客户端
@@ -102,9 +102,9 @@ pub fn tproject_mcp_error_policy() -> McpErrorPolicy {
 
 1. **所有非白名单 `5xx` 统一 Fail-Closed 收紧**：`tproject` 现状仅脱敏 `500 Internal`，而 `502`/`503`/`504` 透传原 `code`/`title`/`agent_hint`；`svrkit::http::render_problem` 对除 `DataIntegrityError`（`500 corrupt_fact`）与 `ApplicationError::service_not_ready`（`503 SERVICE_NOT_READY`）外的所有 `5xx` 均强制脱敏为 `INTERNAL_ERROR` + `fallback_5xx_title`，剥离 `detail`/`hint`/自定义 `type`（含 `about:blank`）。`4xx` 保留自定义 `type` 与 `requestId`。
 2. **默认 Fail-Closed 日志脱敏**：0.3 已移除旧兼容 `ErrorChain`，统一采用 `svrkit::core::SafeDiagnostic`（`DiagnosticRedactor` 未命中时输出 `"redacted_diagnostic"`，`DataIntegrityError` 仅记录 `corrupt_fact(entity.field)`）。
-3. **三态重试 `UnknownOutcome` 与孤儿规则**：`RetryClass::UnknownOutcome` 表示提交期不确定失败，严禁盲重试；因孤儿规则不直接 `impl ClassifyRetry for sqlx::Error`，改用 `svrkit::postgres::{classify_sqlx_error, classify_sqlx_error_in_phase, PgSqlxError}`。
-4. **OpenAPI Schema、SSE 错误帧与分离后的 LLM 错误**：`ProblemDetails` 不派生 `utoipa::ToSchema` / `IntoResponses` 且无 `to_sse_problem_json()`，需在 `transport` 边缘保留薄镜像/辅助；多协议与流式 LLM 独立于 `svrkit::llm` 并统一返回 `LlmError`。
-5. **幂等表模式对齐与验收边界**：`PgIdempotencyStore` 约定主键 `(scope_kind, scope_key, resource_kind, idempotency_key)` 与 8 列结构（含 32 字节 `command_digest`、`resource_id uuid`、`receipt_payload jsonb`），仅返回协议无关结果，由 HTTP 边缘 `IdempotencyMismatchPolicy` 投影。`svrkit` 兼容性套件仅覆盖受声明契约子集，**不代表外部 `tproject` 仓库已完成迁移或真实端到端回归**。
+3. **三态重试 `UnknownOutcome` 与孤儿规则**：`RetryClass::UnknownOutcome` 表示提交期不确定失败，严禁盲重试；因孤儿规则不直接 `impl ClassifyRetry for sqlx::Error`，改用 `svrkit::db::{classify_sqlx_error, classify_sqlx_error_in_phase, DbSqlxError}`。
+4. **OpenAPI Schema、SSE 错误帧与分离后的 LLM 错误**：`0.6.0` 起开启 `openapi-utoipa` / `openapi-schemars` 即可直接获得 `ProblemDetails`、`TypedId`、`EpochMs`、`PageLimit`、`CursorPage`、`NumberedPage` 与 `Money` 的原生 Schema（无需手抄镜像结构体）；多协议与流式 LLM 独立于 `svrkit::llm` 并统一返回 `LlmError`。
+5. **幂等表模式对齐与验收边界**：`0.6.0` 统一为 `DbIdempotencyStore`（退役原 PG UUID 批量特化接口），仅返回协议无关 `IdempotentExecution`，由路由级 `IdempotencyMismatchPolicy` 投影。`svrkit` 兼容性套件仅覆盖受声明契约子集，**不代表外部 `tproject` 仓库已完成迁移或真实端到端回归**。
 
 ---
 
@@ -136,10 +136,10 @@ pub fn tproject_mcp_error_policy() -> McpErrorPolicy {
 ### 每阶段必跑验证
 
 1. 在 `tproject` 仓库运行现有单元/集成测试与 OpenAPI 安全闭合/快照漂移校验。
-2. 针对 `svrkit-postgres` 底层行为，在**专门一次性测试 PostgreSQL 实例**上执行：
+2. 针对 `svrkit-db` PostgreSQL 底层行为，在**专门一次性测试 PostgreSQL 实例**上执行：
    ```bash
    SVRKIT_TEST_PG_URL="postgres://postgres:postgres@127.0.0.1:5432/svrkit_disposable_test" \
-     cargo test -p svrkit-postgres --test postgres -- --ignored
+     cargo test -p svrkit-db --all-features --test postgres -- --ignored
    ```
    （严禁指向共享或生产库；若未运行须显式标注 `skipped (SVRKIT_TEST_PG_URL unset)`。）
 3. 检查 `cargo tree` 确认 `crates/erp/*`、`crates/epm/*`、`crates/datahub/*` 与 `primitives` 均未产生对 `svrkit` 的依赖。

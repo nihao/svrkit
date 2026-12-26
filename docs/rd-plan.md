@@ -1,8 +1,42 @@
 # `svrkit` 研发实施计划与交付验收记录
 
 > **【版本与归档说明】**
-> 本文第 0 节记录 **`0.5.0`（Wave 0–4 全仓目录薄门面同构、编译期领域状态不变量闭合、`<Port>`/`Dyn<Port>` 双轨范式统一与 `xtask check-arch` 秒级门禁）** 及 **`0.4.0`（S0–S10）** 交付验收记录；升级对照见 [docs/migration/0.4-to-0.5.md](migration/0.4-to-0.5.md) 与 [docs/migration/0.3-to-0.4.md](migration/0.3-to-0.4.md)。
-> 第 1 节至第 4 节完整保留 **`0.2` 阶段（2026-12-24 验收）** 的历史实施计划与交付明细，仅供追溯参考。现行 `0.5.0` 使用与架构规范请以 [README.md](../README.md) 与 [docs/architecture.md](architecture.md) 为准。
+> 本文第 0 节记录 **`0.6.0`（Phase 0–5 调用侧 DX 收口、统一 `svrkit-db` 与机制单 SQL 化，已交付验收）**、**`0.5.0`（Wave 0–4 全仓目录薄门面同构、编译期领域状态不变量闭合、`<Port>`/`Dyn<Port>` 双轨范式统一与 `xtask check-arch` 秒级门禁）** 及 **`0.4.0`（S0–S10）** 交付验收记录；升级对照见 [docs/migration/0.5-to-0.6.md](migration/0.5-to-0.6.md)、[docs/migration/0.4-to-0.5.md](migration/0.4-to-0.5.md) 与 [docs/migration/0.3-to-0.4.md](migration/0.3-to-0.4.md)。
+> 第 1 节至第 4 节完整保留 **`0.2` 阶段（2026-12-24 验收）** 的历史实施计划与交付明细，仅供追溯参考。现行 `0.6.0` 使用与架构规范请以 [README.md](../README.md) 与 [docs/architecture.md](architecture.md) 为准。
+
+---
+
+## 0B. `0.6.0` 研发推进计划（Phase 0–5，已冻结决策）
+
+### 0B.1 已锁定的架构裁决（`D0.6-1` – `D0.6-8`）
+
+| 编号 | 裁决内容 |
+| :--- | :--- |
+| **D0.6-1（数据库驱动合包与按需 Feature）** | 淘汰 `rusqlite`，将 `svrkit-sqlite` 与 `svrkit-postgres` 合并为单一 `infra` 子包 `svrkit-db`（100% `sqlx 0.8`，`default = []`），支持正交按需启用 `sqlite` / `postgres` 驱动（可单开或双开）；根包 `svrkit` 保留既有 Feature 名 `sqlite` / `postgres` 分别转发至 `svrkit-db/{sqlite,postgres}` 及各持久化机制适配器（遵循 `FORBIDDEN_LEGACY_FEATURES` 不恢复 `db-sqlite` / `db-postgres`）。 |
+| **D0.6-2（旧 UUID 批量幂等彻底退役）** | `0.6.0` 彻底退役原 `PgIdempotencyStore` 强绑 `resource_id uuid NOT NULL` 的 `UNNEST` 批量收据表与接口，统一收口到跨后端标准 `DbIdempotencyStore`（`tproject` 将在本仓 `0.6.0` 重构完成后单独整改适配）。 |
+| **D0.6-3（PG `search_path` 硬化与取消安全）** | PG 会话锁定 `SET search_path = pg_catalog, "{app_schema}"`（`pg_catalog` 始终在首位以防函数/操作符遮蔽，并保留纯 `pg_catalog` 严格模式），`after_release` 与 readiness 探针精确核验配置值；SQLite 文件模式维护 `1` 个 `IMMEDIATE` 写池 + `N` 个 `PRAGMA query_only = ON` 读池，`:memory:` 明确退化为单连接保活池；增补 `.await` 挂起点中途 `drop` 的取消安全对抗测试。 |
+| **D0.6-4（纯核零 `sqlx` 与孤儿规则合规）** | 严格维护 `svrkit-core` / `svrkit-http` 的 `SK-AR-02` 纯核零 `sqlx` 边界；不跨包违反 Rust 孤儿规则，改由 `svrkit-core` 补齐 `EpochMs` / `IdempotencyKey` / `CurrencyCode` / `MinorAmount` 的 `TryFrom`（与既有 `TypedId::try_from` 对齐），在 `svrkit-db` 统一行解码与 `#[sqlx(try_from)]` 桥接中自动将脏值熔断为 `DataIntegrityError`（`500 corrupt_fact` + `RetryClass::Permanent`）。全仓内置表统一双端兼容列类型子集（时间戳 `BIGINT` 存 `EpochMs`、ID `TEXT`），高层 API 统一以 `EpochMs` + `&impl Clock` 为主标准。 |
+| **D0.6-5（OpenAPI 可选 Schema）** | `svrkit-core` 与 `svrkit-http` 新增严格可选 `utoipa` / `schemars` 特性（`default = []`，零运行时依赖），覆盖 `TypedId`、`EpochMs`、`PageLimit`、`CursorPage`、`NumberedPage`、`Money` 与 `ProblemDetails`。 |
+| **D0.6-6（Axum DX 与 `prelude` 预算守恒）** | `svrkit-axum` 新增 `IntoApiResult`（`.into_api()?`）、`CursorQuery<C>`、`NumberedQuery`、路由级 `IdempotencyMismatchPolicy` 注入与 `RouterBuilder::with_health`；优化既有 `Path<T>` 错误映射（不新增重名 `TypedPath`）；`src/prelude.rs` 以 `IntoApiResult` 替换 `health_router`，严格保持 `<= 15` 符号预算门禁。 |
+| **D0.6-7（IAM 整车化与分层边界）** | `svrkit-iam` 内置 `OpaqueSessionAuthenticator`（显式 Bearer/Cookie 提取策略并警示 CSRF）与 `SignedTokenAuthenticator`；`AccessEngine::require_access` 保持协议无关纯签名，在 `feature = "axum"` 侧提供请求上下文桥接（自动采 `correlation_id` 并按 `IamErrorPolicy` 映射 `401/403 + no-store`）；异步 `PasswordService`（基于 `BlockingExecutor`）挂于独立 async 组合门控，保 `iam-password` 零 Tokio；纳入 `G6` 门禁且认证/鉴权错误默认 fail-closed 脱敏。 |
+| **D0.6-8（`ObjectStore` 统一句柄与配置切片就近归属）** | `svrkit-object-store` 在 `feature = "backend"` 下提供零虚表枚举 `ObjectStore (LocalFs \| S3)`、`.register_readiness_probe` 与 `EpochMs` 预签名（LocalFs 未配置签名基址时 Fail-Closed）；配置切片遵循 `R1` / `G3` 就近归属（`svrkit-config` 仅沉淀通用解析/校验原语，`DbConfig` / `ObjectStoreConfig` / `ServerConfig` / `TelemetryConfig` 分别归属各自 crate 并实现 `Deserialize` + `.validate(&mut ConfigIssues)`）。 |
+
+### 0B.2 封板免改清单（Keep As-Is）
+
+- `svrkit-http`：仅对 `ProblemDetails` 增加可选 `utoipa` / `schemars` 派生，协议语义与目录布局不变。
+- `svrkit-http-client` / `svrkit-llm` / `svrkit-notify` / `svrkit-mcp-gateway`：架构封板不变（注：`NotifyTemplateError` 已实现 `From<NotifyTemplateError> for ApplicationError`）。
+- `svrkit-runtime` / `svrkit-testing`：仅在 `svrkit-runtime` 补齐 `TelemetryConfig` 反序列化切片、在 `svrkit-testing` 补齐 `Db::open_in_memory` 测试装配便捷入口。
+
+### 0B.3 分阶段研发推进表（Phase 0–5）
+
+| 阶段 | 范围 | 核心交付 | 阶段门禁 | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **Phase 0：原型验证** | 设计核验（`Db`/`DbTx` + 行解码原型） | 冻结 `svrkit-db` 双端查询执行层（`DbQuery` / `DbRow` 枚举分发 + `.as_sqlite()` / `.as_postgres()` 逃生舱）与 `TypedId`/`EpochMs` 零 `sqlx` 核依赖解码原型；确认全仓内置表双端兼容 DDL 规范。 | 原型 `cargo check` 通过、零孤儿规则冲突 | 已完成 |
+| **Phase 1：门禁先行** | `xtask/**` + 根 `Cargo.toml` | 1. 更新 `xtask` 角色矩阵与 `R5` DDL 白名单（驱动收口为 `svrkit-db`，维护 `sqlite`/`postgres` 根特性正交隔离）；<br>2. `G6` 纳入 `crates/mech/iam`，移除 `PresignError` / `RangeError` / `TxRetryError` 豁免；<br>3. 新增双端共享 SQL 模块的 `$1..$N` 位置绑定 AST 校验（排除 PG 专属模块）。 | `cargo test --locked -p xtask` 全绿 | 已完成 |
+| **Phase 2：内核与协议闭环** | `crates/kernel/{core,config,http}` + `crates/infra/openapi` | 1. `core` 上提 `IdempotencyReceipt<T>` 与 `OutboxFailure`，补齐核心值类型 `TryFrom`；<br>2. `core` + `http` 增加可选 `utoipa` / `schemars` 特性并在根包转发；<br>3. `config` 沉淀通用反序列化/校验原语（不越层引入 `infra`/`host` 配置）。 | `cargo test --locked -p svrkit-core -p svrkit-config -p svrkit-http -p svrkit-openapi --all-features` + `xtask check-arch` | 已完成 |
+| **Phase 3：`svrkit-db` 与 `ObjectStore`** | `crates/infra/{db,object-store}`（退役 `sqlite`/`postgres`） | 1. 落地 `svrkit-db`（`sqlx 0.8`，`sqlite`/`postgres`/`outbox` 正交特性）：`Db` / `DbTx`、`DbConfig`、`DbMigrator`、`DbIdempotencyStore`、`DbOutboxStore`、`TxRetryPolicy`（含 `DuringCommit` `UnknownOutcome`）；彻底移除旧 UUID 批量幂等；<br>2. 补齐 `.await` 中途 `drop` 取消安全测试与脏数据解码 `CorruptFact` 熔断测试；<br>3. `object-store` 落地 `ObjectStore (LocalFs \| S3)`、`ObjectStoreConfig`、`EpochMs` 预签名（LocalFs Fail-Closed）及 `PresignError` / `RangeError` 错误收敛。 | `cargo test --locked -p svrkit-db -p svrkit-object-store --all-features` + `SVRKIT_TEST_PG_URL` 实库测试 | 已完成 |
+| **Phase 4：机制单 SQL 与 IAM 整车化** | `crates/mech/{iam,ledger,payment,workflow}` | 1. 四大持久化机制合并 `src/sqlite/` + `src/postgres/` 为单份 `src/sql/`（暴露 `&mut DbTx` 事务级 `Sql<Domain>Store` 支持跨机制单事务 + 池级 `Sql<Domain>PoolStore` 实现 `<Port>`），统一双端 Schema；<br>2. `iam` 落地 `OpaqueSessionAuthenticator`、`SignedTokenAuthenticator`、`engine::require_access` + `axum::require_access`、异步 `PasswordService`（保 `iam-password` 零 Tokio）与 fail-closed G6 错误收敛。 | 全部 `mech/*` 在 Memory + SQLite WAL/`:memory:` + `SVRKIT_TEST_PG_URL` 三端契约全绿 | 已完成 |
+| **Phase 5：Axum DX、示例重写与终验** | `crates/infra/axum`、`crates/kernel/runtime`、`crates/host/{server,testing}`、根门面、`examples/**`、`compat/**`、`docs/**` | 1. `svrkit-axum` 落地 `IntoApiResult`、`CursorQuery<C>`、`NumberedQuery`、增强 `Path<T>`、路由级 `IdempotencyMismatchPolicy` 与 `RouterBuilder::with_health`；`src/prelude.rs` 替换 `health_router` → `IntoApiResult`（守住 `<= 15` 预算）；<br>2. 就近落地 `HttpServerConfig` / `TelemetryConfig` 与 `svrkit-testing` `open_in_memory_db` 装配；<br>3. 重写 `examples/modular-fcis-api` 验证同一套业务代码按 `DATABASE_URL` 无缝切换 `:memory:` / SQLite WAL / PG；<br>4. 清理 `compat/` 旧 UUID 批量幂等用例，更新 `README.md`、`docs/architecture.md`、`docs/downstream/{sport,tproject}.md` 与新增 `docs/migration/0.5-to-0.6.md`，升版 `0.6.0`。 | `cargo run --locked -p xtask -- verify` + `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --all-features` 全绿 | 已完成 |
 
 ---
 
