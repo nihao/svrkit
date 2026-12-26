@@ -4,8 +4,9 @@
 //! - **Pure payment core**: exhaustive `PaymentIntent` / `RefundIntent` FSM, cumulative refund
 //!   ceiling (`refunded_minor + pending_refund_minor <= captured_minor`), monotonic out-of-order
 //!   notification convergence, and settlement reconciliation.
-//! - [`gateway`]: 4-method RPITIT [`AsyncPaymentGateway`] + object-safe [`PaymentGateway`] with
-//!   merchant trade/refund numbers as first-class query keys and protocol-neutral [`NextAction`].
+//! - [`port`]: 4-method RPITIT [`AsyncPaymentGateway`] + object-safe [`PaymentGateway`] +
+//!   [`PaymentStore`] with merchant trade/refund numbers as first-class query keys and
+//!   protocol-neutral [`NextAction`].
 //! - [`sqlite`] (`sqlite` feature): in-transaction SQLite persistence adapter with `CHECK` +
 //!   conditional-update over-refund protection and atomic `provider_event_id` deduplication.
 //! - [`postgres`] (`postgres` feature): schema-qualified PostgreSQL persistence adapter with

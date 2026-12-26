@@ -3,24 +3,25 @@
 //!
 //! Public APIs are organized strictly by namespaced module re-exports gated by Cargo features:
 //!
-//! - **Zero-Tokio core** (always enabled): [`core`] (semantic errors, idempotency, pagination,
+//! - **Zero-Tokio kernel** (always enabled): [`core`] (semantic errors, idempotency, pagination,
 //!   crypto, retry classification, typed IDs/timestamps; opt-in `money` for exact minor-unit
 //!   arithmetic and `outbox` for transactional outbox domain model, worker, and SQL stores),
 //!   [`config`] (settings validation, `${ENV}` templates, redacted secrets, optional
-//!   `toml`/`dotenv`), and [`runtime`] (`EpochClock`, `CancellationToken`, pure readiness; enable
-//!   `runtime` for Tokio lifecycle, `ReadinessRegistry`, `TaskSupervisor`, and bounded blocking
-//!   executors).
+//!   `toml`/`dotenv`), and [`runtime`] (`EpochClock`, `CancellationToken`, pure readiness, plus
+//!   optional `telemetry` and `rustls-ring` process bootstrap; enable `runtime` for Tokio
+//!   lifecycle, `ReadinessRegistry`, `TaskSupervisor`, and bounded blocking executors).
 //! - **Pure HTTP protocol** (`http`, zero Axum/Tokio): RFC 9457 Problem Details and HTTP status
-//!   projection, `409`/`422` idempotency mismatch mapping, origin/cookie rules, ETags, and safe
-//!   `Content-Disposition` formatting.
-//! - **Web & server composition**:
+//!   projection, `409`/`422` idempotency mismatch mapping, origin/cookie/CSRF rules, strict
+//!   `HttpBaseUrl` hygiene, `OutboundUrlPolicy`, webhook HMAC verification, ETags, safe
+//!   `Content-Disposition` formatting, and incremental SSE decoding.
+//! - **Web & host composition**:
 //!   - `axum`: assemble routes with `svrkit::axum::routing::RouterBuilder::new()` (recommended
-//!     `HttpDefaults` security headers, limits, timeouts, and `404`/`405` Problem fallbacks) or
-//!     `RouterBuilder::bare()` (raw Axum), isolated `RouteGroup`s, `response::ApiError`, and
-//!     `health::health_router`.
+//!     `HttpDefaults` 1 MiB body limit, 512 global in-flight guardrail with health-probe
+//!     exemption, 15s header timeout, security headers, single span, and `404`/`405` Problem
+//!     fallbacks) or `RouterBuilder::bare()` (raw Axum), isolated `RouteGroup`s,
+//!     `response::ApiError`, and `health::health_router`.
 //!   - `server` (default): run any built router with `svrkit::server::Server`, `StartupContext`,
-//!     and `ServerParts` for graceful drain and supervised task cleanup (plus optional `telemetry`
-//!     and `rustls-ring`).
+//!     and `ServerParts` for graceful drain and supervised task cleanup.
 //!   - `testing`: drive routers in-process with `svrkit::testing::{TestContext, TestClient}`
 //!     sharing one controllable clock, readiness registry, and metrics collector.
 //! - **Optional adapters**: `iam` (composes `iam-access` + `iam-identity`, with stateless

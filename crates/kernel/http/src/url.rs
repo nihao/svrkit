@@ -329,7 +329,7 @@ impl HttpBaseUrl {
     /// [`Self::with_query_pairs`] (for example `"/v3/orders?mchid=123"` or `"/"`).
     ///
     /// Outbound signers use this method so signed request targets match the bytes transmitted by
-    /// [`crate::JsonTransport`] identically.
+    /// `svrkit_http_client::JsonTransport` identically.
     #[must_use]
     pub fn canonical_path_and_query(&self, pairs: &[(String, String)]) -> String {
         let full = self.with_query_pairs(pairs);

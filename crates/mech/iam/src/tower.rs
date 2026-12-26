@@ -3,7 +3,8 @@
 //! [`AuthenticateLayer<A, F>`] authenticates incoming `http::Request`s using a statically
 //! dispatched [`AsyncIdentityAuthenticator`] `A` (zero per-request heap allocation or vtable
 //! dispatch for the authenticator), evaluates the returned fact via
-//! [`crate::proto::identity::evaluate_identity`], injects [`VerifiedIdentity`] into request
+//! [`crate::proto::identity::evaluate_identity`], injects
+//! [`crate::proto::identity::VerifiedIdentity`] into request
 //! extensions on success, and delegates rejections to `F` without depending on Axum.
 
 #[cfg(feature = "identity")]
@@ -181,7 +182,8 @@ impl AsyncIdentityAuthenticator for ErasedAuthenticator {
 
 /// Static-generic Tower [`Layer`] authenticating requests via `A: AsyncIdentityAuthenticator`,
 /// evaluating [`evaluate_identity`] against `expected_binding` + `clock`, inserting
-/// [`VerifiedIdentity`] into request extensions, and rendering failures via `on_reject`.
+/// [`crate::proto::identity::VerifiedIdentity`] into request extensions, and rendering failures
+/// via `on_reject`.
 #[cfg(feature = "identity")]
 #[derive(Clone)]
 pub struct AuthenticateLayer<A, F> {
