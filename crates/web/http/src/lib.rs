@@ -13,8 +13,10 @@ pub mod disposition;
 pub mod etag;
 pub mod idempotency;
 pub mod origin;
+pub mod outbound;
 pub mod problem;
 pub mod sse;
+pub mod webhook;
 
 pub use disposition::format_content_disposition_attachment;
 pub use etag::{
@@ -33,6 +35,7 @@ pub use origin::{
     is_safe_http_method, parse_allowed_origins, validate_allowed_origins,
     validate_host_cookie_name,
 };
+pub use outbound::{OutboundUrlError, OutboundUrlPolicy};
 pub use problem::{
     ProblemAlias, ProblemDetails, ProblemInvalidParam, ProblemLegacyMirror, ProblemPolicy,
     ProblemRenderOptions, TraceIds, kind_status_code, render_problem, render_problem_with_options,
@@ -41,4 +44,9 @@ pub use problem::{
 pub use sse::{
     DEFAULT_MAX_SSE_EVENT_BYTES, SseDecodeError, SseDecoder, SseFrame, SseItem, encode_sse_comment,
     format_sse_comment, parse_sse_frames, parse_sse_items,
+};
+pub use webhook::{
+    DEFAULT_WEBHOOK_REPLAY_WINDOW_MS, DEFAULT_WEBHOOK_SIGNATURE_HEADER, HmacSha256WebhookVerifier,
+    ReplayWindow, VerifiedWebhookMeta, WebhookHeaders, WebhookVerificationError, WebhookVerifier,
+    sign_hmac_webhook_payload, verify_hmac_webhook_header,
 };

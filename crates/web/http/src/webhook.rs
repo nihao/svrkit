@@ -1,0 +1,437 @@
+//! Pure, zero-Tokio inbound webhook signature verification and replay-window primitives.
+//!
+//! Supports arbitrary multi-header signature schemes (such as HMAC-SHA256 `t=...,v1=...`,
+//! RSA/ECDSA payment gateway callbacks, etc.) through the synchronous [`WebhookVerifier`]
+//! contract without pulling heavy asymmetric crypto dependencies into `svrkit-http`.
+
+use svrkit_core::crypto::{constant_time_eq, hex_lower, hmac_sha256};
+use svrkit_core::{EpochMs, EpochSecs, SecretString};
+
+/// Default HTTP signature header inspected by [`HmacSha256WebhookVerifier`].
+pub const DEFAULT_WEBHOOK_SIGNATURE_HEADER: &str = "x-webhook-signature";
+
+/// Default webhook replay tolerance (`5` minutes in milliseconds).
+pub const DEFAULT_WEBHOOK_REPLAY_WINDOW_MS: i64 = 300_000;
+
+/// Fail-closed verification errors returned by [`WebhookVerifier`] and replay checks.
+///
+/// Error variants intentionally omit raw header values, secrets, and expected digests.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WebhookVerificationError {
+    #[error("missing required webhook header `{header}`")]
+    MissingHeader { header: &'static str },
+    #[error("duplicate webhook header `{header}`")]
+    DuplicateHeader { header: &'static str },
+    #[error("malformed webhook header `{header}`")]
+    MalformedHeader { header: &'static str },
+    #[error("webhook timestamp is outside the allowed replay window")]
+    TimestampOutOfWindow,
+    #[error("webhook signing key identifier is unknown")]
+    UnknownKeyId,
+    #[error("webhook signature verification failed")]
+    InvalidSignature,
+    #[error("webhook payload exceeds configured byte limit")]
+    PayloadTooLarge,
+    #[error("webhook verification failed: {0}")]
+    VerificationFailed(&'static str),
+}
+
+/// ASCII case-insensitive multi-header view over inbound HTTP headers.
+#[derive(Debug, Clone, Copy)]
+pub struct WebhookHeaders<'a> {
+    pairs: &'a [(String, String)],
+}
+
+impl<'a> WebhookHeaders<'a> {
+    #[must_use]
+    pub const fn from_pairs(pairs: &'a [(String, String)]) -> Self {
+        Self { pairs }
+    }
+
+    /// Returns the first header value matching `name` (ASCII case-insensitive).
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&'a str> {
+        self.pairs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Returns all header values matching `name` (ASCII case-insensitive) in arrival order.
+    #[must_use]
+    pub fn get_all(&self, name: &str) -> Vec<&'a str> {
+        self.pairs
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+
+    /// Requires exactly one non-empty header matching `name`, rejecting missing or duplicate
+    /// headers fail-closed.
+    pub fn require_single(&self, name: &'static str) -> Result<&'a str, WebhookVerificationError> {
+        let mut found: Option<&'a str> = None;
+        for (k, v) in self.pairs {
+            if k.eq_ignore_ascii_case(name) {
+                if found.is_some() {
+                    return Err(WebhookVerificationError::DuplicateHeader { header: name });
+                }
+                found = Some(v.as_str());
+            }
+        }
+        match found {
+            Some(v) if !v.trim().is_empty() => Ok(v),
+            Some(_) => Err(WebhookVerificationError::MalformedHeader { header: name }),
+            None => Err(WebhookVerificationError::MissingHeader { header: name }),
+        }
+    }
+
+    /// Iterates over all `(name, value)` header pairs.
+    pub fn iter(&self) -> impl Iterator<Item = (&'a str, &'a str)> {
+        self.pairs.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+}
+
+/// Explicit symmetric replay skew tolerance evaluated against an injected [`EpochMs`] clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayWindow {
+    max_skew_ms: i64,
+}
+
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self {
+            max_skew_ms: DEFAULT_WEBHOOK_REPLAY_WINDOW_MS,
+        }
+    }
+}
+
+impl ReplayWindow {
+    /// Creates a replay window accepting timestamps within `±max_skew_ms` of `now`.
+    #[must_use]
+    pub fn from_millis(max_skew_ms: u64) -> Self {
+        Self {
+            max_skew_ms: i64::try_from(max_skew_ms).unwrap_or(i64::MAX),
+        }
+    }
+
+    /// Creates a replay window accepting timestamps within `±max_skew_secs` of `now`.
+    #[must_use]
+    pub fn from_secs(max_skew_secs: u64) -> Self {
+        Self::from_millis(max_skew_secs.saturating_mul(1_000))
+    }
+
+    #[must_use]
+    pub const fn max_skew_ms(self) -> i64 {
+        self.max_skew_ms
+    }
+
+    /// Verifies that `|now - timestamp| <= max_skew_ms`.
+    pub fn check_epoch_ms(
+        self,
+        timestamp: EpochMs,
+        now: EpochMs,
+    ) -> Result<(), WebhookVerificationError> {
+        let skew = now
+            .as_ms()
+            .saturating_sub(timestamp.as_ms())
+            .saturating_abs();
+        if skew > self.max_skew_ms.max(0) {
+            return Err(WebhookVerificationError::TimestampOutOfWindow);
+        }
+        Ok(())
+    }
+
+    /// Verifies that a second-resolution timestamp falls within `±max_skew_ms` of `now`.
+    pub fn check_epoch_secs(
+        self,
+        timestamp: EpochSecs,
+        now: EpochMs,
+    ) -> Result<(), WebhookVerificationError> {
+        self.check_epoch_ms(timestamp.to_ms(), now)
+    }
+}
+
+/// Metadata extracted during successful webhook verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedWebhookMeta {
+    pub provider: String,
+    pub event_id: Option<String>,
+    pub timestamp: Option<EpochMs>,
+    pub key_id: Option<String>,
+}
+
+impl VerifiedWebhookMeta {
+    #[must_use]
+    pub fn new(provider: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+            event_id: None,
+            timestamp: None,
+            key_id: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_event_id(mut self, event_id: impl Into<String>) -> Self {
+        self.event_id = Some(event_id.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn with_timestamp(mut self, timestamp: EpochMs) -> Self {
+        self.timestamp = Some(timestamp);
+        self
+    }
+
+    #[must_use]
+    pub fn with_key_id(mut self, key_id: impl Into<String>) -> Self {
+        self.key_id = Some(key_id.into());
+        self
+    }
+}
+
+/// Pure synchronous inbound webhook verification contract.
+///
+/// Implementations verify raw body bytes and headers against an explicit `now: EpochMs` without
+/// performing network or database I/O.
+pub trait WebhookVerifier: Send + Sync {
+    /// Stable provider identifier attached to [`VerifiedWebhookMeta::provider`].
+    fn provider_name(&self) -> &str;
+
+    /// Verifies authenticity and freshness of `raw_body` and `headers` at `now`.
+    fn verify(
+        &self,
+        headers: &WebhookHeaders<'_>,
+        raw_body: &[u8],
+        now: EpochMs,
+    ) -> Result<VerifiedWebhookMeta, WebhookVerificationError>;
+}
+
+/// Computes a standard `t=<unix_secs>,v1=<hex_hmac_sha256>` webhook signature over
+/// `"{timestamp}.{payload}"`.
+#[must_use]
+pub fn sign_hmac_webhook_payload(
+    secret: &SecretString,
+    timestamp: EpochSecs,
+    payload: &[u8],
+) -> String {
+    let ts_str = timestamp.as_secs().to_string();
+    let mut signed_bytes = Vec::with_capacity(ts_str.len() + 1 + payload.len());
+    signed_bytes.extend_from_slice(ts_str.as_bytes());
+    signed_bytes.push(b'.');
+    signed_bytes.extend_from_slice(payload);
+    let mac = hmac_sha256(secret.expose_secret().as_bytes(), &signed_bytes);
+    format!("t={ts_str},v1={}", hex_lower(&mac))
+}
+
+/// Verifies a `t=<unix_secs>,v1=<hex>` webhook signature header in constant time against one or
+/// more active secrets and a [`ReplayWindow`], returning the parsed timestamp on success.
+pub fn verify_hmac_webhook_header(
+    secrets: &[SecretString],
+    header_name: &'static str,
+    header_value: &str,
+    payload: &[u8],
+    now: EpochMs,
+    replay_window: ReplayWindow,
+) -> Result<EpochMs, WebhookVerificationError> {
+    let mut parsed_ts: Option<i64> = None;
+    let mut parsed_v1: Option<&str> = None;
+
+    for part in header_value.split(',') {
+        let part = part.trim();
+        if let Some(ts) = part.strip_prefix("t=") {
+            parsed_ts = ts.parse::<i64>().ok();
+        } else if let Some(sig) = part.strip_prefix("v1=") {
+            parsed_v1 = Some(sig);
+        }
+    }
+
+    let (Some(ts), Some(sig_hex)) = (parsed_ts, parsed_v1) else {
+        return Err(WebhookVerificationError::MalformedHeader {
+            header: header_name,
+        });
+    };
+    if sig_hex.len() != 64 || !sig_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(WebhookVerificationError::MalformedHeader {
+            header: header_name,
+        });
+    }
+
+    let ts_secs = EpochSecs(ts);
+    replay_window.check_epoch_secs(ts_secs, now)?;
+
+    let sig_lower = sig_hex.to_ascii_lowercase();
+    for secret in secrets {
+        let expected = sign_hmac_webhook_payload(secret, ts_secs, payload);
+        let expected_hex = expected.split_once(",v1=").map_or("", |(_, hex)| hex);
+        if constant_time_eq(sig_lower.as_bytes(), expected_hex.as_bytes()) {
+            return Ok(ts_secs.to_ms());
+        }
+    }
+
+    Err(WebhookVerificationError::InvalidSignature)
+}
+
+/// Built-in constant-time HMAC-SHA256 [`WebhookVerifier`] supporting secret rotation and
+/// configurable header names and replay windows.
+#[derive(Clone)]
+pub struct HmacSha256WebhookVerifier {
+    provider: String,
+    signature_header: &'static str,
+    event_id_header: Option<&'static str>,
+    secrets: Vec<SecretString>,
+    replay_window: ReplayWindow,
+}
+
+impl core::fmt::Debug for HmacSha256WebhookVerifier {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HmacSha256WebhookVerifier")
+            .field("provider", &self.provider)
+            .field("signature_header", &self.signature_header)
+            .field("event_id_header", &self.event_id_header)
+            .field("secret_count", &self.secrets.len())
+            .field("replay_window", &self.replay_window)
+            .finish()
+    }
+}
+
+impl HmacSha256WebhookVerifier {
+    #[must_use]
+    pub fn new(provider: impl Into<String>, secret: SecretString) -> Self {
+        Self {
+            provider: provider.into(),
+            signature_header: DEFAULT_WEBHOOK_SIGNATURE_HEADER,
+            event_id_header: None,
+            secrets: vec![secret],
+            replay_window: ReplayWindow::default(),
+        }
+    }
+
+    /// Adds a secondary secret to support zero-downtime secret rotation.
+    #[must_use]
+    pub fn with_rotation_secret(mut self, secret: SecretString) -> Self {
+        self.secrets.push(secret);
+        self
+    }
+
+    /// Overrides the signature header name (defaults to `x-webhook-signature`).
+    #[must_use]
+    pub const fn with_signature_header(mut self, header: &'static str) -> Self {
+        self.signature_header = header;
+        self
+    }
+
+    /// Configures an optional header whose value is extracted into
+    /// [`VerifiedWebhookMeta::event_id`].
+    #[must_use]
+    pub const fn with_event_id_header(mut self, header: &'static str) -> Self {
+        self.event_id_header = Some(header);
+        self
+    }
+
+    /// Overrides the allowed replay skew window.
+    #[must_use]
+    pub const fn with_replay_window(mut self, replay_window: ReplayWindow) -> Self {
+        self.replay_window = replay_window;
+        self
+    }
+}
+
+impl WebhookVerifier for HmacSha256WebhookVerifier {
+    fn provider_name(&self) -> &str {
+        &self.provider
+    }
+
+    fn verify(
+        &self,
+        headers: &WebhookHeaders<'_>,
+        raw_body: &[u8],
+        now: EpochMs,
+    ) -> Result<VerifiedWebhookMeta, WebhookVerificationError> {
+        let sig_header = headers.require_single(self.signature_header)?;
+        let ts = verify_hmac_webhook_header(
+            &self.secrets,
+            self.signature_header,
+            sig_header,
+            raw_body,
+            now,
+            self.replay_window,
+        )?;
+        let mut meta = VerifiedWebhookMeta::new(&self.provider).with_timestamp(ts);
+        if let Some(id_hdr) = self.event_id_header
+            && let Some(event_id) = headers.get(id_hdr).map(str::trim).filter(|s| !s.is_empty())
+        {
+            meta = meta.with_event_id(event_id);
+        }
+        Ok(meta)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hmac_verifier_validates_signature_rotation_replay_and_duplicate_headers() {
+        let primary = SecretString::from_str_value("whsec_primary_key");
+        let rotated = SecretString::from_str_value("whsec_old_key");
+        let verifier = HmacSha256WebhookVerifier::new("demo-hook", primary)
+            .with_rotation_secret(rotated.clone())
+            .with_event_id_header("x-event-id")
+            .with_replay_window(ReplayWindow::from_secs(300));
+
+        let ts = EpochSecs(1_700_000_000);
+        let body = br#"{"type":"charge.succeeded"}"#;
+        let sig = sign_hmac_webhook_payload(&rotated, ts, body);
+
+        let pairs = vec![
+            ("X-Webhook-Signature".to_owned(), sig.clone()),
+            ("X-Event-Id".to_owned(), "evt_123".to_owned()),
+        ];
+        let headers = WebhookHeaders::from_pairs(&pairs);
+        let meta = verifier
+            .verify(&headers, body, EpochMs(1_700_000_120_000))
+            .expect("rotated secret accepted");
+        assert_eq!(meta.provider, "demo-hook");
+        assert_eq!(meta.event_id.as_deref(), Some("evt_123"));
+        assert_eq!(meta.timestamp, Some(EpochMs(1_700_000_000_000)));
+
+        // Replay window violation fails closed.
+        assert_eq!(
+            verifier.verify(&headers, body, EpochMs(1_700_000_301_000)),
+            Err(WebhookVerificationError::TimestampOutOfWindow)
+        );
+
+        // Tampered payload fails closed.
+        assert_eq!(
+            verifier.verify(
+                &headers,
+                br#"{"type":"tampered"}"#,
+                EpochMs(1_700_000_010_000)
+            ),
+            Err(WebhookVerificationError::InvalidSignature)
+        );
+
+        // Duplicate signature headers fail closed.
+        let dup_pairs = vec![
+            ("x-webhook-signature".to_owned(), sig.clone()),
+            ("X-WEBHOOK-SIGNATURE".to_owned(), sig),
+        ];
+        assert_eq!(
+            verifier.verify(
+                &WebhookHeaders::from_pairs(&dup_pairs),
+                body,
+                EpochMs(1_700_000_010_000)
+            ),
+            Err(WebhookVerificationError::DuplicateHeader {
+                header: DEFAULT_WEBHOOK_SIGNATURE_HEADER,
+            })
+        );
+
+        // Debug never exposes secrets.
+        let dbg = format!("{verifier:?}");
+        assert!(!dbg.contains("whsec_primary_key"));
+        assert!(!dbg.contains("whsec_old_key"));
+    }
+}

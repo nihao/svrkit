@@ -49,6 +49,11 @@ pub mod response;
 pub mod routing;
 pub mod security;
 pub mod stack;
+pub mod webhook;
 
 pub use middleware::admission;
 pub use security::cors;
+pub use webhook::{
+    DEFAULT_MAX_WEBHOOK_BODY_BYTES, VerifiedWebhook, WebhookVerifyConfig, WebhookVerifyLayer,
+    WebhookVerifyService,
+};

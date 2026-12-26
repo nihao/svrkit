@@ -1444,6 +1444,8 @@ mod tests {
             "crates/security/iam/src/access.rs",
             "crates/security/iam/src/password.rs",
             "crates/web/http/src/lib.rs",
+            "crates/web/http/src/outbound.rs",
+            "crates/web/http/src/webhook.rs",
             "crates/web/http/src/problem.rs",
             "crates/web/http/src/etag.rs",
             "crates/web/http/src/origin.rs",
