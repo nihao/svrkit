@@ -1151,7 +1151,6 @@ async fn tx_retry_real_serialization_failure_and_permanent_non_retry() {
 #[tokio::test]
 #[ignore = "requires SVRKIT_TEST_PG_URL"]
 async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_pool() {
-    use svrkit_auth::{RefreshRotationPolicy, SessionRejectReason, hash_opaque_token};
     use svrkit_core::EpochMs;
     use svrkit_iam::access::{
         AccessRequest, Grant, GrantSource, PrincipalSnapshot, Scope, ValidityWindow,
@@ -1159,7 +1158,10 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
     };
     use svrkit_iam::account::{AccountError, AccountStatus, ExternalIdentityLink};
     use svrkit_iam::audit::{AuthzAuditRecord, AuthzOutcome};
-    use svrkit_iam::identity::{IdentityBinding, IdentityRejectReason};
+    use svrkit_iam::identity::{
+        IdentityBinding, IdentityRejectReason, RefreshRotationPolicy, SessionRejectReason,
+        hash_opaque_token,
+    };
     use svrkit_iam::{Principal, PrincipalId, PrincipalKind, PrincipalSource};
     use svrkit_postgres::{NewPgSession, PgIamError, PgIamStore, PgRefreshOutcome};
 

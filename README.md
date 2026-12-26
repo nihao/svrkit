@@ -54,13 +54,12 @@
 | `http` | 间接 | `svrkit-http`（RFC 9457 Problem 投影、`IdempotencyMismatchPolicy`、`WebOrigin`/`__Host-` Cookie、RFC 9110 ETag、RFC 5987 附件头、零 I/O `sse` 协议解码） | 是 | 零 Axum/零 Tokio 纯 HTTP 协议与 SSE 决策 |
 | `axum` | 间接 | `http` + `runtime` + `svrkit-axum`（`RouterBuilder`、`HttpDefaults`、`RouteGroup`、`ApiError`、`health_router`、提取器、有界 SSE、零分配快路径安全中间件、`AsyncIdentityAuthenticator`） | 否 | 仅构建 Axum `Router`（无宿主监听） |
 | `server` | **是** | `axum` + `svrkit-server`（`Server`、`StartupContext`、`ServerParts`、自动探针首刷/轮询、双阶段优雅停机） | 否 | 标准 HTTP 服务端（`default = ["server"]`） |
-| `telemetry` | 否 | `server` + `svrkit-server/telemetry`（`try_init_tracing`，仅日志订阅器，**不含 TLS**） | 否 | 二进制 `main` 显式初始化日志 |
-| `rustls-ring` | 否 | `server` + `svrkit-server/rustls-ring`（`ensure_rustls_ring_provider`，**独立于 `telemetry`**） | 否 | 二进制 `main` 显式安装 Ring TLS Provider |
-| `auth` | 否 | `svrkit-auth` + 联动 `svrkit-axum?/auth`、`svrkit-testing?/auth`（双提交 CSRF、HMAC 令牌、RFC 9700 刷新吊销） | 单独是 | Web 会话与 CSRF/签名令牌鉴权 |
-| `iam-access` | 否 | `svrkit-iam/access`（`Scope` 精确匹配、非提权委托交集、有限期任务执行租约 `execution`、无敏感审计记录 `audit`、OAuth action 上限；组合启用 `axum`/`sqlite`/`postgres` 时对称联动 `svrkit-axum?/iam-access`、`svrkit-sqlite?/iam-access` 与 `svrkit-postgres?/iam-access`，**单独启用不含 `svrkit-auth`/`argon2`**） | 单独是 | 纯授权决策核与任务执行租约 |
-| `iam-identity` | 否 | `svrkit-iam/identity`（`(issuer, application, environment)` 三元组 `IdentityBinding`、账户生命周期与外部身份关联状态机 `account`、复用 `svrkit-auth` 会话与撤销水位；组合启用 `axum`/`sqlite`/`postgres` 时对称联动 `svrkit-axum?/iam-identity`、`svrkit-sqlite?/iam-identity` 与 `svrkit-postgres?/iam-identity`，**单独启用不含 `argon2`/`oauth2`**） | 单独是 | 身份绑定、账户生命周期与会话决策 |
-| `iam` | 否 | 组合 `iam-access` + `iam-identity`（**不含 `iam-password` 与 `iam-oidc`**） | 单独是 | 标准零 Tokio 纯 IAM 决策套件 |
-| `iam-password` | 否 | `svrkit-iam/password`（同步 Argon2id `v=19` PHC 哈希与有界验证、`SecretString`，禁隐式 RNG，**不含 `svrkit-auth`**） | 是 | 显式安全盐密码哈希（异步须卸载至阻塞舱壁） |
+| `telemetry` | 否 | `svrkit-runtime/telemetry`（`try_init_tracing`，仅日志订阅器，**不含 `server`/`axum`/`TLS`**） | 是 | 任意二进制 `main` 显式初始化日志 |
+| `rustls-ring` | 否 | `svrkit-runtime/rustls-ring`（`ensure_rustls_ring_provider`，**独立于 `telemetry`/`server`/`axum`**） | 是 | 任意二进制 `main` 显式安装 Ring TLS Provider |
+| `iam-access` | 否 | `svrkit-iam/access`（`Scope` 精确匹配、非提权委托交集、有限期任务执行租约 `execution`、无敏感审计记录 `audit`、OAuth action 上限；组合启用 `axum`/`sqlite`/`postgres` 时对称联动，**单独启用不含 `argon2`**） | 单独是 | 纯授权决策核与任务执行租约 |
+| `iam-identity` | 否 | `svrkit-iam/identity`（`(issuer, application, environment)` 三元组 `IdentityBinding`、HMAC 签名令牌、不透明会话与 RFC 9700 刷新吊销、账户生命周期状态机 `account`；组合启用 `axum`/`sqlite`/`postgres` 时对称联动，**单独启用不含 `argon2`/`oauth2`**） | 单独是 | 身份绑定、凭证令牌、账户生命周期与会话决策 |
+| `iam` | 否 | 组合 `iam-access` + `iam-identity`（**不含 `iam-password`**） | 单独是 | 标准零 Tokio 纯 IAM 决策套件 |
+| `iam-password` | 否 | `svrkit-iam/password`（同步 Argon2id `v=19` PHC 哈希与有界验证、`SecretString`，禁隐式 RNG） | 是 | 显式安全盐密码哈希（异步须卸载至阻塞舱壁） |
 | `toml` | 否 | `svrkit-config/toml`（`TomlConfigLoader`、AST `${ENV}` 插值） | 是 | Config-first TOML 配置加载 |
 | `dotenv` | 否 | `svrkit-config/dotenv`（`load_dotenv`） | 是 | 本地开发加载密钥专用 `.env` |
 | `s3-presign` | 否 | `svrkit-object-store`（导出模块名 `svrkit::object_store`）纯同步 SigV4（`GET`/`PUT`/`HEAD`/`DELETE`）、`ObjectKey`/`Sha256Digest`/`ByteRange` | 是 | 仅生成 S3/R2 预签名或请求头签名 |

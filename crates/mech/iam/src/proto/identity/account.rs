@@ -425,7 +425,7 @@ impl AccountRecord {
     /// 2. When `presented_auth_version` is `Some(v)`, `v` must equal `self.auth_version`
     ///    (`AuthVersionMismatch`).
     /// 3. When `self.revocation_watermark` is `Some(wm)`, `session_issued_at` must be `>= wm`
-    ///    (`RevokedByWatermark`, matching `svrkit_auth::evaluate_access_session`).
+    ///    (`RevokedByWatermark`, matching `evaluate_access_session`).
     pub fn check_session_standing(
         &self,
         presented_auth_version: Option<u64>,

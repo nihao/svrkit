@@ -8,10 +8,12 @@ mod identity_tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use svrkit_auth::{RefreshRotationPolicy, SessionRejectReason, hash_opaque_token};
     use svrkit_core::EpochMs;
     use svrkit_iam::account::{AccountError, AccountStatus, ExternalIdentityLink};
-    use svrkit_iam::identity::{IdentityBinding, IdentityRejectReason};
+    use svrkit_iam::identity::{
+        IdentityBinding, IdentityRejectReason, RefreshRotationPolicy, SessionRejectReason,
+        hash_opaque_token,
+    };
     use svrkit_iam::principal::{PrincipalId, PrincipalKind, PrincipalSource};
     use svrkit_sqlite::iam::{
         IAM_ACCOUNTS_TABLE, IAM_EXTERNAL_IDENTITIES_TABLE, IAM_SESSIONS_TABLE, NewSqliteSession,

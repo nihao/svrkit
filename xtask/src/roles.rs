@@ -68,9 +68,7 @@ const R2_ALLOWED_INTRA_INFRA_EDGES: &[(&str, &str)] =
 /// Pre-S5 R2 transitional debt (`infra -> mechanism`), drained to empty in S5.
 const R2_INFRA_TO_MECH_DEBT: &[(&str, &str)] = &[
     ("svrkit-axum", "svrkit-iam"),
-    ("svrkit-sqlite", "svrkit-auth"),
     ("svrkit-sqlite", "svrkit-iam"),
-    ("svrkit-postgres", "svrkit-auth"),
     ("svrkit-postgres", "svrkit-iam"),
 ];
 
@@ -81,7 +79,7 @@ const R3_NON_OPTIONAL_INFRA_DEBT: &[(&str, &str)] = &[
 ];
 
 /// Pre-S5 R4 transitional debt (`mechanism -> mechanism`), drained to empty in S5.
-const R4_MECH_TO_MECH_DEBT: &[(&str, &str)] = &[("svrkit-iam", "svrkit-auth")];
+const R4_MECH_TO_MECH_DEBT: &[(&str, &str)] = &[];
 
 /// Infrastructure tables permanently permitted in DB driver crates under R5.
 const R5_INFRA_TABLES: &[&str] = &["_schema_migrations", "idempotency_receipts", "outbox_jobs"];

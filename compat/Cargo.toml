@@ -12,7 +12,7 @@ role = "tooling"
 [features]
 default = [
     "http",
-    "auth",
+    "iam-identity",
     "testing",
     "sqlite",
     "postgres",
@@ -22,7 +22,7 @@ default = [
     "object-store",
 ]
 http = ["svrkit/http"]
-auth = ["svrkit/auth"]
+iam-identity = ["svrkit/iam-identity"]
 testing = ["svrkit/testing"]
 sqlite = ["svrkit/sqlite"]
 postgres = ["svrkit/postgres"]

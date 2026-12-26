@@ -23,7 +23,8 @@
 //!     and `rustls-ring`).
 //!   - `testing`: drive routers in-process with `svrkit::testing::{TestContext, TestClient}`
 //!     sharing one controllable clock, readiness registry, and metrics collector.
-//! - **Optional adapters**: `auth`, `iam` (composes `iam-access` + `iam-identity`; opt-in
+//! - **Optional adapters**: `iam` (composes `iam-access` + `iam-identity`, with stateless
+//!   credentials/sessions in `svrkit::iam::credential` / `svrkit::iam::identity`; opt-in
 //!   `iam-password` for Argon2id), `http-client` (exposes `http_client` with `OutboundUrlPolicy`;
 //!   add `http-client-router` for zero-port in-memory `axum::Router` transport and
 //!   `http-client-oidc` for bounded `oauth2` v5 `AsyncHttpClient` transport at
@@ -49,8 +50,6 @@ pub use svrkit_config as config;
 pub use svrkit_core as core;
 pub use svrkit_runtime as runtime;
 
-#[cfg(feature = "auth")]
-pub use svrkit_auth as auth;
 #[cfg(feature = "axum")]
 pub use svrkit_axum as axum;
 #[cfg(feature = "http")]

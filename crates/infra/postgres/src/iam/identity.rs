@@ -4,15 +4,13 @@
 use std::fmt;
 
 use sqlx::{PgExecutor, Postgres, Transaction};
-use svrkit_auth::{
-    RefreshDecision, RefreshRotationPolicy, SessionRejectReason, decide_refresh_rotation,
-};
 use svrkit_core::{DataIntegrityError, EpochMs};
 use svrkit_iam::account::{
     AccountError, AccountRecord, AccountStatus, AccountTransition, ExternalIdentityLink,
 };
 use svrkit_iam::identity::{
-    IdentityBinding, IdentityFact, IdentityRejectReason, VerifiedIdentity, evaluate_identity,
+    IdentityBinding, IdentityFact, IdentityRejectReason, RefreshDecision, RefreshRotationPolicy,
+    SessionRejectReason, VerifiedIdentity, decide_refresh_rotation, evaluate_identity,
 };
 use svrkit_iam::{PrincipalId, PrincipalKind, PrincipalSource};
 

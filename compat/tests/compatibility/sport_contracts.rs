@@ -549,13 +549,16 @@ mod problem_and_idempotency_core {
 }
 
 /// `sport` `SPT1` golden vector + opaque session / RFC 9700 refresh replay contracts.
-#[cfg(feature = "auth")]
+#[cfg(feature = "iam-identity")]
 mod auth_contracts {
     use serde::{Deserialize, Serialize};
-    use svrkit::auth::{
-        AccessSessionRecord, ActiveAccessSession, ExpiringClaims, RefreshDecision,
-        RefreshRotationPolicy, RefreshSessionRecord, SessionRejectReason, SignedTokenCodec,
-        SignedTokenError, decide_refresh_rotation, evaluate_access_session, hash_opaque_token,
+    use svrkit::iam::credential::{
+        ExpiringClaims, SignedTokenCodec, SignedTokenError, hash_opaque_token,
+    };
+    use svrkit::iam::identity::{
+        AccessSessionRecord, ActiveAccessSession, RefreshDecision, RefreshRotationPolicy,
+        RefreshSessionRecord, SessionRejectReason, decide_refresh_rotation,
+        evaluate_access_session,
     };
 
     // Independently generated synthetic SPT1 golden vector (HMAC-SHA256 + base64url no-pad).

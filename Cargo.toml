@@ -12,7 +12,6 @@ members = [
     "crates/infra/axum",
     "crates/infra/http-client",
     "crates/infra/openapi",
-    "crates/mech/auth",
     "crates/mech/iam",
     "crates/mech/ledger",
     "crates/mech/payment",
@@ -70,7 +69,6 @@ tower-http = { version = "0.6", features = [
 tracing = "0.1"
 webpki-roots = "1"
 
-svrkit-auth = { path = "crates/mech/auth", version = "0.4.0" }
 svrkit-axum = { path = "crates/infra/axum", version = "0.4.0" }
 svrkit-config = { path = "crates/kernel/config", version = "0.4.0" }
 svrkit-core = { path = "crates/kernel/core", version = "0.4.0" }
@@ -141,7 +139,6 @@ outbox = [
     "svrkit-postgres?/outbox",
 ]
 http = ["dep:svrkit-http"]
-auth = ["dep:svrkit-auth"]
 iam-access = [
     "dep:svrkit-iam",
     "svrkit-iam/access",
@@ -201,7 +198,6 @@ svrkit-config.workspace = true
 svrkit-core.workspace = true
 svrkit-runtime.workspace = true
 
-svrkit-auth = { workspace = true, optional = true }
 svrkit-axum = { workspace = true, optional = true }
 svrkit-http = { workspace = true, optional = true }
 svrkit-http-client = { workspace = true, optional = true }

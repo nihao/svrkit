@@ -19,8 +19,10 @@
 use std::fmt;
 
 use svrkit_core::EpochMs;
-use svrkit_core::crypto::{constant_time_eq, sha256_hex};
+use svrkit_core::crypto::constant_time_eq;
 use thiserror::Error;
+
+pub use crate::proto::credential::hash_opaque_token;
 
 /// Configuration error returned when constructing a [`RefreshRotationPolicy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
@@ -204,14 +206,6 @@ pub enum RefreshDecision {
         revoked_at_ms: i64,
         reason: SessionRejectReason,
     },
-}
-
-/// Computes the lowercase SHA-256 hex digest of a raw opaque token for safe persistence/lookup.
-///
-/// Raw opaque access/refresh tokens should never be persisted in plaintext.
-#[must_use]
-pub fn hash_opaque_token(raw_token: &str) -> String {
-    sha256_hex(raw_token.as_bytes())
 }
 
 /// Pure lifecycle evaluation of a persisted opaque access session at explicit `now_ms`.

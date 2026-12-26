@@ -3,26 +3,24 @@ name = "svrkit-iam"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Zero-I/O pure identity, access decision, and optional password hashing primitives for svrkit"
+description = "Zero-I/O pure identity, credential, access decision, and optional password hashing primitives for svrkit"
 
 [package.metadata.svrkit]
 role = "mechanism"
 
 [features]
 default = []
-access = ["dep:svrkit-core"]
-identity = ["dep:svrkit-auth", "dep:svrkit-core"]
-password = ["dep:argon2", "dep:svrkit-core"]
+access = []
+identity = []
+password = ["dep:argon2"]
 
 [dependencies]
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash", "zeroize"], optional = true }
 serde.workspace = true
-svrkit-auth = { workspace = true, optional = true }
-svrkit-core = { workspace = true, optional = true }
-thiserror.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
+svrkit-core.workspace = true
+thiserror.workspace = true
+zeroize = "1"
 
 [lints]
 workspace = true

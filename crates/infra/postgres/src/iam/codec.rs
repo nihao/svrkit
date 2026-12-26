@@ -6,8 +6,6 @@ use svrkit_core::{DataIntegrityError, EpochMs};
 use svrkit_iam::PrincipalSource;
 
 #[cfg(feature = "iam-identity")]
-use svrkit_auth::{AccessSessionRecord, RefreshSessionRecord};
-#[cfg(feature = "iam-identity")]
 use svrkit_core::crypto::constant_time_eq;
 #[cfg(feature = "iam-identity")]
 use svrkit_iam::account::{AccountError, AccountRecord, AccountStatus};
@@ -15,7 +13,8 @@ use svrkit_iam::account::{AccountError, AccountRecord, AccountStatus};
 use svrkit_iam::audit::{AuthzAuditRecord, AuthzOutcome};
 #[cfg(feature = "iam-identity")]
 use svrkit_iam::identity::{
-    IdentityBinding, IdentityFact, IdentityRejectReason, VerifiedIdentity, evaluate_identity,
+    AccessSessionRecord, IdentityBinding, IdentityFact, IdentityRejectReason, RefreshSessionRecord,
+    VerifiedIdentity, evaluate_identity,
 };
 #[cfg(feature = "iam-identity")]
 use svrkit_iam::{PrincipalId, PrincipalKind};

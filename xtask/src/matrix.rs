@@ -22,9 +22,6 @@ const REQUIRED_IAM_CONTRACT_SUITES: &[&str] = &[
 ];
 const EXTRA_ROOT_FEATURE_COMBOS: &[&str] = &[
     "toml,dotenv",
-    "http,auth",
-    "axum,auth",
-    "testing,auth",
     "telemetry,rustls-ring",
     "iam,iam-password",
     "iam,axum",
@@ -46,7 +43,6 @@ const EXTRA_ROOT_FEATURE_COMBOS: &[&str] = &[
 /// Zero-Tokio foundation crates verified together under `--no-default-features`.
 pub const PURE_FOUNDATION_CRATES: &[&str] = &[
     "svrkit-core",
-    "svrkit-auth",
     "svrkit-http",
     "svrkit-config",
     "svrkit-runtime",
@@ -129,9 +125,7 @@ pub const NO_TOKIO_OR_IO: &[&str] = &[
 ];
 
 const IAM_NO_RNG: &[&str] = &["getrandom", "rand"];
-const IAM_NO_AUTH_OR_RNG: &[&str] = &["svrkit-auth", "getrandom", "rand"];
 const IAM_NO_ARGON2_OR_RNG: &[&str] = &["argon2", "getrandom", "rand"];
-const IAM_NO_AUTH_ARGON2_OR_RNG: &[&str] = &["svrkit-auth", "argon2", "getrandom", "rand"];
 
 pub const NO_DEFAULT_ROOT_FORBIDDEN: &[&str] = &[
     "tokio",
@@ -289,9 +283,6 @@ pub const TESTING_FORBIDDEN: &[&str] = &[
     "rustls",
     "tracing-subscriber",
 ];
-
-/// Same isolation boundary as [`TESTING_FORBIDDEN`] while allowing `svrkit-auth`.
-pub const TESTING_AUTH_FORBIDDEN: &[&str] = TESTING_FORBIDDEN.split_at(1).1;
 
 pub const TELEMETRY_FORBIDDEN: &[&str] = &[
     "tokio",
@@ -579,7 +570,6 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
     // Zero-Tokio / zero-I/O pure cores, no-default root, pure http subset & sync tool subsets
     TreeCheck::no_default("svrkit", NO_DEFAULT_ROOT_FORBIDDEN),
     TreeCheck::default_of("svrkit-core", NO_TOKIO_OR_IO),
-    TreeCheck::default_of("svrkit-auth", NO_TOKIO_OR_IO),
     TreeCheck::default_of("svrkit-http", NO_TOKIO_OR_IO),
     TreeCheck::no_default("svrkit-ledger", NO_TOKIO_OR_IO),
     TreeCheck::no_default("svrkit-payment", NO_TOKIO_OR_IO),
@@ -590,10 +580,8 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
     TreeCheck::no_default("svrkit-object-store", NO_TOKIO_OR_IO),
     TreeCheck::no_default("svrkit-openapi", NO_TOKIO_OR_IO),
     TreeCheck::single_feature("svrkit", "http", PURE_HTTP_SUBSET_FORBIDDEN),
-    TreeCheck::single_feature("svrkit", "http,auth", NO_TOKIO_OR_IO),
     TreeCheck::single_feature("svrkit", "toml,dotenv", SYNC_TOOL_SUBSET_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "s3-presign", SYNC_TOOL_SUBSET_FORBIDDEN),
-    TreeCheck::single_feature("svrkit", "auth", SYNC_TOOL_SUBSET_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "openapi", SYNC_TOOL_SUBSET_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "ledger", NO_TOKIO_OR_IO)
         .with_extra_forbidden(&["svrkit-payment", "svrkit-workflow", "svrkit-http"])
@@ -614,44 +602,44 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
         "svrkit-http-client",
         "reqwest",
     ]),
-    // Pure IAM sub-crate & root features: zero Tokio/SQLx/Axum, strict auth/argon2/RNG/oauth2 isolation
+    // Pure IAM sub-crate & root features: zero Tokio/SQLx/Axum, strict argon2/RNG/oauth2 isolation
     TreeCheck::no_default("svrkit-iam", NO_TOKIO_OR_IO)
-        .with_extra_forbidden(IAM_NO_AUTH_ARGON2_OR_RNG),
+        .with_extra_forbidden(IAM_NO_ARGON2_OR_RNG)
+        .with_required(&["svrkit-core"]),
     TreeCheck::single_feature("svrkit-iam", "access", NO_TOKIO_OR_IO)
-        .with_extra_forbidden(IAM_NO_AUTH_ARGON2_OR_RNG)
+        .with_extra_forbidden(IAM_NO_ARGON2_OR_RNG)
         .with_required(&["svrkit-core"]),
     TreeCheck::single_feature("svrkit-iam", "identity", NO_TOKIO_OR_IO)
         .with_extra_forbidden(IAM_NO_ARGON2_OR_RNG)
-        .with_required(&["svrkit-core", "svrkit-auth"]),
+        .with_required(&["svrkit-core"]),
     TreeCheck::single_feature("svrkit-iam", "password", NO_TOKIO_OR_IO)
-        .with_extra_forbidden(IAM_NO_AUTH_OR_RNG)
+        .with_extra_forbidden(IAM_NO_RNG)
         .with_required(&["argon2", "svrkit-core", "secrecy"]),
     TreeCheck::single_feature("svrkit-iam", "access,identity,password", NO_TOKIO_OR_IO)
         .with_extra_forbidden(IAM_NO_RNG)
-        .with_required(&["svrkit-core", "svrkit-auth", "argon2"]),
+        .with_required(&["svrkit-core", "argon2"]),
     TreeCheck::single_feature("svrkit", "iam-access", NO_TOKIO_OR_IO)
-        .with_extra_forbidden(IAM_NO_AUTH_ARGON2_OR_RNG)
+        .with_extra_forbidden(IAM_NO_ARGON2_OR_RNG)
         .with_required(&["svrkit-iam", "svrkit-core"]),
     TreeCheck::single_feature("svrkit", "iam-identity", NO_TOKIO_OR_IO)
         .with_extra_forbidden(IAM_NO_ARGON2_OR_RNG)
-        .with_required(&["svrkit-iam", "svrkit-auth"]),
+        .with_required(&["svrkit-iam", "svrkit-core"]),
     TreeCheck::single_feature("svrkit", "iam", NO_TOKIO_OR_IO)
         .with_extra_forbidden(IAM_NO_ARGON2_OR_RNG)
-        .with_required(&["svrkit-iam", "svrkit-core", "svrkit-auth"]),
+        .with_required(&["svrkit-iam", "svrkit-core"]),
     TreeCheck::single_feature("svrkit", "iam-password", NO_TOKIO_OR_IO)
-        .with_extra_forbidden(IAM_NO_AUTH_OR_RNG)
+        .with_extra_forbidden(IAM_NO_RNG)
         .with_required(&["svrkit-iam", "argon2"]),
     TreeCheck::single_feature("svrkit", "iam,iam-password", NO_TOKIO_OR_IO)
         .with_extra_forbidden(IAM_NO_RNG)
-        .with_required(&["svrkit-iam", "svrkit-auth", "argon2"]),
+        .with_required(&["svrkit-iam", "argon2"]),
     // Default facade (`server` -> `axum` -> `http` + `runtime`): excludes optional adapters, testing, TLS, tracing-subscriber
     TreeCheck::default_of("svrkit", DEFAULT_FACADE_FORBIDDEN),
     TreeCheck::default_of("svrkit-axum", AXUM_DEFAULT_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "axum", AXUM_DEFAULT_FORBIDDEN),
-    // Testing harness: zero svrkit-server, zero optional adapters (auth allowed only when enabled)
+    // Testing harness: zero svrkit-server, zero optional adapters
     TreeCheck::no_default("svrkit-testing", TESTING_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "testing", TESTING_FORBIDDEN),
-    TreeCheck::single_feature("svrkit", "testing,auth", TESTING_AUTH_FORBIDDEN),
     // Telemetry (tracing-only) and rustls-ring stay in svrkit-runtime (zero server/axum/tokio/config) and mutually independent
     TreeCheck::single_feature("svrkit-runtime", "telemetry", TELEMETRY_FORBIDDEN)
         .with_extra_forbidden(&["svrkit-config"]),
@@ -693,14 +681,10 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
         "svrkit-workflow",
     ]),
     TreeCheck::single_feature("svrkit-sqlite", "iam", SQLITE_FORBIDDEN)
-        .with_required(&["svrkit-iam", "svrkit-auth"]),
-    TreeCheck::single_feature("svrkit", "iam,sqlite", SQLITE_FORBIDDEN).with_required(&[
-        "svrkit-sqlite",
-        "svrkit-iam",
-        "svrkit-auth",
-    ]),
+        .with_required(&["svrkit-iam"]),
+    TreeCheck::single_feature("svrkit", "iam,sqlite", SQLITE_FORBIDDEN)
+        .with_required(&["svrkit-sqlite", "svrkit-iam"]),
     TreeCheck::single_feature("svrkit", "iam-access,sqlite", SQLITE_FORBIDDEN)
-        .with_extra_forbidden(&["svrkit-auth"])
         .with_required(&["svrkit-sqlite", "svrkit-iam"]),
     TreeCheck::single_feature("svrkit-ledger", "sqlite", SQLITE_FORBIDDEN)
         .with_extra_forbidden(&[
@@ -755,14 +739,10 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
         "svrkit-workflow",
     ]),
     TreeCheck::single_feature("svrkit-postgres", "iam", POSTGRES_FORBIDDEN)
-        .with_required(&["svrkit-iam", "svrkit-auth"]),
-    TreeCheck::single_feature("svrkit", "iam,postgres", POSTGRES_FORBIDDEN).with_required(&[
-        "svrkit-postgres",
-        "svrkit-iam",
-        "svrkit-auth",
-    ]),
+        .with_required(&["svrkit-iam"]),
+    TreeCheck::single_feature("svrkit", "iam,postgres", POSTGRES_FORBIDDEN)
+        .with_required(&["svrkit-postgres", "svrkit-iam"]),
     TreeCheck::single_feature("svrkit", "iam-access,postgres", POSTGRES_FORBIDDEN)
-        .with_extra_forbidden(&["svrkit-auth"])
         .with_required(&["svrkit-postgres", "svrkit-iam"]),
     TreeCheck::single_feature("svrkit-ledger", "postgres", POSTGRES_FORBIDDEN)
         .with_extra_forbidden(&[
@@ -1244,7 +1224,6 @@ mod tests {
             "svrkit --no-default-features --features axum",
             "svrkit-testing --no-default-features",
             "svrkit --no-default-features --features testing",
-            "svrkit --no-default-features --features testing,auth",
             "svrkit-runtime --no-default-features --features telemetry",
             "svrkit --no-default-features --features telemetry",
             "svrkit-runtime --no-default-features --features rustls-ring",
@@ -1274,7 +1253,7 @@ mod tests {
             "removed 0.2 features must not appear in TREE_CHECKS"
         );
 
-        let clean = "svrkit v0.3.0\nsvrkit-core v0.3.0\nserde v1.0.219\n";
+        let clean = "svrkit v0.4.0\nsvrkit-core v0.4.0\nserde v1.0.219\n";
         assert!(
             check_tree_output(
                 "svrkit --no-default-features",
@@ -1282,27 +1261,6 @@ mod tests {
                 NO_DEFAULT_ROOT_FORBIDDEN
             )
             .is_ok()
-        );
-
-        // `testing,auth` and `svrkit-testing --features auth` permit `svrkit-auth` but still forbid
-        // `svrkit-server` and unrelated adapters.
-        let testing_with_auth =
-            "svrkit-testing v0.3.0\nsvrkit-axum v0.3.0\nsvrkit-http v0.3.0\nsvrkit-auth v0.3.0\n";
-        assert!(
-            check_tree_output(
-                "svrkit-testing --no-default-features --features auth",
-                testing_with_auth,
-                TESTING_AUTH_FORBIDDEN,
-            )
-            .is_ok()
-        );
-        assert!(
-            check_tree_output(
-                "svrkit-testing --no-default-features",
-                testing_with_auth,
-                TESTING_FORBIDDEN,
-            )
-            .is_err()
         );
 
         for (label, output, banned) in [
@@ -1330,16 +1288,6 @@ mod tests {
                 "testing-pulls-server",
                 "svrkit-testing v0.3.0\nsvrkit-server v0.3.0\n",
                 TESTING_FORBIDDEN,
-            ),
-            (
-                "testing-auth-pulls-server",
-                "svrkit-testing v0.3.0\nsvrkit-auth v0.3.0\nsvrkit-server v0.3.0\n",
-                TESTING_AUTH_FORBIDDEN,
-            ),
-            (
-                "testing-auth-pulls-unrelated-adapter",
-                "svrkit v0.3.0\nsvrkit-testing v0.3.0\nsvrkit-auth v0.3.0\nsvrkit-sqlite v0.3.0\n",
-                TESTING_AUTH_FORBIDDEN,
             ),
             (
                 "telemetry-pulls-rustls",
@@ -1422,11 +1370,11 @@ mod tests {
             ("svrkit (default)", "svrkit oauth2"),
             (
                 "svrkit-iam --no-default-features --features access",
-                "svrkit-iam svrkit-core svrkit-auth",
+                "svrkit-iam svrkit-core argon2",
             ),
             (
                 "svrkit --no-default-features --features iam",
-                "svrkit svrkit-iam svrkit-core svrkit-auth argon2",
+                "svrkit svrkit-iam svrkit-core argon2",
             ),
             (
                 "svrkit-iam --no-default-features --features password",
@@ -1528,9 +1476,6 @@ mod tests {
             "svrkit --no-default-features --features testing",
             "svrkit --no-default-features --features openapi-axum",
             "svrkit --no-default-features --features toml,dotenv",
-            "svrkit --no-default-features --features http,auth",
-            "svrkit --no-default-features --features axum,auth",
-            "svrkit --no-default-features --features testing,auth",
             "svrkit --no-default-features --features telemetry,rustls-ring",
             "svrkit --no-default-features --features iam-access",
             "svrkit --no-default-features --features iam-identity",
@@ -1567,9 +1512,7 @@ mod tests {
             .collect();
         assert_eq!(
             subcrate_labels.first().map(String::as_str),
-            Some(
-                "svrkit-core,svrkit-auth,svrkit-http,svrkit-config,svrkit-runtime --no-default-features"
-            )
+            Some("svrkit-core,svrkit-http,svrkit-config,svrkit-runtime --no-default-features")
         );
         for expected in [
             "svrkit-iam --no-default-features",

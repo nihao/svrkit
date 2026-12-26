@@ -1,6 +1,6 @@
 //! In-transaction SQLite IAM persistence adapter delegating pure account lifecycle,
 //! identity-binding verification, RFC 9700 refresh-token rotation, and authorization audit
-//! contracts to `svrkit-iam` and `svrkit-auth`.
+//! contracts to `svrkit-iam`.
 //!
 //! # Contract and Trust Boundary
 //!
@@ -9,7 +9,7 @@
 //!   their `*_migration` / `ensure_*` helpers) in their own migrations.
 //! - **Hashed token digests only**: raw opaque access and refresh tokens are never persisted or
 //!   accepted. Callers must pass pre-hashed digests (for example, SHA-256 hex via
-//!   `svrkit_auth::hash_opaque_token`).
+//!   `svrkit_iam::hash_opaque_token`).
 //! - **RFC 9700 commit discipline**: [`SqliteIamStore::rotate_refresh_token_hash`] returns
 //!   `Ok(SqliteRefreshOutcome::FamilyRevoked { .. })` when refresh-token replay is detected so
 //!   the enclosing [`crate::SqlitePool::write_tx`] **commits** the family-wide revocation instead
@@ -28,11 +28,11 @@ use rusqlite::{ErrorCode, Row, ffi};
 use svrkit_core::{ClassifyRetry, DataIntegrityError, RetryClass, contains_corrupt_fact};
 
 #[cfg(feature = "iam-identity")]
-use svrkit_auth::SessionRejectReason;
-#[cfg(feature = "iam-identity")]
 use svrkit_iam::account::AccountError;
 #[cfg(feature = "iam-identity")]
 use svrkit_iam::identity::IdentityRejectReason;
+#[cfg(feature = "iam-identity")]
+use svrkit_iam::identity::SessionRejectReason;
 
 use crate::error::{SqliteError, corrupt_column};
 

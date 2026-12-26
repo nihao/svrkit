@@ -1,11 +1,11 @@
-//! Pure identity-binding and session-lifecycle evaluation reusing `svrkit-auth`.
+//! Pure identity-binding and session-lifecycle evaluation.
 //!
 //! # Contract and Trust Boundary
 //!
 //! - [`IdentityBinding::verify_against`] enforces exact `(issuer, application, environment)`
 //!   deployment context matching fail-closed.
 //! - [`evaluate_identity`] composes binding verification with
-//!   `svrkit_auth::evaluate_access_session`, monotonically merging any subject-wide
+//!   [`super::session::evaluate_access_session`], monotonically merging any subject-wide
 //!   `revocation_watermark` (`max(session.min_issued_at_ms, revocation_watermark)`).
 //! - This module performs no JWT/OIDC signature validation, JWKS retrieval, cookie parsing, clock
 //!   reads, or database queries. Callers must load [`AccessSessionRecord`], binding metadata,
@@ -15,9 +15,7 @@
 use svrkit_core::EpochMs;
 use thiserror::Error;
 
-pub use svrkit_auth::{
-    AccessSessionRecord, RefreshRotationPolicy, SessionPolicyError, SessionRejectReason,
-};
+use super::session::{AccessSessionRecord, SessionRejectReason};
 
 use crate::is_valid_token;
 use crate::principal::{Principal, PrincipalId, PrincipalKind, PrincipalSource};
@@ -146,7 +144,7 @@ impl VerifiedIdentity {
         &self.session_id
     }
 
-    /// Returns the effective expiration timestamp computed by `svrkit-auth`.
+    /// Returns the effective expiration timestamp computed by session evaluation.
     #[must_use]
     pub const fn effective_expires_at(&self) -> EpochMs {
         self.effective_expires_at
@@ -164,7 +162,7 @@ impl VerifiedIdentity {
 /// Evaluation order (fail-closed):
 /// 1. `fact.binding.verify_against(expected)` (expected binding validity takes precedence over
 ///    presented mismatches and missing/invalid session state).
-/// 2. `svrkit_auth::evaluate_access_session` with effective
+/// 2. [`super::session::evaluate_access_session`] with effective
 ///    `min_issued_at_ms = max(record.min_issued_at_ms, fact.revocation_watermark)`.
 /// 3. Strict [`PrincipalId::parse`] validation of the active session's `subject_id`.
 pub fn evaluate_identity(
@@ -184,9 +182,9 @@ pub fn evaluate_identity(
                 min_issued_at_ms: Some(watermark),
                 ..record.clone()
             };
-            svrkit_auth::evaluate_access_session_at(Some(&adjusted), now)?
+            super::session::evaluate_access_session_at(Some(&adjusted), now)?
         }
-        (session, _) => svrkit_auth::evaluate_access_session_at(session, now)?,
+        (session, _) => super::session::evaluate_access_session_at(session, now)?,
     };
 
     let principal_id = PrincipalId::parse(&active.subject_id)

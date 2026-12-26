@@ -1,66 +1,55 @@
 #![forbid(unsafe_code)]
-//! Zero-I/O, zero-Tokio pure IAM decision primitives for `svrkit`.
+//! Zero-I/O pure IAM protocol primitives (credentials, identity, access, audit) and optional
+//! runtime/storage/HTTP adapters for `svrkit`.
 //!
-//! All modules operate strictly on caller-supplied facts and explicit `EpochMs` timestamps with
-//! zero implicit clocks, randomness, HTTP, or database coupling.
+//! All modules under [`proto`] operate strictly on caller-supplied facts and explicit [`EpochMs`]
+//! timestamps with zero implicit clocks, randomness, HTTP, or database coupling.
 //!
 //! # Trusted Fact-Loading Boundary
 //!
-//! Every decision function in this crate treats its inputs (`IdentityFact`, `AccessSessionRecord`,
-//! [`Principal`], `PrincipalSnapshot`, `Grant`, `DelegationFact`, and OAuth action ceilings) as
-//! **authoritative server-side facts** loaded or cryptographically verified by the caller:
+//! Every pure decision function in [`proto`] treats its inputs (`IdentityFact`,
+//! `AccessSessionRecord`, [`Principal`], `PrincipalSnapshot`, `Grant`, `DelegationFact`, and OAuth
+//! action ceilings) as **authoritative server-side facts** loaded or cryptographically verified by
+//! the caller:
 //! - Never populate these types directly from untrusted client headers, query parameters, or
 //!   request payloads.
 //! - The caller owns upstream credential verification (for example, cookie lookup, token
 //!   signature/JWKS validation, or mTLS inspection), snapshot consistency across stores, and
-//!   providing an authoritative `EpochMs` timestamp.
+//!   providing an authoritative [`EpochMs`] timestamp.
 //! - [`Principal`] is intentionally non-deserializable to reinforce that authenticated actors are
 //!   constructed only after upstream verification.
 //!
-//! # Real Contracts and Caller Responsibilities
-//!
-//! - `identity`: fail-closed `(issuer, application, environment)` deployment-binding check,
-//!   opaque session lifecycle evaluation reusing `svrkit_auth::evaluate_access_session` with
-//!   monotonic revocation-watermark merging (`identity`), and pure account lifecycle / external
-//!   identity link transitions (`account`). Does not parse transport headers, verify JWT/OIDC
-//!   signatures, fetch JWKS, or query databases.
-//! - `access`: fail-closed exact-scope/action evaluation, non-amplifying bounded delegation
-//!   intersection, OAuth action ceilings (`access`), bounded task execution leases (`execution`),
-//!   and secret-free serializable audit records (`audit`). `Scope::Global` never implicitly matches
-//!   `Scope::Resource`, and callers must expand any application-specific hierarchy or inheritance
-//!   into explicit `Grant` facts before evaluation.
-//! - `password`: synchronous Argon2id `v=19` PHC hashing and bounded verification using
-//!   caller-supplied CSPRNG salts and `svrkit_core::SecretString`. Async services must offload
-//!   hashing/verification to a blocking worker pool, and callers own CSPRNG salt generation,
-//!   rehash-on-upgrade policy, rate limiting/lockout, and missing-account timing equalization.
-//!
 //! # Features
-//! - `default = []`: exports strongly-typed actor identity/provenance types ([`principal`]).
+//! - `default = []`: exports strongly-typed actor identity/provenance ([`principal`]) and
+//!   stateless HMAC-SHA256 signed token / opaque token hashing ([`credential`]).
 //! - `access`: pure scope/action/delegation evaluation (`access`), task execution lease
-//!   authorization (`execution`), and audit records (`audit`); does not depend on `svrkit-auth`.
-//! - `identity`: `(issuer, application, environment)` binding and session-lifecycle verification
-//!   reusing `svrkit_auth::evaluate_access_session` (`identity`), plus account lifecycle state
-//!   machine (`account`).
+//!   authorization (`execution`), and audit records (`audit`).
+//! - `identity`: `(issuer, application, environment)` deployment binding, opaque session lifecycle
+//!   evaluation, RFC 9700 refresh-token rotation (`identity` / `session`), and account lifecycle
+//!   state machine (`account`).
 //! - `password`: synchronous Argon2id PHC hashing/verification using caller-supplied salts and
-//!   `svrkit_core::SecretString` (`password` module).
+//!   `svrkit_core::SecretString` (`password`).
+//!
+//! [`EpochMs`]: svrkit_core::EpochMs
 
-pub mod principal;
+pub mod proto;
 
-#[cfg(feature = "access")]
-pub mod access;
-#[cfg(feature = "identity")]
-pub mod account;
-#[cfg(feature = "access")]
-pub mod audit;
-#[cfg(feature = "access")]
-pub mod execution;
-#[cfg(feature = "identity")]
-pub mod identity;
-#[cfg(feature = "password")]
-pub mod password;
-
-pub use principal::{
-    MAX_PRINCIPAL_ID_LEN, Principal, PrincipalId, PrincipalIdError, PrincipalKind, PrincipalSource,
+pub use proto::credential::{
+    self, DEFAULT_MAX_TOKEN_PAYLOAD_BYTES, ExpiringClaims, MAX_TOKEN_PREFIX_LEN, SignedTokenCodec,
+    SignedTokenConfigError, SignedTokenError, constant_time_eq, hash_opaque_token, signed_token,
+};
+pub use proto::principal::{
+    self, MAX_PRINCIPAL_ID_LEN, Principal, PrincipalId, PrincipalIdError, PrincipalKind,
+    PrincipalSource,
 };
 
-pub(crate) use principal::is_valid_token;
+#[cfg(feature = "access")]
+pub use proto::access::{self, execution};
+#[cfg(feature = "access")]
+pub use proto::audit;
+#[cfg(feature = "password")]
+pub use proto::credential::password;
+#[cfg(feature = "identity")]
+pub use proto::identity::{self, account, session};
+
+pub(crate) use proto::principal::is_valid_token;

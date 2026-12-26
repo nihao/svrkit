@@ -46,7 +46,7 @@ pub enum CsrfGuardConfigError {
 }
 
 /// Configuration for [`CsrfOriginGuardLayer`] combining conflicting-credential rejection,
-/// unsafe-method `Origin` allowlisting, `__Host-` session cookie extraction, and `svrkit-auth`
+/// unsafe-method `Origin` allowlisting, `__Host-` session cookie extraction, and `svrkit-http`
 /// Double-Submit CSRF verification.
 #[derive(Clone)]
 pub struct CsrfOriginGuardConfig {
@@ -150,7 +150,7 @@ impl CsrfOriginGuardConfig {
 }
 
 /// Evaluates conflicting credentials, unsafe-method `Origin` allowlist, `__Host-` session cookie,
-/// and `svrkit-auth` Double-Submit CSRF token verification.
+/// and `svrkit-http` Double-Submit CSRF token verification.
 pub fn verify_origin_and_csrf(
     method: &Method,
     path: &str,

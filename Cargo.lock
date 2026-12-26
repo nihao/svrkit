@@ -2150,7 +2150,6 @@ dependencies = [
  "axum",
  "serde",
  "serde_json",
- "svrkit-auth",
  "svrkit-axum",
  "svrkit-config",
  "svrkit-core",
@@ -2174,17 +2173,6 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tower",
-]
-
-[[package]]
-name = "svrkit-auth"
-version = "0.4.0"
-dependencies = [
- "serde",
- "serde_json",
- "svrkit-core",
- "thiserror 2.0.24",
- "zeroize",
 ]
 
 [[package]]
@@ -2293,9 +2281,9 @@ dependencies = [
  "argon2",
  "serde",
  "serde_json",
- "svrkit-auth",
  "svrkit-core",
  "thiserror 2.0.24",
+ "zeroize",
 ]
 
 [[package]]
@@ -2414,7 +2402,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
- "svrkit-auth",
  "svrkit-core",
  "svrkit-iam",
  "svrkit-runtime",
@@ -2459,7 +2446,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "svrkit-auth",
  "svrkit-core",
  "svrkit-iam",
  "svrkit-runtime",
@@ -2478,10 +2464,10 @@ dependencies = [
  "http-body-util",
  "serde",
  "serde_json",
- "svrkit-auth",
  "svrkit-axum",
  "svrkit-core",
  "svrkit-http",
+ "svrkit-iam",
  "svrkit-runtime",
  "thiserror 2.0.24",
  "tokio",

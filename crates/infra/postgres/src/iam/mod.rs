@@ -8,10 +8,10 @@
 //!
 //! # Security, Lock Ordering & Transaction Contracts
 //! - Raw access and refresh tokens are **never** stored; callers must pass pre-hashed digests
-//!   (for example, via `svrkit_auth::hash_opaque_token`).
+//!   (for example, via `svrkit_iam::hash_opaque_token`).
 //! - DDL is explicit and caller-owned via `identity_schema_ddl` and `authz_audit_schema_ddl`
 //!   (no hidden migrations on connect).
-//! - All pure domain decisions delegate to `svrkit_iam` and `svrkit_auth`.
+//! - All pure domain decisions delegate to `svrkit_iam`.
 //! - **Canonical cross-table lock ordering**: every multi-table write path acquires row locks in
 //!   strict `iam_accounts` (`FOR SHARE` / `FOR UPDATE`) → `iam_sessions` (`ORDER BY session_id ASC
 //!   FOR UPDATE`) order to eliminate concurrent disable/rotation TOCTOU and lock-order deadlocks.
@@ -38,11 +38,11 @@ pub use audit::MAX_AUTHZ_AUDIT_LIST_LIMIT;
 pub use identity::{NewPgSession, PgRefreshOutcome};
 
 #[cfg(feature = "iam-identity")]
-use svrkit_auth::SessionRejectReason;
-#[cfg(feature = "iam-identity")]
 use svrkit_iam::account::AccountError;
 #[cfg(feature = "iam-identity")]
 use svrkit_iam::identity::IdentityRejectReason;
+#[cfg(feature = "iam-identity")]
+use svrkit_iam::identity::SessionRejectReason;
 
 use crate::pure::QualifiedTable;
 use crate::retry::classify_sqlx_error;

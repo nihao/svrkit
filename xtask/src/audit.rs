@@ -270,7 +270,7 @@ pub fn is_pure_core_source_path(rel: &Path) -> bool {
 
     if let Some((crate_dir, src_rel)) = split_crate_src_path(&parts) {
         match (crate_dir, src_rel) {
-            ("core" | "auth" | "http" | "iam", _)
+            ("core" | "http", _)
             | ("config", ["template.rs"])
             | ("http-client", ["url.rs" | "retry.rs"])
             | ("llm", ["chat.rs" | "sse.rs"])
@@ -1449,12 +1449,13 @@ mod tests {
     #[test]
     fn pure_core_path_matcher_covers_core_auth_http_pure_parsers_and_excludes_tests() {
         for included in [
-            "crates/base/core/src/lib.rs",
-            "crates/base/core/src/money.rs",
-            "crates/security/auth/src/decision.rs",
-            "crates/security/iam/src/lib.rs",
-            "crates/security/iam/src/access.rs",
-            "crates/security/iam/src/password.rs",
+            "crates/kernel/core/src/lib.rs",
+            "crates/kernel/core/src/money.rs",
+            "crates/mech/iam/src/proto/credential/signed_token.rs",
+            "crates/mech/iam/src/proto/access/policy.rs",
+            "crates/mech/iam/src/proto/credential/password.rs",
+            "crates/mech/iam/src/port.rs",
+            "crates/mech/iam/src/engine.rs",
             "crates/web/http/src/lib.rs",
             "crates/web/http/src/outbound.rs",
             "crates/web/http/src/webhook.rs",
@@ -1601,7 +1602,7 @@ mod tests {
             "crates/infra/http-client/src/url.rs",
             "crates/infra/sqlite/src/idempotency.rs",
             "crates/infra/postgres/src/sqlstate.rs",
-            "crates/mech/iam/src/password.rs",
+            "crates/mech/iam/src/proto/credential/password.rs",
             "crates/mech/llm/src/protocol/openai.rs",
             "crates/mech/llm/src/protocol/gemini.rs",
             "crates/infra/object-store/src/pure/list.rs",
@@ -1660,7 +1661,7 @@ mod tests {
         assert_catches(
             is_pure_core_source_path,
             audit_pure_core_source,
-            "crates/mech/iam/src/password.rs",
+            "crates/mech/iam/src/proto/credential/password.rs",
             "use getrandom::getrandom;",
         );
         assert_catches(
