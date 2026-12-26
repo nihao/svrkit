@@ -322,6 +322,28 @@ pub const HTTP_CLIENT_FORBIDDEN: &[&str] = &[
     "argon2",
 ];
 
+/// Isolation boundary for `notify-http` (permits zero-Tokio `svrkit-http` for `OutboundUrlPolicy`
+/// and `webhook` signing while still forbidding Axum/server/DB/LLM/IAM/OAuth2).
+pub const NOTIFY_HTTP_FORBIDDEN: &[&str] = &[
+    "svrkit-llm",
+    "axum",
+    "svrkit-axum",
+    "svrkit-server",
+    "svrkit-testing",
+    "rusqlite",
+    "sqlx",
+    "rmcp",
+    "svrkit-sqlite",
+    "svrkit-postgres",
+    "svrkit-mcp-gateway",
+    "svrkit-auth",
+    "svrkit-iam",
+    "svrkit-object-store",
+    "svrkit-openapi",
+    "oauth2",
+    "argon2",
+];
+
 /// Isolation boundary for `iam-oidc` (allows `svrkit-http-client`, `svrkit-iam`, `svrkit-auth`, `oauth2`).
 pub const IAM_OIDC_FORBIDDEN: &[&str] = &[
     "svrkit-llm",
@@ -547,10 +569,14 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
     TreeCheck::single_feature("svrkit", "openapi", SYNC_TOOL_SUBSET_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "workflow", NO_TOKIO_OR_IO)
         .with_required(&["svrkit-workflow", "svrkit-core"]),
-    TreeCheck::single_feature("svrkit", "notify", NO_TOKIO_OR_IO)
-        .with_required(&["svrkit-notify", "svrkit-core"]),
-    TreeCheck::single_feature("svrkit", "notify-http", HTTP_CLIENT_FORBIDDEN).with_required(&[
+    TreeCheck::single_feature("svrkit", "notify", NO_TOKIO_OR_IO).with_required(&[
         "svrkit-notify",
+        "svrkit-http",
+        "svrkit-core",
+    ]),
+    TreeCheck::single_feature("svrkit", "notify-http", NOTIFY_HTTP_FORBIDDEN).with_required(&[
+        "svrkit-notify",
+        "svrkit-http",
         "svrkit-http-client",
         "reqwest",
     ]),

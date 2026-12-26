@@ -1,7 +1,11 @@
 //! Pure constant-time HMAC-SHA256 webhook and IM bot signing helpers.
 
-use svrkit_core::crypto::{base64_std_encode, constant_time_eq, hex_lower, hmac_sha256};
+use svrkit_core::crypto::{base64_std_encode, hmac_sha256};
 use svrkit_core::{EpochSecs, SecretString};
+use svrkit_http::webhook::{
+    DEFAULT_WEBHOOK_SIGNATURE_HEADER, ReplayWindow, WebhookVerificationError,
+    sign_hmac_webhook_payload, verify_hmac_webhook_header,
+};
 
 /// Verification errors returned by [`verify_webhook_signature`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -18,13 +22,7 @@ pub enum WebhookSignatureError {
 /// `"{timestamp}.{payload}"`.
 #[must_use]
 pub fn sign_webhook_payload(secret: &SecretString, timestamp: EpochSecs, payload: &[u8]) -> String {
-    let ts_str = timestamp.as_secs().to_string();
-    let mut signed_bytes = Vec::with_capacity(ts_str.len() + 1 + payload.len());
-    signed_bytes.extend_from_slice(ts_str.as_bytes());
-    signed_bytes.push(b'.');
-    signed_bytes.extend_from_slice(payload);
-    let mac = hmac_sha256(secret.expose_secret().as_bytes(), &signed_bytes);
-    format!("t={ts_str},v1={}", hex_lower(&mac))
+    sign_hmac_webhook_payload(secret, timestamp, payload)
 }
 
 /// Verifies a `t=<unix_secs>,v1=<hex>` webhook signature header in constant time with a
@@ -36,41 +34,23 @@ pub fn verify_webhook_signature(
     now: EpochSecs,
     max_skew_secs: i64,
 ) -> Result<(), WebhookSignatureError> {
-    let mut parsed_ts: Option<i64> = None;
-    let mut parsed_v1: Option<&str> = None;
-
-    for part in header.split(',') {
-        let part = part.trim();
-        if let Some(ts) = part.strip_prefix("t=") {
-            parsed_ts = ts.parse::<i64>().ok();
-        } else if let Some(sig) = part.strip_prefix("v1=") {
-            parsed_v1 = Some(sig);
+    let window = ReplayWindow::from_secs(u64::try_from(max_skew_secs.max(0)).unwrap_or(0));
+    verify_hmac_webhook_header(
+        core::slice::from_ref(secret),
+        DEFAULT_WEBHOOK_SIGNATURE_HEADER,
+        header,
+        payload,
+        now.to_ms(),
+        window,
+    )
+    .map(|_| ())
+    .map_err(|err| match err {
+        WebhookVerificationError::TimestampOutOfWindow => {
+            WebhookSignatureError::TimestampOutOfWindow
         }
-    }
-
-    let (Some(ts), Some(sig_hex)) = (parsed_ts, parsed_v1) else {
-        return Err(WebhookSignatureError::MalformedHeader);
-    };
-    if sig_hex.len() != 64 || !sig_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(WebhookSignatureError::MalformedHeader);
-    }
-
-    let skew = now.as_secs().saturating_sub(ts).saturating_abs();
-    if skew > max_skew_secs.max(0) {
-        return Err(WebhookSignatureError::TimestampOutOfWindow);
-    }
-
-    let expected = sign_webhook_payload(secret, EpochSecs(ts), payload);
-    let expected_hex = expected.split_once(",v1=").map_or("", |(_, hex)| hex);
-
-    if constant_time_eq(
-        sig_hex.to_ascii_lowercase().as_bytes(),
-        expected_hex.as_bytes(),
-    ) {
-        Ok(())
-    } else {
-        Err(WebhookSignatureError::SignatureMismatch)
-    }
+        WebhookVerificationError::InvalidSignature => WebhookSignatureError::SignatureMismatch,
+        _ => WebhookSignatureError::MalformedHeader,
+    })
 }
 
 /// Computes a Feishu/Lark custom bot signature (`Base64(HMAC-SHA256(key="{ts}\n{secret}", msg=""))`).

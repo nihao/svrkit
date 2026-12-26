@@ -1471,6 +1471,8 @@ mod tests {
             "crates/ai/mcp-gateway/src/pure.rs",
             "crates/ai/mcp-gateway/src/protocol.rs",
             "crates/ai/mcp-gateway/src/protocol/codec.rs",
+            "crates/ext/notify/src/pure/mod.rs",
+            "crates/ext/notify/src/pure/signing.rs",
         ] {
             assert!(
                 is_pure_core_source_path(Path::new(included)),
@@ -1491,6 +1493,7 @@ mod tests {
             "crates/security/auth/src/jwt_test.rs",
             "crates/security/iam/tests/contracts.rs",
             "crates/web/testing/src/lib.rs",
+            "crates/ext/notify/src/providers/webhook.rs",
         ] {
             assert!(
                 !is_pure_core_source_path(Path::new(excluded)),
@@ -1558,6 +1561,7 @@ mod tests {
             "crates/ai/llm/src/protocol/gemini.rs",
             "crates/storage/object-store/src/pure/list.rs",
             "crates/ai/mcp-gateway/src/gateway.rs",
+            "crates/ext/notify/src/pure/signing.rs",
         ] {
             assert!(rels.contains(Path::new(expected)), "missing `{expected}`");
         }

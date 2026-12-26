@@ -17,6 +17,7 @@ http = [
 serde.workspace = true
 serde_json.workspace = true
 svrkit-core.workspace = true
+svrkit-http.workspace = true
 thiserror.workspace = true
 
 svrkit-http-client = { workspace = true, optional = true }

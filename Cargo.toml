@@ -13,12 +13,12 @@ members = [
     "crates/web/openapi",
     "crates/web/testing",
     "crates/web/http-client",
-    "crates/web/notify",
     "crates/storage/postgres",
     "crates/storage/sqlite",
     "crates/storage/object-store",
     "crates/ai/llm",
     "crates/ai/mcp-gateway",
+    "crates/ext/notify",
     "xtask",
 ]
 
@@ -55,7 +55,7 @@ svrkit-http-client = { path = "crates/web/http-client", version = "0.3.0" }
 svrkit-iam = { path = "crates/security/iam", version = "0.3.0", default-features = false }
 svrkit-llm = { path = "crates/ai/llm", version = "0.3.0" }
 svrkit-mcp-gateway = { path = "crates/ai/mcp-gateway", version = "0.3.0" }
-svrkit-notify = { path = "crates/web/notify", version = "0.3.0", default-features = false }
+svrkit-notify = { path = "crates/ext/notify", version = "0.3.0", default-features = false }
 svrkit-object-store = { path = "crates/storage/object-store", version = "0.3.0" }
 svrkit-openapi = { path = "crates/web/openapi", version = "0.3.0" }
 svrkit-postgres = { path = "crates/storage/postgres", version = "0.3.0" }

@@ -2,7 +2,7 @@
 //! backed by minimal serde deserialization of `cargo metadata --no-deps --format-version 1`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -32,7 +32,12 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
     ("svrkit-http-client", &["svrkit-core", "svrkit-runtime"]),
     (
         "svrkit-notify",
-        &["svrkit-core", "svrkit-http-client", "svrkit-runtime"],
+        &[
+            "svrkit-core",
+            "svrkit-http",
+            "svrkit-http-client",
+            "svrkit-runtime",
+        ],
     ),
     (
         "svrkit-llm",
@@ -107,6 +112,11 @@ const PURE_CORE_CRATES: &[&str] = &[
     "svrkit-iam",
     "svrkit-workflow",
 ];
+
+/// Explicitly permitted cross-group same-tier workspace edges under the directory-tier partial
+/// order `L0 base < L1 security < L2 {web, storage} < L3 {ai, ext}`.
+const ALLOWED_CROSS_GROUP_SAME_TIER_EDGES: &[(&str, &str)] =
+    &[("svrkit-object-store", "svrkit-http-client")];
 
 const FORBIDDEN_PURE_DEPS: &[&str] = &[
     "tokio",
@@ -376,6 +386,12 @@ impl CargoMetadata {
 pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
     let ws_pkgs = metadata.workspace_packages();
     let ws_names: BTreeSet<&str> = ws_pkgs.iter().map(|p| p.name.as_str()).collect();
+    let mut pkg_tiers: BTreeMap<&str, (u8, &'static str)> = BTreeMap::new();
+    for pkg in &ws_pkgs {
+        if let Some(tier) = crate_directory_tier(&pkg.manifest_path)? {
+            pkg_tiers.insert(pkg.name.as_str(), tier);
+        }
+    }
     let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for pkg in ws_pkgs {
@@ -413,6 +429,13 @@ pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
                     "SK-AR-01 violation: workspace crate `{}` must not normal-depend on `svrkit-server` (only root `svrkit` may)",
                     pkg.name
                 ));
+            }
+
+            if let (Some(&from_tier), Some(&to_tier)) = (
+                pkg_tiers.get(pkg.name.as_str()),
+                pkg_tiers.get(dep.name.as_str()),
+            ) {
+                verify_directory_tier_edge(&pkg.name, from_tier, &dep.name, to_tier)?;
             }
 
             if !allowed.contains(&dep.name.as_str()) {
@@ -464,6 +487,62 @@ pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
     }
 
     detect_cycles(&graph)
+}
+
+/// Maps `crates/<group>/<pkg>/Cargo.toml` to `(tier, group)` under the partial order:
+/// `L0 base < L1 security < L2 {web, storage} < L3 {ai, ext}`.
+pub fn crate_directory_tier(manifest_path: &Path) -> Result<Option<(u8, &'static str)>, String> {
+    if manifest_path.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = manifest_path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    let Some(crates_idx) = parts.iter().position(|&seg| seg == "crates") else {
+        return Ok(None);
+    };
+    let Some(&group) = parts.get(crates_idx + 1) else {
+        return Err(format!(
+            "SK-AR-01 violation: malformed crate manifest path `{}`",
+            manifest_path.display()
+        ));
+    };
+    match group {
+        "base" => Ok(Some((0, "base"))),
+        "security" => Ok(Some((1, "security"))),
+        "web" => Ok(Some((2, "web"))),
+        "storage" => Ok(Some((2, "storage"))),
+        "ai" => Ok(Some((3, "ai"))),
+        "ext" => Ok(Some((3, "ext"))),
+        other => Err(format!(
+            "SK-AR-01 violation: unrecognized crate directory group `{other}` in `{}` (expected base/security/web/storage/ai/ext)",
+            manifest_path.display()
+        )),
+    }
+}
+
+fn verify_directory_tier_edge(
+    from_pkg: &str,
+    (from_tier, from_group): (u8, &str),
+    to_pkg: &str,
+    (to_tier, to_group): (u8, &str),
+) -> Result<(), String> {
+    if to_tier < from_tier {
+        return Ok(());
+    }
+    if from_group == to_group && matches!(from_group, "base" | "security" | "web") {
+        return Ok(());
+    }
+    if ALLOWED_CROSS_GROUP_SAME_TIER_EDGES.contains(&(from_pkg, to_pkg)) {
+        return Ok(());
+    }
+    Err(format!(
+        "SK-AR-01 directory-tier violation: `{from_pkg}` (L{from_tier} `{from_group}`) must not normal-depend on `{to_pkg}` (L{to_tier} `{to_group}`)"
+    ))
 }
 
 pub fn verify_required_targets(metadata: &CargoMetadata) -> Result<(), String> {
