@@ -1,0 +1,349 @@
+//! Local filesystem [`crate::ObjectStorage`] backend with atomic same-directory temporary writes,
+//! stale temporary file cleanup, symlink/path-escape defenses, SHA-256 verification, bounded
+//! byte-range reads, lexicographic prefix listing, and cancel-safe read/write concurrency bulkheads.
+
+use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use svrkit_runtime::blocking::{BlockingContext, BlockingExecutor};
+use svrkit_runtime::clock::EpochClock;
+
+use crate::storage::{
+    DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, ObjectData, ObjectMeta, ObjectStorage,
+    PutOptions, RangeRead, StorageConcurrency, StorageError,
+};
+use crate::{ByteRange, ListObjectsOptions, ListObjectsPage, ObjectKey, Sha256Digest};
+
+#[cfg(test)]
+use super::ops::BlockingHook;
+use super::ops::{
+    PutBlockingInput, check_readiness_blocking, cleanup_stale_temp_files_blocking, delete_blocking,
+    get_blocking, get_range_blocking, head_blocking, list_prefix_blocking, put_blocking,
+};
+
+/// Configuration for [`LocalFsStorage`].
+#[derive(Debug, Clone)]
+pub struct LocalFsConfig {
+    /// Root directory under which all objects are stored.
+    pub root_dir: PathBuf,
+    /// When `true`, creates `root_dir` if it does not already exist (refusing symlinks).
+    pub create_root_if_missing: bool,
+    /// Maximum full-object size accepted on `put` and `get`.
+    pub max_object_bytes: usize,
+    /// Maximum byte length allowed for a single `get_range` call.
+    pub max_range_bytes: usize,
+    /// Read/write concurrency semaphore limits.
+    pub concurrency: StorageConcurrency,
+    /// Explicit epoch clock used for temporary file timestamps and stale cleanup.
+    pub clock: EpochClock,
+}
+
+impl LocalFsConfig {
+    /// Creates a configuration targeting `root_dir` with safe defaults.
+    #[must_use]
+    pub fn new(root_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            root_dir: root_dir.into(),
+            create_root_if_missing: true,
+            max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
+            max_range_bytes: DEFAULT_MAX_RANGE_BYTES,
+            concurrency: StorageConcurrency::default(),
+            clock: EpochClock::system(),
+        }
+    }
+
+    /// Controls whether `root_dir` is created automatically on startup.
+    #[must_use]
+    pub const fn with_create_root_if_missing(mut self, create: bool) -> Self {
+        self.create_root_if_missing = create;
+        self
+    }
+
+    /// Sets maximum object size for `put` and `get`.
+    #[must_use]
+    pub const fn with_max_object_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_object_bytes = max_bytes;
+        self
+    }
+
+    /// Sets maximum byte span for `get_range`.
+    #[must_use]
+    pub const fn with_max_range_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_range_bytes = max_bytes;
+        self
+    }
+
+    /// Overrides read/write semaphore concurrency limits.
+    #[must_use]
+    pub fn with_concurrency(mut self, concurrency: StorageConcurrency) -> Self {
+        self.concurrency = concurrency.clamped();
+        self
+    }
+
+    /// Overrides the [`EpochClock`] (useful for deterministic stale-temp-file cleanup tests).
+    #[must_use]
+    pub fn with_clock(mut self, clock: EpochClock) -> Self {
+        self.clock = clock;
+        self
+    }
+}
+
+/// Summary returned by [`LocalFsStorage::cleanup_stale_temp_files`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CleanupReport {
+    /// Number of expired temporary staging files removed.
+    pub removed_files: usize,
+    /// Number of still-fresh temporary staging files preserved.
+    pub skipped_fresh_files: usize,
+}
+
+/// Local filesystem [`crate::ObjectStorage`] implementation.
+#[derive(Clone)]
+pub struct LocalFsStorage {
+    root_dir: Arc<PathBuf>,
+    max_object_bytes: usize,
+    max_range_bytes: usize,
+    read_executor: BlockingExecutor,
+    write_executor: BlockingExecutor,
+    readiness_executor: BlockingExecutor,
+    clock: EpochClock,
+    #[cfg(test)]
+    pub(super) test_write_hook: Option<BlockingHook>,
+}
+
+impl fmt::Debug for LocalFsStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalFsStorage")
+            .field("max_object_bytes", &self.max_object_bytes)
+            .field("max_range_bytes", &self.max_range_bytes)
+            .field("available_read_permits", &self.available_read_permits())
+            .field("available_write_permits", &self.available_write_permits())
+            .finish()
+    }
+}
+
+impl LocalFsStorage {
+    /// Initializes a [`LocalFsStorage`] rooted at `config.root_dir`.
+    pub fn new(config: LocalFsConfig) -> Result<Self, StorageError> {
+        if config.max_object_bytes == 0 || config.max_range_bytes == 0 {
+            return Err(StorageError::InvalidConfig(
+                "max_object_bytes and max_range_bytes must be greater than zero".into(),
+            ));
+        }
+
+        match fs::symlink_metadata(&config.root_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StorageError::PathSecurity(
+                        "storage root directory must not be a symlink",
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(StorageError::InvalidConfig(
+                        "storage root path exists but is not a directory".into(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if config.create_root_if_missing {
+                    fs::create_dir_all(&config.root_dir)
+                        .map_err(|e| StorageError::Io(format!("create root dir: {}", e.kind())))?;
+                } else {
+                    return Err(StorageError::InvalidConfig(
+                        "storage root directory does not exist".into(),
+                    ));
+                }
+            }
+            Err(err) => {
+                return Err(StorageError::Io(format!("stat root dir: {}", err.kind())));
+            }
+        }
+
+        let canonical_root = fs::canonicalize(&config.root_dir)
+            .map_err(|e| StorageError::Io(format!("canonicalize root dir: {}", e.kind())))?;
+        let concurrency = config.concurrency.clamped();
+
+        Ok(Self {
+            root_dir: Arc::new(canonical_root),
+            max_object_bytes: config.max_object_bytes,
+            max_range_bytes: config.max_range_bytes,
+            read_executor: BlockingExecutor::new(concurrency.max_concurrent_reads),
+            write_executor: BlockingExecutor::new(concurrency.max_concurrent_writes),
+            readiness_executor: BlockingExecutor::new(1),
+            clock: config.clock,
+            #[cfg(test)]
+            test_write_hook: None,
+        })
+    }
+
+    /// Returns the canonicalized root directory path.
+    #[must_use]
+    pub fn root_dir(&self) -> &Path {
+        self.root_dir.as_path()
+    }
+
+    /// Returns currently available read semaphore permits.
+    #[must_use]
+    pub fn available_read_permits(&self) -> usize {
+        self.read_executor.available_permits()
+    }
+
+    /// Returns currently available write semaphore permits.
+    #[must_use]
+    pub fn available_write_permits(&self) -> usize {
+        self.write_executor.available_permits()
+    }
+
+    /// Walks `root_dir` without following symlinks and deletes `.svrkit-tmp-*.tmp` staging files
+    /// older than `max_age` relative to the configured [`EpochClock`].
+    pub async fn cleanup_stale_temp_files(
+        &self,
+        max_age: Duration,
+    ) -> Result<CleanupReport, StorageError> {
+        let root = Arc::clone(&self.root_dir);
+        let now_secs = self.clock.now_secs();
+        run_blocking_op(&self.write_executor, move |ctx| {
+            cleanup_stale_temp_files_blocking(&root, now_secs, max_age, ctx.cancel_token())
+        })
+        .await
+    }
+}
+
+async fn run_blocking_op<F, T>(executor: &BlockingExecutor, work: F) -> Result<T, StorageError>
+where
+    F: FnOnce(&BlockingContext) -> Result<T, StorageError> + Send + 'static,
+    T: Send + 'static,
+{
+    executor
+        .run(work)
+        .await
+        .map_err(|_| StorageError::Cancelled)?
+}
+
+impl ObjectStorage for LocalFsStorage {
+    async fn put(
+        &self,
+        key: &ObjectKey,
+        data: Bytes,
+        options: PutOptions,
+    ) -> Result<ObjectMeta, StorageError> {
+        if data.len() > self.max_object_bytes {
+            return Err(StorageError::ObjectTooLarge {
+                max_bytes: self.max_object_bytes,
+            });
+        }
+
+        let root = Arc::clone(&self.root_dir);
+        let key_owned = key.clone();
+        let now_secs = self.clock.now_secs();
+        let expected_sha256 = options.expected_sha256;
+        let content_type = options.content_type;
+        #[cfg(test)]
+        let write_hook = self.test_write_hook.clone();
+
+        run_blocking_op(&self.write_executor, move |ctx| {
+            put_blocking(PutBlockingInput {
+                root: &root,
+                key: &key_owned,
+                data: &data,
+                expected_sha256,
+                content_type,
+                now_secs,
+                cancel: ctx.cancel_token(),
+                #[cfg(test)]
+                write_hook: write_hook.as_ref(),
+            })
+        })
+        .await
+    }
+
+    async fn get(
+        &self,
+        key: &ObjectKey,
+        expected_sha256: Option<Sha256Digest>,
+    ) -> Result<ObjectData, StorageError> {
+        let root = Arc::clone(&self.root_dir);
+        let key_owned = key.clone();
+        let max_bytes = self.max_object_bytes;
+
+        run_blocking_op(&self.read_executor, move |ctx| {
+            get_blocking(
+                &root,
+                &key_owned,
+                expected_sha256,
+                max_bytes,
+                ctx.cancel_token(),
+            )
+        })
+        .await
+    }
+
+    async fn get_range(
+        &self,
+        key: &ObjectKey,
+        range: ByteRange,
+    ) -> Result<RangeRead, StorageError> {
+        let _ =
+            range.validate_max_bytes(u64::try_from(self.max_range_bytes).unwrap_or(u64::MAX))?;
+
+        let root = Arc::clone(&self.root_dir);
+        let key_owned = key.clone();
+
+        run_blocking_op(&self.read_executor, move |ctx| {
+            get_range_blocking(&root, &key_owned, range, ctx.cancel_token())
+        })
+        .await
+    }
+
+    async fn head(&self, key: &ObjectKey) -> Result<ObjectMeta, StorageError> {
+        let root = Arc::clone(&self.root_dir);
+        let key_owned = key.clone();
+
+        run_blocking_op(&self.read_executor, move |ctx| {
+            head_blocking(&root, &key_owned, ctx.cancel_token())
+        })
+        .await
+    }
+
+    async fn delete(&self, key: &ObjectKey) -> Result<(), StorageError> {
+        let root = Arc::clone(&self.root_dir);
+        let key_owned = key.clone();
+
+        run_blocking_op(&self.write_executor, move |ctx| {
+            delete_blocking(&root, &key_owned, ctx.cancel_token())
+        })
+        .await
+    }
+
+    async fn list_prefix(
+        &self,
+        options: &ListObjectsOptions,
+    ) -> Result<ListObjectsPage, StorageError> {
+        options
+            .validate_cursor()
+            .map_err(StorageError::InvalidCursor)?;
+        let root = Arc::clone(&self.root_dir);
+        let opts_owned = options.clone();
+
+        run_blocking_op(&self.read_executor, move |ctx| {
+            list_prefix_blocking(&root, &opts_owned, ctx.cancel_token())
+        })
+        .await
+    }
+
+    async fn check_readiness(&self) -> Result<(), StorageError> {
+        let root = Arc::clone(&self.root_dir);
+        let now_secs = self.clock.now_secs();
+
+        // Isolated from `write_executor` so bursts of large uploads never starve `/health/ready`.
+        run_blocking_op(&self.readiness_executor, move |ctx| {
+            check_readiness_blocking(&root, now_secs, ctx.cancel_token())
+        })
+        .await
+    }
+}

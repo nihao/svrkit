@@ -7,9 +7,21 @@ use std::time::Duration;
 
 use jiff::civil::DateTime as CivilDateTime;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use svrkit_core::EpochSecs;
 use svrkit_core::crypto::{hex_lower, hmac_sha256, sha256_hex};
 
-use super::{MAX_OBJECT_KEY_LEN, PresignError, Sha256Digest};
+use crate::key::{MAX_OBJECT_KEY_LEN, Sha256Digest};
+
+/// Errors returned during path/key/range validation or AWS SigV4 signing.
+///
+/// Error messages never embed raw secret keys, session tokens, signatures, or full URLs.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PresignError {
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    InvalidConfig(String),
+}
 
 const AWS_SIGV4_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -108,7 +120,7 @@ pub struct PresignRequestUnixParams<'a> {
     pub extra_headers: &'a [(&'a str, &'a str)],
     pub extra_query_params: &'a [(&'a str, &'a str)],
     pub expires_in_secs: u64,
-    pub now_unix_secs: i64,
+    pub now_unix_secs: EpochSecs,
 }
 
 impl fmt::Debug for PresignRequestUnixParams<'_> {
@@ -195,7 +207,7 @@ pub struct SignHeadersUnixParams<'a> {
     pub query_params: &'a [(&'a str, &'a str)],
     pub extra_headers: &'a [(&'a str, &'a str)],
     pub payload: SigV4Payload<'a>,
-    pub now_unix_secs: i64,
+    pub now_unix_secs: EpochSecs,
 }
 
 impl fmt::Debug for SignHeadersUnixParams<'_> {
@@ -331,7 +343,7 @@ fn prepare_sigv4_context<'a>(
     secret_access_key: &'a str,
     session_token: Option<&'a str>,
     addressing_style: S3AddressingStyle,
-    now_unix_secs: i64,
+    now_unix_secs: EpochSecs,
 ) -> Result<SigV4Context<'a>, PresignError> {
     let creds = validate_credentials(access_key_id, secret_access_key, session_token, region)?;
     let bucket = validate_bucket_name(bucket)?;
@@ -1000,8 +1012,10 @@ fn build_canonical_uri(
 
 /// Formats explicit UNIX epoch seconds (`0..=253_402_300_799`) as
 /// `(YYYYMMDD, YYYYMMDDTHHMMSSZ)` in UTC.
-pub fn format_amz_timestamps_unix(now_unix_secs: i64) -> Result<(String, String), PresignError> {
-    let secs = u64::try_from(now_unix_secs)
+pub fn format_amz_timestamps_unix(
+    now_unix_secs: EpochSecs,
+) -> Result<(String, String), PresignError> {
+    let secs = u64::try_from(now_unix_secs.as_secs())
         .map_err(|_| PresignError::InvalidConfig("system clock is before UNIX_EPOCH".into()))?;
     let dt = CivilDateTime::constant(1970, 1, 1, 0, 0, 0, 0)
         .checked_add(Duration::from_secs(secs))

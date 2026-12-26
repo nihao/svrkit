@@ -9,7 +9,7 @@ use crate::model::{
     SecurityAuditIssue, SecurityScope,
 };
 
-use super::{resolve_local_ref_chain, sorted_object_entries};
+use crate::canonical_json::{resolve_local_ref_chain, sorted_object_entries};
 
 const VALID_API_KEY_LOCATIONS: [&str; 3] = ["query", "header", "cookie"];
 

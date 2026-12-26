@@ -9,8 +9,9 @@ use axum::routing::get;
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::audit_kernel::audit_openapi_31_with_policy;
+use crate::canonical_json::to_canonical_json;
 use crate::model::{OpenApiAuditError, OpenApiAuditPolicy};
-use crate::pure::{audit_openapi_31_with_policy, to_canonical_json};
 
 pub(crate) const HEADER_NOSNIFF: HeaderName = HeaderName::from_static("x-content-type-options");
 

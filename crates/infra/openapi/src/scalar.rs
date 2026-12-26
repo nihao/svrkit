@@ -12,8 +12,8 @@ use thiserror::Error;
 use crate::axum_route::{
     HEADER_NOSNIFF, OpenApiRouteError, openapi_router_with_policy, validate_static_route_path,
 };
+use crate::canonical_json::to_canonical_json;
 use crate::model::{OpenApiAuditError, OpenApiAuditPolicy};
-use crate::pure::to_canonical_json;
 
 /// Default Scalar browser bundle CDN URL.
 pub const DEFAULT_SCALAR_CDN_URL: &str = "https://cdn.jsdelivr.net/npm/@scalar/api-reference";

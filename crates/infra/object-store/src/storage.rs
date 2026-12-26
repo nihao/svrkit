@@ -10,10 +10,10 @@ use svrkit_core::BoxFuture;
 use svrkit_runtime::readiness::{ProbeSpec, ReadinessRegistrationError, ReadinessRegistry};
 use tokio::sync::Semaphore;
 
-use crate::pure::{
-    ByteRange, ListObjectsOptions, ListObjectsPage, ObjectKey, PresignError, RangeError,
-    Sha256Digest, content_addressed_key_for_digest,
-};
+use crate::key::{ObjectKey, Sha256Digest, content_addressed_key_for_digest};
+use crate::list::{ListObjectsOptions, ListObjectsPage};
+use crate::range::{ByteRange, RangeError};
+use crate::sigv4::PresignError;
 
 /// Default maximum full-object payload size (`64 MiB`).
 pub const DEFAULT_MAX_OBJECT_BYTES: usize = 64 * 1024 * 1024;
@@ -216,59 +216,9 @@ impl From<StorageError> for svrkit_core::ApplicationError {
     }
 }
 
-/// Async object storage abstraction implemented by [`crate::LocalFsStorage`] and
-/// [`crate::S3Storage`].
+/// Primary zero-allocation RPITIT async object storage contract implemented by
+/// [`crate::LocalFsStorage`] and [`crate::S3Storage`].
 pub trait ObjectStorage: Send + Sync {
-    /// Stores `data` at `key`. If `options.expected_sha256` is set, verifies the digest before
-    /// committing the object.
-    fn put<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-        data: Bytes,
-        options: PutOptions,
-    ) -> BoxFuture<'a, Result<ObjectMeta, StorageError>>;
-
-    /// Reads the entire object at `key` up to the backend's configured `max_object_bytes`.
-    /// If `expected_sha256` is set, verifies the read bytes match before returning.
-    fn get<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-        expected_sha256: Option<Sha256Digest>,
-    ) -> BoxFuture<'a, Result<ObjectData, StorageError>>;
-
-    /// Reads an exact inclusive byte range from `key`.
-    ///
-    /// Rejects ranges exceeding `max_range_bytes`, out-of-bounds spans, and non-conforming server
-    /// responses.
-    fn get_range<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-        range: ByteRange,
-    ) -> BoxFuture<'a, Result<RangeRead, StorageError>>;
-
-    /// Retrieves object metadata (`size`, optional `etag`/`content_type`) without reading body.
-    fn head<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<ObjectMeta, StorageError>>;
-
-    /// Deletes the object at `key` idempotently (deleting a non-existent key returns `Ok(())`).
-    fn delete<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), StorageError>>;
-
-    /// Lists objects matching `options.prefix` in lexicographic key order with cursor pagination.
-    fn list_prefix<'a>(
-        &'a self,
-        options: &'a ListObjectsOptions,
-    ) -> BoxFuture<'a, Result<ListObjectsPage, StorageError>>;
-
-    /// Performs a bounded readiness check suitable for [`ReadinessRegistry`].
-    fn check_readiness<'a>(&'a self) -> BoxFuture<'a, Result<(), StorageError>>;
-}
-
-/// Rust 2024 native `async fn` / RPITIT counterpart to [`ObjectStorage`].
-///
-/// Implementors write ergonomic `async fn` methods without manual `Box::pin` boilerplate. A
-/// blanket implementation automatically implements [`ObjectStorage`] for every `T:
-/// AsyncObjectStorage`, boxing futures only when erased behind `dyn ObjectStorage` (such as
-/// `Arc<dyn ObjectStorage>`).
-pub trait AsyncObjectStorage: Send + Sync {
     /// Stores `data` at `key`. If `options.expected_sha256` is set, verifies the digest before
     /// committing the object.
     fn put<'a>(
@@ -318,14 +268,47 @@ pub trait AsyncObjectStorage: Send + Sync {
     fn check_readiness<'a>(&'a self) -> impl Future<Output = Result<(), StorageError>> + Send + 'a;
 }
 
-impl<T: AsyncObjectStorage> ObjectStorage for T {
+/// Object-safe dynamic-dispatch wrapper for [`ObjectStorage`] (`Arc<dyn DynObjectStorage>`).
+pub trait DynObjectStorage: Send + Sync {
+    fn put<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        data: Bytes,
+        options: PutOptions,
+    ) -> BoxFuture<'a, Result<ObjectMeta, StorageError>>;
+
+    fn get<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        expected_sha256: Option<Sha256Digest>,
+    ) -> BoxFuture<'a, Result<ObjectData, StorageError>>;
+
+    fn get_range<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        range: ByteRange,
+    ) -> BoxFuture<'a, Result<RangeRead, StorageError>>;
+
+    fn head<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<ObjectMeta, StorageError>>;
+
+    fn delete<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    fn list_prefix<'a>(
+        &'a self,
+        options: &'a ListObjectsOptions,
+    ) -> BoxFuture<'a, Result<ListObjectsPage, StorageError>>;
+
+    fn check_readiness<'a>(&'a self) -> BoxFuture<'a, Result<(), StorageError>>;
+}
+
+impl<T: ObjectStorage> DynObjectStorage for T {
     fn put<'a>(
         &'a self,
         key: &'a ObjectKey,
         data: Bytes,
         options: PutOptions,
     ) -> BoxFuture<'a, Result<ObjectMeta, StorageError>> {
-        Box::pin(AsyncObjectStorage::put(self, key, data, options))
+        Box::pin(ObjectStorage::put(self, key, data, options))
     }
 
     fn get<'a>(
@@ -333,7 +316,7 @@ impl<T: AsyncObjectStorage> ObjectStorage for T {
         key: &'a ObjectKey,
         expected_sha256: Option<Sha256Digest>,
     ) -> BoxFuture<'a, Result<ObjectData, StorageError>> {
-        Box::pin(AsyncObjectStorage::get(self, key, expected_sha256))
+        Box::pin(ObjectStorage::get(self, key, expected_sha256))
     }
 
     fn get_range<'a>(
@@ -341,26 +324,72 @@ impl<T: AsyncObjectStorage> ObjectStorage for T {
         key: &'a ObjectKey,
         range: ByteRange,
     ) -> BoxFuture<'a, Result<RangeRead, StorageError>> {
-        Box::pin(AsyncObjectStorage::get_range(self, key, range))
+        Box::pin(ObjectStorage::get_range(self, key, range))
     }
 
     fn head<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<ObjectMeta, StorageError>> {
-        Box::pin(AsyncObjectStorage::head(self, key))
+        Box::pin(ObjectStorage::head(self, key))
     }
 
     fn delete<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(AsyncObjectStorage::delete(self, key))
+        Box::pin(ObjectStorage::delete(self, key))
     }
 
     fn list_prefix<'a>(
         &'a self,
         options: &'a ListObjectsOptions,
     ) -> BoxFuture<'a, Result<ListObjectsPage, StorageError>> {
-        Box::pin(AsyncObjectStorage::list_prefix(self, options))
+        Box::pin(ObjectStorage::list_prefix(self, options))
     }
 
     fn check_readiness<'a>(&'a self) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(AsyncObjectStorage::check_readiness(self))
+        Box::pin(ObjectStorage::check_readiness(self))
+    }
+}
+
+impl ObjectStorage for dyn DynObjectStorage {
+    async fn put<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        data: Bytes,
+        options: PutOptions,
+    ) -> Result<ObjectMeta, StorageError> {
+        DynObjectStorage::put(self, key, data, options).await
+    }
+
+    async fn get<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        expected_sha256: Option<Sha256Digest>,
+    ) -> Result<ObjectData, StorageError> {
+        DynObjectStorage::get(self, key, expected_sha256).await
+    }
+
+    async fn get_range<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        range: ByteRange,
+    ) -> Result<RangeRead, StorageError> {
+        DynObjectStorage::get_range(self, key, range).await
+    }
+
+    async fn head<'a>(&'a self, key: &'a ObjectKey) -> Result<ObjectMeta, StorageError> {
+        DynObjectStorage::head(self, key).await
+    }
+
+    async fn delete<'a>(&'a self, key: &'a ObjectKey) -> Result<(), StorageError> {
+        DynObjectStorage::delete(self, key).await
+    }
+
+    async fn list_prefix<'a>(
+        &'a self,
+        options: &'a ListObjectsOptions,
+    ) -> Result<ListObjectsPage, StorageError> {
+        DynObjectStorage::list_prefix(self, options).await
+    }
+
+    async fn check_readiness(&self) -> Result<(), StorageError> {
+        DynObjectStorage::check_readiness(self).await
     }
 }
 
@@ -410,7 +439,7 @@ pub async fn get_content_addressed<S: ObjectStorage + ?Sized>(
 /// [`svrkit_runtime::ReadinessRegistry`].
 ///
 /// Works for both concrete backends (`Arc<LocalFsStorage>`, `Arc<S3Storage>`) and trait objects
-/// (`Arc<dyn ObjectStorage>`).
+/// (`Arc<dyn DynObjectStorage>`).
 pub fn register_storage_readiness<S: ObjectStorage + ?Sized + 'static>(
     registry: &ReadinessRegistry,
     spec: ProbeSpec,

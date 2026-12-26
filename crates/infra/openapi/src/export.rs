@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::pure::{
+use crate::canonical_json::{
     evaluate_openapi_snapshot_drift, first_differing_line, to_canonical_json_pretty,
 };
 

@@ -10,7 +10,7 @@ use crate::model::{
     extract_path_template_params, validate_path_syntax,
 };
 
-use super::{
+use crate::canonical_json::{
     encode_json_pointer_token, parse_local_json_pointer, resolve_json_pointer_tokens,
     resolve_local_ref_chain, sorted_object_entries,
 };

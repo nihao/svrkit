@@ -1,7 +1,7 @@
 //! Pluggable async [`crate::ObjectStorage`] backend providers (`local_fs`, `s3`).
 //!
 //! Additional storage backends (GCS, Azure Blob, in-memory fakes, etc.) implement
-//! [`crate::AsyncObjectStorage`] inside their own provider module without modifying shared storage
+//! [`crate::ObjectStorage`] inside their own provider module without modifying shared storage
 //! contracts.
 
 pub mod local_fs;

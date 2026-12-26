@@ -7,6 +7,8 @@ description = "OpenAPI 3.1 JSON-AST audit kernel and optional framework adapters
 
 [package.metadata.svrkit]
 role = "infra"
+pure_default = true
+io_modules = ["axum_route", "export", "scalar", "schemars_adapter", "utoipa_adapter"]
 
 [features]
 default = []

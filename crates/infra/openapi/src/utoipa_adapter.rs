@@ -9,7 +9,7 @@ use thiserror::Error;
 use utoipa::openapi::path::{PathItem, PathsMap};
 use utoipa::openapi::{Components, OpenApi};
 
-use crate::pure::to_canonical_json;
+use crate::canonical_json::to_canonical_json;
 
 /// Errors returned when merging typed [`utoipa::openapi::OpenApi`] fragments fails.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

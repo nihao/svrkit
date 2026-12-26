@@ -5,7 +5,7 @@ use std::fmt;
 
 use svrkit_core::crypto::{constant_time_eq, hex_lower, sha256};
 
-use super::PresignError;
+use crate::sigv4::PresignError;
 
 /// Maximum length of a validated object-key path segment (`validate_safe_path_segment`).
 pub const MAX_SAFE_SEGMENT_LEN: usize = 64;

@@ -13,6 +13,7 @@
 //! # Example (zero-Tokio SigV4 signing & content-addressed keys)
 //!
 //! ```
+//! use svrkit_core::EpochSecs;
 //! use svrkit_object_store::{
 //!     PresignRequestUnixParams, S3AddressingStyle, Sha256Digest, SigV4Method,
 //!     content_addressed_key_for_digest, presign_url_unix,
@@ -35,7 +36,7 @@
 //!     extra_headers: &[],
 //!     extra_query_params: &[],
 //!     expires_in_secs: 600,
-//!     now_unix_secs: 1_709_251_199,
+//!     now_unix_secs: EpochSecs::from_secs(1_709_251_199),
 //! })
 //! .expect("presigned url");
 //!
@@ -43,25 +44,33 @@
 //! assert!(presigned.redacted_url().ends_with("?[REDACTED]"));
 //! ```
 
-mod pure;
-
+mod key;
+mod list;
 #[cfg(feature = "backend")]
 pub mod providers;
+mod range;
+mod sigv4;
 #[cfg(feature = "backend")]
 mod storage;
 
+#[cfg(test)]
+mod tests;
+
 // Object keys, prefixes, SHA-256 digests, pagination & XML parsers, and HTTP byte-range primitives.
-pub use pure::{
-    ByteRange, ContentRange, DEFAULT_LIST_MAX_KEYS, DEFAULT_MAX_LIST_RESPONSE_BYTES,
-    ListObjectsOptions, ListObjectsPage, ListedObject, MAX_CONTINUATION_TOKEN_LEN,
-    MAX_LIST_KEYS_PER_PAGE, MAX_OBJECT_KEY_LEN, MAX_OBJECT_KEY_SEGMENT_LEN, MAX_SAFE_SEGMENT_LEN,
-    ObjectKey, ObjectPrefix, RangeError, S3ListXmlError, Sha256Digest, content_addressed_key,
-    content_addressed_key_for_digest, extract_s3_xml_error_code, parse_content_range,
-    parse_s3_list_objects_v2_xml, validate_safe_path_segment,
+pub use key::{
+    MAX_OBJECT_KEY_LEN, MAX_OBJECT_KEY_SEGMENT_LEN, MAX_SAFE_SEGMENT_LEN, ObjectKey, ObjectPrefix,
+    Sha256Digest, content_addressed_key, content_addressed_key_for_digest,
+    validate_safe_path_segment,
 };
+pub use list::{
+    DEFAULT_LIST_MAX_KEYS, DEFAULT_MAX_LIST_RESPONSE_BYTES, ListObjectsOptions, ListObjectsPage,
+    ListedObject, MAX_CONTINUATION_TOKEN_LEN, MAX_LIST_KEYS_PER_PAGE, S3ListXmlError,
+    extract_s3_xml_error_code, parse_s3_list_objects_v2_xml,
+};
+pub use range::{ByteRange, ContentRange, RangeError, parse_content_range};
 
 // Zero-Tokio AWS SigV4 (S3 / R2) presigning and header signing primitives.
-pub use pure::{
+pub use sigv4::{
     EMPTY_PAYLOAD_SHA256_HEX, MAX_PRESIGN_EXPIRES_SECS, PresignError, PresignRequestUnixParams,
     PresignedUrl, S3AddressingStyle, SigV4Method, SigV4Payload, SigV4Target, SignHeadersUnixParams,
     SignedRequest, format_amz_timestamps_unix, presign_url_unix, sign_headers_unix,
@@ -71,10 +80,10 @@ pub use pure::{
 // Async object-storage contract and helpers (`backend` feature).
 #[cfg(feature = "backend")]
 pub use storage::{
-    AsyncObjectStorage, DEFAULT_MAX_CONCURRENT_READS, DEFAULT_MAX_CONCURRENT_WRITES,
-    DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, ObjectData, ObjectMeta, ObjectStorage,
-    PutOptions, RangeRead, StorageConcurrency, StorageError, get_content_addressed,
-    put_content_addressed, register_storage_readiness,
+    DEFAULT_MAX_CONCURRENT_READS, DEFAULT_MAX_CONCURRENT_WRITES, DEFAULT_MAX_OBJECT_BYTES,
+    DEFAULT_MAX_RANGE_BYTES, DynObjectStorage, ObjectData, ObjectMeta, ObjectStorage, PutOptions,
+    RangeRead, StorageConcurrency, StorageError, get_content_addressed, put_content_addressed,
+    register_storage_readiness,
 };
 
 // Local filesystem backend (`backend` feature).

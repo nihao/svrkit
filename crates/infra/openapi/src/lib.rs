@@ -76,8 +76,10 @@
 //! assert!(canonical.starts_with(r#"{"components":"#));
 //! ```
 
+mod audit_kernel;
+mod canonical_json;
 mod model;
-mod pure;
+mod security_closure;
 
 #[cfg(feature = "axum")]
 mod axum_route;
@@ -88,17 +90,18 @@ mod utoipa_adapter;
 
 /// OpenAPI 3.1 structural audit, security closure verification, policies, and structured issues.
 pub mod audit {
+    pub use crate::audit_kernel::{audit_openapi_31, audit_openapi_31_with_policy};
     pub use crate::model::{
         AnonymousAccessReason, OpenApiAuditError, OpenApiAuditIssue, OpenApiAuditPolicy,
         OpenApiHttpMethod, PublicOpenApiPath, PublicPathError, SecurityAuditError,
         SecurityAuditIssue, SecurityScope,
     };
-    pub use crate::pure::{audit_openapi_31, audit_openapi_31_with_policy, audit_security_closure};
+    pub use crate::security_closure::audit_security_closure;
 }
 
 /// Deterministic canonical JSON serialization, hashing, and RFC 6901 JSON Pointer token helpers.
 pub mod canonical {
-    pub use crate::pure::{
+    pub use crate::canonical_json::{
         CanonicalJson, canonical_openapi_sha256, canonicalize_value, decode_json_pointer_token,
         encode_json_pointer_token, evaluate_openapi_snapshot_drift, to_canonical_json,
         to_canonical_json_pretty,

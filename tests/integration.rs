@@ -375,7 +375,9 @@ fn object_store_s3_presign_contract_works_independently() {
     };
 
     validate_safe_path_segment("object_id", "vid_2026-01").expect("valid segment");
-    let now_unix_secs: i64 = 1_709_251_199;
+    use svrkit_core::EpochSecs;
+
+    let now_unix_secs = EpochSecs::from_secs(1_709_251_199);
     assert_eq!(
         format_amz_timestamps_unix(now_unix_secs).expect("timestamps"),
         ("20240229".into(), "20240229T235959Z".into())
