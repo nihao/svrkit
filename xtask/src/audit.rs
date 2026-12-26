@@ -1481,6 +1481,9 @@ mod tests {
             "crates/ext/workflow/src/pure/mod.rs",
             "crates/ext/workflow/src/pure/fsm.rs",
             "crates/ext/workflow/src/pure/approval.rs",
+            "crates/ext/ledger/src/pure/mod.rs",
+            "crates/ext/ledger/src/pure/model.rs",
+            "crates/ext/ledger/src/pure/hold.rs",
         ] {
             assert!(
                 is_pure_core_source_path(Path::new(included)),
@@ -1501,9 +1504,11 @@ mod tests {
             "crates/security/auth/src/jwt_test.rs",
             "crates/security/iam/tests/contracts.rs",
             "crates/web/testing/src/lib.rs",
-            "crates/ext/notify/src/providers/webhook.rs",
             "crates/ext/workflow/src/sqlite.rs",
             "crates/ext/workflow/src/postgres.rs",
+            "crates/ext/ledger/src/sqlite.rs",
+            "crates/ext/ledger/src/postgres.rs",
+            "crates/ext/notify/src/providers/webhook.rs",
         ] {
             assert!(
                 !is_pure_core_source_path(Path::new(excluded)),
@@ -1536,6 +1541,9 @@ mod tests {
         )));
         assert!(is_db_adapter_source_path(Path::new(
             "crates/ext/workflow/src/postgres.rs"
+        )));
+        assert!(is_db_adapter_source_path(Path::new(
+            "crates/ext/ledger/src/sqlite.rs"
         )));
         assert!(!is_db_adapter_source_path(Path::new(
             "crates/ext/workflow/src/pure/fsm.rs"
@@ -1583,6 +1591,8 @@ mod tests {
             "crates/ext/notify/src/pure/signing.rs",
             "crates/ext/workflow/src/pure/fsm.rs",
             "crates/ext/workflow/src/sqlite.rs",
+            "crates/ext/ledger/src/pure/model.rs",
+            "crates/ext/ledger/src/sqlite.rs",
         ] {
             assert!(rels.contains(Path::new(expected)), "missing `{expected}`");
         }
@@ -1656,6 +1666,12 @@ mod tests {
             audit_pure_core_source,
             "crates/ext/workflow/src/pure/fsm.rs",
             "use tokio::sync::Mutex;",
+        );
+        assert_catches(
+            is_pure_core_source_path,
+            audit_pure_core_source,
+            "crates/ext/ledger/src/pure/model.rs",
+            "pub fn bad() { let _ = std::time::SystemTime::now(); }",
         );
         assert_catches(
             |p| !is_test_source_path(p),

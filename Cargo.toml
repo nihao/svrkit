@@ -17,6 +17,7 @@ members = [
     "crates/storage/object-store",
     "crates/ai/llm",
     "crates/ai/mcp-gateway",
+    "crates/ext/ledger",
     "crates/ext/notify",
     "crates/ext/workflow",
     "xtask",
@@ -53,6 +54,7 @@ svrkit-core = { path = "crates/base/core", version = "0.3.0" }
 svrkit-http = { path = "crates/web/http", version = "0.3.0" }
 svrkit-http-client = { path = "crates/web/http-client", version = "0.3.0" }
 svrkit-iam = { path = "crates/security/iam", version = "0.3.0", default-features = false }
+svrkit-ledger = { path = "crates/ext/ledger", version = "0.3.0", default-features = false }
 svrkit-llm = { path = "crates/ai/llm", version = "0.3.0" }
 svrkit-mcp-gateway = { path = "crates/ai/mcp-gateway", version = "0.3.0" }
 svrkit-notify = { path = "crates/ext/notify", version = "0.3.0", default-features = false }
@@ -109,9 +111,10 @@ openapi-axum = ["openapi", "svrkit-openapi/axum"]
 openapi-utoipa = ["openapi", "svrkit-openapi/utoipa"]
 openapi-schemars = ["openapi", "svrkit-openapi/schemars"]
 openapi-scalar = ["openapi-axum", "svrkit-openapi/scalar"]
-sqlite = ["dep:svrkit-sqlite", "svrkit-workflow?/sqlite"]
-postgres = ["dep:svrkit-postgres", "svrkit-workflow?/postgres"]
+sqlite = ["dep:svrkit-sqlite", "svrkit-workflow?/sqlite", "svrkit-ledger?/sqlite"]
+postgres = ["dep:svrkit-postgres", "svrkit-workflow?/postgres", "svrkit-ledger?/postgres"]
 mcp-gateway = ["axum", "dep:svrkit-mcp-gateway"]
+ledger = ["dep:svrkit-ledger"]
 notify = ["dep:svrkit-notify"]
 notify-http = ["notify", "http-client", "svrkit-notify/http"]
 workflow = ["dep:svrkit-workflow"]
@@ -129,6 +132,7 @@ svrkit-axum = { workspace = true, optional = true }
 svrkit-http = { workspace = true, optional = true }
 svrkit-http-client = { workspace = true, optional = true }
 svrkit-iam = { workspace = true, optional = true }
+svrkit-ledger = { workspace = true, optional = true }
 svrkit-llm = { workspace = true, optional = true }
 svrkit-mcp-gateway = { workspace = true, optional = true }
 svrkit-notify = { workspace = true, optional = true }

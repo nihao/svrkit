@@ -2157,6 +2157,7 @@ dependencies = [
  "svrkit-http",
  "svrkit-http-client",
  "svrkit-iam",
+ "svrkit-ledger",
  "svrkit-llm",
  "svrkit-mcp-gateway",
  "svrkit-notify",
@@ -2279,6 +2280,20 @@ dependencies = [
  "svrkit-auth",
  "svrkit-core",
  "thiserror 2.0.24",
+]
+
+[[package]]
+name = "svrkit-ledger"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "svrkit-core",
+ "svrkit-postgres",
+ "svrkit-sqlite",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
 ]
 
 [[package]]

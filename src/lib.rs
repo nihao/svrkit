@@ -25,7 +25,9 @@
 //!   `iam-password` for Argon2id and `iam-oidc` for bounded `oauth2` v5 `AsyncHttpClient` transport
 //!   at `http_client::oidc`), `http_client`, `notify` (zero-Tokio multi-channel core; enable
 //!   `notify-http` for Webhook/IM/HTTP-Email providers), `workflow` (zero-Tokio FSM & approval
-//!   engine with weak-dep `sqlite`/`postgres` persistence), `llm`, `object_store` (available from
+//!   engine; automatically enables `svrkit::workflow::{sqlite,postgres}` when combined with
+//!   `sqlite`/`postgres`), `ledger` (zero-Tokio double-entry ledger & holds with weak-dep
+//!   `sqlite`/`postgres`), `llm`, `object_store` (available from
 //!   `s3-presign`; add `object-store` for async storage backends), `openapi`, `sqlite`, `postgres`,
 //!   and `mcp_gateway`.
 //! - **Selective prelude**: import [`prelude`] for the 15 highest-frequency names matching active
@@ -55,6 +57,8 @@ pub use svrkit_http_client as http_client;
     feature = "iam-password"
 ))]
 pub use svrkit_iam as iam;
+#[cfg(feature = "ledger")]
+pub use svrkit_ledger as ledger;
 #[cfg(feature = "llm")]
 pub use svrkit_llm as llm;
 #[cfg(feature = "mcp-gateway")]

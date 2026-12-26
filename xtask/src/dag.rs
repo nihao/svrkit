@@ -13,6 +13,10 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
     ("svrkit-config", &["svrkit-core"]),
     ("svrkit-runtime", &["svrkit-core"]),
     (
+        "svrkit-ledger",
+        &["svrkit-core", "svrkit-sqlite", "svrkit-postgres"],
+    ),
+    (
         "svrkit-workflow",
         &["svrkit-core", "svrkit-sqlite", "svrkit-postgres"],
     ),
@@ -88,6 +92,7 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
             "svrkit-sqlite",
             "svrkit-postgres",
             "svrkit-mcp-gateway",
+            "svrkit-ledger",
             "svrkit-notify",
             "svrkit-workflow",
         ],
@@ -230,6 +235,13 @@ const FORBIDDEN_DEFAULT_FACADE_TARGETS: &[&str] = &[
     "dep:svrkit-notify",
     "svrkit-notify",
     "svrkit-notify/http",
+    "ledger",
+    "dep:svrkit-ledger",
+    "svrkit-ledger",
+    "svrkit-ledger/sqlite",
+    "svrkit-ledger?/sqlite",
+    "svrkit-ledger/postgres",
+    "svrkit-ledger?/postgres",
     "workflow",
     "dep:svrkit-workflow",
     "svrkit-workflow",
@@ -465,7 +477,7 @@ pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
             "svrkit-openapi" => verify_openapi_features(pkg)?,
             "svrkit-http-client" => verify_http_client_features(pkg)?,
             "svrkit-notify" => verify_notify_features(pkg)?,
-            "svrkit-workflow" => verify_ext_sql_features(pkg)?,
+            "svrkit-ledger" | "svrkit-workflow" => verify_ext_sql_features(pkg)?,
             "svrkit-iam" => verify_iam_features(pkg)?,
             "svrkit-object-store" => verify_object_store_features(pkg)?,
             "svrkit-sqlite" => verify_sqlite_features(pkg)?,
@@ -694,8 +706,10 @@ fn verify_root_facade_features(pkg: &Package) -> Result<(), String> {
         }
     }
 
-    {
-        let (ext_feat, crate_name) = ("workflow", "svrkit-workflow");
+    for (ext_feat, crate_name) in [
+        ("workflow", "svrkit-workflow"),
+        ("ledger", "svrkit-ledger"),
+    ] {
         let sqlite_target = format!("{crate_name}/sqlite");
         let postgres_target = format!("{crate_name}/postgres");
         if feature_enables_any(
@@ -1937,7 +1951,11 @@ mod tests {
         });
         assert_dag_err("svrkit-sqlite", |p| add_dep(p, "svrkit-workflow"));
         assert_dag_err("svrkit-postgres", |p| add_dep(p, "svrkit-workflow"));
+        assert_dag_err("svrkit-sqlite", |p| add_dep(p, "svrkit-ledger"));
         assert_dag_err("svrkit-notify", |p| add_dep(p, "svrkit-workflow"));
+        assert_dag_err("svrkit-ledger", |p| {
+            dep_mut(p, "svrkit-sqlite").optional = false;
+        });
 
         for pkg in base.workspace_packages() {
             if pkg.name != "svrkit" && pkg.name != "xtask" {
