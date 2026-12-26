@@ -255,8 +255,9 @@ fn run_feature_run(root: &Path, run: &FeatureRun) -> Result<(), String> {
     let check_args = run.cargo_args("check", &["--lib"]);
     run_cargo_output(root, &check_args)?;
 
-    // 2. Run independent test suite for this feature combination.
-    let test_args = run.cargo_args("test", &[]);
+    // 2. Run independent unit + integration tests for this feature combination
+    //    (doc-tests are verified across the full workspace in the dedicated `[Doctests]` stage).
+    let test_args = run.cargo_args("test", &["--lib", "--tests"]);
     let stdout = run_cargo_output(root, &test_args)?;
     let summary = matrix::parse_test_summary(&stdout)?;
     if summary.failed > 0 {

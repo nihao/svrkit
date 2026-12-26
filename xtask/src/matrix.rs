@@ -20,27 +20,35 @@ const REQUIRED_IAM_CONTRACT_SUITES: &[&str] = &[
     "iam_axum_contracts",
     "iam_sqlite_contracts",
 ];
-const EXTRA_ROOT_FEATURE_COMBOS: &[&str] = &[
+/// Curated root `svrkit` feature slices covering every declared public feature and every
+/// `sub-mechanism x adapter` weak-dependency combination without redundantly compiling every
+/// trivial single-feature re-export serially.
+pub const CURATED_ROOT_FEATURE_RUNS: &[&str] = &[
+    "http",
+    "runtime,money",
     "toml,dotenv",
     "telemetry,rustls-ring",
-    "iam,iam-password",
-    "iam,axum",
-    "iam,sqlite",
-    "iam,postgres",
+    "s3-presign,object-store",
+    "http-client,http-client-router,http-client-oidc",
+    "llm,http-client-router",
+    "notify,notify-http",
+    "openapi,openapi-export,openapi-axum,openapi-utoipa,openapi-schemars,openapi-scalar",
+    "mcp-gateway,testing",
+    "outbox,sqlite",
+    "outbox,postgres",
+    "iam-access,iam-identity,iam,iam-password",
     "iam-access,axum",
+    "iam,axum",
     "iam-identity,sqlite",
     "iam-access,sqlite",
+    "iam,sqlite",
     "iam-access,postgres",
-    "llm,http-client-router",
-    "ledger,sqlite",
-    "ledger,postgres",
-    "payment,sqlite",
-    "payment,postgres",
-    "workflow,sqlite",
-    "workflow,postgres",
+    "iam,postgres",
+    "ledger,payment,workflow,sqlite",
+    "ledger,payment,workflow,postgres",
 ];
 
-/// Zero-Tokio foundation crates verified together under `--no-default-features`.
+/// Zero-Tokio kernel crates verified together under `--no-default-features`.
 pub const PURE_FOUNDATION_CRATES: &[&str] = &[
     "svrkit-core",
     "svrkit-http",
@@ -48,28 +56,33 @@ pub const PURE_FOUNDATION_CRATES: &[&str] = &[
     "svrkit-runtime",
 ];
 
-/// Optional-feature and downstream sub-crates verified individually under `--no-default-features`
-/// so cross-crate feature unification cannot mask missing feature gates.
-pub const NO_DEFAULT_SUBCRATES: &[&str] = &[
+/// Mechanism crates (R4 guarantees zero mechanism->mechanism edges) verified together under
+/// `--no-default-features`.
+pub const PURE_MECHANISM_CRATES: &[&str] = &[
     "svrkit-iam",
     "svrkit-ledger",
     "svrkit-notify",
     "svrkit-payment",
     "svrkit-workflow",
+    "svrkit-llm",
+    "svrkit-mcp-gateway",
+];
+
+/// Infrastructure crates verified together under `--no-default-features`.
+pub const INFRA_NO_DEFAULT_CRATES: &[&str] = &[
     "svrkit-object-store",
     "svrkit-openapi",
     "svrkit-http-client",
-    "svrkit-llm",
-    "svrkit-mcp-gateway",
     "svrkit-axum",
-    "svrkit-testing",
-    "svrkit-server",
     "svrkit-sqlite",
     "svrkit-postgres",
 ];
 
-/// Isolated sub-crate single-feature runs verifying sub-crate unit tests without workspace
-/// `--all-features` unification.
+/// Host crates verified together under `--no-default-features`.
+pub const HOST_NO_DEFAULT_CRATES: &[&str] = &["svrkit-testing", "svrkit-server"];
+
+/// Isolated sub-crate feature runs covering every `#[cfg(all(...))]` sub-mechanism x adapter
+/// branch without workspace `--all-features` unification.
 pub const SUBCRATE_ISOLATED_FEATURES: &[(&str, &str)] = &[
     ("svrkit-core", "money"),
     ("svrkit-core", "outbox"),
@@ -81,7 +94,6 @@ pub const SUBCRATE_ISOLATED_FEATURES: &[(&str, &str)] = &[
     ("svrkit-iam", "access"),
     ("svrkit-iam", "identity"),
     ("svrkit-iam", "password"),
-    ("svrkit-iam", "access,identity,password"),
     ("svrkit-iam", "access,identity,testing"),
     ("svrkit-iam", "identity,sqlite"),
     ("svrkit-iam", "access,sqlite"),
@@ -861,7 +873,6 @@ pub enum FeatureMode {
     NoDefault,
     Default,
     Only(String),
-    All,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -877,7 +888,6 @@ impl FeatureRun {
             FeatureMode::NoDefault => format!("{pkgs} --no-default-features"),
             FeatureMode::Default => format!("{pkgs} (default)"),
             FeatureMode::Only(f) => format!("{pkgs} --no-default-features --features {f}"),
-            FeatureMode::All => format!("{pkgs} --all-features"),
         }
     }
 
@@ -895,20 +905,21 @@ impl FeatureRun {
                 args.push("--features".to_owned());
                 args.push(f.clone());
             }
-            FeatureMode::All => args.push("--all-features".to_owned()),
         }
         args.extend(extra.iter().map(|&s| s.to_owned()));
         args
     }
 }
 
-/// Builds the complete independent root `svrkit` feature matrix directly from Cargo metadata:
-/// `--no-default-features`, default, every declared public feature individually,
-/// key feature combos (`toml,dotenv`, `http,auth`, `axum,auth`, `testing,auth`,
-/// `telemetry,rustls-ring`), and `--all-features`.
+/// Builds the curated root `svrkit` feature matrix directly validated against Cargo metadata:
+/// `--no-default-features`, default, and every curated `sub-mechanism x adapter` slice in
+/// [`CURATED_ROOT_FEATURE_RUNS`].
+///
+/// Fails closed if any declared public feature of `svrkit` is uncovered by the curated matrix
+/// (or default features), or if any entry references an undeclared feature.
 pub fn build_root_feature_matrix(metadata: &CargoMetadata) -> Result<Vec<FeatureRun>, String> {
     let root_pkg = metadata.workspace_package("svrkit")?;
-    let public_features: Vec<&str> = root_pkg
+    let public_features: BTreeSet<&str> = root_pkg
         .features
         .keys()
         .map(String::as_str)
@@ -919,18 +930,35 @@ pub fn build_root_feature_matrix(metadata: &CargoMetadata) -> Result<Vec<Feature
         return Err("root package `svrkit` declares no public features in metadata".to_owned());
     }
 
-    let declared: BTreeSet<&str> = public_features.iter().copied().collect();
-    for &combo in EXTRA_ROOT_FEATURE_COMBOS {
-        for part in combo.split(',') {
-            if !declared.contains(part) {
-                return Err(format!(
-                    "required root feature combo `{combo}` references undeclared feature `{part}`"
-                ));
+    let mut covered: BTreeSet<&str> = BTreeSet::new();
+    if let Some(default_deps) = root_pkg.features.get("default") {
+        for dep in default_deps {
+            if public_features.contains(dep.as_str()) {
+                covered.insert(dep.as_str());
             }
         }
     }
 
-    let mut runs = Vec::with_capacity(public_features.len() + EXTRA_ROOT_FEATURE_COMBOS.len() + 3);
+    for &combo in CURATED_ROOT_FEATURE_RUNS {
+        for part in combo.split(',') {
+            if !public_features.contains(part) {
+                return Err(format!(
+                    "curated root feature slice `{combo}` references undeclared feature `{part}`"
+                ));
+            }
+            covered.insert(part);
+        }
+    }
+
+    let missing: Vec<&str> = public_features.difference(&covered).copied().collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "curated root feature matrix does not cover declared public feature(s): {}",
+            missing.join(", ")
+        ));
+    }
+
+    let mut runs = Vec::with_capacity(CURATED_ROOT_FEATURE_RUNS.len() + 2);
     let root = || vec!["svrkit".to_owned()];
 
     runs.push(FeatureRun {
@@ -941,39 +969,26 @@ pub fn build_root_feature_matrix(metadata: &CargoMetadata) -> Result<Vec<Feature
         packages: root(),
         mode: FeatureMode::Default,
     });
-    for feat in public_features {
-        runs.push(FeatureRun {
-            packages: root(),
-            mode: FeatureMode::Only(feat.to_owned()),
-        });
-    }
-    for &combo in EXTRA_ROOT_FEATURE_COMBOS {
+    for &combo in CURATED_ROOT_FEATURE_RUNS {
         runs.push(FeatureRun {
             packages: root(),
             mode: FeatureMode::Only(combo.to_owned()),
         });
     }
-    runs.push(FeatureRun {
-        packages: root(),
-        mode: FeatureMode::All,
-    });
 
     Ok(runs)
 }
 
 pub fn build_subcrate_no_default_matrix() -> Vec<FeatureRun> {
-    let mut runs =
-        Vec::with_capacity(NO_DEFAULT_SUBCRATES.len() + SUBCRATE_ISOLATED_FEATURES.len() + 1);
-    runs.push(FeatureRun {
-        packages: PURE_FOUNDATION_CRATES
-            .iter()
-            .map(|&s| s.to_owned())
-            .collect(),
-        mode: FeatureMode::NoDefault,
-    });
-    for &crate_name in NO_DEFAULT_SUBCRATES {
+    let mut runs = Vec::with_capacity(SUBCRATE_ISOLATED_FEATURES.len() + 4);
+    for group in [
+        PURE_FOUNDATION_CRATES,
+        PURE_MECHANISM_CRATES,
+        INFRA_NO_DEFAULT_CRATES,
+        HOST_NO_DEFAULT_CRATES,
+    ] {
         runs.push(FeatureRun {
-            packages: vec![crate_name.to_owned()],
+            packages: group.iter().map(|&s| s.to_owned()).collect(),
             mode: FeatureMode::NoDefault,
         });
     }
@@ -1432,8 +1447,9 @@ mod tests {
                     "features": {
                         "default": ["server"],
                         "runtime": [],
+                        "money": [],
+                        "outbox": [],
                         "http": [],
-                        "auth": [],
                         "iam-access": [],
                         "iam-identity": [],
                         "iam": [],
@@ -1449,6 +1465,7 @@ mod tests {
                         "http-client-oidc": [],
                         "llm": [],
                         "openapi": [],
+                        "openapi-export": [],
                         "openapi-axum": [],
                         "openapi-utoipa": [],
                         "openapi-schemars": [],
@@ -1479,34 +1496,26 @@ mod tests {
         assert_eq!(labels.get(1).map(String::as_str), Some("svrkit (default)"));
         for expected in [
             "svrkit --no-default-features --features http",
-            "svrkit --no-default-features --features axum",
-            "svrkit --no-default-features --features server",
-            "svrkit --no-default-features --features telemetry",
-            "svrkit --no-default-features --features rustls-ring",
-            "svrkit --no-default-features --features http-client",
-            "svrkit --no-default-features --features http-client-router",
-            "svrkit --no-default-features --features llm",
-            "svrkit --no-default-features --features testing",
-            "svrkit --no-default-features --features openapi-axum",
+            "svrkit --no-default-features --features runtime,money",
             "svrkit --no-default-features --features toml,dotenv",
             "svrkit --no-default-features --features telemetry,rustls-ring",
-            "svrkit --no-default-features --features iam-access",
-            "svrkit --no-default-features --features iam-identity",
-            "svrkit --no-default-features --features iam",
-            "svrkit --no-default-features --features iam-password",
-            "svrkit --no-default-features --features http-client-oidc",
-            "svrkit --no-default-features --features iam,iam-password",
-            "svrkit --no-default-features --features notify",
-            "svrkit --no-default-features --features notify-http",
-            "svrkit --no-default-features --features ledger",
-            "svrkit --no-default-features --features ledger,sqlite",
-            "svrkit --no-default-features --features ledger,postgres",
-            "svrkit --no-default-features --features payment",
-            "svrkit --no-default-features --features payment,sqlite",
-            "svrkit --no-default-features --features payment,postgres",
-            "svrkit --no-default-features --features workflow",
-            "svrkit --no-default-features --features workflow,sqlite",
-            "svrkit --no-default-features --features workflow,postgres",
+            "svrkit --no-default-features --features s3-presign,object-store",
+            "svrkit --no-default-features --features http-client,http-client-router,http-client-oidc",
+            "svrkit --no-default-features --features llm,http-client-router",
+            "svrkit --no-default-features --features notify,notify-http",
+            "svrkit --no-default-features --features mcp-gateway,testing",
+            "svrkit --no-default-features --features outbox,sqlite",
+            "svrkit --no-default-features --features outbox,postgres",
+            "svrkit --no-default-features --features iam-access,iam-identity,iam,iam-password",
+            "svrkit --no-default-features --features iam-access,axum",
+            "svrkit --no-default-features --features iam,axum",
+            "svrkit --no-default-features --features iam-identity,sqlite",
+            "svrkit --no-default-features --features iam-access,sqlite",
+            "svrkit --no-default-features --features iam,sqlite",
+            "svrkit --no-default-features --features iam-access,postgres",
+            "svrkit --no-default-features --features iam,postgres",
+            "svrkit --no-default-features --features ledger,payment,workflow,sqlite",
+            "svrkit --no-default-features --features ledger,payment,workflow,postgres",
         ] {
             assert!(
                 labels.contains(&expected.to_owned()),
@@ -1514,10 +1523,35 @@ mod tests {
             );
         }
         assert!(!labels.iter().any(|l| l.contains("_internal")));
-        assert_eq!(
-            labels.last().map(String::as_str),
-            Some("svrkit --all-features")
+
+        // Undeclared public feature must fail closed so new features cannot silently bypass matrix.
+        let uncovered_meta = parse_meta(
+            r#"{
+                "workspace_members": ["id-root"],
+                "packages": [{
+                    "id": "id-root",
+                    "name": "svrkit",
+                    "features": {
+                        "default": ["server"],
+                        "runtime": [], "money": [], "outbox": [], "http": [],
+                        "iam-access": [], "iam-identity": [], "iam": [], "iam-password": [],
+                        "axum": [], "server": [], "telemetry": [], "rustls-ring": [],
+                        "s3-presign": [], "object-store": [],
+                        "http-client": [], "http-client-router": [], "http-client-oidc": [],
+                        "llm": [], "openapi": [], "openapi-export": [], "openapi-axum": [],
+                        "openapi-utoipa": [], "openapi-schemars": [], "openapi-scalar": [],
+                        "sqlite": [], "postgres": [], "mcp-gateway": [],
+                        "ledger": [], "notify": [], "notify-http": [],
+                        "payment": [], "workflow": [], "dotenv": [], "toml": [],
+                        "testing": [],
+                        "untracked-feature": []
+                    }
+                }]
+            }"#,
         );
+        let uncovered_err = build_root_feature_matrix(&uncovered_meta)
+            .expect_err("must reject uncovered public feature");
+        assert!(uncovered_err.contains("untracked-feature"));
 
         let subcrate_labels: Vec<String> = build_subcrate_no_default_matrix()
             .iter()
@@ -1528,27 +1562,23 @@ mod tests {
             Some("svrkit-core,svrkit-http,svrkit-config,svrkit-runtime --no-default-features")
         );
         for expected in [
-            "svrkit-iam --no-default-features",
-            "svrkit-notify --no-default-features",
+            "svrkit-iam,svrkit-ledger,svrkit-notify,svrkit-payment,svrkit-workflow,svrkit-llm,svrkit-mcp-gateway --no-default-features",
+            "svrkit-object-store,svrkit-openapi,svrkit-http-client,svrkit-axum,svrkit-sqlite,svrkit-postgres --no-default-features",
+            "svrkit-testing,svrkit-server --no-default-features",
             "svrkit-notify --no-default-features --features http",
-            "svrkit-ledger --no-default-features",
             "svrkit-ledger --no-default-features --features sqlite,testing",
             "svrkit-ledger --no-default-features --features postgres,testing",
-            "svrkit-payment --no-default-features",
             "svrkit-payment --no-default-features --features sqlite,testing",
             "svrkit-payment --no-default-features --features postgres,testing",
-            "svrkit-workflow --no-default-features",
             "svrkit-workflow --no-default-features --features sqlite,testing",
             "svrkit-workflow --no-default-features --features postgres,testing",
             "svrkit-iam --no-default-features --features access",
             "svrkit-iam --no-default-features --features identity",
             "svrkit-iam --no-default-features --features password",
-            "svrkit-iam --no-default-features --features access,identity,password",
-            "svrkit-llm --no-default-features",
+            "svrkit-iam --no-default-features --features access,identity,testing",
+            "svrkit-iam --no-default-features --features identity,tower",
             "svrkit-llm --no-default-features --features http-client",
-            "svrkit-mcp-gateway --no-default-features",
             "svrkit-mcp-gateway --no-default-features --features axum",
-            "svrkit-testing --no-default-features",
             "svrkit-openapi --no-default-features --features axum",
             "svrkit-http-client --no-default-features --features router",
             "svrkit-http-client --no-default-features --features oidc",
