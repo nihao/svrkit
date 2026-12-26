@@ -1,4 +1,5 @@
-//! Extensible multi-provider [`NotificationChannel`] trait and [`ChannelRouter`].
+//! Extensible multi-provider [`NotificationChannel`] (RPITIT), object-safe
+//! [`DynNotificationChannel`], and [`ChannelRouter`].
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -6,12 +7,28 @@ use std::sync::Arc;
 
 use svrkit_core::BoxFuture;
 
-use crate::pure::{
+use crate::message::{
     ChannelKind, NotificationDeliveryResult, NotificationError, NotificationMessage,
 };
 
-/// Object-safe notification delivery provider contract.
+/// Primary zero-allocation RPITIT notification delivery provider contract.
 pub trait NotificationChannel: Send + Sync {
+    /// Logical channel kind implemented by this provider.
+    fn kind(&self) -> ChannelKind;
+
+    /// Stable provider name used for diagnostics and routing.
+    fn provider_name(&self) -> &str;
+
+    /// Delivers a validated [`NotificationMessage`].
+    fn send(
+        &self,
+        message: &NotificationMessage,
+    ) -> impl Future<Output = Result<NotificationDeliveryResult, NotificationError>> + Send;
+}
+
+/// Object-safe dynamic-dispatch wrapper for [`NotificationChannel`]
+/// (`Arc<dyn DynNotificationChannel>`).
+pub trait DynNotificationChannel: Send + Sync {
     /// Logical channel kind implemented by this provider.
     fn kind(&self) -> ChannelKind;
 
@@ -25,32 +42,20 @@ pub trait NotificationChannel: Send + Sync {
     ) -> BoxFuture<'a, Result<NotificationDeliveryResult, NotificationError>>;
 }
 
-/// RPITIT extension trait for ergonomic async [`NotificationChannel`] implementations.
-pub trait AsyncNotificationChannel: Send + Sync {
-    fn kind(&self) -> ChannelKind;
-
-    fn provider_name(&self) -> &str;
-
-    fn send(
-        &self,
-        message: &NotificationMessage,
-    ) -> impl Future<Output = Result<NotificationDeliveryResult, NotificationError>> + Send;
-}
-
-impl<T: AsyncNotificationChannel> NotificationChannel for T {
+impl<T: NotificationChannel> DynNotificationChannel for T {
     fn kind(&self) -> ChannelKind {
-        AsyncNotificationChannel::kind(self)
+        NotificationChannel::kind(self)
     }
 
     fn provider_name(&self) -> &str {
-        AsyncNotificationChannel::provider_name(self)
+        NotificationChannel::provider_name(self)
     }
 
     fn send<'a>(
         &'a self,
         message: &'a NotificationMessage,
     ) -> BoxFuture<'a, Result<NotificationDeliveryResult, NotificationError>> {
-        Box::pin(AsyncNotificationChannel::send(self, message))
+        Box::pin(NotificationChannel::send(self, message))
     }
 }
 
@@ -58,7 +63,7 @@ impl<T: AsyncNotificationChannel> NotificationChannel for T {
 /// `"billing-email"`, `"tenant-webhook"`).
 #[derive(Default, Clone)]
 pub struct ChannelRouter {
-    routes: BTreeMap<String, Arc<dyn NotificationChannel>>,
+    routes: BTreeMap<String, Arc<dyn DynNotificationChannel>>,
 }
 
 impl ChannelRouter {
@@ -67,12 +72,13 @@ impl ChannelRouter {
         Self::default()
     }
 
-    /// Registers a provider under a named route (overwriting any previous binding for `route`).
+    /// Registers a dynamically-erased provider under a named route (overwriting any previous
+    /// binding for `route`).
     #[must_use]
     pub fn register(
         mut self,
         route: impl Into<String>,
-        channel: Arc<dyn NotificationChannel>,
+        channel: Arc<dyn DynNotificationChannel>,
     ) -> Self {
         self.routes.insert(route.into(), channel);
         self
@@ -80,7 +86,7 @@ impl ChannelRouter {
 
     /// Resolves a registered channel by route name.
     #[must_use]
-    pub fn get(&self, route: &str) -> Option<&Arc<dyn NotificationChannel>> {
+    pub fn get(&self, route: &str) -> Option<&Arc<dyn DynNotificationChannel>> {
         self.routes.get(route)
     }
 

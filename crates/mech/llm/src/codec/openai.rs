@@ -7,7 +7,7 @@ use crate::chat::{
     ChatCompletionRequest, ChatCompletionResponse, ChatRole, JsonSchemaSpec, LlmProvider,
     ProtocolError, StreamDelta, StreamEvent, TokenUsage, ToolCall, ToolCallDelta, ToolChoice,
 };
-use crate::protocol::{LlmWireCodec, PreparedProviderRequest, ProviderAuthScheme};
+use crate::codec::{LlmWireCodec, PreparedProviderRequest, ProviderAuthScheme};
 use crate::sse::SseDataFrame;
 
 /// Built-in [`LlmWireCodec`] for OpenAI Chat Completions (`/chat/completions`).

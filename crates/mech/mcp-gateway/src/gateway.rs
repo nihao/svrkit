@@ -178,41 +178,42 @@ impl BearerAuthError {
 /// Return [`BearerAuthError::ServiceUnavailable`] (`503`) on identity-store or required
 /// persistent-audit outages, and [`BearerAuthError::Internal`] (`500`) on unexpected internal
 /// faults rather than mapping them to `401`/`403`.
-pub trait BearerVerifier: Send + Sync + 'static {
-    fn verify<'a>(
-        &'a self,
-        request: BearerVerificationRequest<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<VerifiedBearerPrincipal, BearerAuthError>> + Send + 'a>>;
-}
-
-/// Rust 2024 native `async fn` / RPITIT counterpart to [`BearerVerifier`].
+/// Primary zero-allocation RPITIT Bearer verifier contract.
 ///
 /// Implement this trait with plain `async fn verify(...)` without manual `Box::pin` boilerplate;
-/// a blanket implementation automatically provides [`BearerVerifier`] for dyn-compatible storage
-/// in [`BearerAuthPolicy::Verified`].
-pub trait AsyncBearerVerifier: Send + Sync + 'static {
+/// a blanket implementation automatically provides [`DynBearerVerifier`] for dyn-compatible
+/// storage in [`BearerAuthPolicy::Verified`].
+pub trait BearerVerifier: Send + Sync + 'static {
     fn verify<'a>(
         &'a self,
         request: BearerVerificationRequest<'a>,
     ) -> impl Future<Output = Result<VerifiedBearerPrincipal, BearerAuthError>> + Send + 'a;
 }
 
-impl<T: AsyncBearerVerifier> AsyncBearerVerifier for Arc<T> {
+impl<T: BearerVerifier> BearerVerifier for Arc<T> {
     fn verify<'a>(
         &'a self,
         request: BearerVerificationRequest<'a>,
     ) -> impl Future<Output = Result<VerifiedBearerPrincipal, BearerAuthError>> + Send + 'a {
-        AsyncBearerVerifier::verify(self.as_ref(), request)
+        BearerVerifier::verify(self.as_ref(), request)
     }
 }
 
-impl<T: AsyncBearerVerifier> BearerVerifier for T {
+/// Object-safe dynamic-dispatch wrapper for [`BearerVerifier`] (`Arc<dyn DynBearerVerifier>`).
+pub trait DynBearerVerifier: Send + Sync + 'static {
+    fn verify<'a>(
+        &'a self,
+        request: BearerVerificationRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<VerifiedBearerPrincipal, BearerAuthError>> + Send + 'a>>;
+}
+
+impl<T: BearerVerifier> DynBearerVerifier for T {
     fn verify<'a>(
         &'a self,
         request: BearerVerificationRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<VerifiedBearerPrincipal, BearerAuthError>> + Send + 'a>>
     {
-        Box::pin(AsyncBearerVerifier::verify(self, request))
+        Box::pin(BearerVerifier::verify(self, request))
     }
 }
 
@@ -220,9 +221,9 @@ impl<T: AsyncBearerVerifier> BearerVerifier for T {
 #[derive(Clone)]
 pub enum BearerAuthPolicy {
     /// Gateway extracts a single syntactically valid `Authorization: Bearer <token>` and
-    /// authenticates every request through the injected [`BearerVerifier`]. On success, inserts
+    /// authenticates every request through the injected [`DynBearerVerifier`]. On success, inserts
     /// [`VerifiedBearerPrincipal`] into request extensions for inner application authorization.
-    Verified(Arc<dyn BearerVerifier>),
+    Verified(Arc<dyn DynBearerVerifier>),
     /// Transport-only gateway mode: the gateway enforces `Host`/`:authority`, `Origin`, `Cookie`
     /// rejection (`401` + `WWW-Authenticate`), `64 KiB` body limit, and `Cache-Control: no-store`,
     /// and **does not automatically authenticate `Authorization` headers**.
@@ -235,10 +236,9 @@ pub enum BearerAuthPolicy {
 }
 
 impl BearerAuthPolicy {
-    /// Wraps any [`BearerVerifier`] (including [`AsyncBearerVerifier`] implementors via the
-    /// blanket implementation) in [`Self::Verified`].
+    /// Wraps any [`BearerVerifier`] (or [`DynBearerVerifier`]) in [`Self::Verified`].
     #[must_use]
-    pub fn verified(verifier: impl BearerVerifier) -> Self {
+    pub fn verified(verifier: impl DynBearerVerifier) -> Self {
         Self::Verified(Arc::new(verifier))
     }
 }
@@ -421,7 +421,7 @@ impl McpGatewayConfig {
 /// dynamically to [`McpGatewayConfig::auth_policy`].
 ///
 /// To avoid dynamic dispatch and per-request `Box::pin` verifier futures on the hot path, pass a
-/// concrete [`AsyncBearerVerifier`] to [`McpGatewayLayer::with_verifier`] or
+/// concrete [`BearerVerifier`] to [`McpGatewayLayer::with_verifier`] or
 /// [`with_mcp_gateway_verifier`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ErasedBearerVerifier;
@@ -456,7 +456,7 @@ mod sealed {
         }
     }
 
-    impl<V: AsyncBearerVerifier + Clone> BearerDispatch for V {
+    impl<V: BearerVerifier + Clone> BearerDispatch for V {
         fn requires_bearer(&self, _config: &McpGatewayConfig) -> bool {
             true
         }
@@ -467,7 +467,7 @@ mod sealed {
             request: BearerVerificationRequest<'a>,
         ) -> impl Future<Output = Result<VerifiedBearerPrincipal, BearerAuthError>> + Send + 'a
         {
-            AsyncBearerVerifier::verify(self, request)
+            BearerVerifier::verify(self, request)
         }
     }
 }
@@ -476,7 +476,7 @@ mod sealed {
 ///
 /// Defaults to `V = ErasedBearerVerifier`, reading [`McpGatewayConfig::auth_policy`] dynamically.
 /// Construct via [`McpGatewayLayer::with_verifier`] to monomorphize a concrete
-/// [`AsyncBearerVerifier`] without `dyn BearerVerifier` boxing.
+/// [`BearerVerifier`] without `dyn DynBearerVerifier` boxing.
 #[derive(Debug, Clone)]
 pub struct McpGatewayLayer<V = ErasedBearerVerifier> {
     config: Arc<McpGatewayConfig>,
@@ -497,10 +497,10 @@ impl McpGatewayLayer<ErasedBearerVerifier> {
 
 impl<V> McpGatewayLayer<V>
 where
-    V: AsyncBearerVerifier + Clone,
+    V: BearerVerifier + Clone,
 {
-    /// Creates an [`McpGatewayLayer`] with a statically dispatched [`AsyncBearerVerifier`],
-    /// avoiding `dyn BearerVerifier` vtable dispatch and per-request verifier boxing.
+    /// Creates an [`McpGatewayLayer`] with a statically dispatched [`BearerVerifier`],
+    /// avoiding `dyn DynBearerVerifier` vtable dispatch and per-request verifier boxing.
     #[must_use]
     pub fn with_verifier(config: McpGatewayConfig, verifier: V) -> Self {
         Self {
@@ -814,7 +814,7 @@ pub fn with_mcp_gateway_verifier<S, V>(
 ) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
-    V: AsyncBearerVerifier + Clone,
+    V: BearerVerifier + Clone,
 {
     let max_body_bytes = config.max_body_bytes();
     let limited = apply_body_limit_layer(router, Some(max_body_bytes));

@@ -5,12 +5,13 @@ use svrkit_core::SecretString;
 use svrkit_http_client::{HttpBaseUrl, JsonTransport, RequestOptions};
 use svrkit_runtime::EpochClock;
 
-use crate::port::AsyncNotificationChannel;
-use crate::providers::map_transport_error;
-use crate::pure::{
+use crate::OutboundUrlPolicy;
+use crate::message::{
     ChannelKind, NotificationDeliveryResult, NotificationError, NotificationMessage,
-    OutboundUrlPolicy, sign_dingtalk_timestamp, sign_feishu_timestamp,
 };
+use crate::port::NotificationChannel;
+use crate::providers::map_transport_error;
+use crate::signing::{sign_dingtalk_timestamp, sign_feishu_timestamp};
 
 /// Wire format selector for [`ImWebhookChannel`].
 #[derive(Clone)]
@@ -92,7 +93,7 @@ fn format_heading_and_body(message: &NotificationMessage) -> String {
     }
 }
 
-impl AsyncNotificationChannel for ImWebhookChannel {
+impl NotificationChannel for ImWebhookChannel {
     fn kind(&self) -> ChannelKind {
         ChannelKind::Im
     }

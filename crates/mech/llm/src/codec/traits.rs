@@ -1,11 +1,5 @@
-//! Pure, zero-I/O LLM wire-protocol abstraction ([`LlmWireCodec`]) and built-in provider codecs
-//! ([`openai`], [`gemini`]).
-//!
-//! All modules under `protocol/` are strictly synchronous and side-effect free (`SK-AR-02`), so
-//! adding a new provider dialect requires zero changes to [`crate::LlmClient`].
-
-pub mod gemini;
-pub mod openai;
+//! Pure, zero-I/O LLM wire-protocol codec trait ([`LlmWireCodec`]), authentication scheme, and
+//! pre-serialized request plan (`SK-AR-02`).
 
 use std::fmt::Debug;
 
@@ -51,9 +45,6 @@ pub trait LlmWireCodec: Debug + Send + Sync {
     }
 
     /// Resolves the static client-level endpoint URL from `base_url` at construction time.
-    ///
-    /// Providers with per-model URLs (such as Gemini) typically return `base_url.clone()` here
-    /// and resolve the final action URL inside [`Self::prepare_request`].
     fn resolve_client_endpoint(
         &self,
         base_url: &HttpBaseUrl,
@@ -75,6 +66,3 @@ pub trait LlmWireCodec: Debug + Send + Sync {
     /// Decodes a single SSE `data:` frame into an optional [`StreamEvent`].
     fn decode_sse_frame(&self, frame: &SseDataFrame) -> Result<Option<StreamEvent>, ProtocolError>;
 }
-
-pub use gemini::GeminiCodec;
-pub use openai::OpenAiChatCodec;

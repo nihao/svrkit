@@ -23,8 +23,8 @@ use svrkit_axum::security::{SecurityAuditEvent, SecurityAuditKind, SecurityAudit
 use svrkit_core::{ApplicationError, DataIntegrityError, ErrorKind};
 use svrkit_http::{OriginTlsPolicy, ProblemAlias, ProblemPolicy};
 use svrkit_mcp_gateway::{
-    AsyncBearerVerifier, BearerAuthError, BearerAuthPolicy, BearerVerificationRequest,
-    BearerVerifier, DEFAULT_MAX_BODY_BYTES, ErrorCode, McpErrorPolicy, McpGatewayConfig,
+    BearerAuthError, BearerAuthPolicy, BearerVerificationRequest, BearerVerifier,
+    DEFAULT_MAX_BODY_BYTES, DynBearerVerifier, ErrorCode, McpErrorPolicy, McpGatewayConfig,
     McpGatewayLayer, OriginPolicy, ProtectedResourceMetadata, VerifiedBearerPrincipal,
     map_application_error_to_jsonrpc, map_application_error_to_jsonrpc_with_policy,
     protected_resource_metadata_router, with_mcp_gateway, with_mcp_gateway_verifier,
@@ -57,7 +57,7 @@ impl MockBearerVerifier {
     }
 }
 
-impl AsyncBearerVerifier for MockBearerVerifier {
+impl BearerVerifier for MockBearerVerifier {
     async fn verify(
         &self,
         req: BearerVerificationRequest<'_>,
@@ -1172,7 +1172,7 @@ async fn opt_in_error_policy_customizes_cookie_and_origin_rejections_without_rel
         )
         .unwrap(),
         metadata,
-        BearerAuthPolicy::Verified(Arc::clone(&verifier) as Arc<dyn BearerVerifier>),
+        BearerAuthPolicy::Verified(Arc::clone(&verifier) as Arc<dyn DynBearerVerifier>),
     )
     .unwrap()
     .with_error_policy(policy.clone());

@@ -1218,7 +1218,7 @@ mod postgres_model_contracts {
                 resource_kind: "entity",
             },
             resource_id,
-            created_at: EpochMicros(1_760_000_000_000_000),
+            created_at: EpochMicros::from_micros(1_760_000_000_000_000),
             receipt_payload: None,
         };
         assert!(without_payload.receipt_payload.is_none());
@@ -1478,7 +1478,7 @@ mod mcp_contracts {
     use svrkit::core::{ApplicationError, DataIntegrityError, InvalidParameter};
     use svrkit::http::OriginTlsPolicy;
     use svrkit::mcp_gateway::{
-        AsyncBearerVerifier, BearerAuthError, BearerAuthPolicy, BearerVerificationRequest,
+        BearerAuthError, BearerAuthPolicy, BearerVerificationRequest, BearerVerifier,
         DEFAULT_MAX_BODY_BYTES, ErrorCode, McpErrorPolicy, McpGatewayConfig, OriginPolicy,
         ProtectedResourceMetadataBuilder, VerifiedBearerPrincipal,
         map_application_error_to_jsonrpc, map_application_error_to_jsonrpc_with_policy,
@@ -1492,7 +1492,7 @@ mod mcp_contracts {
 
     struct SyntheticBearerVerifier;
 
-    impl AsyncBearerVerifier for SyntheticBearerVerifier {
+    impl BearerVerifier for SyntheticBearerVerifier {
         async fn verify(
             &self,
             request: BearerVerificationRequest<'_>,

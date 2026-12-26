@@ -6,12 +6,12 @@ use svrkit_http::webhook::sign_hmac_webhook_payload;
 use svrkit_http_client::{HttpBaseUrl, JsonTransport, RequestOptions};
 use svrkit_runtime::EpochClock;
 
-use crate::port::AsyncNotificationChannel;
-use crate::providers::map_transport_error;
-use crate::pure::{
+use crate::OutboundUrlPolicy;
+use crate::message::{
     ChannelKind, NotificationDeliveryResult, NotificationError, NotificationMessage,
-    OutboundUrlPolicy,
 };
+use crate::port::NotificationChannel;
+use crate::providers::map_transport_error;
 
 /// Configuration for [`WebhookChannel`].
 #[derive(Clone)]
@@ -95,7 +95,7 @@ impl WebhookChannel {
     }
 }
 
-impl AsyncNotificationChannel for WebhookChannel {
+impl NotificationChannel for WebhookChannel {
     fn kind(&self) -> ChannelKind {
         ChannelKind::Webhook
     }
@@ -237,7 +237,7 @@ mod tests {
                 DEFAULT_WEBHOOK_SIGNATURE_HEADER,
                 &req.sig,
                 &req.body,
-                EpochSecs(1_700_000_010).to_ms(),
+                EpochSecs::from_secs(1_700_000_010).to_ms(),
                 ReplayWindow::from_secs(300),
             )
             .is_ok()

@@ -19,7 +19,7 @@ use svrkit_axum::response::ApiError;
 #[cfg(feature = "axum")]
 use svrkit_core::ApplicationError;
 
-pub use crate::pure::{
+pub use crate::policy::{
     DEFAULT_BEARER_METHOD, HeaderSafetyError, MetadataValidationError, ProtectedResourceMetadata,
     ProtectedResourceMetadataBuilder, WELL_KNOWN_OAUTH_PROTECTED_RESOURCE_PREFIX,
     build_www_authenticate_bearer, is_valid_scope_list,

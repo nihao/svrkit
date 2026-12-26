@@ -6,12 +6,12 @@ use serde_json::json;
 use svrkit_core::SecretString;
 use svrkit_http_client::{HttpBaseUrl, JsonTransport, RequestOptions};
 
-use crate::port::AsyncNotificationChannel;
-use crate::providers::map_transport_error;
-use crate::pure::{
+use crate::OutboundUrlPolicy;
+use crate::message::{
     ChannelKind, NotificationDeliveryResult, NotificationError, NotificationMessage,
-    OutboundUrlPolicy,
 };
+use crate::port::NotificationChannel;
+use crate::providers::map_transport_error;
 
 /// Pluggable wire codec for HTTP Email API providers.
 pub trait EmailApiCodec: Send + Sync {
@@ -153,7 +153,7 @@ impl HttpEmailChannel {
     }
 }
 
-impl AsyncNotificationChannel for HttpEmailChannel {
+impl NotificationChannel for HttpEmailChannel {
     fn kind(&self) -> ChannelKind {
         ChannelKind::Email
     }

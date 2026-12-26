@@ -6,7 +6,7 @@
 //! # Core Invariants
 //!
 //! - **Extensible wire codecs**: [`LlmWireCodec`] separates pure zero-I/O protocol encoding and
-//!   decoding (`protocol/{openai,gemini}`) from the shared bounded transport shell ([`LlmClient`],
+//!   decoding (`codec/{openai,gemini}`) from the shared bounded transport shell ([`LlmClient`],
 //!   [`LlmEventStream`]), allowing external providers via [`LlmClient::with_codec`].
 //! - **Bounded streaming & cancellation**: incremental SSE decoding ([`SseDataDecoder`]), first-byte /
 //!   chunk-idle / total-wall timeouts, `max_response_bytes`, and [`svrkit_runtime::cancel::CancellationToken`]
@@ -51,12 +51,14 @@
 pub mod chat;
 #[cfg(feature = "http-client")]
 pub mod client;
+pub mod codec;
 pub mod port;
-pub mod protocol;
 pub mod sse;
 
-pub use protocol::gemini;
-pub use protocol::openai;
+#[doc(inline)]
+pub use codec::gemini;
+#[doc(inline)]
+pub use codec::openai;
 
 pub use chat::{
     ChatCompletionRequest, ChatCompletionResponse, ChatMessage, ChatRole, GeminiSchemaField,
@@ -68,16 +70,16 @@ pub use chat::{
 pub use client::{
     DEFAULT_LLM_TIMEOUT, DEFAULT_MAX_RESPONSE_BYTES, LlmClient, LlmError, LlmEventStream,
 };
-pub use protocol::gemini::{
+pub use codec::gemini::{
     build_gemini_generate_content_request, build_gemini_json_schema_config,
     parse_gemini_generate_content_response, parse_gemini_sse_data,
     resolve_gemini_generate_content_url, resolve_gemini_stream_generate_content_url,
 };
-pub use protocol::openai::{
+pub use codec::openai::{
     build_openai_chat_request, build_openai_json_schema_response_format,
     parse_openai_chat_response, parse_openai_sse_data, resolve_openai_chat_completions_url,
 };
-pub use protocol::{
+pub use codec::{
     GeminiCodec, LlmWireCodec, OpenAiChatCodec, PreparedProviderRequest, ProviderAuthScheme,
 };
 pub use sse::{SseDataDecoder, SseDataFrame};

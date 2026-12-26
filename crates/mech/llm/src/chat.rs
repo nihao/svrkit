@@ -9,7 +9,7 @@ use svrkit_http::HttpBaseUrlError;
 
 /// Supported built-in upstream LLM wire protocols.
 ///
-/// For additional or custom upstream dialects, implement [`crate::protocol::LlmWireCodec`] and
+/// For additional or custom upstream dialects, implement [`crate::codec::LlmWireCodec`] and
 /// construct [`crate::LlmClient::with_codec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

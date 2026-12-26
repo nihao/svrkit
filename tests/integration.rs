@@ -1447,7 +1447,7 @@ async fn workflow_outbox_notify_end_to_end_contract() {
             DEFAULT_WEBHOOK_SIGNATURE_HEADER,
             &deliveries[0].0,
             &deliveries[0].1,
-            EpochSecs(1_700_000_005).to_ms(),
+            EpochSecs::from_secs(1_700_000_005).to_ms(),
             ReplayWindow::from_secs(300),
         )
         .is_ok()
@@ -1547,7 +1547,7 @@ async fn money_outbound_policy_send_raw_and_verified_webhook_contract() {
         ));
 
     let payload = br#"{"amount_minor":10000}"#;
-    let sig = sign_hmac_webhook_payload(&secret, EpochSecs(1_700_000_000), payload);
+    let sig = sign_hmac_webhook_payload(&secret, EpochSecs::from_secs(1_700_000_000), payload);
     let transport = JsonTransport::from_router(TransportConfig::default(), app);
 
     let opts = RequestOptions::new()

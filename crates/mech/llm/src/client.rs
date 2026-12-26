@@ -15,7 +15,7 @@ use svrkit_runtime::cancel::CancellationToken;
 use crate::chat::{
     ChatCompletionRequest, ChatCompletionResponse, LlmProvider, ProtocolError, StreamEvent,
 };
-use crate::protocol::{
+use crate::codec::{
     GeminiCodec, LlmWireCodec, OpenAiChatCodec, PreparedProviderRequest, ProviderAuthScheme,
 };
 use crate::sse::{SseDataDecoder, SseDataFrame};

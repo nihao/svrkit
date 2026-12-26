@@ -24,28 +24,16 @@
 //!   (`ErrorKind` and `ErrorExposure`) to real `rmcp::ErrorData`, strictly redacting all internal,
 //!   `ServiceNotReady`, and `DataIntegrityError` errors with zero internal diagnostics.
 
-mod pure;
-
 #[cfg(feature = "axum")]
 pub mod gateway;
 pub mod jsonrpc;
 pub mod metadata;
-
-/// Zero-I/O security policies, host/authority and origin evaluators, and opt-in MCP error
-/// response policy types.
-pub mod policy {
-    pub use crate::pure::{
-        AllowedHost, CookieRejectionSpec, DEFAULT_INTERNAL_ERROR_CODE,
-        DEFAULT_INTERNAL_ERROR_TITLE, DEFAULT_MAX_BODY_BYTES, HostCheckError, HostValidationError,
-        McpErrorPolicy, OriginPolicy, OriginRejectionJsonRpcSpec, evaluate_host_and_authority,
-        evaluate_mcp_origin, parse_allowed_hosts,
-    };
-}
+pub mod policy;
 
 #[cfg(feature = "axum")]
 pub use gateway::{
-    AsyncBearerVerifier, BearerAuthError, BearerAuthPolicy, BearerVerificationRequest,
-    BearerVerifier, ErasedBearerVerifier, McpConfigError, McpGatewayConfig, McpGatewayLayer,
+    BearerAuthError, BearerAuthPolicy, BearerVerificationRequest, BearerVerifier,
+    DynBearerVerifier, ErasedBearerVerifier, McpConfigError, McpGatewayConfig, McpGatewayLayer,
     McpGatewayService, VerifiedBearerPrincipal, with_mcp_gateway, with_mcp_gateway_verifier,
 };
 pub use jsonrpc::{

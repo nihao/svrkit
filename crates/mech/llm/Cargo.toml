@@ -7,6 +7,8 @@ description = "Multi-protocol streaming LLM client (OpenAI Chat Completions & Go
 
 [package.metadata.svrkit]
 role = "mechanism"
+pure_default = true
+io_modules = ["client"]
 
 [features]
 default = []

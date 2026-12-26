@@ -7,6 +7,8 @@ description = "Zero-Tokio multi-channel notification core, bounded templates, HM
 
 [package.metadata.svrkit]
 role = "mechanism"
+pure_default = true
+io_modules = ["providers"]
 
 [features]
 default = []
