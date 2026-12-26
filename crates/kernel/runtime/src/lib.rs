@@ -38,7 +38,7 @@ pub use blocking::{
 #[cfg(feature = "tokio")]
 pub use lifecycle::{Lifecycle, ShutdownListener, ShutdownSignal};
 #[cfg(feature = "outbox")]
-pub use outbox::{AsyncOutboxStore, OutboxStore, OutboxWorker, OutboxWorkerConfig};
+pub use outbox::{DynOutboxStore, OutboxStore, OutboxWorker, OutboxWorkerConfig};
 #[cfg(feature = "tokio")]
 pub use readiness::ReadinessRegistry;
 #[cfg(feature = "tokio")]

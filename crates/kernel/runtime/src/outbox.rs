@@ -56,39 +56,8 @@ impl OutboxWorkerConfig {
     }
 }
 
-/// Object-safe storage contract consumed by [`OutboxWorker`].
+/// Primary zero-allocation RPITIT storage contract consumed by [`OutboxWorker`].
 pub trait OutboxStore: Send + Sync {
-    type Error: std::error::Error + Send + Sync + 'static;
-
-    fn claim_batch<'a>(
-        &'a self,
-        owner: &'a str,
-        limit: usize,
-        lease_duration: Duration,
-        now: EpochMs,
-    ) -> BoxFuture<'a, Result<Vec<OutboxJob>, Self::Error>>;
-
-    fn ack<'a>(
-        &'a self,
-        job_id: &'a str,
-        owner: &'a str,
-        now: EpochMs,
-    ) -> BoxFuture<'a, Result<bool, Self::Error>>;
-
-    fn fail<'a>(
-        &'a self,
-        job_id: &'a str,
-        owner: &'a str,
-        reason: &'a str,
-        retry_class: RetryClass,
-        policy: OutboxRetryPolicy,
-        now: EpochMs,
-    ) -> BoxFuture<'a, Result<OutboxFailureAction, Self::Error>>;
-}
-
-/// RPITIT extension trait for ergonomic async [`OutboxStore`] implementations without manual
-/// `Box::pin` boilerplate.
-pub trait AsyncOutboxStore: Send + Sync {
     type Error: std::error::Error + Send + Sync + 'static;
 
     fn claim_batch(
@@ -117,7 +86,37 @@ pub trait AsyncOutboxStore: Send + Sync {
     ) -> impl Future<Output = Result<OutboxFailureAction, Self::Error>> + Send;
 }
 
-impl<T: AsyncOutboxStore> OutboxStore for T {
+/// Object-safe dynamic-dispatch wrapper for [`OutboxStore`] (`Arc<dyn DynOutboxStore<Error = E>>`).
+pub trait DynOutboxStore: Send + Sync {
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    fn claim_batch<'a>(
+        &'a self,
+        owner: &'a str,
+        limit: usize,
+        lease_duration: Duration,
+        now: EpochMs,
+    ) -> BoxFuture<'a, Result<Vec<OutboxJob>, Self::Error>>;
+
+    fn ack<'a>(
+        &'a self,
+        job_id: &'a str,
+        owner: &'a str,
+        now: EpochMs,
+    ) -> BoxFuture<'a, Result<bool, Self::Error>>;
+
+    fn fail<'a>(
+        &'a self,
+        job_id: &'a str,
+        owner: &'a str,
+        reason: &'a str,
+        retry_class: RetryClass,
+        policy: OutboxRetryPolicy,
+        now: EpochMs,
+    ) -> BoxFuture<'a, Result<OutboxFailureAction, Self::Error>>;
+}
+
+impl<T: OutboxStore> DynOutboxStore for T {
     type Error = T::Error;
 
     fn claim_batch<'a>(
@@ -127,7 +126,7 @@ impl<T: AsyncOutboxStore> OutboxStore for T {
         lease_duration: Duration,
         now: EpochMs,
     ) -> BoxFuture<'a, Result<Vec<OutboxJob>, Self::Error>> {
-        Box::pin(AsyncOutboxStore::claim_batch(
+        Box::pin(OutboxStore::claim_batch(
             self,
             owner,
             limit,
@@ -142,7 +141,7 @@ impl<T: AsyncOutboxStore> OutboxStore for T {
         owner: &'a str,
         now: EpochMs,
     ) -> BoxFuture<'a, Result<bool, Self::Error>> {
-        Box::pin(AsyncOutboxStore::ack(self, job_id, owner, now))
+        Box::pin(OutboxStore::ack(self, job_id, owner, now))
     }
 
     fn fail<'a>(
@@ -154,7 +153,7 @@ impl<T: AsyncOutboxStore> OutboxStore for T {
         policy: OutboxRetryPolicy,
         now: EpochMs,
     ) -> BoxFuture<'a, Result<OutboxFailureAction, Self::Error>> {
-        Box::pin(AsyncOutboxStore::fail(
+        Box::pin(OutboxStore::fail(
             self,
             job_id,
             owner,
@@ -163,6 +162,43 @@ impl<T: AsyncOutboxStore> OutboxStore for T {
             policy,
             now,
         ))
+    }
+}
+
+impl<E> OutboxStore for std::sync::Arc<dyn DynOutboxStore<Error = E>>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    type Error = E;
+
+    async fn claim_batch(
+        &self,
+        owner: &str,
+        limit: usize,
+        lease_duration: Duration,
+        now: EpochMs,
+    ) -> Result<Vec<OutboxJob>, Self::Error> {
+        (**self)
+            .claim_batch(owner, limit, lease_duration, now)
+            .await
+    }
+
+    async fn ack(&self, job_id: &str, owner: &str, now: EpochMs) -> Result<bool, Self::Error> {
+        (**self).ack(job_id, owner, now).await
+    }
+
+    async fn fail(
+        &self,
+        job_id: &str,
+        owner: &str,
+        reason: &str,
+        retry_class: RetryClass,
+        policy: OutboxRetryPolicy,
+        now: EpochMs,
+    ) -> Result<OutboxFailureAction, Self::Error> {
+        (**self)
+            .fail(job_id, owner, reason, retry_class, policy, now)
+            .await
     }
 }
 
@@ -338,7 +374,7 @@ mod tests {
         }
     }
 
-    impl AsyncOutboxStore for Arc<MemoryOutboxStore> {
+    impl OutboxStore for Arc<MemoryOutboxStore> {
         type Error = std::io::Error;
 
         async fn claim_batch(

@@ -31,12 +31,68 @@ use svrkit_core::{
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::pure::{
-    DEFAULT_IDEMPOTENCY_BATCH_CHUNK_SIZE, DEFAULT_IDEMPOTENCY_LOCK_NAMESPACE,
-    MAX_PG_BIND_PARAMETERS, MAX_RESOURCE_KIND_LEN, QualifiedTable, advisory_lock_resource_kind,
-    canonical_batch_lock_keys, is_valid_resource_kind, is_valid_storage_idempotency_key,
-};
+use crate::identifier::QualifiedTable;
 use crate::timestamp::PgTimestamp;
+use crate::unnest::MAX_PG_BIND_PARAMETERS;
+
+/// Maximum byte length of an idempotency `resource_kind` value (compatible with schema checks).
+pub const MAX_RESOURCE_KIND_LEN: usize = 96;
+
+/// Default advisory-lock namespace for idempotency receipts.
+pub const DEFAULT_IDEMPOTENCY_LOCK_NAMESPACE: &str = "database.idempotency";
+
+/// Default maximum chunk size for batched `UNNEST` idempotency inserts (`1000 * 8 <= 30_000`).
+pub const DEFAULT_IDEMPOTENCY_BATCH_CHUNK_SIZE: usize = 1_000;
+
+/// Validates a non-blank `resource_kind` (`1..=96` bytes, no control characters).
+#[must_use]
+pub fn is_valid_resource_kind(resource_kind: &str) -> bool {
+    !resource_kind.trim().is_empty()
+        && resource_kind.len() <= MAX_RESOURCE_KIND_LEN
+        && !resource_kind.chars().any(char::is_control)
+}
+
+/// Validates an idempotency key for storage (non-blank, `1..=160` bytes, no control chars).
+#[must_use]
+pub fn is_valid_storage_idempotency_key(key: &str) -> bool {
+    !key.trim().is_empty()
+        && key.len() <= svrkit_core::idempotency::MAX_SAFE_IDEMPOTENCY_KEY_LEN
+        && !key.chars().any(char::is_control)
+}
+
+/// Returns the resource-kind component used in advisory lock derivation.
+#[must_use]
+pub fn advisory_lock_resource_kind<'a>(
+    scope: &IdempotencyScope,
+    resource_kind: &'a str,
+) -> &'a str {
+    if scope.is_global() { "" } else { resource_kind }
+}
+
+/// Canonical deterministic lock key tuple `(lock_resource_kind, idempotency_key)` for sorting
+/// multi-key batches before issuing `pg_advisory_xact_lock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CanonicalLockKey<'a> {
+    pub lock_resource_kind: &'a str,
+    pub idempotency_key: &'a str,
+}
+
+/// Deduplicates and sorts `(resource_kind, idempotency_key)` pairs into a canonical deterministic
+/// lock acquisition order for `scope`.
+#[must_use]
+pub fn canonical_batch_lock_keys<'a>(
+    scope: &IdempotencyScope,
+    pairs: &[(&'a str, &'a str)],
+) -> Vec<CanonicalLockKey<'a>> {
+    let set: BTreeSet<CanonicalLockKey<'a>> = pairs
+        .iter()
+        .map(|&(resource_kind, idempotency_key)| CanonicalLockKey {
+            lock_resource_kind: advisory_lock_resource_kind(scope, resource_kind),
+            idempotency_key,
+        })
+        .collect();
+    set.into_iter().collect()
+}
 
 const IDEMPOTENCY_ENTITY: &str = "idempotency_receipts";
 const IDEMPOTENCY_INSERT_COLS: usize = 8;

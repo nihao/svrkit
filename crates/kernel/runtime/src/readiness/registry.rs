@@ -13,7 +13,7 @@ use crate::clock::EpochClock;
 use crate::lifecycle::ShutdownSignal;
 use crate::supervisor::{PeriodicTask, TaskSupervisor};
 
-use super::pure::{
+use super::state::{
     DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, ProbeCheckResult, ProbeSpec,
     ReadinessCode, ReadinessRegistrationError, ReadinessReport, ReadinessSnapshot, ReadinessState,
 };

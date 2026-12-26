@@ -17,8 +17,10 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use svrkit_runtime::{EpochClock, ReadinessRegistrationError, ReadinessRegistry};
 
 use crate::error::SqliteError;
-use crate::migrations::{apply_migrations_in_tx, load_applied_migrations};
-use crate::pure::{Migration, MigrationReport, SqliteAppliedMigration};
+use crate::migrations::{
+    Migration, MigrationReport, SqliteAppliedMigration, apply_migrations_in_tx,
+    load_applied_migrations,
+};
 
 /// Default number of WAL read-only connections in file mode.
 pub const DEFAULT_READ_POOL_SIZE: usize = 4;

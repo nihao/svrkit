@@ -7,6 +7,8 @@ description = "Clock, cooperative cancellation, lifecycle, readiness, and task s
 
 [package.metadata.svrkit]
 role = "kernel"
+pure = false
+pure_modules = ["readiness/state"]
 
 [features]
 default = []

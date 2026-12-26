@@ -13,7 +13,18 @@ use svrkit_core::{
 };
 
 use crate::error::{SqliteError, corrupt_column};
-use crate::pure::Migration;
+use crate::migrations::Migration;
+
+/// Formats a validated [`IdempotencyScope`] into a deterministic `scope_key` string
+/// for two-column `(scope_key, idempotency_key)` SQLite primary keys.
+#[must_use]
+pub fn scope_key_from_scope(scope: &IdempotencyScope) -> String {
+    if scope.is_global() {
+        "GLOBAL".to_owned()
+    } else {
+        format!("{}:{}", scope.scope_kind(), scope.scope_key())
+    }
+}
 
 /// Default receipt code stored when callers do not specify an explicit receipt code (`200`).
 pub const DEFAULT_RECEIPT_CODE: u16 = 200;

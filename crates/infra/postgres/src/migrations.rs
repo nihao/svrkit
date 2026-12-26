@@ -1,13 +1,100 @@
 //! PostgreSQL migration ledger inventory loading and readiness verification.
 
+use std::collections::BTreeMap;
+
 use sqlx::PgConnection;
 use sqlx::migrate::Migrator;
+use thiserror::Error;
 
 use crate::error::PgError;
-use crate::pure::{
-    ExpectedMigration, MigrationDrift, PgAppliedMigration, QualifiedTable,
-    evaluate_migration_inventory,
-};
+use crate::identifier::QualifiedTable;
+
+/// Expected migration entry in the application's compiled migration inventory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedMigration {
+    pub version: i64,
+    pub checksum: Vec<u8>,
+}
+
+/// Applied migration row loaded from the database migration ledger table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgAppliedMigration {
+    pub version: i64,
+    pub success: bool,
+    pub checksum: Vec<u8>,
+}
+
+/// Structured mismatch detected while auditing applied migrations against expected inventory.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum MigrationDrift {
+    #[error("migration ledger table `{table}` does not exist")]
+    LedgerMissing { table: String },
+    #[error("applied migration version {version} is marked unsuccessful")]
+    FailedMigration { version: i64 },
+    #[error("duplicate applied migration version {version} in ledger")]
+    DuplicateAppliedVersion { version: i64 },
+    #[error("duplicate expected migration version {version} in inventory")]
+    DuplicateExpectedVersion { version: i64 },
+    #[error("expected migration version {version} has not been applied")]
+    MissingMigration { version: i64 },
+    #[error("unexpected applied migration version {version} not present in process inventory")]
+    UnexpectedMigration { version: i64 },
+    #[error("checksum mismatch for applied migration version {version}")]
+    ChecksumMismatch { version: i64 },
+}
+
+/// Pure comparator verifying that `applied` migrations exactly match `expected` (all successful,
+/// exact version set, exact checksums).
+pub fn evaluate_migration_inventory(
+    applied: &[PgAppliedMigration],
+    expected: &[ExpectedMigration],
+) -> Result<(), MigrationDrift> {
+    let mut applied_map = BTreeMap::new();
+    for row in applied {
+        if !row.success {
+            return Err(MigrationDrift::FailedMigration {
+                version: row.version,
+            });
+        }
+        if applied_map
+            .insert(row.version, row.checksum.as_slice())
+            .is_some()
+        {
+            return Err(MigrationDrift::DuplicateAppliedVersion {
+                version: row.version,
+            });
+        }
+    }
+
+    let mut expected_map = BTreeMap::new();
+    for exp in expected {
+        if expected_map
+            .insert(exp.version, exp.checksum.as_slice())
+            .is_some()
+        {
+            return Err(MigrationDrift::DuplicateExpectedVersion {
+                version: exp.version,
+            });
+        }
+    }
+
+    for (&version, &expected_checksum) in &expected_map {
+        let Some(&applied_checksum) = applied_map.get(&version) else {
+            return Err(MigrationDrift::MissingMigration { version });
+        };
+        if applied_checksum != expected_checksum {
+            return Err(MigrationDrift::ChecksumMismatch { version });
+        }
+    }
+
+    for &version in applied_map.keys() {
+        if !expected_map.contains_key(&version) {
+            return Err(MigrationDrift::UnexpectedMigration { version });
+        }
+    }
+
+    Ok(())
+}
 
 /// Extracts the compiled [`ExpectedMigration`] inventory from a `sqlx::migrate::Migrator`.
 #[must_use]

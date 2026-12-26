@@ -40,7 +40,7 @@ impl PgTimestamp {
     #[must_use]
     pub const fn from_pg_micros(pg_micros: i64) -> Option<Self> {
         match PG_EPOCH_UNIX_MICROS.checked_add(pg_micros) {
-            Some(unix) => Some(Self(EpochMicros(unix))),
+            Some(unix) => Some(Self(EpochMicros::from_micros(unix))),
             None => None,
         }
     }
@@ -119,18 +119,18 @@ mod tests {
             PgTypeInfo::with_oid(Oid(OID_TIMESTAMPTZ_ARRAY))
         );
 
-        let pg_epoch = PgTimestamp(EpochMicros(PG_EPOCH_UNIX_MICROS));
+        let pg_epoch = PgTimestamp(EpochMicros::from_micros(PG_EPOCH_UNIX_MICROS));
         assert_eq!(pg_epoch.to_pg_micros(), Some(0));
         assert_eq!(PgTimestamp::from_pg_micros(0), Some(pg_epoch));
 
-        let unix_epoch = PgTimestamp(EpochMicros(0));
+        let unix_epoch = PgTimestamp(EpochMicros::from_micros(0));
         assert_eq!(unix_epoch.to_pg_micros(), Some(-PG_EPOCH_UNIX_MICROS));
         assert_eq!(
             PgTimestamp::from_pg_micros(-PG_EPOCH_UNIX_MICROS),
             Some(unix_epoch)
         );
 
-        let sample = PgTimestamp(EpochMicros(1_766_592_000_123_456));
+        let sample = PgTimestamp(EpochMicros::from_micros(1_766_592_000_123_456));
         let mut buf = PgArgumentBuffer::default();
         let is_null = sample.encode_by_ref(&mut buf).unwrap();
         assert!(matches!(is_null, IsNull::No));

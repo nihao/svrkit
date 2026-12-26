@@ -11,7 +11,7 @@
 use sqlx::PgConnection;
 
 use crate::error::PgError;
-use crate::pure::{QualifiedTable, validate_pg_identifier};
+use crate::identifier::{QualifiedTable, validate_pg_identifier};
 
 /// Exact set of PostgreSQL DML table privileges permitted for `current_user` on a table.
 ///

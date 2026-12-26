@@ -7,6 +7,8 @@ description = "Hardened PostgreSQL pool, migrations, and advisory-lock idempoten
 
 [package.metadata.svrkit]
 role = "infra"
+pure = false
+pure_modules = ["identifier", "session", "sqlstate"]
 
 [features]
 default = []

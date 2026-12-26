@@ -20,10 +20,151 @@ use svrkit_core::{
 use svrkit_runtime::CancellationToken;
 use thiserror::Error;
 
+use std::time::Duration;
+
 use crate::error::{PgError, PgSqlxError};
 use crate::idempotency::PgIdempotencyError;
-use crate::pure::{TxReplayability, TxRetryDecision, TxRetryPolicy, decide_tx_retry};
 use crate::sqlstate::classify_sqlstate_in_phase;
+
+/// Explicit replayability contract for transaction execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TxReplayability {
+    /// Mutation is not safely replayable; executes at most once and never retries.
+    NonReplayable,
+    /// Read-only transaction (`READ ONLY`); safe to retry full transaction on transient errors.
+    ReadOnly,
+    /// Idempotent mutation; safe to retry full transaction on explicit pre-commit transient
+    /// errors or server-confirmed rollback (`40001`/`40P01`).
+    Idempotent,
+}
+
+impl TxReplayability {
+    #[must_use]
+    pub const fn is_replayable(self) -> bool {
+        matches!(self, Self::ReadOnly | Self::Idempotent)
+    }
+
+    #[must_use]
+    pub const fn is_read_only(self) -> bool {
+        matches!(self, Self::ReadOnly)
+    }
+}
+
+/// PostgreSQL transaction isolation level used by the transaction retry helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum TxIsolation {
+    #[default]
+    ReadCommitted,
+    RepeatableRead,
+    Serializable,
+}
+
+impl TxIsolation {
+    /// Returns the exact SQL `BEGIN ...` statement for this isolation level and replayability.
+    #[must_use]
+    pub const fn begin_sql(self, replayability: TxReplayability) -> &'static str {
+        match (self, replayability.is_read_only()) {
+            (Self::ReadCommitted, false) => "BEGIN ISOLATION LEVEL READ COMMITTED",
+            (Self::ReadCommitted, true) => "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY",
+            (Self::RepeatableRead, false) => "BEGIN ISOLATION LEVEL REPEATABLE READ",
+            (Self::RepeatableRead, true) => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            (Self::Serializable, false) => "BEGIN ISOLATION LEVEL SERIALIZABLE",
+            (Self::Serializable, true) => "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY",
+        }
+    }
+}
+
+/// Value-typed retry policy for PostgreSQL transactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxRetryPolicy {
+    pub max_attempts: u32,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub isolation: TxIsolation,
+}
+
+impl Default for TxRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(25),
+            max_backoff: Duration::from_millis(500),
+            isolation: TxIsolation::ReadCommitted,
+        }
+    }
+}
+
+impl TxRetryPolicy {
+    #[must_use]
+    pub const fn with_max_attempts(mut self, max_attempts: u32) -> Self {
+        self.max_attempts = if max_attempts == 0 { 1 } else { max_attempts };
+        self
+    }
+
+    #[must_use]
+    pub const fn with_backoff(mut self, initial: Duration, max: Duration) -> Self {
+        self.initial_backoff = initial;
+        self.max_backoff = max;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_isolation(mut self, isolation: TxIsolation) -> Self {
+        self.isolation = isolation;
+        self
+    }
+
+    #[must_use]
+    pub const fn effective_max_attempts(self) -> u32 {
+        if self.max_attempts == 0 {
+            1
+        } else {
+            self.max_attempts
+        }
+    }
+}
+
+/// Pure outcome of deciding whether a failed transaction attempt should retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxRetryDecision {
+    Retry { backoff: Duration },
+    Stop { class: RetryClass },
+}
+
+/// Computes deterministic capped exponential backoff for 1-indexed `attempt`.
+#[must_use]
+pub fn compute_retry_backoff(attempt: u32, initial: Duration, max: Duration) -> Duration {
+    if initial.is_zero() || max.is_zero() {
+        return Duration::ZERO;
+    }
+    let exp = attempt.saturating_sub(1).min(20);
+    let factor = 1_u32 << exp;
+    let scaled = initial.saturating_mul(factor);
+    if scaled > max { max } else { scaled }
+}
+
+/// Pure fail-closed transaction retry decision.
+#[must_use]
+pub fn decide_tx_retry(
+    replayability: TxReplayability,
+    attempt: u32,
+    policy: TxRetryPolicy,
+    _phase: CommitPhase,
+    class: RetryClass,
+) -> TxRetryDecision {
+    if !replayability.is_replayable() {
+        return TxRetryDecision::Stop { class };
+    }
+    if !class.may_retry_safely() {
+        return TxRetryDecision::Stop { class };
+    }
+    if attempt >= policy.effective_max_attempts() {
+        return TxRetryDecision::Stop { class };
+    }
+    TxRetryDecision::Retry {
+        backoff: compute_retry_backoff(attempt, policy.initial_backoff, policy.max_backoff),
+    }
+}
 
 /// Classifies a [`sqlx::Error`] assuming [`CommitPhase::BeforeCommit`].
 ///

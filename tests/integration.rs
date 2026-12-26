@@ -1324,7 +1324,7 @@ async fn workflow_outbox_notify_end_to_end_contract() {
     };
     use svrkit::runtime::{OutboxWorker, OutboxWorkerConfig};
     use svrkit::sqlite::{
-        SqliteOutboxError, SqliteOutboxStore, SqlitePool, SqlitePoolOutboxStore,
+        SqliteOutboxError, SqliteOutboxPoolStore, SqliteOutboxStore, SqlitePool,
         outbox_jobs_migration,
     };
     use svrkit::workflow::{
@@ -1404,7 +1404,7 @@ async fn workflow_outbox_notify_end_to_end_contract() {
 
     // 3. Drive OutboxWorker once -> delivers signed webhook & acks outbox job.
     let worker = OutboxWorker::new(
-        SqlitePoolOutboxStore::new(pool.clone()),
+        SqliteOutboxPoolStore::new(pool.clone()),
         {
             let router = Arc::clone(&router);
             move |job: OutboxJob| {

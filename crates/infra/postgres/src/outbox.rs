@@ -19,9 +19,9 @@ use svrkit_core::outbox::{
     validate_outbox_dedup_key, validate_outbox_job_id, validate_outbox_owner,
 };
 use svrkit_core::{ClassifyRetry, DataIntegrityError, EpochMs, RetryClass, contains_corrupt_fact};
-use svrkit_runtime::AsyncOutboxStore;
+use svrkit_runtime::OutboxStore;
 
-use crate::pure::QualifiedTable;
+use crate::identifier::QualifiedTable;
 use crate::retry::classify_sqlx_error;
 use crate::timestamp::PgTimestamp;
 
@@ -564,22 +564,22 @@ fn decode_pg_outbox_row(row: PgOutboxRow) -> Result<OutboxJob, PgOutboxError> {
     })
 }
 
-/// Pool-backed async adapter implementing [`svrkit_runtime::AsyncOutboxStore`] for
+/// Pool-backed async adapter implementing [`svrkit_runtime::OutboxStore`] for
 /// [`svrkit_runtime::OutboxWorker`].
 #[derive(Debug, Clone)]
-pub struct PgPoolOutboxStore {
+pub struct PgOutboxPoolStore {
     pool: PgPool,
     store: PgOutboxStore,
 }
 
-impl PgPoolOutboxStore {
+impl PgOutboxPoolStore {
     #[must_use]
     pub const fn new(pool: PgPool, store: PgOutboxStore) -> Self {
         Self { pool, store }
     }
 }
 
-impl AsyncOutboxStore for PgPoolOutboxStore {
+impl OutboxStore for PgOutboxPoolStore {
     type Error = PgOutboxError;
 
     async fn claim_batch(

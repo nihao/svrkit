@@ -5,13 +5,14 @@
 
 pub mod error;
 pub mod idempotency;
+pub mod identifier;
 pub mod migrations;
 #[cfg(feature = "outbox")]
 pub mod outbox;
 pub mod pool;
-mod pure;
 pub mod retry;
 pub mod roles;
+pub mod session;
 pub mod sqlstate;
 pub mod timestamp;
 #[doc(hidden)]
@@ -19,15 +20,22 @@ pub mod unnest;
 
 pub use error::{PgError, PgSqlxError};
 pub use idempotency::{
-    IdempotencyReplay, IdempotencyRequest, NewIdempotencyReceipt, PgIdempotencyError,
-    PgIdempotencyReceipt, PgIdempotencyStore,
+    CanonicalLockKey, DEFAULT_IDEMPOTENCY_BATCH_CHUNK_SIZE, DEFAULT_IDEMPOTENCY_LOCK_NAMESPACE,
+    IdempotencyReplay, IdempotencyRequest, MAX_RESOURCE_KIND_LEN, NewIdempotencyReceipt,
+    PgIdempotencyError, PgIdempotencyReceipt, PgIdempotencyStore, advisory_lock_resource_kind,
+    canonical_batch_lock_keys, is_valid_resource_kind, is_valid_storage_idempotency_key,
+};
+pub use identifier::{
+    IdentifierError, MAX_PG_IDENTIFIER_LEN, QualifiedTable, validate_pg_identifier,
+    validate_role_name,
 };
 pub use migrations::{
+    ExpectedMigration, MigrationDrift, PgAppliedMigration, evaluate_migration_inventory,
     expected_migrations_from_migrator, load_applied_migrations, verify_migration_inventory,
 };
 #[cfg(feature = "outbox")]
 pub use outbox::{
-    OUTBOX_JOBS_TABLE, PgOutboxError, PgOutboxFailure, PgOutboxStore, PgPoolOutboxStore,
+    OUTBOX_JOBS_TABLE, PgOutboxError, PgOutboxFailure, PgOutboxPoolStore, PgOutboxStore,
 };
 pub use pool::{
     AFTER_RELEASE_HEALTH_SQL, DEFAULT_POOL_ACQUIRE_TIMEOUT, DEFAULT_POOL_IDLE_TIMEOUT,
@@ -36,30 +44,28 @@ pub use pool::{
     connect_pool_with_role_check, database_readiness_probe, hardened_pool_options, ping_pool,
     register_database_readiness_probe,
 };
-pub use pure::{
-    CanonicalLockKey, DEFAULT_IDEMPOTENCY_BATCH_CHUNK_SIZE, DEFAULT_IDEMPOTENCY_LOCK_NAMESPACE,
-    DEFAULT_IDLE_IN_TX_TIMEOUT, DEFAULT_LOCK_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT,
-    DEFAULT_UNNEST_MAX_ROWS, ExpectedMigration, IdentifierError, MAX_IDLE_IN_TX_TIMEOUT_MS,
-    MAX_LOCK_TIMEOUT_MS, MAX_PG_BIND_PARAMETERS, MAX_PG_IDENTIFIER_LEN, MAX_RESOURCE_KIND_LEN,
-    MAX_STATEMENT_TIMEOUT_MS, MIN_IDLE_IN_TX_TIMEOUT_MS, MIN_LOCK_TIMEOUT_MS,
-    MIN_STATEMENT_TIMEOUT_MS, MigrationDrift, PgAppliedMigration, PgSessionConfig, QualifiedTable,
-    TxIsolation, TxReplayability, TxRetryDecision, TxRetryPolicy, UnnestBoundsError,
-    UnnestColumnLen, advisory_lock_resource_kind, build_session_init_sql,
-    canonical_batch_lock_keys, check_unnest_bounds, clamp_timeout_ms, compute_retry_backoff,
-    decide_tx_retry, evaluate_migration_inventory, is_valid_resource_kind,
-    is_valid_storage_idempotency_key, validate_pg_identifier, validate_role_name,
-};
 pub use retry::{
-    TxRetryError, classify_pg_error_chain, classify_pg_error_chain_in_phase, classify_sqlx_error,
-    classify_sqlx_error_in_phase, retry_idempotent_tx, retry_read_only_tx, retry_transaction,
-    retry_transaction_with,
+    TxIsolation, TxReplayability, TxRetryDecision, TxRetryError, TxRetryPolicy,
+    classify_pg_error_chain, classify_pg_error_chain_in_phase, classify_sqlx_error,
+    classify_sqlx_error_in_phase, compute_retry_backoff, decide_tx_retry, retry_idempotent_tx,
+    retry_read_only_tx, retry_transaction, retry_transaction_with,
 };
 pub use roles::{
     DbPrivilegePolicy, RoleVerificationReport, RuntimeRolePolicy, TablePrivilegeRule,
     TablePrivileges, assert_runtime_role, verify_runtime_role,
 };
+pub use session::{
+    DEFAULT_IDLE_IN_TX_TIMEOUT, DEFAULT_LOCK_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT,
+    MAX_IDLE_IN_TX_TIMEOUT_MS, MAX_LOCK_TIMEOUT_MS, MAX_STATEMENT_TIMEOUT_MS,
+    MIN_IDLE_IN_TX_TIMEOUT_MS, MIN_LOCK_TIMEOUT_MS, MIN_STATEMENT_TIMEOUT_MS, PgSessionConfig,
+    build_session_init_sql, clamp_timeout_ms,
+};
 pub use sqlstate::{classify_sqlstate, classify_sqlstate_in_phase};
 pub use timestamp::{PG_EPOCH_UNIX_MICROS, PgTimestamp};
+pub use unnest::{
+    DEFAULT_UNNEST_MAX_ROWS, MAX_PG_BIND_PARAMETERS, UnnestBoundsError, UnnestColumnLen,
+    check_unnest_bounds,
+};
 
 /// Re-exported `sqlx` crate for downstream callers sharing the exact PostgreSQL driver version.
 pub use sqlx;

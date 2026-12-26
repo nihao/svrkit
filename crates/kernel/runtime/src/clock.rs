@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use svrkit_core::{EpochMicros, EpochMs, EpochSecs};
+use svrkit_core::{Clock, EpochMicros, EpochMs, EpochSecs};
 
 /// Wall-clock time source returning signed microseconds since the UNIX epoch.
 ///
@@ -134,13 +134,13 @@ impl EpochClock {
     /// Returns the current timestamp as a typed [`EpochMicros`].
     #[must_use]
     pub fn now_epoch_micros(&self) -> EpochMicros {
-        EpochMicros(self.now_micros())
+        EpochMicros::from_micros(self.now_micros())
     }
 
     /// Returns the current timestamp as a typed [`EpochSecs`].
     #[must_use]
     pub fn now_epoch_secs(&self) -> EpochSecs {
-        EpochSecs(self.now_secs())
+        EpochSecs::from_secs(self.now_secs())
     }
 
     /// Advances a fixed clock by `delta` microseconds and returns the new timestamp.
@@ -182,6 +182,20 @@ impl EpochClock {
             }
             ClockKind::System | ClockKind::Fn(_) => false,
         }
+    }
+}
+
+impl Clock for EpochClock {
+    fn now_ms(&self) -> EpochMs {
+        self.now()
+    }
+
+    fn now_secs(&self) -> EpochSecs {
+        self.now_epoch_secs()
+    }
+
+    fn now_micros(&self) -> EpochMicros {
+        self.now_epoch_micros()
     }
 }
 
@@ -234,24 +248,38 @@ mod tests {
         assert_eq!(from_ms.now(), EpochMs::from_millis(1_700_000_000_500));
         assert_eq!(
             from_ms.now_epoch_micros(),
-            EpochMicros(1_700_000_000_500_000)
+            EpochMicros::from_micros(1_700_000_000_500_000)
         );
-        assert_eq!(from_ms.now_epoch_secs(), EpochSecs(1_700_000_000));
+        assert_eq!(
+            from_ms.now_epoch_secs(),
+            EpochSecs::from_secs(1_700_000_000)
+        );
 
-        let from_us = EpochClock::fixed_epoch_micros(EpochMicros(1_700_000_000_123_456));
+        let from_us =
+            EpochClock::fixed_epoch_micros(EpochMicros::from_micros(1_700_000_000_123_456));
         assert_eq!(
             from_us.now_epoch_micros(),
-            EpochMicros(1_700_000_000_123_456)
+            EpochMicros::from_micros(1_700_000_000_123_456)
         );
         assert_eq!(from_us.now(), EpochMs::from_millis(1_700_000_000_123));
-        assert_eq!(from_us.now_epoch_secs(), EpochSecs(1_700_000_000));
+        assert_eq!(
+            from_us.now_epoch_secs(),
+            EpochSecs::from_secs(1_700_000_000)
+        );
+        assert_eq!(
+            Clock::now_micros(&from_us),
+            EpochMicros::from_micros(1_700_000_000_123_456)
+        );
 
-        let from_secs = EpochClock::fixed_epoch_secs(EpochSecs(1_700_000_042));
-        assert_eq!(from_secs.now_epoch_secs(), EpochSecs(1_700_000_042));
+        let from_secs = EpochClock::fixed_epoch_secs(EpochSecs::from_secs(1_700_000_042));
+        assert_eq!(
+            from_secs.now_epoch_secs(),
+            EpochSecs::from_secs(1_700_000_042)
+        );
         assert_eq!(from_secs.now(), EpochMs::from_millis(1_700_000_042_000));
         assert_eq!(
             from_secs.now_epoch_micros(),
-            EpochMicros(1_700_000_042_000_000)
+            EpochMicros::from_micros(1_700_000_042_000_000)
         );
     }
 }

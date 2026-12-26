@@ -60,7 +60,6 @@ pub mod migrations;
 #[cfg(feature = "outbox")]
 pub mod outbox;
 pub mod pool;
-mod pure;
 
 pub use rusqlite;
 
@@ -71,19 +70,19 @@ pub use error::{
 pub use idempotency::{
     DEFAULT_RECEIPT_CODE, MAX_RECEIPT_CODE, MIN_RECEIPT_CODE, SCOPED_IDEMPOTENCY_RECEIPTS_DDL,
     SCOPED_IDEMPOTENCY_RECEIPTS_TABLE, SqliteIdempotencyReceipt, SqliteIdempotencyStore,
+    scope_key_from_scope,
 };
-pub use migrations::{SCHEMA_MIGRATIONS_TABLE, apply_migrations_in_tx, load_applied_migrations};
+pub use migrations::{
+    Migration, MigrationReport, SCHEMA_MIGRATIONS_TABLE, SqliteAppliedMigration,
+    apply_migrations_in_tx, load_applied_migrations, migration_checksum_sha256, plan_migrations,
+};
 #[cfg(feature = "outbox")]
 pub use outbox::{
-    OUTBOX_JOBS_TABLE, SqliteOutboxError, SqliteOutboxStore, SqlitePoolOutboxStore,
+    OUTBOX_JOBS_TABLE, SqliteOutboxError, SqliteOutboxPoolStore, SqliteOutboxStore,
     outbox_jobs_migration,
 };
 pub use pool::{
     DEFAULT_BUSY_TIMEOUT, DEFAULT_READ_POOL_SIZE, SqlitePool, SqlitePoolConfig, SynchronousMode,
     WriteLockWaitStats,
-};
-pub use pure::{
-    Migration, MigrationReport, SqliteAppliedMigration, migration_checksum_sha256, plan_migrations,
-    scope_key_from_scope,
 };
 pub use svrkit_core::IdempotentExecution;

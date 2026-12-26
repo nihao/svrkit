@@ -6,7 +6,7 @@
 //!   [`outbox_jobs_migration`] in application migrations; no hidden DDL runs on open.
 //! - **Atomic business + outbox write**: call [`SqliteOutboxStore::enqueue`] inside the same
 //!   [`rusqlite::Transaction`] as the domain write.
-//! - **Worker integration**: wrap a [`SqlitePool`] with [`SqlitePoolOutboxStore`] to plug
+//! - **Worker integration**: wrap a [`SqlitePool`] with [`SqliteOutboxPoolStore`] to plug
 //!   directly into [`svrkit_runtime::OutboxWorker`].
 
 use std::time::Duration;
@@ -18,11 +18,11 @@ use svrkit_core::outbox::{
     validate_outbox_dedup_key, validate_outbox_job_id, validate_outbox_owner,
 };
 use svrkit_core::{ClassifyRetry, DataIntegrityError, EpochMs, RetryClass, contains_corrupt_fact};
-use svrkit_runtime::AsyncOutboxStore;
+use svrkit_runtime::OutboxStore;
 
 use crate::error::{SqliteError, classify_sqlite_error_chain};
+use crate::migrations::Migration;
 use crate::pool::SqlitePool;
-use crate::pure::Migration;
 
 /// Canonical SQLite table name storing transactional outbox jobs.
 pub const OUTBOX_JOBS_TABLE: &str = "outbox_jobs";
@@ -502,21 +502,21 @@ fn decode_outbox_row(row: &Row<'_>) -> rusqlite::Result<Result<OutboxJob, Sqlite
     Ok(parsed)
 }
 
-/// Pool-backed async adapter implementing [`svrkit_runtime::AsyncOutboxStore`] for
+/// Pool-backed async adapter implementing [`svrkit_runtime::OutboxStore`] for
 /// [`svrkit_runtime::OutboxWorker`].
 #[derive(Debug, Clone)]
-pub struct SqlitePoolOutboxStore {
+pub struct SqliteOutboxPoolStore {
     pool: SqlitePool,
 }
 
-impl SqlitePoolOutboxStore {
+impl SqliteOutboxPoolStore {
     #[must_use]
     pub const fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }
 }
 
-impl AsyncOutboxStore for SqlitePoolOutboxStore {
+impl OutboxStore for SqliteOutboxPoolStore {
     type Error = SqliteOutboxError;
 
     async fn claim_batch(
@@ -706,7 +706,7 @@ mod tests {
         })
         .expect("enqueue");
 
-        let store = SqlitePoolOutboxStore::new(pool.clone());
+        let store = SqliteOutboxPoolStore::new(pool.clone());
         let worker = OutboxWorker::new(
             store,
             |_job| async { OutboxDispatchOutcome::Ack },
@@ -737,7 +737,7 @@ mod tests {
         })
         .expect("enqueue");
 
-        let store = SqlitePoolOutboxStore::new(pool.clone());
+        let store = SqliteOutboxPoolStore::new(pool.clone());
         let cancelled = {
             let mut fut = pin!(store.claim_batch(
                 "worker-cancel",

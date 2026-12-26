@@ -5,7 +5,9 @@ use std::fmt;
 use svrkit_core::{ApplicationError, DataIntegrityError, ErrorKind};
 use thiserror::Error;
 
-use crate::pure::{IdentifierError, MigrationDrift, UnnestBoundsError};
+use crate::identifier::IdentifierError;
+use crate::migrations::MigrationDrift;
+use crate::unnest::UnnestBoundsError;
 
 /// Local newtype around [`sqlx::Error`] enabling orphan-rule-compliant [`svrkit_core::ClassifyRetry`]
 /// implementations without violating Rust's coherence rules.

@@ -10,12 +10,10 @@ use sqlx::{Executor as _, PgPool, Postgres, Transaction};
 use svrkit_runtime::{ProbeCheckResult, ProbeSpec, ReadinessRegistrationError, ReadinessRegistry};
 
 use crate::error::PgError;
-use crate::migrations::verify_migration_inventory;
-use crate::pure::{
-    ExpectedMigration, MAX_PG_IDENTIFIER_LEN, PgSessionConfig, QualifiedTable,
-    build_session_init_sql,
-};
+use crate::identifier::{MAX_PG_IDENTIFIER_LEN, QualifiedTable};
+use crate::migrations::{ExpectedMigration, verify_migration_inventory};
 use crate::roles::{RuntimeRolePolicy, assert_runtime_role};
+use crate::session::{PgSessionConfig, build_session_init_sql};
 
 /// Default pool acquire timeout (`2s`).
 pub const DEFAULT_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);

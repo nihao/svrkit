@@ -564,7 +564,7 @@ async fn idempotency_single_concurrency_replay_conflict_rollback_and_corrupt() {
         let digest_1 = [0x11_u8; 32];
         let digest_2 = [0x22_u8; 32];
         let created_id = Uuid::new_v4();
-        let ts = EpochMicros(1_766_592_000_123_456);
+        let ts = EpochMicros::from_micros(1_766_592_000_123_456);
         let payload = SampleReceiptPayload {
             status: "CREATED".to_owned(),
             amount_minor: 12_500,
@@ -820,7 +820,7 @@ async fn idempotency_batch_unnest_and_opposite_order_concurrent_deadlock_freedom
             .expect("create table");
 
         let scope = IdempotencyScope::new("LEDGER", "book-01").expect("scope");
-        let ts = EpochMicros(1_766_592_100_000_000);
+        let ts = EpochMicros::from_micros(1_766_592_100_000_000);
         let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
         let digests = [[0x01_u8; 32], [0x02_u8; 32], [0x03_u8; 32]];
 
