@@ -15,7 +15,7 @@ const MICROS_PER_SEC: i64 = 1_000_000;
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
 #[serde(transparent)]
-pub struct EpochSecs(pub i64);
+pub struct EpochSecs(i64);
 
 /// Wall-clock UTC timestamp in milliseconds since UNIX epoch.
 #[derive(
@@ -29,7 +29,7 @@ pub struct EpochMs(i64);
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
 #[serde(transparent)]
-pub struct EpochMicros(pub i64);
+pub struct EpochMicros(i64);
 
 /// Pure, zero-I/O wall-clock time source abstraction injected into engines and pure orchestration.
 ///
