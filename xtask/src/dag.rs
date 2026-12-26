@@ -966,7 +966,14 @@ fn verify_postgres_features(pkg: &Package) -> Result<(), String> {
 
 pub fn verify_pure_core_deps(metadata: &CargoMetadata) -> Result<(), String> {
     for pkg in metadata.workspace_packages() {
-        if !PURE_CORE_CRATES.contains(&pkg.name.as_str()) {
+        let declared_pure = pkg
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("svrkit"))
+            .and_then(|s| s.get("pure"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        if !declared_pure && !PURE_CORE_CRATES.contains(&pkg.name.as_str()) {
             continue;
         }
         for dep in pkg.dependencies.iter().filter(|d| d.is_normal()) {

@@ -1,10 +1,12 @@
-//! Cognitive-ergonomics structural gates (`G1`–`G6`) powered by `syn` 2 AST analysis:
+//! Cognitive-ergonomics structural gates (`G1`–`G7`) powered by `syn` 2 AST analysis:
 //! - `G1`: forbid `pub mod pure` leakage in library `lib.rs` / `mod.rs`
-//! - `G2`: enforce thin `src/lib.rs` facades (declarations & re-exports only; external `mod tests;`)
+//! - `G2`: enforce thin `src/lib.rs` and `src/**/mod.rs` facades (declarations & re-exports only;
+//!   external `mod tests;`) and forbid sibling `<topic>.rs` + `<topic>/` dual entries
 //! - `G3`: forbid cross-crate duplicate non-deprecated public type/trait/alias definitions
 //! - `G4`: enforce root `Cargo.toml` `[features]` synchronization with `README.md` and `src/lib.rs`
 //! - `G5`: enforce `Sqlite<Domain>Store` / `Pg<Domain>Store` inherent public method symmetry
 //! - `G6`: enforce `From<*Error> for ApplicationError` convergence on storage/ext/ai/http-client errors
+//! - `G7`: forbid architectural-bucket module names (`pure`, `proto`, `protocol`) under `src/`
 //!
 //! Each gate uses a ratchet allowlist for pre-existing debt: stale entries cause failure so debt
 //! can only shrink monotonically.
@@ -23,9 +25,13 @@ use crate::dag::CargoMetadata;
 /// `G1`: Pre-existing `pub mod pure;` declarations (drained to empty).
 const G1_PUB_MOD_PURE_ALLOWLIST: &[&str] = &[];
 
-/// `G2`: Pre-existing `src/lib.rs` files with implementations or inline `mod tests { ... }`
+/// `G2`: Pre-existing `src/lib.rs` / `src/**/mod.rs` files with implementations or inline
+/// `mod tests { ... }` (drained to empty).
+const G2_THIN_FACADE_ALLOWLIST: &[&str] = &[];
+
+/// `G7`: Pre-existing architectural-bucket module names (`pure.rs`, `pure/`, `proto/`, `protocol/`)
 /// (drained to empty).
-const G2_THIN_LIB_ALLOWLIST: &[&str] = &[];
+const G7_ARCH_BUCKET_NAME_ALLOWLIST: &[&str] = &[];
 
 /// `G3`: Pre-existing cross-crate duplicate public type names (drained to empty).
 const G3_DUP_PUBLIC_TYPE_ALLOWLIST: &[&str] = &[];
@@ -163,11 +169,13 @@ pub fn verify_ergonomics_gates(
     library_files: &[PathBuf],
 ) -> Result<(), String> {
     verify_no_pub_mod_pure(root, library_files)?;
-    verify_thin_lib_facades(root, library_files)?;
+    verify_thin_module_facades(root, library_files)?;
+    verify_no_sibling_module_files(root, library_files)?;
     verify_no_cross_crate_dup_public_types(root, library_files)?;
     verify_feature_docs_sync(root, metadata)?;
     verify_dual_store_symmetry(root, library_files)?;
     verify_error_convergence(root, library_files)?;
+    verify_no_arch_bucket_module_names(root, library_files)?;
     Ok(())
 }
 
@@ -227,22 +235,22 @@ pub fn audit_no_pub_mod_pure_source(rel: &Path, src: &str) -> Result<(), String>
     Ok(())
 }
 
-// ---------- G2: Thin `src/lib.rs` facades ----------
+// ---------- G2: Thin `src/lib.rs` and `src/**/mod.rs` facades + no sibling `<topic>.rs` + `<topic>/` ----------
 
-pub fn verify_thin_lib_facades(root: &Path, files: &[PathBuf]) -> Result<(), String> {
-    let allow: BTreeSet<&str> = G2_THIN_LIB_ALLOWLIST.iter().copied().collect();
+pub fn verify_thin_module_facades(root: &Path, files: &[PathBuf]) -> Result<(), String> {
+    let allow: BTreeSet<&str> = G2_THIN_FACADE_ALLOWLIST.iter().copied().collect();
     let mut matched_allow = BTreeSet::new();
     let mut scanned = 0usize;
 
     for path in files {
         let rel = strip_workspace_prefix(root, path);
-        if !is_crate_lib_rs(&rel) {
+        if !is_mod_root_file(&rel) {
             continue;
         }
         scanned += 1;
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let src = read_source(path, &rel)?;
-        match audit_thin_lib_facade_source(&rel, &src) {
+        match audit_thin_facade_source(&rel, &src) {
             Ok(()) => {}
             Err(err) => {
                 if allow.contains(rel_str.as_str()) {
@@ -255,12 +263,57 @@ pub fn verify_thin_lib_facades(root: &Path, files: &[PathBuf]) -> Result<(), Str
     }
 
     if scanned == 0 {
-        return Err("G2 audit matched 0 src/lib.rs files".to_owned());
+        return Err("G2 audit matched 0 lib.rs/mod.rs files".to_owned());
     }
-    check_no_stale_str_allowlist("G2 (thin lib.rs)", &allow, &matched_allow)
+    check_no_stale_str_allowlist("G2 (thin lib.rs/mod.rs)", &allow, &matched_allow)
 }
 
-pub fn audit_thin_lib_facade_source(rel: &Path, src: &str) -> Result<(), String> {
+pub fn verify_no_sibling_module_files(root: &Path, files: &[PathBuf]) -> Result<(), String> {
+    let mut file_stems_by_dir: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    let mut subdirs_by_dir: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+
+    for path in files {
+        let rel = strip_workspace_prefix(root, path);
+        let Some(parent) = rel.parent() else {
+            continue;
+        };
+        if let Some(stem) = rel.file_stem().and_then(|s| s.to_str())
+            && !matches!(stem, "lib" | "mod" | "tests" | "test")
+        {
+            file_stems_by_dir
+                .entry(parent.to_path_buf())
+                .or_default()
+                .insert(stem.to_owned());
+        }
+        let mut cursor = parent;
+        while let (Some(grandparent), Some(dir_name)) =
+            (cursor.parent(), cursor.file_name().and_then(|s| s.to_str()))
+        {
+            if dir_name == "src" {
+                break;
+            }
+            subdirs_by_dir
+                .entry(grandparent.to_path_buf())
+                .or_default()
+                .insert(dir_name.to_owned());
+            cursor = grandparent;
+        }
+    }
+
+    for (dir, stems) in &file_stems_by_dir {
+        if let Some(subdirs) = subdirs_by_dir.get(dir)
+            && let Some(topic) = stems.intersection(subdirs).next()
+        {
+            return Err(format!(
+                "G2 sibling module violation in `{}`: both `{topic}.rs` and `{topic}/` exist; consolidate into `{topic}/mod.rs`",
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn audit_thin_facade_source(rel: &Path, src: &str) -> Result<(), String> {
     let file = syn::parse_file(src)
         .map_err(|err| format!("failed to parse `{}` as Rust AST: {err}", rel.display()))?;
 
@@ -277,7 +330,7 @@ pub fn audit_thin_lib_facade_source(rel: &Path, src: &str) -> Result<(), String>
                     || !items.iter().all(|nested| matches!(nested, Item::Use(_)))
                 {
                     return Err(format!(
-                        "G2 violation in `{}`: inline module `mod {} {{ ... }}` belongs in its own file, not `lib.rs`",
+                        "G2 violation in `{}`: inline module `mod {} {{ ... }}` belongs in its own file, not a facade",
                         rel.display(),
                         m.ident
                     ));
@@ -286,13 +339,13 @@ pub fn audit_thin_lib_facade_source(rel: &Path, src: &str) -> Result<(), String>
             other => {
                 if has_cfg_test(item_attrs(other)) {
                     return Err(format!(
-                        "G2 violation in `{}`: inline `#[cfg(test)]` item in `lib.rs`; move tests to an external `#[cfg(test)] mod tests;` file",
+                        "G2 violation in `{}`: inline `#[cfg(test)]` item in facade; move tests to an external `#[cfg(test)] mod tests;` file",
                         rel.display()
                     ));
                 }
                 let kind = item_kind_label(other);
                 return Err(format!(
-                    "G2 violation in `{}`: `src/lib.rs` must be a thin facade (only `mod` and `use` items), found {kind}",
+                    "G2 violation in `{}`: `lib.rs`/`mod.rs` must be a thin facade (only `mod` and `use` items), found {kind}",
                     rel.display()
                 ));
             }
@@ -708,6 +761,57 @@ fn collect_errors_and_from_in_items(
     }
 }
 
+// ---------- G7: Forbid architectural-bucket module names (`pure`, `proto`, `protocol`) ----------
+
+const FORBIDDEN_ARCH_BUCKET_NAMES: &[&str] = &["pure", "proto", "protocol"];
+
+pub fn verify_no_arch_bucket_module_names(root: &Path, files: &[PathBuf]) -> Result<(), String> {
+    let allow: BTreeSet<&str> = G7_ARCH_BUCKET_NAME_ALLOWLIST.iter().copied().collect();
+    let mut found_buckets: BTreeSet<String> = BTreeSet::new();
+
+    for path in files {
+        let rel = strip_workspace_prefix(root, path);
+        if is_test_source_path(&rel) {
+            continue;
+        }
+        if let Some(bucket) = find_arch_bucket_path(&rel) {
+            found_buckets.insert(bucket);
+        }
+    }
+
+    let mut matched_allow = BTreeSet::new();
+    for bucket in &found_buckets {
+        if allow.contains(bucket.as_str()) {
+            matched_allow.insert(bucket.clone());
+        } else {
+            return Err(format!(
+                "G7 violation: architectural-bucket module `{bucket}` is forbidden; name modules after domain/protocol responsibilities"
+            ));
+        }
+    }
+
+    check_no_stale_str_allowlist("G7 (arch-bucket module names)", &allow, &matched_allow)
+}
+
+pub fn find_arch_bucket_path(rel: &Path) -> Option<String> {
+    let parts: Vec<&str> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    let src_idx = parts.iter().position(|&seg| seg == "src")?;
+    for idx in (src_idx + 1)..parts.len() {
+        let &seg = parts.get(idx)?;
+        let stem = seg.strip_suffix(".rs").unwrap_or(seg);
+        if FORBIDDEN_ARCH_BUCKET_NAMES.contains(&stem) {
+            return Some(parts.get(..=idx)?.join("/"));
+        }
+    }
+    None
+}
+
 // ---------- Helpers ----------
 
 fn read_source(path: &Path, rel: &Path) -> Result<String, String> {
@@ -733,20 +837,6 @@ fn is_mod_root_file(rel: &Path) -> bool {
     matches!(
         rel.file_name().and_then(|n| n.to_str()),
         Some("lib.rs" | "mod.rs")
-    )
-}
-
-fn is_crate_lib_rs(rel: &Path) -> bool {
-    let parts: Vec<&str> = rel
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => s.to_str(),
-            _ => None,
-        })
-        .collect();
-    matches!(
-        parts.as_slice(),
-        ["src", "lib.rs"] | ["crates", _, _, "src", "lib.rs"]
     )
 }
 
@@ -837,38 +927,69 @@ mod tests {
     #[test]
     fn g1_forbids_pub_mod_pure_and_allows_private_mod_pure() {
         let clean = "mod pure;\npub use pure::Foo;\n";
-        assert!(audit_no_pub_mod_pure_source(Path::new("crates/ext/x/src/lib.rs"), clean).is_ok());
+        assert!(audit_no_pub_mod_pure_source(Path::new("crates/mech/x/src/lib.rs"), clean).is_ok());
 
         let bad = "pub mod pure;\npub use pure::Foo;\n";
-        let err = audit_no_pub_mod_pure_source(Path::new("crates/ext/x/src/lib.rs"), bad)
+        let err = audit_no_pub_mod_pure_source(Path::new("crates/mech/x/src/lib.rs"), bad)
             .expect_err("must reject pub mod pure");
         assert!(err.contains("G1 violation"));
     }
 
     #[test]
-    fn g2_enforces_thin_lib_facade_and_external_tests() {
+    fn g2_enforces_thin_facades_and_forbids_sibling_modules() {
         let clean = r#"
-            //! Crate docs.
+            //! Module docs.
             pub mod alpha;
-            mod pure;
-            pub use pure::Foo;
+            mod beta;
+            pub use beta::Foo;
             #[cfg(test)]
             mod tests;
         "#;
-        assert!(audit_thin_lib_facade_source(Path::new("crates/x/y/src/lib.rs"), clean).is_ok());
+        assert!(audit_thin_facade_source(Path::new("crates/mech/x/src/mod.rs"), clean).is_ok());
 
         let bad_fn = "pub mod alpha;\npub fn helper() {}\n";
         assert!(
-            audit_thin_lib_facade_source(Path::new("crates/x/y/src/lib.rs"), bad_fn)
-                .expect_err("must reject fn in lib.rs")
+            audit_thin_facade_source(Path::new("crates/mech/x/src/sub/mod.rs"), bad_fn)
+                .expect_err("must reject fn in mod.rs")
                 .contains("G2 violation")
         );
 
         let bad_inline_tests = "pub mod alpha;\n#[cfg(test)]\nmod tests { #[test] fn t() {} }\n";
         assert!(
-            audit_thin_lib_facade_source(Path::new("crates/x/y/src/lib.rs"), bad_inline_tests)
-                .expect_err("must reject inline mod tests in lib.rs")
+            audit_thin_facade_source(Path::new("crates/mech/x/src/lib.rs"), bad_inline_tests)
+                .expect_err("must reject inline mod tests")
                 .contains("G2 violation")
+        );
+
+        let root = Path::new("/ws");
+        let colliding = vec![
+            root.join("crates/mech/x/src/topic.rs"),
+            root.join("crates/mech/x/src/topic/mod.rs"),
+        ];
+        assert!(
+            verify_no_sibling_module_files(root, &colliding)
+                .expect_err("must reject sibling topic.rs + topic/")
+                .contains("G2 sibling module violation")
+        );
+    }
+
+    #[test]
+    fn g7_detects_arch_bucket_module_names() {
+        assert_eq!(
+            find_arch_bucket_path(Path::new("crates/infra/postgres/src/pure.rs")).as_deref(),
+            Some("crates/infra/postgres/src/pure.rs")
+        );
+        assert_eq!(
+            find_arch_bucket_path(Path::new("crates/mech/iam/src/proto/access/mod.rs")).as_deref(),
+            Some("crates/mech/iam/src/proto")
+        );
+        assert_eq!(
+            find_arch_bucket_path(Path::new("crates/mech/llm/src/protocol/openai.rs")).as_deref(),
+            Some("crates/mech/llm/src/protocol")
+        );
+        assert_eq!(
+            find_arch_bucket_path(Path::new("crates/mech/payment/src/intent.rs")),
+            None
         );
     }
 
@@ -909,7 +1030,7 @@ mod tests {
                 fn private_helper() {}
             }
         "#;
-        let map = collect_store_methods(Path::new("crates/ext/ledger/src/sqlite.rs"), src)
+        let map = collect_store_methods(Path::new("crates/mech/ledger/src/sqlite.rs"), src)
             .expect("parse");
         let methods = map.get("SqliteLedgerStore").expect("store present");
         assert_eq!(
@@ -927,9 +1048,11 @@ mod tests {
                 fn from(_: DemoError) -> Self { todo!() }
             }
         "#;
-        let (errs, froms) =
-            collect_errors_and_from_application_error(Path::new("crates/ext/demo/src/lib.rs"), src)
-                .expect("parse");
+        let (errs, froms) = collect_errors_and_from_application_error(
+            Path::new("crates/mech/demo/src/lib.rs"),
+            src,
+        )
+        .expect("parse");
         assert_eq!(
             errs,
             BTreeSet::from(["DemoError".to_owned(), "MissingError".to_owned()])

@@ -1596,11 +1596,11 @@ mod tests {
     fn doctest_and_compatibility_parsers_reject_silent_zero_and_missing_suites() {
         let doctest_ok = "\
 running 6 tests
-test crates/base/core/src/lib.rs - a (line 1) ... ok
+test crates/kernel/core/src/lib.rs - a (line 1) ... ok
 test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.10s
 
 running 5 tests
-test crates/web/axum/src/lib.rs - b (line 2) ... ok (compile)
+test crates/infra/axum/src/lib.rs - b (line 2) ... ok (compile)
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
 ";
         let summary = verify_min_passed("doctests", doctest_ok, MIN_DOCTEST_COUNT)

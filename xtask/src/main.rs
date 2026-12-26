@@ -22,21 +22,54 @@ use crate::matrix::{FeatureRun, MIN_DOCTEST_COUNT, MIN_PG_IGNORED_TESTS};
 const PG_URL_ENV: &str = "SVRKIT_TEST_PG_URL";
 
 fn main() -> ExitCode {
-    let mut args = env::args().skip(1);
-    match args.next().as_deref() {
-        Some("verify") => match run_verify() {
-            Ok(()) => {
-                log_stdout("xtask verify: ALL CHECKS PASSED");
-                ExitCode::SUCCESS
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("check-arch") => {
+            if args.len() > 1 {
+                log_stderr(&format!(
+                    "usage: cargo run -p xtask -- check-arch (unexpected args: {:?})",
+                    args.get(1..).unwrap_or_default()
+                ));
+                return ExitCode::FAILURE;
             }
-            Err(err) => {
-                log_stderr(&format!("xtask verify FAILED: {err}"));
-                ExitCode::FAILURE
+            match run_check_arch() {
+                Ok(_) => {
+                    log_stdout("xtask check-arch: ALL STATIC ARCHITECTURE GATES PASSED");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    log_stderr(&format!("xtask check-arch FAILED: {err}"));
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
+        Some("verify") => {
+            let mut skip_matrix = false;
+            for flag in args.iter().skip(1) {
+                match flag.as_str() {
+                    "--skip-matrix" => skip_matrix = true,
+                    other => {
+                        log_stderr(&format!(
+                            "usage: cargo run -p xtask -- verify [--skip-matrix] (unknown arg {other:?})"
+                        ));
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            match run_verify(skip_matrix) {
+                Ok(()) => {
+                    log_stdout("xtask verify: ALL CHECKS PASSED");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    log_stderr(&format!("xtask verify FAILED: {err}"));
+                    ExitCode::FAILURE
+                }
+            }
+        }
         other => {
             log_stderr(&format!(
-                "usage: cargo run -p xtask -- verify (got {other:?})"
+                "usage: cargo run -p xtask -- <check-arch | verify [--skip-matrix]> (got {other:?})"
             ));
             ExitCode::FAILURE
         }
@@ -304,7 +337,7 @@ fn run_postgres_gate(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn run_verify() -> Result<(), String> {
+fn run_check_arch() -> Result<(PathBuf, CargoMetadata), String> {
     let root = workspace_root()?;
 
     log_stdout("==> [SK-AR-01] Auditing workspace DAG, feature gating & required targets");
@@ -317,10 +350,10 @@ fn run_verify() -> Result<(), String> {
     dag::verify_workspace_dag(&metadata)?;
     dag::verify_required_targets(&metadata)?;
 
-    log_stdout("==> [SK-AR-02] Auditing pure-core dependencies & production AST");
+    log_stdout("==> [SK-AR-02] Auditing pure-core dependencies & Fail-Closed metadata AST");
     dag::verify_pure_core_deps(&metadata)?;
     let library_files = audit::collect_library_rs_files(&root, &metadata)?;
-    audit::verify_pure_core_sources(&root, &library_files)?;
+    audit::verify_pure_core_sources(&root, &metadata, &library_files)?;
 
     log_stdout(
         "==> [Boundaries] Auditing core protocol-purity, DB HTTP-isolation, prelude & SLOC budgets",
@@ -333,7 +366,7 @@ fn run_verify() -> Result<(), String> {
     log_stdout("==> [SK-AR-07] Auditing library production AST for product-neutrality");
     audit::verify_product_neutrality(&root, &library_files)?;
 
-    log_stdout("==> [Ergonomics] Auditing G1-G6 cognitive-ergonomics structural gates");
+    log_stdout("==> [Ergonomics] Auditing G1-G7 cognitive-ergonomics structural gates");
     ergonomics::verify_ergonomics_gates(&root, &metadata, &library_files)?;
 
     log_stdout(
@@ -347,6 +380,15 @@ fn run_verify() -> Result<(), String> {
         "  ok: R1-R5 role gates & mechanism contracts passed (debt: R2={}, R3={}, R4={}, R5={})",
         role_summary.r2_debt, role_summary.r3_debt, role_summary.r4_debt, role_summary.r5_debt
     ));
+
+    log_stdout("==> [Docs] Auditing Markdown relative links, workspace paths & root features");
+    audit::verify_docs_integrity(&root, &metadata)?;
+
+    Ok((root, metadata))
+}
+
+fn run_verify(skip_matrix: bool) -> Result<(), String> {
+    let (root, metadata) = run_check_arch()?;
 
     log_stdout("==> [Isolation] Auditing cargo tree -e normal dependency boundaries");
     matrix::verify_cargo_tree_isolation(&root, run_cargo_output)?;
@@ -457,16 +499,20 @@ fn run_verify() -> Result<(), String> {
         ));
     }
 
-    log_stdout("==> [Matrix] Running independent root `svrkit` feature checks & tests");
-    for run in matrix::build_root_feature_matrix(&metadata)? {
-        run_feature_run(&root, &run)?;
-    }
+    if skip_matrix {
+        log_stdout("==> [Matrix] Skipped (`--skip-matrix`)");
+    } else {
+        log_stdout("==> [Matrix] Running independent root `svrkit` feature checks & tests");
+        for run in matrix::build_root_feature_matrix(&metadata)? {
+            run_feature_run(&root, &run)?;
+        }
 
-    log_stdout(
-        "==> [Sub-crates] Running independent `--no-default-features` & isolated feature checks",
-    );
-    for run in matrix::build_subcrate_no_default_matrix() {
-        run_feature_run(&root, &run)?;
+        log_stdout(
+            "==> [Sub-crates] Running independent `--no-default-features` & isolated feature checks",
+        );
+        for run in matrix::build_subcrate_no_default_matrix() {
+            run_feature_run(&root, &run)?;
+        }
     }
 
     run_postgres_gate(&root)?;
