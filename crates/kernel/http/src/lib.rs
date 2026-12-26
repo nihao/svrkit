@@ -9,6 +9,7 @@
 //! - RFC 5987 / RFC 6266 safe `Content-Disposition: attachment` formatting ([`disposition`])
 //! - WHATWG Server-Sent Events wire encoding and incremental byte-stream decoding ([`sse`])
 
+pub mod csrf;
 pub mod disposition;
 pub mod etag;
 pub mod idempotency;
@@ -18,6 +19,11 @@ pub mod problem;
 pub mod sse;
 pub mod webhook;
 
+pub use csrf::{
+    BASE64URL_256BIT_LEN, CsrfBindingFormat, CsrfConfigError, CsrfError, CsrfPolicy,
+    MAX_CSRF_BINDING_LEN, MAX_CSRF_DOMAIN_LEN, derive_csrf_token, is_base64url_256bit_token,
+    verify_csrf_token,
+};
 pub use disposition::format_content_disposition_attachment;
 pub use etag::{
     ConditionalMethod, EntityTag, EntityTagCondition, EtagError, IfMatchOutcome,

@@ -16,7 +16,8 @@ use svrkit_core::crypto::{base64url_decode, base64url_encode, constant_time_eq, 
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::csrf::BASE64URL_256BIT_LEN;
+/// Character length of an unpadded Base64URL-encoded 256-bit (32-byte) HMAC-SHA256 MAC.
+const BASE64URL_256BIT_LEN: usize = 43;
 
 /// Default maximum decoded JSON claims payload size in bytes (`8 KiB`).
 pub const DEFAULT_MAX_TOKEN_PAYLOAD_BYTES: usize = 8 * 1024;

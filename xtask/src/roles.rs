@@ -67,7 +67,6 @@ const R2_ALLOWED_INTRA_INFRA_EDGES: &[(&str, &str)] =
 
 /// Pre-S5 R2 transitional debt (`infra -> mechanism`), drained to empty in S5.
 const R2_INFRA_TO_MECH_DEBT: &[(&str, &str)] = &[
-    ("svrkit-axum", "svrkit-auth"),
     ("svrkit-axum", "svrkit-iam"),
     ("svrkit-sqlite", "svrkit-auth"),
     ("svrkit-sqlite", "svrkit-iam"),

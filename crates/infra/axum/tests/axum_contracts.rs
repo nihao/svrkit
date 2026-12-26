@@ -1642,7 +1642,6 @@ async fn security_cookies_conflicts_origin_guard_and_concealed_not_found() {
     assert_eq!(events[0].kind, SecurityAuditKind::OriginRejected);
 }
 
-#[cfg(feature = "auth")]
 #[tokio::test]
 async fn auth_feature_enforces_origin_double_submit_csrf_and_credential_conflicts() {
     use svrkit_axum::security::{

@@ -1,11 +1,9 @@
 //! HTTP security boundaries: concealed `404` responses, [`SecurityAuditSink`], `__Host-` cookie
 //! handling, conflicting-credential rejection, unsafe-method `Origin` allowlists, CORS policy
-//! builders ([`cors`]), and (behind the optional `auth` feature) Double-Submit CSRF verification
-//! powered by `svrkit-auth`.
+//! builders ([`cors`]), and Double-Submit CSRF verification powered by `svrkit-http`.
 
 mod cookie;
 pub mod cors;
-#[cfg(feature = "auth")]
 mod csrf;
 mod origin;
 
@@ -23,7 +21,6 @@ pub use cookie::{
     reject_conflicting_credentials, set_host_cookie_header,
 };
 pub use cors::{CorsConfigError, CorsPolicy};
-#[cfg(feature = "auth")]
 pub use csrf::{
     CsrfEnforcementMode, CsrfError, CsrfGuardConfigError, CsrfOriginGuardConfig,
     CsrfOriginGuardLayer, CsrfOriginGuardService, CsrfPolicy, derive_csrf_token, verify_csrf_token,

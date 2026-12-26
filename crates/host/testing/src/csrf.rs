@@ -4,9 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use axum::http::HeaderName;
-use svrkit_axum::security::DEFAULT_CSRF_HEADER;
-#[cfg(feature = "auth")]
-use svrkit_axum::security::{CsrfPolicy, derive_csrf_token};
+use svrkit_axum::security::{CsrfPolicy, DEFAULT_CSRF_HEADER, derive_csrf_token};
 
 type CustomDeriver = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
@@ -14,8 +12,7 @@ type CustomDeriver = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 enum CsrfDeriveMode {
     /// Sends the passed token/cookie directly in the configured CSRF header.
     ExplicitHeader,
-    /// Derives the CSRF header value from a session cookie via `svrkit-axum`'s `auth` policy.
-    #[cfg(feature = "auth")]
+    /// Derives the CSRF header value from a session cookie via `svrkit-http`'s [`CsrfPolicy`].
     Policy(CsrfPolicy),
     /// Custom pure derivation callback usable even without the optional `auth` feature.
     Custom(CustomDeriver),
@@ -37,8 +34,7 @@ impl fmt::Debug for TestCsrfConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mode_label = match &self.mode {
             CsrfDeriveMode::ExplicitHeader => "explicit_header",
-            #[cfg(feature = "auth")]
-            CsrfDeriveMode::Policy(_) => "auth_policy",
+            CsrfDeriveMode::Policy(_) => "csrf_policy",
             CsrfDeriveMode::Custom(_) => "custom_deriver",
         };
         f.debug_struct("TestCsrfConfig")
@@ -69,9 +65,8 @@ impl TestCsrfConfig {
         }
     }
 
-    /// Strategy using `svrkit-axum`'s optional `auth` [`CsrfPolicy`] to derive the
-    /// Double-Submit CSRF header from the session cookie value passed to `with_csrf(cookie)`.
-    #[cfg(feature = "auth")]
+    /// Strategy using [`CsrfPolicy`] to derive the Double-Submit CSRF header from the session
+    /// cookie value passed to `with_csrf(cookie)`.
     #[must_use]
     pub fn from_policy(policy: CsrfPolicy) -> Self {
         Self {
@@ -141,7 +136,6 @@ impl TestCsrfConfig {
     pub fn derive_header_value(&self, cookie: &str) -> Result<String, String> {
         match &self.mode {
             CsrfDeriveMode::ExplicitHeader => Ok(cookie.to_owned()),
-            #[cfg(feature = "auth")]
             CsrfDeriveMode::Policy(policy) => {
                 derive_csrf_token(policy, cookie).map_err(|err| err.to_string())
             }

@@ -10,7 +10,6 @@ role = "infra"
 
 [features]
 default = []
-auth = ["dep:svrkit-auth"]
 iam-access = ["dep:svrkit-iam", "svrkit-iam/access"]
 iam-identity = ["dep:svrkit-iam", "svrkit-iam/identity"]
 iam = ["iam-access", "iam-identity"]
@@ -23,7 +22,6 @@ http-body-util.workspace = true
 percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-svrkit-auth = { workspace = true, optional = true }
 svrkit-core.workspace = true
 svrkit-http.workspace = true
 svrkit-iam = { workspace = true, optional = true }

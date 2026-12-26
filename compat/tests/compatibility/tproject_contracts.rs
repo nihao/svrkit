@@ -321,9 +321,9 @@ mod problem_and_idempotency_core {
 }
 
 /// Independent golden vectors for `tproject` `tplatform:web:csrf:v1` SHA-256 CSRF derivation.
-#[cfg(feature = "auth")]
+#[cfg(feature = "http")]
 mod csrf_golden_contracts {
-    use svrkit::auth::{CsrfError, CsrfPolicy, derive_csrf_token, verify_csrf_token};
+    use svrkit::http::{CsrfError, CsrfPolicy, derive_csrf_token, verify_csrf_token};
 
     const WEB_CSRF_DOMAIN: &str = "tplatform:web:csrf:v1";
 
@@ -855,7 +855,7 @@ mod http_contracts {
 }
 
 /// `__Host-` Cookie + Origin + CSRF + dual-credential conflict end-to-end contracts.
-#[cfg(all(feature = "testing", feature = "auth"))]
+#[cfg(feature = "testing")]
 mod http_csrf_contracts {
     use std::sync::{Arc, Mutex};
 
@@ -864,13 +864,12 @@ mod http_csrf_contracts {
     use axum::response::IntoResponse as _;
     use axum::routing::{get, post};
     use serde_json::json;
-    use svrkit::auth::CsrfPolicy;
     use svrkit::axum::security::{
         CsrfEnforcementMode, CsrfOriginGuardConfig, DEFAULT_CSRF_HEADER, SecurityAuditEvent,
         SecurityAuditKind, SecurityAuditSink, clear_host_cookie_header, set_host_cookie_header,
         with_csrf_origin_guard,
     };
-    use svrkit::http::{HostCookieAttributes, OriginTlsPolicy, ProblemPolicy};
+    use svrkit::http::{CsrfPolicy, HostCookieAttributes, OriginTlsPolicy, ProblemPolicy};
     use svrkit::testing::TestContext;
 
     use super::{TPROJECT_CSRF_DENIED_TITLE, tproject_problem_policy};

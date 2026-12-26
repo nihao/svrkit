@@ -1,4 +1,4 @@
-//! `auth`-gated Double-Submit CSRF + Origin + `__Host-` Cookie conflict guard middleware.
+//! Double-Submit CSRF + Origin + `__Host-` Cookie conflict guard middleware.
 
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -13,7 +13,7 @@ use svrkit_http::origin::{
 };
 use tower::{Layer, Service};
 
-pub use svrkit_auth::{CsrfError, CsrfPolicy, derive_csrf_token, verify_csrf_token};
+pub use svrkit_http::csrf::{CsrfError, CsrfPolicy, derive_csrf_token, verify_csrf_token};
 
 use crate::headers::single_header;
 use crate::middleware::ResponseFuture;

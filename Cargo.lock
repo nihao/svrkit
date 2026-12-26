@@ -2198,7 +2198,6 @@ dependencies = [
  "percent-encoding",
  "serde",
  "serde_json",
- "svrkit-auth",
  "svrkit-core",
  "svrkit-http",
  "svrkit-iam",
@@ -2261,6 +2260,7 @@ dependencies = [
  "serde_json",
  "svrkit-core",
  "thiserror 2.0.24",
+ "zeroize",
 ]
 
 [[package]]

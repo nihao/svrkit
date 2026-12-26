@@ -11,9 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 use svrkit_axum::headers::{HEADER_CORRELATION_ID, HEADER_IDEMPOTENCY_KEY, HEADER_REQUEST_ID};
 use svrkit_axum::middleware::{HttpMetricsCollector, HttpMetricsSnapshot};
-use svrkit_axum::security::DEFAULT_CSRF_HEADER;
-#[cfg(feature = "auth")]
-use svrkit_axum::security::{CsrfError, CsrfPolicy, derive_csrf_token};
+use svrkit_axum::security::{CsrfError, CsrfPolicy, DEFAULT_CSRF_HEADER, derive_csrf_token};
 use svrkit_http::etag::format_version_etag;
 use svrkit_runtime::clock::EpochClock;
 use tower::ServiceExt as _;
@@ -537,7 +535,6 @@ impl<'a> TestRequestBuilder<'a> {
 
     /// Derives and attaches `x-csrf-token` using `svrkit-axum`'s [`CsrfPolicy`] for
     /// `session_cookie`.
-    #[cfg(feature = "auth")]
     pub fn with_csrf_policy(
         self,
         policy: &CsrfPolicy,
@@ -549,7 +546,6 @@ impl<'a> TestRequestBuilder<'a> {
 
     /// Attaches both `Cookie: <cookie_name>=<session_cookie>` and the derived `x-csrf-token`
     /// header for `policy`.
-    #[cfg(feature = "auth")]
     pub fn with_host_session_csrf(
         self,
         policy: &CsrfPolicy,

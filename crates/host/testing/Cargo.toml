@@ -10,7 +10,6 @@ role = "host"
 
 [features]
 default = []
-auth = ["svrkit-axum/auth"]
 
 [dependencies]
 axum.workspace = true

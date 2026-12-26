@@ -27,13 +27,7 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
     ("svrkit-http", &["svrkit-core"]),
     (
         "svrkit-axum",
-        &[
-            "svrkit-core",
-            "svrkit-http",
-            "svrkit-runtime",
-            "svrkit-auth",
-            "svrkit-iam",
-        ],
+        &["svrkit-core", "svrkit-http", "svrkit-runtime", "svrkit-iam"],
     ),
     ("svrkit-server", &["svrkit-runtime", "svrkit-config"]),
     (
@@ -116,7 +110,6 @@ const PURE_CORE_CRATES: &[&str] = &["svrkit-core", "svrkit-auth", "svrkit-http",
 /// (`kernel < infra < mech < host`). Transitional `infra -> mech` edges are drained to empty in S5.
 const ALLOWED_CROSS_GROUP_SAME_TIER_EDGES: &[(&str, &str)] = &[
     ("svrkit-object-store", "svrkit-http-client"),
-    ("svrkit-axum", "svrkit-auth"),
     ("svrkit-axum", "svrkit-iam"),
     ("svrkit-sqlite", "svrkit-auth"),
     ("svrkit-sqlite", "svrkit-iam"),
@@ -494,10 +487,6 @@ pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
                     "root facade `svrkit` must keep `{}` optional so `--no-default-features` and default `server` stay isolated",
                     dep.name
                 ));
-            }
-
-            if pkg.name == "svrkit-axum" && dep.name == "svrkit-auth" {
-                verify_axum_auth_feature_gating(pkg, dep)?;
             }
 
             if pkg.name == "svrkit-axum" && dep.name == "svrkit-iam" {
@@ -1076,32 +1065,6 @@ fn verify_object_store_features(pkg: &Package) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_axum_auth_feature_gating(pkg: &Package, dep: &Dependency) -> Result<(), String> {
-    if !dep.optional {
-        return Err(
-            "SK-AR-01 violation: `svrkit-axum` may only depend on `svrkit-auth` as an optional dependency behind an explicit `auth` feature"
-                .to_owned(),
-        );
-    }
-    if !feature_enables_any(&pkg.features, "auth", &["dep:svrkit-auth", "svrkit-auth"]) {
-        return Err(
-            "SK-AR-01 violation: `svrkit-axum` depends on `svrkit-auth` without an explicit `auth` feature enabling it"
-                .to_owned(),
-        );
-    }
-    if feature_enables_any(
-        &pkg.features,
-        "default",
-        &["auth", "dep:svrkit-auth", "svrkit-auth"],
-    ) {
-        return Err(
-            "SK-AR-01 violation: `svrkit-axum` default features must not enable `auth` / `svrkit-auth`"
-                .to_owned(),
-        );
-    }
-    Ok(())
-}
-
 fn verify_axum_iam_feature_gating(pkg: &Package, dep: &Dependency) -> Result<(), String> {
     if !dep.optional {
         return Err(
@@ -1524,67 +1487,22 @@ mod tests {
     }
 
     #[test]
-    fn axum_may_depend_on_auth_only_behind_explicit_non_default_auth_feature() {
-        let valid = parse_meta(
+    fn axum_must_not_depend_on_auth() {
+        let bad = parse_meta(
             r#"{
-                "workspace_members": ["id-core", "id-auth", "id-axum"],
+                "workspace_members": ["id-auth", "id-axum"],
                 "packages": [
-                    { "id": "id-core", "name": "svrkit-core", "dependencies": [] },
-                    { "id": "id-auth", "name": "svrkit-auth", "dependencies": [{ "name": "svrkit-core" }] },
+                    { "id": "id-auth", "name": "svrkit-auth", "dependencies": [] },
                     {
                         "id": "id-axum",
                         "name": "svrkit-axum",
                         "features": { "default": [], "auth": ["dep:svrkit-auth"] },
-                        "dependencies": [
-                            { "name": "svrkit-core" },
-                            { "name": "svrkit-auth", "optional": true }
-                        ]
+                        "dependencies": [{ "name": "svrkit-auth", "optional": true }]
                     }
                 ]
             }"#,
         );
-        assert!(verify_workspace_dag(&valid).is_ok());
-
-        for bad in [
-            r#"{
-                "workspace_members": ["id-auth", "id-axum"],
-                "packages": [
-                    { "id": "id-auth", "name": "svrkit-auth", "dependencies": [] },
-                    {
-                        "id": "id-axum",
-                        "name": "svrkit-axum",
-                        "features": { "auth": ["dep:svrkit-auth"] },
-                        "dependencies": [{ "name": "svrkit-auth", "optional": false }]
-                    }
-                ]
-            }"#,
-            r#"{
-                "workspace_members": ["id-auth", "id-axum"],
-                "packages": [
-                    { "id": "id-auth", "name": "svrkit-auth", "dependencies": [] },
-                    {
-                        "id": "id-axum",
-                        "name": "svrkit-axum",
-                        "features": { "default": ["auth"], "auth": ["dep:svrkit-auth"] },
-                        "dependencies": [{ "name": "svrkit-auth", "optional": true }]
-                    }
-                ]
-            }"#,
-            r#"{
-                "workspace_members": ["id-auth", "id-axum"],
-                "packages": [
-                    { "id": "id-auth", "name": "svrkit-auth", "dependencies": [] },
-                    {
-                        "id": "id-axum",
-                        "name": "svrkit-axum",
-                        "features": { "default": [] },
-                        "dependencies": [{ "name": "svrkit-auth", "optional": true }]
-                    }
-                ]
-            }"#,
-        ] {
-            assert!(verify_workspace_dag(&parse_meta(bad)).is_err());
-        }
+        assert!(verify_workspace_dag(&bad).is_err());
     }
 
     #[test]

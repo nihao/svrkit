@@ -680,7 +680,6 @@ async fn csrf_explicit_header_and_custom_policy_strategy_work_without_auth_featu
     assert!(matches!(err, TestResponseError::Csrf(msg) if msg.contains("empty")));
 }
 
-#[cfg(feature = "auth")]
 #[tokio::test]
 async fn csrf_auth_policy_strategy_and_cookie_jar_pass_csrf_origin_guard_end_to_end() {
     use svrkit_axum::security::{CsrfOriginGuardConfig, CsrfPolicy, with_csrf_origin_guard};

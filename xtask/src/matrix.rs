@@ -87,11 +87,9 @@ pub const SUBCRATE_ISOLATED_FEATURES: &[(&str, &str)] = &[
     ("svrkit-openapi", "axum"),
     ("svrkit-http-client", "router"),
     ("svrkit-http-client", "oidc"),
-    ("svrkit-axum", "auth"),
     ("svrkit-axum", "iam-access"),
     ("svrkit-axum", "iam-identity"),
     ("svrkit-axum", "iam"),
-    ("svrkit-testing", "auth"),
     ("svrkit-server", "telemetry"),
     ("svrkit-server", "rustls-ring"),
     ("svrkit-sqlite", "iam-identity"),
@@ -643,7 +641,6 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
     // Testing harness: zero svrkit-server, zero optional adapters (auth allowed only when enabled)
     TreeCheck::no_default("svrkit-testing", TESTING_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "testing", TESTING_FORBIDDEN),
-    TreeCheck::single_feature("svrkit-testing", "auth", TESTING_AUTH_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "testing,auth", TESTING_AUTH_FORBIDDEN),
     // Telemetry (tracing-only) and rustls-ring stay mutually independent
     TreeCheck::single_feature("svrkit-server", "telemetry", TELEMETRY_FORBIDDEN),
@@ -1238,7 +1235,6 @@ mod tests {
             "svrkit --no-default-features --features axum",
             "svrkit-testing --no-default-features",
             "svrkit --no-default-features --features testing",
-            "svrkit-testing --no-default-features --features auth",
             "svrkit --no-default-features --features testing,auth",
             "svrkit-server --no-default-features --features telemetry",
             "svrkit --no-default-features --features telemetry",
@@ -1582,8 +1578,6 @@ mod tests {
             "svrkit-openapi --no-default-features --features axum",
             "svrkit-http-client --no-default-features --features router",
             "svrkit-http-client --no-default-features --features oidc",
-            "svrkit-axum --no-default-features --features auth",
-            "svrkit-testing --no-default-features --features auth",
             "svrkit-server --no-default-features --features telemetry",
             "svrkit-server --no-default-features --features rustls-ring",
         ] {
