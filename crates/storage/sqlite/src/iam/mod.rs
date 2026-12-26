@@ -91,6 +91,39 @@ pub enum SqliteIamError {
     Sqlite(#[from] SqliteError),
 }
 
+impl From<SqliteIamError> for svrkit_core::ApplicationError {
+    fn from(err: SqliteIamError) -> Self {
+        match err {
+            SqliteIamError::InvalidInput { field } => {
+                Self::bad_request("INVALID_IAM_INPUT", "Invalid IAM input")
+                    .with_detail(format!("invalid field `{field}`"))
+            }
+            SqliteIamError::NotFound { entity } => {
+                Self::not_found("IAM_NOT_FOUND", format!("IAM {entity} not found"))
+            }
+            SqliteIamError::AlreadyExists { entity } => {
+                Self::conflict("IAM_ALREADY_EXISTS", format!("IAM {entity} already exists"))
+            }
+            #[cfg(feature = "iam-identity")]
+            SqliteIamError::Account(err) => {
+                Self::conflict("IAM_ACCOUNT_CONFLICT", "Account state conflict").with_source(err)
+            }
+            #[cfg(feature = "iam-identity")]
+            SqliteIamError::Identity(err) => {
+                Self::unauthenticated("IAM_IDENTITY_REJECTED", "Authentication failed")
+                    .with_source(err)
+            }
+            #[cfg(feature = "iam-identity")]
+            SqliteIamError::Session(err) => {
+                Self::unauthenticated("IAM_SESSION_REJECTED", "Session invalid or expired")
+                    .with_source(err)
+            }
+            SqliteIamError::Corrupt(fact) => Self::corrupt_fact(fact),
+            SqliteIamError::Sqlite(err) => Self::from(err),
+        }
+    }
+}
+
 impl ClassifyRetry for SqliteIamError {
     fn retry_class(&self) -> RetryClass {
         if contains_corrupt_fact(self) {

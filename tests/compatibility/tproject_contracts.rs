@@ -1173,7 +1173,7 @@ mod postgres_model_contracts {
     #[test]
     fn tproject_pg_idempotency_resource_id_and_optional_payload_binding_model() {
         let store = PgIdempotencyStore::default_database_table();
-        let ddl = store.create_table_ddl();
+        let ddl = store.schema_ddl();
         assert!(ddl.contains("database.idempotency_receipts"));
         assert!(
             ddl.contains("PRIMARY KEY (scope_kind, scope_key, resource_kind, idempotency_key)")
@@ -1248,8 +1248,8 @@ mod postgres_model_contracts {
         assert_eq!(missing_err.kind(), ErrorKind::Internal);
         assert_eq!(missing_err.retry_class(), RetryClass::Permanent);
 
-        let mismatch_raw = PgIdempotencyError::Mismatch;
-        assert_eq!(mismatch_raw.retry_class(), RetryClass::Permanent);
+        let conflict_raw = PgIdempotencyError::KeyConflict;
+        assert_eq!(conflict_raw.retry_class(), RetryClass::Permanent);
 
         let corrupt_raw = PgIdempotencyError::Corrupt(DataIntegrityError::new(
             "idempotency_receipts",
@@ -1268,14 +1268,11 @@ mod postgres_model_contracts {
         {
             use svrkit::http::{IdempotencyMismatchPolicy, status_code};
 
-            let conflict_err = match mismatch_raw {
-                PgIdempotencyError::Mismatch => {
-                    IdempotencyMismatchPolicy::Conflict409.to_application_error()
-                }
-                _ => unreachable!("expected PgIdempotencyError::Mismatch"),
-            };
+            let conflict_err = IdempotencyMismatchPolicy::Conflict409.to_application_error();
             assert_eq!(status_code(&conflict_err), 409);
             assert_eq!(conflict_err.code(), "IDEMPOTENCY_KEY_REUSED");
+            let key_conflict_app: ApplicationError = conflict_raw.into();
+            assert_eq!(status_code(&key_conflict_app), 409);
             assert_eq!(status_code(&missing_err), 500);
             assert_eq!(status_code(&corrupt_err), 500);
         }

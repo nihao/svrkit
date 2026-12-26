@@ -1074,6 +1074,10 @@ mod http_contracts {
 
 /// Real file-backed SQLite WAL scoped idempotency replay contracts (`201` + mismatch/corrupt).
 #[cfg(feature = "sqlite")]
+#[expect(
+    deprecated,
+    reason = "covers legacy sqlite idempotency transition API until 0.5"
+)]
 mod sqlite_contracts {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1229,7 +1233,7 @@ mod sqlite_contracts {
         assert_eq!(other_receipt.payload.booking_id, "bk-002");
 
         let digest_mismatch = pool
-            .write_tx::<IdempotentExecution<BookingReceipt>, ApplicationError, _>(|tx| {
+            .write_tx::<IdempotentExecution<IdempotencyReceipt<BookingReceipt>>, ApplicationError, _>(|tx| {
                 let spec = SqliteIdempotencySpec::new(
                     "user:u-001",
                     &key,
@@ -1243,7 +1247,7 @@ mod sqlite_contracts {
         assert_eq!(digest_mismatch, IdempotentExecution::Mismatch);
 
         let op_mismatch = pool
-            .write_tx::<IdempotentExecution<BookingReceipt>, ApplicationError, _>(|tx| {
+            .write_tx::<IdempotentExecution<IdempotencyReceipt<BookingReceipt>>, ApplicationError, _>(|tx| {
                 let spec = SqliteIdempotencySpec::new(
                     "user:u-001",
                     &key,
@@ -1309,7 +1313,7 @@ mod sqlite_contracts {
         .expect("corrupt stored rows");
 
         let corrupt = pool
-            .write_tx::<IdempotentExecution<BookingReceipt>, ApplicationError, _>(|tx| {
+            .write_tx::<IdempotentExecution<IdempotencyReceipt<BookingReceipt>>, ApplicationError, _>(|tx| {
                 let spec = SqliteIdempotencySpec::new(
                     "user:u-001",
                     &key,
@@ -1324,7 +1328,7 @@ mod sqlite_contracts {
         assert_eq!(corrupt.kind(), ErrorKind::Internal);
 
         let corrupt_code = pool
-            .write_tx::<IdempotentExecution<BookingReceipt>, ApplicationError, _>(|tx| {
+            .write_tx::<IdempotentExecution<IdempotencyReceipt<BookingReceipt>>, ApplicationError, _>(|tx| {
                 let spec = SqliteIdempotencySpec::new(
                     "user:u-002",
                     &key,
@@ -1350,6 +1354,10 @@ mod sqlite_contracts {
 
 /// Full HTTP + real SQLite WAL end-to-end `sport` compatibility contract.
 #[cfg(all(feature = "testing", feature = "sqlite"))]
+#[expect(
+    deprecated,
+    reason = "covers legacy sqlite idempotency transition API until 0.5"
+)]
 mod http_sqlite_e2e {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -330,11 +330,15 @@ pub struct ExpectedMigration {
 
 /// Applied migration row loaded from the database migration ledger table.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AppliedMigration {
+pub struct PgAppliedMigration {
     pub version: i64,
     pub success: bool,
     pub checksum: Vec<u8>,
 }
+
+/// Deprecated alias for [`PgAppliedMigration`].
+#[deprecated(since = "0.4.0", note = "use `PgAppliedMigration` instead")]
+pub type AppliedMigration = PgAppliedMigration;
 
 /// Structured mismatch detected while auditing applied migrations against expected inventory.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -358,7 +362,7 @@ pub enum MigrationDrift {
 /// Pure comparator verifying that `applied` migrations exactly match `expected` (all successful,
 /// exact version set, exact checksums).
 pub fn evaluate_migration_inventory(
-    applied: &[AppliedMigration],
+    applied: &[PgAppliedMigration],
     expected: &[ExpectedMigration],
 ) -> Result<(), MigrationDrift> {
     let mut applied_map = BTreeMap::new();
@@ -420,7 +424,7 @@ pub fn is_valid_resource_kind(resource_kind: &str) -> bool {
 #[must_use]
 pub fn is_valid_storage_idempotency_key(key: &str) -> bool {
     !key.trim().is_empty()
-        && key.len() <= svrkit_core::MAX_SAFE_IDEMPOTENCY_KEY_LEN
+        && key.len() <= svrkit_core::idempotency::MAX_SAFE_IDEMPOTENCY_KEY_LEN
         && !key.chars().any(char::is_control)
 }
 
@@ -738,12 +742,12 @@ mod tests {
             },
         ];
         let ok = vec![
-            AppliedMigration {
+            PgAppliedMigration {
                 version: 1,
                 success: true,
                 checksum: vec![1, 2, 3],
             },
-            AppliedMigration {
+            PgAppliedMigration {
                 version: 2,
                 success: true,
                 checksum: vec![4, 5, 6],
@@ -767,7 +771,7 @@ mod tests {
 
         // Unexpected migration
         let mut extra = ok.clone();
-        extra.push(AppliedMigration {
+        extra.push(PgAppliedMigration {
             version: 3,
             success: true,
             checksum: vec![7],

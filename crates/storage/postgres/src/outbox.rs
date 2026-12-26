@@ -13,12 +13,12 @@
 use std::time::Duration;
 
 use sqlx::{PgPool, Postgres, Transaction};
-use svrkit_core::{
-    ClassifyRetry, DataIntegrityError, EpochMs, OutboxEnqueueOutcome, OutboxFailureAction,
-    OutboxJob, OutboxJobSpec, OutboxRetryPolicy, OutboxStatus, OutboxTopic, OutboxValidationError,
-    RetryClass, contains_corrupt_fact, decide_outbox_failure, sanitize_outbox_error,
+use svrkit_core::outbox::{
+    OutboxEnqueueOutcome, OutboxFailureAction, OutboxJob, OutboxJobSpec, OutboxRetryPolicy,
+    OutboxStatus, OutboxTopic, OutboxValidationError, decide_outbox_failure, sanitize_outbox_error,
     validate_outbox_dedup_key, validate_outbox_job_id, validate_outbox_owner,
 };
+use svrkit_core::{ClassifyRetry, DataIntegrityError, EpochMs, RetryClass, contains_corrupt_fact};
 use svrkit_runtime::AsyncOutboxStore;
 
 use crate::pure::QualifiedTable;
@@ -53,6 +53,29 @@ pub enum PgOutboxError {
     Corrupt(#[from] DataIntegrityError),
     #[error("PostgreSQL outbox error: {0}")]
     Database(#[from] sqlx::Error),
+}
+
+impl From<PgOutboxError> for svrkit_core::ApplicationError {
+    fn from(err: PgOutboxError) -> Self {
+        use svrkit_core::ErrorKind;
+        match err {
+            PgOutboxError::Validation(err) => {
+                Self::bad_request("INVALID_OUTBOX_INPUT", "Invalid outbox job input")
+                    .with_detail(err.to_string())
+            }
+            PgOutboxError::Corrupt(fact) => Self::corrupt_fact(fact),
+            PgOutboxError::Database(raw) => match classify_sqlx_error(&raw) {
+                RetryClass::Transient => {
+                    Self::unavailable("DATABASE_UNAVAILABLE", "Database temporarily unavailable")
+                        .with_source(PgOutboxError::Database(raw))
+                }
+                RetryClass::Permanent | RetryClass::UnknownOutcome => {
+                    Self::new(ErrorKind::Internal, "DATABASE_ERROR", "Database error")
+                        .with_source(PgOutboxError::Database(raw))
+                }
+            },
+        }
+    }
 }
 
 impl ClassifyRetry for PgOutboxError {

@@ -1,5 +1,5 @@
 //! Transactional SQLite outbox store delegating retry/dead-letter transitions to
-//! [`svrkit_core::decide_outbox_failure`].
+//! [`svrkit_core::outbox::decide_outbox_failure`].
 //!
 //! # Contract
 //! - **Caller-owned schema**: explicitly include [`OUTBOX_JOBS_DDL`] or
@@ -12,12 +12,12 @@
 use std::time::Duration;
 
 use rusqlite::{OptionalExtension as _, Row, Transaction, params};
-use svrkit_core::{
-    ClassifyRetry, DataIntegrityError, EpochMs, OutboxEnqueueOutcome, OutboxFailureAction,
-    OutboxJob, OutboxJobSpec, OutboxRetryPolicy, OutboxStatus, OutboxTopic, OutboxValidationError,
-    RetryClass, contains_corrupt_fact, decide_outbox_failure, sanitize_outbox_error,
+use svrkit_core::outbox::{
+    OutboxEnqueueOutcome, OutboxFailureAction, OutboxJob, OutboxJobSpec, OutboxRetryPolicy,
+    OutboxStatus, OutboxTopic, OutboxValidationError, decide_outbox_failure, sanitize_outbox_error,
     validate_outbox_dedup_key, validate_outbox_job_id, validate_outbox_owner,
 };
+use svrkit_core::{ClassifyRetry, DataIntegrityError, EpochMs, RetryClass, contains_corrupt_fact};
 use svrkit_runtime::AsyncOutboxStore;
 
 use crate::error::{SqliteError, classify_sqlite_error_chain};
@@ -28,6 +28,7 @@ use crate::pure::Migration;
 pub const OUTBOX_JOBS_TABLE: &str = "outbox_jobs";
 
 /// Explicit DDL for the `outbox_jobs` table and due/dedup indexes.
+#[deprecated(since = "0.4.0", note = "use `SqliteOutboxStore::schema_ddl` instead")]
 pub const OUTBOX_JOBS_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS outbox_jobs (
     job_id TEXT PRIMARY KEY,
@@ -53,12 +54,17 @@ CREATE INDEX IF NOT EXISTS idx_outbox_jobs_due
 /// Constructs an explicit [`Migration`] creating the `outbox_jobs` table at `version`.
 #[must_use]
 pub const fn outbox_jobs_migration(version: i64) -> Migration {
-    Migration::new(version, "create_outbox_jobs", OUTBOX_JOBS_DDL)
+    SqliteOutboxStore::new().migration(version)
 }
 
-/// Explicitly executes [`OUTBOX_JOBS_DDL`] inside `tx`.
+/// Explicitly executes the `outbox_jobs` DDL inside `tx`.
+#[deprecated(
+    since = "0.4.0",
+    note = "use `SqliteOutboxStore::new().migration(version)` or `schema_ddl()` instead"
+)]
 pub fn ensure_outbox_jobs_table(tx: &Transaction<'_>) -> Result<(), SqliteError> {
-    tx.execute_batch(OUTBOX_JOBS_DDL).map_err(SqliteError::from)
+    tx.execute_batch(SqliteOutboxStore::new().schema_ddl())
+        .map_err(SqliteError::from)
 }
 
 /// Protocol-agnostic error returned by SQLite outbox operations.
@@ -70,6 +76,19 @@ pub enum SqliteOutboxError {
     Corrupt(#[from] DataIntegrityError),
     #[error("SQLite outbox error: {0}")]
     Sqlite(#[from] SqliteError),
+}
+
+impl From<SqliteOutboxError> for svrkit_core::ApplicationError {
+    fn from(err: SqliteOutboxError) -> Self {
+        match err {
+            SqliteOutboxError::Validation(err) => {
+                Self::bad_request("INVALID_OUTBOX_INPUT", "Invalid outbox job input")
+                    .with_detail(err.to_string())
+            }
+            SqliteOutboxError::Corrupt(fact) => Self::corrupt_fact(fact),
+            SqliteOutboxError::Sqlite(err) => Self::from(err),
+        }
+    }
 }
 
 impl From<rusqlite::Error> for SqliteOutboxError {
@@ -95,6 +114,25 @@ impl ClassifyRetry for SqliteOutboxError {
 pub struct SqliteOutboxStore;
 
 impl SqliteOutboxStore {
+    /// Creates a [`SqliteOutboxStore`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Returns explicit, idempotent DDL creating the SQLite `outbox_jobs` table and indices.
+    #[must_use]
+    pub const fn schema_ddl(&self) -> &'static str {
+        #[expect(deprecated, reason = "backs schema_ddl until 0.5")]
+        OUTBOX_JOBS_DDL
+    }
+
+    /// Constructs an explicit [`Migration`] creating the `outbox_jobs` table at `version`.
+    #[must_use]
+    pub const fn migration(&self, version: i64) -> Migration {
+        Migration::new(version, "create_outbox_jobs", self.schema_ddl())
+    }
+
     /// Enqueues a new outbox job inside `tx`.
     ///
     /// When `spec.dedup_key` is `Some` and a job already exists with the same `(topic, dedup_key)`,
@@ -532,7 +570,7 @@ impl AsyncOutboxStore for SqlitePoolOutboxStore {
 
 #[cfg(test)]
 mod tests {
-    use svrkit_core::OutboxDispatchOutcome;
+    use svrkit_core::outbox::OutboxDispatchOutcome;
     use svrkit_runtime::{EpochClock, OutboxWorker, OutboxWorkerConfig};
 
     use super::*;

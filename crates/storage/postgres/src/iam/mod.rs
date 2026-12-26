@@ -82,6 +82,50 @@ pub enum PgIamError {
     Database(#[from] sqlx::Error),
 }
 
+impl From<PgIamError> for svrkit_core::ApplicationError {
+    fn from(err: PgIamError) -> Self {
+        use svrkit_core::ErrorKind;
+        match err {
+            PgIamError::InvalidInput { field } => {
+                Self::bad_request("INVALID_IAM_INPUT", "Invalid IAM input")
+                    .with_detail(format!("invalid field `{field}`"))
+            }
+            PgIamError::NotFound { entity } => {
+                Self::not_found("IAM_NOT_FOUND", format!("IAM {entity} not found"))
+            }
+            PgIamError::AlreadyExists { entity } => {
+                Self::conflict("IAM_ALREADY_EXISTS", format!("IAM {entity} already exists"))
+            }
+            #[cfg(feature = "iam-identity")]
+            PgIamError::Account(err) => {
+                Self::conflict("IAM_ACCOUNT_CONFLICT", "Account state conflict").with_source(err)
+            }
+            #[cfg(feature = "iam-identity")]
+            PgIamError::Identity(err) => {
+                Self::unauthenticated("IAM_IDENTITY_REJECTED", "Authentication failed")
+                    .with_source(err)
+            }
+            #[cfg(feature = "iam-identity")]
+            PgIamError::Session(err) => {
+                Self::unauthenticated("IAM_SESSION_REJECTED", "Session invalid or expired")
+                    .with_source(err)
+            }
+            PgIamError::Corrupt(fact) => Self::corrupt_fact(fact),
+            PgIamError::Database(raw) => match classify_sqlx_error(&raw) {
+                RetryClass::Transient => {
+                    Self::unavailable("DATABASE_UNAVAILABLE", "Database temporarily unavailable")
+                        .with_source(PgIamError::Database(raw))
+                }
+                RetryClass::Permanent | RetryClass::UnknownOutcome => {
+                    Self::new(ErrorKind::Internal, "DATABASE_ERROR", "Database error")
+                        .with_source(PgIamError::Database(raw))
+                }
+            },
+            other @ PgIamError::InvalidSchema { .. } => Self::internal_with_source(other),
+        }
+    }
+}
+
 impl ClassifyRetry for PgIamError {
     fn retry_class(&self) -> RetryClass {
         if contains_corrupt_fact(self) {

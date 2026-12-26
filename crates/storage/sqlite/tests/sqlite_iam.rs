@@ -20,7 +20,7 @@ mod identity_tests {
         rotate_refresh_token_hash, update_account_status, verify_access_token_hash,
     };
     use svrkit_sqlite::rusqlite::params;
-    use svrkit_sqlite::{SqliteConfig, SqliteError, SqlitePool};
+    use svrkit_sqlite::{SqliteError, SqlitePool, SqlitePoolConfig};
 
     struct TempDbDir {
         dir: PathBuf,
@@ -818,9 +818,10 @@ mod identity_tests {
         ));
 
         // 5. Orphaned session row (when FK enforcement is disabled on a legacy/corrupt DB) -> Corrupt.
-        let no_fk_pool =
-            SqlitePool::open_in_memory_with_config(SqliteConfig::new().with_foreign_keys(false))
-                .expect("open no-fk pool");
+        let no_fk_pool = SqlitePool::open_in_memory_with_config(
+            SqlitePoolConfig::new().with_foreign_keys(false),
+        )
+        .expect("open no-fk pool");
         no_fk_pool
             .migrate(&[iam_schema_migration(1)])
             .expect("migrate");

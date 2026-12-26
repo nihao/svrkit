@@ -5,7 +5,7 @@ use sqlx::migrate::Migrator;
 
 use crate::error::PgError;
 use crate::pure::{
-    AppliedMigration, ExpectedMigration, MigrationDrift, QualifiedTable,
+    ExpectedMigration, MigrationDrift, PgAppliedMigration, QualifiedTable,
     evaluate_migration_inventory,
 };
 
@@ -29,7 +29,7 @@ pub fn expected_migrations_from_migrator(migrator: &Migrator) -> Vec<ExpectedMig
 pub async fn load_applied_migrations(
     conn: &mut PgConnection,
     ledger_table: &QualifiedTable,
-) -> Result<Vec<AppliedMigration>, PgError> {
+) -> Result<Vec<PgAppliedMigration>, PgError> {
     let qualified = ledger_table.qualified_name();
     let exists: bool = sqlx::query_scalar("SELECT pg_catalog.to_regclass($1) IS NOT NULL")
         .bind(&qualified)
@@ -46,7 +46,7 @@ pub async fn load_applied_migrations(
     let rows: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(&sql).fetch_all(conn).await?;
     Ok(rows
         .into_iter()
-        .map(|(version, success, checksum)| AppliedMigration {
+        .map(|(version, success, checksum)| PgAppliedMigration {
             version,
             success,
             checksum,

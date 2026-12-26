@@ -4,7 +4,7 @@
 use rusqlite::{Connection, Transaction, params};
 
 use crate::error::{SqliteError, corrupt_column};
-use crate::pure::{AppliedMigration, Migration, MigrationReport, plan_migrations};
+use crate::pure::{Migration, MigrationReport, SqliteAppliedMigration, plan_migrations};
 
 /// Internal metadata table name tracking applied migrations and their SHA-256 checksums.
 pub const SCHEMA_MIGRATIONS_TABLE: &str = "_schema_migrations";
@@ -55,7 +55,9 @@ pub fn apply_migrations_in_tx(
 /// Loads all rows from `_schema_migrations` ordered by `version ASC`.
 ///
 /// Returns an empty vector if `_schema_migrations` has not been created yet.
-pub fn load_applied_migrations(conn: &Connection) -> Result<Vec<AppliedMigration>, SqliteError> {
+pub fn load_applied_migrations(
+    conn: &Connection,
+) -> Result<Vec<SqliteAppliedMigration>, SqliteError> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
         params![SCHEMA_MIGRATIONS_TABLE],
@@ -69,7 +71,7 @@ pub fn load_applied_migrations(conn: &Connection) -> Result<Vec<AppliedMigration
 
 fn load_applied_migrations_from_conn(
     conn: &Connection,
-) -> Result<Vec<AppliedMigration>, SqliteError> {
+) -> Result<Vec<SqliteAppliedMigration>, SqliteError> {
     let mut stmt = conn.prepare(
         "SELECT version, name, checksum_sha256, applied_at_ms \
          FROM _schema_migrations \
@@ -90,7 +92,7 @@ fn load_applied_migrations_from_conn(
         let applied_at_ms: i64 = row
             .get(3)
             .map_err(|err| corrupt_column(SCHEMA_MIGRATIONS_TABLE, "applied_at_ms", err))?;
-        out.push(AppliedMigration {
+        out.push(SqliteAppliedMigration {
             version,
             name,
             checksum_sha256,

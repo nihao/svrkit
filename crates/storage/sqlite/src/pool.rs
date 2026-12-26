@@ -18,7 +18,7 @@ use svrkit_runtime::{EpochClock, ReadinessRegistrationError, ReadinessRegistry};
 
 use crate::error::SqliteError;
 use crate::migrations::{apply_migrations_in_tx, load_applied_migrations};
-use crate::pure::{AppliedMigration, Migration, MigrationReport};
+use crate::pure::{Migration, MigrationReport, SqliteAppliedMigration};
 
 /// Default number of WAL read-only connections in file mode.
 pub const DEFAULT_READ_POOL_SIZE: usize = 4;
@@ -47,7 +47,7 @@ impl SynchronousMode {
 
 /// Configuration for [`SqlitePool`].
 #[derive(Debug, Clone)]
-pub struct SqliteConfig {
+pub struct SqlitePoolConfig {
     /// Number of read-only WAL reader connections in file mode (must be `>= 1`).
     pub read_pool_size: usize,
     /// `PRAGMA busy_timeout` duration applied to every connection.
@@ -62,7 +62,11 @@ pub struct SqliteConfig {
     pub clock: EpochClock,
 }
 
-impl Default for SqliteConfig {
+/// Deprecated alias for [`SqlitePoolConfig`].
+#[deprecated(since = "0.4.0", note = "use `SqlitePoolConfig` instead")]
+pub type SqliteConfig = SqlitePoolConfig;
+
+impl Default for SqlitePoolConfig {
     fn default() -> Self {
         Self {
             read_pool_size: DEFAULT_READ_POOL_SIZE,
@@ -75,8 +79,8 @@ impl Default for SqliteConfig {
     }
 }
 
-impl SqliteConfig {
-    /// Creates a [`SqliteConfig`] with default settings.
+impl SqlitePoolConfig {
+    /// Creates a [`SqlitePoolConfig`] with default settings.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -220,16 +224,16 @@ impl fmt::Debug for SqlitePool {
 }
 
 impl SqlitePool {
-    /// Opens a file-backed WAL SQLite pool using [`SqliteConfig::default`].
+    /// Opens a file-backed WAL SQLite pool using [`SqlitePoolConfig::default`].
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, SqliteError> {
-        Self::open_file_with_config(path, SqliteConfig::default())
+        Self::open_file_with_config(path, SqlitePoolConfig::default())
     }
 
     /// Opens a file-backed WAL SQLite pool with `1` dedicated `IMMEDIATE` writer and
     /// `config.read_pool_size` round-robin read-only (`PRAGMA query_only = ON`) readers.
     pub fn open_file_with_config(
         path: impl AsRef<Path>,
-        config: SqliteConfig,
+        config: SqlitePoolConfig,
     ) -> Result<Self, SqliteError> {
         let busy_ms = config.validate(true)?;
         let path = path.as_ref();
@@ -267,13 +271,13 @@ impl SqlitePool {
         })
     }
 
-    /// Opens a `:memory:` single-connection SQLite pool using [`SqliteConfig::default`].
+    /// Opens a `:memory:` single-connection SQLite pool using [`SqlitePoolConfig::default`].
     pub fn open_in_memory() -> Result<Self, SqliteError> {
-        Self::open_in_memory_with_config(SqliteConfig::default())
+        Self::open_in_memory_with_config(SqlitePoolConfig::default())
     }
 
-    /// Opens a `:memory:` single-connection SQLite pool with custom [`SqliteConfig`].
-    pub fn open_in_memory_with_config(config: SqliteConfig) -> Result<Self, SqliteError> {
+    /// Opens a `:memory:` single-connection SQLite pool with custom [`SqlitePoolConfig`].
+    pub fn open_in_memory_with_config(config: SqlitePoolConfig) -> Result<Self, SqliteError> {
         let busy_ms = config.validate(false)?;
         let conn = Connection::open_in_memory_with_flags(
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -420,7 +424,7 @@ impl SqlitePool {
     }
 
     /// Returns all applied `_schema_migrations` rows ordered by ascending version.
-    pub fn applied_migrations(&self) -> Result<Vec<AppliedMigration>, SqliteError> {
+    pub fn applied_migrations(&self) -> Result<Vec<SqliteAppliedMigration>, SqliteError> {
         self.read(load_applied_migrations)
     }
 
@@ -523,7 +527,7 @@ impl SqlitePool {
 
 fn configure_writer_connection(
     conn: &Connection,
-    config: &SqliteConfig,
+    config: &SqlitePoolConfig,
     busy_ms: u64,
     require_wal: bool,
 ) -> Result<(), SqliteError> {
@@ -553,7 +557,7 @@ fn configure_writer_connection(
 
 fn configure_reader_connection(
     conn: &Connection,
-    config: &SqliteConfig,
+    config: &SqlitePoolConfig,
     busy_ms: u64,
 ) -> Result<(), SqliteError> {
     let fk_value = if config.foreign_keys { "ON" } else { "OFF" };

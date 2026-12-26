@@ -9,30 +9,37 @@ use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
 use svrkit_core::{
     DataIntegrityError, DigestBindingOutcome, EpochMs, IdempotencyKey, IdempotencyOutcome,
-    IdempotencyScope, StoredIdempotencyRecord, evaluate_digest_binding,
+    IdempotencyScope, IdempotentExecution, StoredIdempotencyRecord, evaluate_digest_binding,
     evaluate_idempotency_replay,
 };
 
 use crate::error::{SqliteError, corrupt_column};
 use crate::pure::Migration;
 
-/// Canonical SQLite table name storing scoped idempotency receipts.
+/// Canonical SQLite table name storing legacy `idempotency_records` receipts.
+#[deprecated(
+    since = "0.4.0",
+    note = "use `SCOPED_IDEMPOTENCY_RECEIPTS_TABLE` with `SqliteIdempotencyStore`"
+)]
 pub const IDEMPOTENCY_RECORDS_TABLE: &str = "idempotency_records";
 
-/// Default receipt code stored in the legacy `status_code` column when callers do not specify
-/// an explicit receipt code (`200`).
+/// Default receipt code stored when callers do not specify an explicit receipt code (`200`).
 pub const DEFAULT_RECEIPT_CODE: u16 = 200;
 
-/// Minimum permitted persisted receipt code for the legacy `status_code` storage column (`100`).
+/// Minimum permitted persisted receipt code (`100`).
 pub const MIN_RECEIPT_CODE: u16 = 100;
 
-/// Maximum permitted persisted receipt code for the legacy `status_code` storage column (`599`).
+/// Maximum permitted persisted receipt code (`599`).
 pub const MAX_RECEIPT_CODE: u16 = 599;
 
-/// Explicit DDL for the `idempotency_records` receipt table.
+/// Explicit DDL for the legacy `idempotency_records` receipt table.
 ///
 /// Primary key: `(scope_key, idempotency_key)`.
 /// Columns: `endpoint`, `request_hash`, `status_code`, `response_json`, `created_at_ms`.
+#[deprecated(
+    since = "0.4.0",
+    note = "use `SqliteIdempotencyStore::schema_ddl` / `SCOPED_IDEMPOTENCY_RECEIPTS_DDL`"
+)]
 pub const IDEMPOTENCY_RECORDS_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS idempotency_records (
     scope_key TEXT NOT NULL,
@@ -45,24 +52,35 @@ CREATE TABLE IF NOT EXISTS idempotency_records (
     PRIMARY KEY (scope_key, idempotency_key)
 );";
 
-/// Constructs an explicit [`Migration`] creating the `idempotency_records` receipt table at
+/// Constructs an explicit [`Migration`] creating the legacy `idempotency_records` receipt table at
 /// the caller-chosen `version`.
+#[deprecated(
+    since = "0.4.0",
+    note = "use `SqliteIdempotencyStore::migration` instead"
+)]
 #[must_use]
 pub const fn idempotency_records_migration(version: i64) -> Migration {
-    Migration::new(
-        version,
-        "create_idempotency_records",
-        IDEMPOTENCY_RECORDS_DDL,
-    )
+    #[expect(deprecated, reason = "legacy transition wrapper until 0.5")]
+    let sql = IDEMPOTENCY_RECORDS_DDL;
+    Migration::new(version, "create_idempotency_records", sql)
 }
 
 /// Explicitly executes [`IDEMPOTENCY_RECORDS_DDL`] inside `tx`.
+#[deprecated(
+    since = "0.4.0",
+    note = "use `SqliteIdempotencyStore::ensure_table` instead"
+)]
 pub fn ensure_idempotency_records_table(tx: &Transaction<'_>) -> Result<(), SqliteError> {
+    #[expect(deprecated, reason = "legacy transition wrapper until 0.5")]
     tx.execute_batch(IDEMPOTENCY_RECORDS_DDL)?;
     Ok(())
 }
 
-/// Parameters identifying a scoped idempotent operation executed inside a SQLite transaction.
+/// Parameters identifying a legacy scoped idempotent operation executed inside a SQLite transaction.
+#[deprecated(
+    since = "0.4.0",
+    note = "use `SqliteIdempotencyStore` with `IdempotencyScope` instead"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SqliteIdempotencySpec<'a> {
     pub scope_key: &'a str,
@@ -72,6 +90,7 @@ pub struct SqliteIdempotencySpec<'a> {
     pub created_at_ms: i64,
 }
 
+#[expect(deprecated, reason = "legacy transition impl until 0.5")]
 impl<'a> SqliteIdempotencySpec<'a> {
     /// Builds a protocol-agnostic [`SqliteIdempotencySpec`].
     #[must_use]
@@ -92,19 +111,19 @@ impl<'a> SqliteIdempotencySpec<'a> {
     }
 }
 
-/// Persisted idempotency receipt carrying a serialized payload and an opaque storage-constrained
-/// receipt code (`100..=599`).
-///
-/// The `code` field maps directly to the legacy `status_code` column in `idempotency_records` so
-/// existing rows and caller-supplied codes round-trip verbatim without dictating caller protocol
-/// semantics.
+/// Persisted SQLite idempotency receipt carrying a serialized payload and an opaque
+/// storage-constrained receipt code (`100..=599`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IdempotencyReceipt<T> {
+pub struct SqliteIdempotencyReceipt<T> {
     pub code: u16,
     pub payload: T,
 }
 
-impl<T> IdempotencyReceipt<T> {
+/// Deprecated alias for [`SqliteIdempotencyReceipt`].
+#[deprecated(since = "0.4.0", note = "use `SqliteIdempotencyReceipt` instead")]
+pub type IdempotencyReceipt<T> = SqliteIdempotencyReceipt<T>;
+
+impl<T> SqliteIdempotencyReceipt<T> {
     /// Creates a receipt with [`DEFAULT_RECEIPT_CODE`] (`200`).
     #[must_use]
     pub const fn new(payload: T) -> Self {
@@ -121,55 +140,11 @@ impl<T> IdempotencyReceipt<T> {
     }
 }
 
-/// Protocol-agnostic outcome of [`execute_idempotent`] or [`execute_optional_idempotent`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IdempotentExecution<T> {
-    /// Fresh mutation ran and its receipt was persisted in the active transaction.
-    Executed(IdempotencyReceipt<T>),
-    /// Stored receipt matched `(operation, request_digest)`; callback was not executed.
-    Replayed(IdempotencyReceipt<T>),
-    /// Stored receipt bound the key to a different operation or request digest; callback was not
-    /// executed and the stored record was left untouched.
-    Mismatch,
-}
-
-impl<T> IdempotentExecution<T> {
-    #[must_use]
-    pub const fn is_executed(&self) -> bool {
-        matches!(self, Self::Executed(_))
-    }
-
-    #[must_use]
-    pub const fn is_replayed(&self) -> bool {
-        matches!(self, Self::Replayed(_))
-    }
-
-    #[must_use]
-    pub const fn is_mismatch(&self) -> bool {
-        matches!(self, Self::Mismatch)
-    }
-
-    #[must_use]
-    pub const fn receipt(&self) -> Option<&IdempotencyReceipt<T>> {
-        match self {
-            Self::Executed(receipt) | Self::Replayed(receipt) => Some(receipt),
-            Self::Mismatch => None,
-        }
-    }
-
-    #[must_use]
-    pub fn into_receipt(self) -> Option<IdempotencyReceipt<T>> {
-        match self {
-            Self::Executed(receipt) | Self::Replayed(receipt) => Some(receipt),
-            Self::Mismatch => None,
-        }
-    }
-}
-
 fn validate_stored_receipt_code(raw: i64) -> Result<u16, DataIntegrityError> {
+    const LEGACY_TABLE: &str = "idempotency_records";
     if !(i64::from(MIN_RECEIPT_CODE)..=i64::from(MAX_RECEIPT_CODE)).contains(&raw) {
         return Err(DataIntegrityError::new(
-            IDEMPOTENCY_RECORDS_TABLE,
+            LEGACY_TABLE,
             "status_code",
             format!(
                 "stored receipt code {raw} is outside storage bounds {MIN_RECEIPT_CODE}..={MAX_RECEIPT_CODE}"
@@ -178,25 +153,23 @@ fn validate_stored_receipt_code(raw: i64) -> Result<u16, DataIntegrityError> {
     }
     u16::try_from(raw).map_err(|_| {
         DataIntegrityError::new(
-            IDEMPOTENCY_RECORDS_TABLE,
+            LEGACY_TABLE,
             "status_code",
             format!("stored receipt code {raw} cannot convert to u16"),
         )
     })
 }
 
-/// Looks up `(scope_key, idempotency_key)` in `idempotency_records` inside `tx` and delegates
-/// replay/mismatch/corruption evaluation to [`evaluate_idempotency_replay`].
-///
-/// - Missing row -> `Ok(IdempotencyOutcome::New)`
-/// - Exact `(operation, request_digest)` match -> `Ok(IdempotencyOutcome::Replay(receipt))`
-/// - Mismatched `operation` or `request_digest` -> `Ok(IdempotencyOutcome::Mismatch)`
-/// - Corrupt column types, out-of-range `status_code`, blank metadata, or broken JSON ->
-///   `Err(SqliteError::DataIntegrityError(_))`
+/// Looks up `(scope_key, idempotency_key)` in legacy `idempotency_records` inside `tx`.
+#[deprecated(
+    since = "0.4.0",
+    note = "use `SqliteIdempotencyStore::evaluate_replay` instead"
+)]
+#[expect(deprecated, reason = "legacy transition function until 0.5")]
 pub fn lookup_idempotency_record<T: DeserializeOwned>(
     tx: &Transaction<'_>,
     spec: &SqliteIdempotencySpec<'_>,
-) -> Result<IdempotencyOutcome<IdempotencyReceipt<T>>, SqliteError> {
+) -> Result<IdempotencyOutcome<SqliteIdempotencyReceipt<T>>, SqliteError> {
     let mut stmt = tx.prepare_cached(
         "SELECT endpoint, request_hash, status_code, response_json \
          FROM idempotency_records \
@@ -232,19 +205,23 @@ pub fn lookup_idempotency_record<T: DeserializeOwned>(
 
     match evaluate_idempotency_replay::<T>(spec.operation, spec.request_digest, Some(record))? {
         IdempotencyOutcome::New => Ok(IdempotencyOutcome::New),
-        IdempotencyOutcome::Replay(payload) => Ok(IdempotencyOutcome::Replay(IdempotencyReceipt {
-            code,
-            payload,
-        })),
+        IdempotencyOutcome::Replay(payload) => {
+            Ok(IdempotencyOutcome::Replay(SqliteIdempotencyReceipt {
+                code,
+                payload,
+            }))
+        }
         IdempotencyOutcome::Mismatch => Ok(IdempotencyOutcome::Mismatch),
     }
 }
 
-/// Persists a fresh idempotency receipt row inside `tx`.
+/// Persists a fresh legacy idempotency receipt row inside `tx`.
+#[deprecated(since = "0.4.0", note = "use `SqliteIdempotencyStore::insert` instead")]
+#[expect(deprecated, reason = "legacy transition function until 0.5")]
 pub fn store_idempotency_record<T: Serialize>(
     tx: &Transaction<'_>,
     spec: &SqliteIdempotencySpec<'_>,
-    receipt: &IdempotencyReceipt<T>,
+    receipt: &SqliteIdempotencyReceipt<T>,
 ) -> Result<(), SqliteError> {
     if !(MIN_RECEIPT_CODE..=MAX_RECEIPT_CODE).contains(&receipt.code) {
         return Err(SqliteError::InvalidReceiptCode { code: receipt.code });
@@ -281,27 +258,21 @@ pub fn store_idempotency_record<T: Serialize>(
     Ok(())
 }
 
-/// Executes a transactional mutation `work` with scoped idempotency inside an active `IMMEDIATE`
-/// write transaction `tx`.
-///
-/// - On cache hit with matching `(operation, request_digest)`: skips `work` and returns
-///   [`IdempotentExecution::Replayed`] with the stored receipt code and decoded payload.
-/// - On cache hit with mismatched parameters: skips `work`, leaves the stored record intact, and
-///   returns [`IdempotentExecution::Mismatch`]. Callers decide how to project the mismatch at
-///   their protocol boundary.
-/// - On corrupt stored row: returns `Err` wrapping [`SqliteError::DataIntegrityError`].
-/// - On fresh key: runs `work(tx)`. If `work` succeeds, stores the receipt in the same transaction
-///   and returns [`IdempotentExecution::Executed`]; if either `work` or receipt persistence fails,
-///   returns `Err` so the enclosing `write_tx` rolls back everything atomically.
+/// Executes a transactional mutation `work` with legacy scoped idempotency inside `tx`.
+#[deprecated(
+    since = "0.4.0",
+    note = "use `SqliteIdempotencyStore::execute` instead"
+)]
+#[expect(deprecated, reason = "legacy transition function until 0.5")]
 pub fn execute_idempotent<T, E, F>(
     tx: &Transaction<'_>,
     spec: &SqliteIdempotencySpec<'_>,
     work: F,
-) -> Result<IdempotentExecution<T>, E>
+) -> Result<IdempotentExecution<SqliteIdempotencyReceipt<T>>, E>
 where
     T: Serialize + DeserializeOwned,
     E: From<SqliteError>,
-    F: FnOnce(&Transaction<'_>) -> Result<IdempotencyReceipt<T>, E>,
+    F: FnOnce(&Transaction<'_>) -> Result<SqliteIdempotencyReceipt<T>, E>,
 {
     match lookup_idempotency_record::<T>(tx, spec).map_err(E::from)? {
         IdempotencyOutcome::Replay(receipt) => Ok(IdempotentExecution::Replayed(receipt)),
@@ -315,17 +286,20 @@ where
 }
 
 /// Optional-key variant of [`execute_idempotent`].
-///
-/// When `spec` is `None`, executes `work(tx)` directly without touching `idempotency_records`.
+#[deprecated(
+    since = "0.4.0",
+    note = "use `SqliteIdempotencyStore::execute` instead"
+)]
+#[expect(deprecated, reason = "legacy transition function until 0.5")]
 pub fn execute_optional_idempotent<T, E, F>(
     tx: &Transaction<'_>,
     spec: Option<&SqliteIdempotencySpec<'_>>,
     work: F,
-) -> Result<IdempotentExecution<T>, E>
+) -> Result<IdempotentExecution<SqliteIdempotencyReceipt<T>>, E>
 where
     T: Serialize + DeserializeOwned,
     E: From<SqliteError>,
-    F: FnOnce(&Transaction<'_>) -> Result<IdempotencyReceipt<T>, E>,
+    F: FnOnce(&Transaction<'_>) -> Result<SqliteIdempotencyReceipt<T>, E>,
 {
     match spec {
         Some(spec) => execute_idempotent(tx, spec, work),
@@ -333,7 +307,12 @@ where
     }
 }
 
-/// Checks whether a raw `(scope_key, idempotency_key)` record currently exists inside `tx`.
+/// Checks whether a raw `(scope_key, idempotency_key)` record currently exists in legacy
+/// `idempotency_records` inside `tx`.
+#[deprecated(
+    since = "0.4.0",
+    note = "use `SqliteIdempotencyStore::evaluate_replay` instead"
+)]
 pub fn idempotency_record_exists(
     tx: &Transaction<'_>,
     scope_key: &str,
@@ -418,8 +397,15 @@ impl SqliteIdempotencyStore {
 
     /// Returns explicit, idempotent DDL creating `idempotency_receipts`.
     #[must_use]
-    pub const fn create_table_ddl(&self) -> &'static str {
+    pub const fn schema_ddl(&self) -> &'static str {
         SCOPED_IDEMPOTENCY_RECEIPTS_DDL
+    }
+
+    /// Deprecated alias for [`Self::schema_ddl`].
+    #[deprecated(since = "0.4.0", note = "use `schema_ddl` instead")]
+    #[must_use]
+    pub const fn create_table_ddl(&self) -> &'static str {
+        self.schema_ddl()
     }
 
     /// Constructs an explicit [`Migration`] creating `idempotency_receipts` at `version`.
@@ -452,7 +438,7 @@ impl SqliteIdempotencyStore {
         resource_kind: &str,
         idempotency_key: &IdempotencyKey,
         command_digest: &[u8; 32],
-    ) -> Result<IdempotencyOutcome<IdempotencyReceipt<T>>, SqliteError> {
+    ) -> Result<IdempotencyOutcome<SqliteIdempotencyReceipt<T>>, SqliteError> {
         if !is_valid_resource_kind(resource_kind) {
             return Err(SqliteError::InvalidConfig(
                 "resource_kind must be 1..=96 non-blank non-control bytes".to_owned(),
@@ -508,7 +494,7 @@ impl SqliteIdempotencyStore {
                         err,
                     )
                 })?;
-                Ok(IdempotencyOutcome::Replay(IdempotencyReceipt {
+                Ok(IdempotencyOutcome::Replay(SqliteIdempotencyReceipt {
                     code,
                     payload,
                 }))
@@ -529,7 +515,7 @@ impl SqliteIdempotencyStore {
         idempotency_key: &IdempotencyKey,
         command_digest: &[u8; 32],
         created_at: EpochMs,
-        receipt: &IdempotencyReceipt<T>,
+        receipt: &SqliteIdempotencyReceipt<T>,
     ) -> Result<(), SqliteError> {
         if !(MIN_RECEIPT_CODE..=MAX_RECEIPT_CODE).contains(&receipt.code) {
             return Err(SqliteError::InvalidReceiptCode { code: receipt.code });
@@ -575,11 +561,11 @@ impl SqliteIdempotencyStore {
         command_digest: &[u8; 32],
         created_at: EpochMs,
         work: F,
-    ) -> Result<IdempotentExecution<T>, E>
+    ) -> Result<IdempotentExecution<SqliteIdempotencyReceipt<T>>, E>
     where
         T: Serialize + DeserializeOwned,
         E: From<SqliteError>,
-        F: FnOnce(&Transaction<'_>) -> Result<IdempotencyReceipt<T>, E>,
+        F: FnOnce(&Transaction<'_>) -> Result<SqliteIdempotencyReceipt<T>, E>,
     {
         match self
             .evaluate_replay::<T>(tx, scope, resource_kind, idempotency_key, command_digest)
@@ -653,7 +639,7 @@ mod tests {
                     &digest_1,
                     EpochMs(1_000),
                     |_tx| {
-                        Ok(IdempotencyReceipt::with_code(
+                        Ok(SqliteIdempotencyReceipt::with_code(
                             201,
                             ReceiptPayload { order_id: 7 },
                         ))
@@ -663,7 +649,7 @@ mod tests {
             .expect("execute fresh");
         assert_eq!(
             first,
-            IdempotentExecution::Executed(IdempotencyReceipt::with_code(
+            IdempotentExecution::Executed(SqliteIdempotencyReceipt::with_code(
                 201,
                 ReceiptPayload { order_id: 7 }
             ))
@@ -683,7 +669,7 @@ mod tests {
             .expect("evaluate replay");
         assert_eq!(
             replayed,
-            IdempotencyOutcome::Replay(IdempotencyReceipt::with_code(
+            IdempotencyOutcome::Replay(SqliteIdempotencyReceipt::with_code(
                 201,
                 ReceiptPayload { order_id: 7 }
             ))

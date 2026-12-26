@@ -19,7 +19,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Executor as _, PgPool};
-use svrkit_core::{ClassifyRetry as _, EpochMicros, IdempotencyScope, RetryClass};
+use svrkit_core::{
+    ClassifyRetry as _, EpochMicros, IdempotencyOutcome, IdempotencyScope, RetryClass,
+};
 use svrkit_postgres::{
     ExpectedMigration, IdempotencyRequest, MigrationDrift, NewIdempotencyReceipt, PgError,
     PgIdempotencyError, PgIdempotencyStore, PgPoolConfig, PgSessionConfig, QualifiedTable,
@@ -358,7 +360,7 @@ async fn least_privilege_runtime_role_and_migration_inventory_readiness() {
 
             let store = PgIdempotencyStore::new(idem_tbl.clone());
             admin_pool
-                .execute(store.create_table_ddl().as_str())
+                .execute(store.schema_ddl().as_str())
                 .await
                 .expect("create receipts table");
 
@@ -548,7 +550,7 @@ async fn idempotency_single_concurrency_replay_conflict_rollback_and_corrupt() {
             .expect("create schema");
         let table = QualifiedTable::new(&schema, "idempotency_receipts").expect("table");
         let store = PgIdempotencyStore::new(table);
-        pool.execute(store.create_table_ddl().as_str())
+        pool.execute(store.schema_ddl().as_str())
             .await
             .expect("create table");
 
@@ -585,10 +587,10 @@ async fn idempotency_single_concurrency_replay_conflict_rollback_and_corrupt() {
                 resource_kind: "ORDER",
             };
             let existing = writer_store
-                .lock_and_replay(&mut tx, &writer_scope, &req)
+                .lock_and_evaluate(&mut tx, &writer_scope, &req)
                 .await
-                .expect("writer lock_and_replay");
-            assert!(existing.is_none());
+                .expect("writer lock_and_evaluate");
+            assert_eq!(existing, IdempotencyOutcome::New);
             locked_tx
                 .send(holder_pid)
                 .expect("notify main that writer holds advisory lock");
@@ -625,7 +627,7 @@ async fn idempotency_single_concurrency_replay_conflict_rollback_and_corrupt() {
                 command_digest: digest_1,
                 resource_kind: "ORDER",
             };
-            let replayed: Option<(Uuid, SampleReceiptPayload)> = peer_store
+            let replayed: IdempotencyOutcome<(Uuid, SampleReceiptPayload)> = peer_store
                 .lock_and_replay_payload(&mut tx, &peer_scope, &req)
                 .await
                 .expect("peer lock_and_replay_payload");
@@ -647,12 +649,12 @@ async fn idempotency_single_concurrency_replay_conflict_rollback_and_corrupt() {
             .await
             .expect("peer join timed out")
             .expect("peer task");
-        assert_eq!(replayed, Some((created_id, payload.clone())));
+        assert_eq!(replayed, IdempotencyOutcome::Replay((created_id, payload.clone())));
 
-        // 2. Digest mismatch -> Mismatch.
+        // 2. Digest mismatch -> non-error IdempotencyOutcome::Mismatch.
         let mut tx_conflict = pool.begin().await.expect("begin conflict tx");
-        let conflict_err = store
-            .lock_and_replay(
+        let conflict_outcome = store
+            .lock_and_evaluate(
                 &mut tx_conflict,
                 &scope_a,
                 &IdempotencyRequest {
@@ -662,8 +664,8 @@ async fn idempotency_single_concurrency_replay_conflict_rollback_and_corrupt() {
                 },
             )
             .await
-            .expect_err("different digest must mismatch");
-        assert!(matches!(conflict_err, PgIdempotencyError::Mismatch));
+            .expect("different digest must return non-error Mismatch");
+        assert_eq!(conflict_outcome, IdempotencyOutcome::Mismatch);
         tx_conflict.rollback().await.expect("rollback conflict tx");
 
         // 3. Cross-scope isolation: scope_b and GLOBAL do not collide with scope_a.
@@ -674,12 +676,12 @@ async fn idempotency_single_concurrency_replay_conflict_rollback_and_corrupt() {
                 command_digest: digest_2,
                 resource_kind: "ORDER",
             };
-            assert!(
+            assert_eq!(
                 store
-                    .lock_and_replay(&mut tx, other_scope, &req)
+                    .lock_and_evaluate(&mut tx, other_scope, &req)
                     .await
-                    .expect("other scope fresh")
-                    .is_none()
+                    .expect("other scope fresh"),
+                IdempotencyOutcome::New
             );
             store
                 .insert(
@@ -704,12 +706,12 @@ async fn idempotency_single_concurrency_replay_conflict_rollback_and_corrupt() {
             resource_kind: "ORDER",
         };
         let mut tx_rb = pool.begin().await.expect("begin rb tx");
-        assert!(
+        assert_eq!(
             store
-                .lock_and_replay(&mut tx_rb, &scope_a, &rb_req)
+                .lock_and_evaluate(&mut tx_rb, &scope_a, &rb_req)
                 .await
-                .expect("rb fresh")
-                .is_none()
+                .expect("rb fresh"),
+            IdempotencyOutcome::New
         );
         store
             .insert(
@@ -728,12 +730,12 @@ async fn idempotency_single_concurrency_replay_conflict_rollback_and_corrupt() {
 
         let final_id = Uuid::new_v4();
         let mut tx_after_rb = pool.begin().await.expect("begin after rb");
-        assert!(
+        assert_eq!(
             store
-                .lock_and_replay(&mut tx_after_rb, &scope_a, &rb_req)
+                .lock_and_evaluate(&mut tx_after_rb, &scope_a, &rb_req)
                 .await
-                .expect("must be fresh after rollback")
-                .is_none()
+                .expect("must be fresh after rollback"),
+            IdempotencyOutcome::New
         );
         store
             .insert(
@@ -771,7 +773,7 @@ async fn idempotency_single_concurrency_replay_conflict_rollback_and_corrupt() {
 
         let mut tx_corrupt = pool.begin().await.expect("begin corrupt tx");
         let corrupt_err = store
-            .lock_and_replay(
+            .lock_and_evaluate(
                 &mut tx_corrupt,
                 &scope_a,
                 &IdempotencyRequest {
@@ -808,7 +810,7 @@ async fn idempotency_batch_unnest_and_opposite_order_concurrent_deadlock_freedom
             .expect("create schema");
         let table = QualifiedTable::new(&schema, "idempotency_receipts").expect("table");
         let store = PgIdempotencyStore::new(table).with_batch_chunk_size(2);
-        pool.execute(store.create_table_ddl().as_str())
+        pool.execute(store.schema_ddl().as_str())
             .await
             .expect("create table");
 
@@ -882,15 +884,16 @@ async fn idempotency_batch_unnest_and_opposite_order_concurrent_deadlock_freedom
             .await
             .expect("lock_and_replay_batch");
         assert_eq!(replayed.len(), 3);
-        assert_eq!(replayed[0].as_ref().map(|r| r.resource_id), Some(ids[2]));
-        assert_eq!(
-            replayed[0]
-                .as_ref()
-                .and_then(|r| r.receipt_payload.as_ref()),
-            Some(&serde_json::json!({"seq": 3}))
-        );
-        assert!(replayed[1].is_none());
-        assert_eq!(replayed[2].as_ref().map(|r| r.resource_id), Some(ids[0]));
+        let IdempotencyOutcome::Replay(ref r0) = replayed[0] else {
+            panic!("expected Replay for item 0");
+        };
+        assert_eq!(r0.resource_id, ids[2]);
+        assert_eq!(r0.receipt_payload.as_ref(), Some(&serde_json::json!({"seq": 3})));
+        assert_eq!(replayed[1], IdempotencyOutcome::New);
+        let IdempotencyOutcome::Replay(ref r2) = replayed[2] else {
+            panic!("expected Replay for item 2");
+        };
+        assert_eq!(r2.resource_id, ids[0]);
         tx_replay.commit().await.expect("commit batch replay");
 
         // 3. Opposite-order concurrent batch lock + multi-chunk insert (6 keys / chunk_size 2 = 3 chunks)
@@ -931,7 +934,7 @@ async fn idempotency_batch_unnest_and_opposite_order_concurrent_deadlock_freedom
                         .iter()
                         .zip(res.iter())
                         .filter_map(|(req, hit)| {
-                            if hit.is_none() {
+                            if matches!(hit, IdempotencyOutcome::New) {
                                 inserted += 1;
                                 Some(NewIdempotencyReceipt {
                                     request: *req,

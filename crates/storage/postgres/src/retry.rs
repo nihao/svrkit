@@ -256,9 +256,9 @@ impl<E: Error + Send + Sync + 'static> ClassifyRetry for TxRetryError<E> {
     }
 }
 
-/// Boxed `Send` future alias returned by transaction closures passed to [`retry_transaction`].
-pub type BoxTxFuture<'tx, T, E> =
-    std::pin::Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'tx>>;
+/// Deprecated alias for [`svrkit_core::BoxFuture`]`<'tx, Result<T, E>>`.
+#[deprecated(since = "0.4.0", note = "use `svrkit_core::BoxFuture` instead")]
+pub type BoxTxFuture<'tx, T, E> = svrkit_core::BoxFuture<'tx, Result<T, E>>;
 
 /// Executes a full PostgreSQL transaction with fail-closed retry semantics.
 ///
@@ -278,7 +278,9 @@ pub async fn retry_transaction<T, E, Op>(
 ) -> Result<T, TxRetryError<E>>
 where
     E: Error + Send + Sync + 'static,
-    Op: for<'tx> FnMut(&'tx mut Transaction<'static, Postgres>) -> BoxTxFuture<'tx, T, E>,
+    Op: for<'tx> FnMut(
+        &'tx mut Transaction<'static, Postgres>,
+    ) -> svrkit_core::BoxFuture<'tx, Result<T, E>>,
 {
     retry_transaction_with(
         pool,
@@ -299,7 +301,9 @@ pub async fn retry_read_only_tx<T, E, Op>(
 ) -> Result<T, TxRetryError<E>>
 where
     E: Error + Send + Sync + 'static,
-    Op: for<'tx> FnMut(&'tx mut Transaction<'static, Postgres>) -> BoxTxFuture<'tx, T, E>,
+    Op: for<'tx> FnMut(
+        &'tx mut Transaction<'static, Postgres>,
+    ) -> svrkit_core::BoxFuture<'tx, Result<T, E>>,
 {
     retry_transaction(pool, TxReplayability::ReadOnly, policy, op).await
 }
@@ -312,7 +316,9 @@ pub async fn retry_idempotent_tx<T, E, Op>(
 ) -> Result<T, TxRetryError<E>>
 where
     E: Error + Send + Sync + 'static,
-    Op: for<'tx> FnMut(&'tx mut Transaction<'static, Postgres>) -> BoxTxFuture<'tx, T, E>,
+    Op: for<'tx> FnMut(
+        &'tx mut Transaction<'static, Postgres>,
+    ) -> svrkit_core::BoxFuture<'tx, Result<T, E>>,
 {
     retry_transaction(pool, TxReplayability::Idempotent, policy, op).await
 }
@@ -333,7 +339,9 @@ pub async fn retry_transaction_with<T, E, Classify, Op>(
 where
     E: Error + Send + Sync + 'static,
     Classify: FnMut(&E) -> RetryClass,
-    Op: for<'tx> FnMut(&'tx mut Transaction<'static, Postgres>) -> BoxTxFuture<'tx, T, E>,
+    Op: for<'tx> FnMut(
+        &'tx mut Transaction<'static, Postgres>,
+    ) -> svrkit_core::BoxFuture<'tx, Result<T, E>>,
 {
     let begin_sql = policy.isolation.begin_sql(replayability);
     let mut backend = PgPoolAttemptBackend { pool, begin_sql };
@@ -383,7 +391,7 @@ where
     E: Error + Send + Sync + 'static,
     B: TxAttemptBackend,
     Classify: FnMut(&E) -> RetryClass,
-    Op: for<'tx> FnMut(&'tx mut B::Tx) -> BoxTxFuture<'tx, T, E>,
+    Op: for<'tx> FnMut(&'tx mut B::Tx) -> svrkit_core::BoxFuture<'tx, Result<T, E>>,
 {
     let mut attempt: u32 = 0;
 
@@ -710,7 +718,7 @@ mod tests {
                 .may_retry_safely()
         );
 
-        let idem_mismatch = PgIdempotencyError::Mismatch;
+        let idem_mismatch = PgIdempotencyError::KeyConflict;
         assert_eq!(idem_mismatch.retry_class(), RetryClass::Permanent);
         assert_eq!(
             classify_pg_error_chain(&idem_mismatch),
@@ -775,7 +783,9 @@ mod tests {
         }
     }
 
-    fn scripted_op(tx: &mut Option<ScriptedStep>) -> BoxTxFuture<'_, u64, PgIdempotencyError> {
+    fn scripted_op(
+        tx: &mut Option<ScriptedStep>,
+    ) -> svrkit_core::BoxFuture<'_, Result<u64, PgIdempotencyError>> {
         Box::pin(async move {
             match tx.take().expect("tx step") {
                 ScriptedStep::OpErr(err) => Err(err),

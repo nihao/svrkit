@@ -25,8 +25,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::{PgExecutor, Postgres, Transaction};
 use svrkit_core::{
-    DataIntegrityError, DigestBindingOutcome, EpochMicros, IdempotencyOutcome, IdempotencyScope,
-    evaluate_digest_binding,
+    ApplicationError, DataIntegrityError, DigestBindingOutcome, EpochMicros, ErrorKind,
+    IdempotencyOutcome, IdempotencyScope, RetryClass, evaluate_digest_binding,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -49,18 +49,51 @@ const _: () = {
 };
 
 /// Protocol-agnostic errors produced by PostgreSQL idempotency receipt operations.
+///
+/// Replay digest/kind mismatches are returned as non-error `Ok(IdempotencyOutcome::Mismatch)`
+/// rather than an error variant; [`Self::KeyConflict`] signals a unique-constraint (`23505`) write
+/// race when inserting without holding the advisory lock.
 #[derive(Debug, Error)]
 pub enum PgIdempotencyError {
     #[error("invalid idempotency input: {reason}")]
     InvalidInput { reason: &'static str },
-    #[error("idempotency key was already bound to another command or digest")]
-    Mismatch,
+    #[error("idempotency key insert collided with an existing row (SQLSTATE 23505)")]
+    KeyConflict,
     #[error("duplicate (resource_kind, idempotency_key) entry in batch request")]
     DuplicateBatchKey,
     #[error("corrupt idempotency receipt: {0}")]
     Corrupt(#[from] DataIntegrityError),
     #[error("PostgreSQL idempotency database error: {0}")]
     Database(#[from] sqlx::Error),
+}
+
+impl From<PgIdempotencyError> for ApplicationError {
+    fn from(err: PgIdempotencyError) -> Self {
+        match err {
+            PgIdempotencyError::InvalidInput { reason } => {
+                Self::bad_request("INVALID_IDEMPOTENCY_INPUT", "Invalid idempotency input")
+                    .with_detail(reason)
+            }
+            PgIdempotencyError::DuplicateBatchKey => Self::bad_request(
+                "DUPLICATE_IDEMPOTENCY_BATCH_KEY",
+                "Duplicate idempotency key in batch request",
+            ),
+            PgIdempotencyError::KeyConflict => {
+                Self::conflict("IDEMPOTENCY_KEY_CONFLICT", "Idempotency key already exists")
+            }
+            PgIdempotencyError::Corrupt(fact) => Self::corrupt_fact(fact),
+            PgIdempotencyError::Database(raw) => match crate::retry::classify_sqlx_error(&raw) {
+                RetryClass::Transient => {
+                    Self::unavailable("DATABASE_UNAVAILABLE", "Database temporarily unavailable")
+                        .with_source(PgIdempotencyError::Database(raw))
+                }
+                RetryClass::Permanent | RetryClass::UnknownOutcome => {
+                    Self::new(ErrorKind::Internal, "DATABASE_ERROR", "Database error")
+                        .with_source(PgIdempotencyError::Database(raw))
+                }
+            },
+        }
+    }
 }
 
 /// Incoming idempotency request to lock and check for replay.
@@ -82,12 +115,16 @@ pub struct NewIdempotencyReceipt<'a> {
 
 /// Decoded persisted receipt binding loaded from PostgreSQL.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IdempotencyReceipt {
+pub struct PgIdempotencyReceipt {
     pub command_digest: [u8; 32],
     pub resource_kind: String,
     pub resource_id: Uuid,
     pub receipt_payload: Option<serde_json::Value>,
 }
+
+/// Deprecated alias for [`PgIdempotencyReceipt`].
+#[deprecated(since = "0.4.0", note = "use `PgIdempotencyReceipt` instead")]
+pub type IdempotencyReceipt = PgIdempotencyReceipt;
 
 /// Validated replay match returned when an existing receipt matches `(resource_kind, command_digest)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,7 +196,7 @@ impl PgIdempotencyStore {
     /// Returns a schema-compatible `CREATE TABLE IF NOT EXISTS` DDL statement for this store's
     /// qualified table (useful for test setup or bootstrapping).
     #[must_use]
-    pub fn create_table_ddl(&self) -> String {
+    pub fn schema_ddl(&self) -> String {
         let q = self.table.qualified_name();
         format!(
             "CREATE TABLE IF NOT EXISTS {q} (\
@@ -180,6 +217,13 @@ impl PgIdempotencyStore {
             tbl = self.table.table(),
             max_rk = MAX_RESOURCE_KIND_LEN,
         )
+    }
+
+    /// Deprecated alias for [`Self::schema_ddl`].
+    #[deprecated(since = "0.4.0", note = "use `schema_ddl` instead")]
+    #[must_use]
+    pub fn create_table_ddl(&self) -> String {
+        self.schema_ddl()
     }
 
     /// Acquires a transaction-scoped advisory lock (`pg_catalog.pg_advisory_xact_lock`) for
@@ -222,7 +266,7 @@ impl PgIdempotencyStore {
         scope: &IdempotencyScope,
         resource_kind: &str,
         idempotency_key: &str,
-    ) -> Result<Option<IdempotencyReceipt>, PgIdempotencyError> {
+    ) -> Result<Option<PgIdempotencyReceipt>, PgIdempotencyError> {
         validate_resource_kind_input(resource_kind)?;
         validate_key_input(idempotency_key)?;
         self.fetch_receipt(&mut **tx, scope, resource_kind, idempotency_key)
@@ -265,52 +309,51 @@ impl PgIdempotencyStore {
         self.evaluate_replay(tx, scope, req).await
     }
 
-    /// Checks for an existing replay inside `tx` without acquiring an advisory lock.
+    /// Checks for an existing replay inside `tx` without acquiring an advisory lock, returning a
+    /// non-error [`IdempotencyOutcome`].
+    #[deprecated(since = "0.4.0", note = "use `evaluate_replay` instead")]
     pub async fn replay(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         scope: &IdempotencyScope,
         req: &IdempotencyRequest<'_>,
-    ) -> Result<Option<IdempotencyReplay>, PgIdempotencyError> {
-        match self.evaluate_replay(tx, scope, req).await? {
-            IdempotencyOutcome::New => Ok(None),
-            IdempotencyOutcome::Replay(replay) => Ok(Some(replay)),
-            IdempotencyOutcome::Mismatch => Err(PgIdempotencyError::Mismatch),
-        }
+    ) -> Result<IdempotencyOutcome<IdempotencyReplay>, PgIdempotencyError> {
+        self.evaluate_replay(tx, scope, req).await
     }
 
-    /// Acquires the transaction-scoped advisory lock and then reads any committed receipt in a
-    /// **separate SQL statement** so PostgreSQL `READ COMMITTED` always observes a fresh snapshot
-    /// after waiting on a concurrent writer.
+    /// Acquires the transaction-scoped advisory lock and evaluates any committed receipt in a
+    /// **separate SQL statement**, returning a non-error [`IdempotencyOutcome`].
+    #[deprecated(since = "0.4.0", note = "use `lock_and_evaluate` instead")]
     pub async fn lock_and_replay(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         scope: &IdempotencyScope,
         req: &IdempotencyRequest<'_>,
-    ) -> Result<Option<IdempotencyReplay>, PgIdempotencyError> {
-        match self.lock_and_evaluate(tx, scope, req).await? {
-            IdempotencyOutcome::New => Ok(None),
-            IdempotencyOutcome::Replay(replay) => Ok(Some(replay)),
-            IdempotencyOutcome::Mismatch => Err(PgIdempotencyError::Mismatch),
-        }
+    ) -> Result<IdempotencyOutcome<IdempotencyReplay>, PgIdempotencyError> {
+        self.lock_and_evaluate(tx, scope, req).await
     }
 
-    /// Convenience wrapper around [`Self::lock_and_replay`] decoding a required JSONB payload `T`.
+    /// Convenience wrapper around [`Self::lock_and_evaluate`] decoding a required JSONB payload
+    /// `T`, preserving [`IdempotencyOutcome::New`] and [`IdempotencyOutcome::Mismatch`] as
+    /// non-error outcomes.
     pub async fn lock_and_replay_payload<T: DeserializeOwned>(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         scope: &IdempotencyScope,
         req: &IdempotencyRequest<'_>,
-    ) -> Result<Option<(Uuid, T)>, PgIdempotencyError> {
-        let Some(replay) = self.lock_and_replay(tx, scope, req).await? else {
-            return Ok(None);
-        };
-        replay.decode_payload().map(Some)
+    ) -> Result<IdempotencyOutcome<(Uuid, T)>, PgIdempotencyError> {
+        match self.lock_and_evaluate(tx, scope, req).await? {
+            IdempotencyOutcome::New => Ok(IdempotencyOutcome::New),
+            IdempotencyOutcome::Mismatch => Ok(IdempotencyOutcome::Mismatch),
+            IdempotencyOutcome::Replay(replay) => {
+                replay.decode_payload().map(IdempotencyOutcome::Replay)
+            }
+        }
     }
 
     /// Inserts a single idempotency receipt within `tx`.
     ///
-    /// Maps unique constraint violation (`23505`) to [`PgIdempotencyError::Mismatch`].
+    /// Maps unique constraint violation (`23505`) to [`PgIdempotencyError::KeyConflict`].
     pub async fn insert(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -444,13 +487,13 @@ impl PgIdempotencyStore {
     /// existing receipts in a **separate statement** (Statement 2) so `READ COMMITTED` observes a
     /// fresh MVCC snapshot after any lock wait.
     ///
-    /// Returns replay entries aligned 1-to-1 with `requests` order.
+    /// Returns non-error [`IdempotencyOutcome`] entries aligned 1-to-1 with `requests` order.
     pub async fn lock_and_replay_batch(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         scope: &IdempotencyScope,
         requests: &[IdempotencyRequest<'_>],
-    ) -> Result<Vec<Option<IdempotencyReplay>>, PgIdempotencyError> {
+    ) -> Result<Vec<IdempotencyOutcome<IdempotencyReplay>>, PgIdempotencyError> {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
@@ -522,12 +565,13 @@ impl PgIdempotencyStore {
         requests
             .iter()
             .map(|req| {
-                by_key
-                    .remove(&(req.resource_kind.to_owned(), req.idempotency_key.to_owned()))
-                    .map(|receipt| {
-                        evaluate_receipt_replay(receipt, req.command_digest, req.resource_kind)
-                    })
-                    .transpose()
+                match by_key.remove(&(req.resource_kind.to_owned(), req.idempotency_key.to_owned()))
+                {
+                    Some(receipt) => {
+                        evaluate_receipt_outcome(receipt, req.command_digest, req.resource_kind)
+                    }
+                    None => Ok(IdempotencyOutcome::New),
+                }
             })
             .collect()
     }
@@ -672,7 +716,7 @@ impl PgIdempotencyStore {
         scope: &IdempotencyScope,
         resource_kind: &str,
         idempotency_key: &str,
-    ) -> Result<Option<IdempotencyReceipt>, PgIdempotencyError> {
+    ) -> Result<Option<PgIdempotencyReceipt>, PgIdempotencyError> {
         let q = self.table.qualified_name();
         let sql = format!(
             "SELECT command_digest, resource_kind, resource_id, receipt_payload \
@@ -728,7 +772,7 @@ fn validate_new_receipt(receipt: &NewIdempotencyReceipt<'_>) -> Result<(), PgIde
 
 fn map_insert_error(error: sqlx::Error) -> PgIdempotencyError {
     if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("23505") {
-        PgIdempotencyError::Mismatch
+        PgIdempotencyError::KeyConflict
     } else {
         PgIdempotencyError::Database(error)
     }
@@ -739,7 +783,7 @@ pub(crate) fn decode_receipt_row(
     resource_kind: String,
     resource_id: Uuid,
     receipt_payload: Option<serde_json::Value>,
-) -> Result<IdempotencyReceipt, PgIdempotencyError> {
+) -> Result<PgIdempotencyReceipt, PgIdempotencyError> {
     let command_digest: [u8; 32] = digest.try_into().map_err(|_| {
         PgIdempotencyError::Corrupt(DataIntegrityError::new(
             IDEMPOTENCY_ENTITY,
@@ -761,7 +805,7 @@ pub(crate) fn decode_receipt_row(
             "stored resource_id must not be nil",
         )));
     }
-    Ok(IdempotencyReceipt {
+    Ok(PgIdempotencyReceipt {
         command_digest,
         resource_kind,
         resource_id,
@@ -770,7 +814,7 @@ pub(crate) fn decode_receipt_row(
 }
 
 pub(crate) fn evaluate_receipt_outcome(
-    receipt: IdempotencyReceipt,
+    receipt: PgIdempotencyReceipt,
     expected_digest: [u8; 32],
     expected_resource_kind: &str,
 ) -> Result<IdempotencyOutcome<IdempotencyReplay>, PgIdempotencyError> {
@@ -785,20 +829,6 @@ pub(crate) fn evaluate_receipt_outcome(
             receipt_payload: receipt.receipt_payload,
         })),
         DigestBindingOutcome::Mismatch => Ok(IdempotencyOutcome::Mismatch),
-    }
-}
-
-pub(crate) fn evaluate_receipt_replay(
-    receipt: IdempotencyReceipt,
-    expected_digest: [u8; 32],
-    expected_resource_kind: &str,
-) -> Result<IdempotencyReplay, PgIdempotencyError> {
-    match evaluate_receipt_outcome(receipt, expected_digest, expected_resource_kind)? {
-        IdempotencyOutcome::Replay(replay) => Ok(replay),
-        IdempotencyOutcome::Mismatch => Err(PgIdempotencyError::Mismatch),
-        IdempotencyOutcome::New => {
-            unreachable!("evaluate_receipt_outcome only returns Replay or Mismatch")
-        }
     }
 }
 
@@ -841,39 +871,33 @@ mod tests {
         )
         .unwrap();
 
-        let replay = evaluate_receipt_replay(receipt.clone(), dig_a, "ORDER_CREATE").unwrap();
+        // Non-error outcome evaluation returns Replay on match and Mismatch on digest/kind mismatch.
+        let outcome =
+            evaluate_receipt_outcome(receipt.clone(), dig_a, "ORDER_CREATE").expect("match");
+        let IdempotencyOutcome::Replay(replay) = outcome else {
+            panic!("expected Replay");
+        };
         assert_eq!(replay.resource_id, id);
         let (decoded_id, val): (Uuid, serde_json::Value) = replay.decode_payload().unwrap();
         assert_eq!(decoded_id, id);
         assert_eq!(val, serde_json::json!({"ok": true}));
 
-        // Non-error outcome evaluation returns Replay on match and Mismatch on digest/kind mismatch.
-        assert_eq!(
-            evaluate_receipt_outcome(receipt.clone(), dig_a, "ORDER_CREATE").expect("match"),
-            IdempotencyOutcome::Replay(IdempotencyReplay {
-                resource_id: id,
-                receipt_payload: Some(serde_json::json!({"ok": true})),
-            })
-        );
         assert_eq!(
             evaluate_receipt_outcome(receipt.clone(), dig_b, "ORDER_CREATE")
                 .expect("digest mismatch"),
             IdempotencyOutcome::Mismatch
         );
         assert_eq!(
-            evaluate_receipt_outcome(receipt.clone(), dig_a, "OTHER_KIND").expect("kind mismatch"),
+            evaluate_receipt_outcome(receipt, dig_a, "OTHER_KIND").expect("kind mismatch"),
             IdempotencyOutcome::Mismatch
         );
 
-        // Digest or kind mismatch -> typed protocol-agnostic Mismatch (Permanent retry class).
-        let digest_err =
-            evaluate_receipt_replay(receipt.clone(), dig_b, "ORDER_CREATE").unwrap_err();
-        assert!(matches!(digest_err, PgIdempotencyError::Mismatch));
-        assert_eq!(digest_err.retry_class(), RetryClass::Permanent);
-
-        let kind_err = evaluate_receipt_replay(receipt, dig_a, "OTHER_KIND").unwrap_err();
-        assert!(matches!(kind_err, PgIdempotencyError::Mismatch));
-        assert_eq!(kind_err.retry_class(), RetryClass::Permanent);
+        let key_conflict_app: ApplicationError = PgIdempotencyError::KeyConflict.into();
+        assert_eq!(key_conflict_app.kind(), ErrorKind::Conflict);
+        assert_eq!(
+            PgIdempotencyError::KeyConflict.retry_class(),
+            RetryClass::Permanent
+        );
 
         // Corrupt stored rows fail closed as DataIntegrityError (Permanent retry class, CorruptFact).
         let bad_cases = [
@@ -900,15 +924,15 @@ mod tests {
             assert_eq!(app.exposure(), ErrorExposure::CorruptFact);
         }
 
-        // Direct corrupt receipt passed to evaluate_receipt_replay also fails closed via evaluate_digest_binding.
-        let blank_receipt = IdempotencyReceipt {
+        // Direct corrupt receipt passed to evaluate_receipt_outcome also fails closed via evaluate_digest_binding.
+        let blank_receipt = PgIdempotencyReceipt {
             command_digest: dig_a,
             resource_kind: "   ".to_owned(),
             resource_id: id,
             receipt_payload: None,
         };
         assert!(matches!(
-            evaluate_receipt_replay(blank_receipt, dig_a, "ORDER_CREATE"),
+            evaluate_receipt_outcome(blank_receipt, dig_a, "ORDER_CREATE"),
             Err(PgIdempotencyError::Corrupt(_))
         ));
 
@@ -935,7 +959,7 @@ mod tests {
     #[test]
     fn store_ddl_matches_contract() {
         let store = PgIdempotencyStore::default_database_table();
-        let ddl = store.create_table_ddl();
+        let ddl = store.schema_ddl();
         assert!(ddl.contains("CREATE TABLE IF NOT EXISTS database.idempotency_receipts"));
         assert!(
             ddl.contains("PRIMARY KEY (scope_kind, scope_key, resource_kind, idempotency_key)")
@@ -981,7 +1005,7 @@ mod tests {
         }
 
         let unique_err = map_insert_error(sqlx::Error::Database(Box::new(FakeDbErr("23505"))));
-        assert!(matches!(unique_err, PgIdempotencyError::Mismatch));
+        assert!(matches!(unique_err, PgIdempotencyError::KeyConflict));
         assert_eq!(unique_err.retry_class(), RetryClass::Permanent);
 
         let serial_err = map_insert_error(sqlx::Error::Database(Box::new(FakeDbErr("40001"))));

@@ -28,12 +28,16 @@ impl Migration {
 
 /// Persisted row loaded from `_schema_migrations`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AppliedMigration {
+pub struct SqliteAppliedMigration {
     pub version: i64,
     pub name: String,
     pub checksum_sha256: String,
     pub applied_at_ms: i64,
 }
+
+/// Deprecated alias for [`SqliteAppliedMigration`].
+#[deprecated(since = "0.4.0", note = "use `SqliteAppliedMigration` instead")]
+pub type AppliedMigration = SqliteAppliedMigration;
 
 /// Summary returned after running a migration batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +76,7 @@ pub fn scope_key_from_scope(scope: &IdempotencyScope) -> String {
 /// - Tampered SQL (`applied[i].checksum_sha256 != sha256_hex(planned[i].sql)`)
 pub fn plan_migrations<'a>(
     planned: &'a [Migration],
-    applied: &[AppliedMigration],
+    applied: &[SqliteAppliedMigration],
 ) -> Result<&'a [Migration], DataIntegrityError> {
     validate_planned_migrations(planned)?;
     validate_applied_history(applied)?;
@@ -172,7 +176,7 @@ fn validate_planned_migrations(planned: &[Migration]) -> Result<(), DataIntegrit
     Ok(())
 }
 
-fn validate_applied_history(applied: &[AppliedMigration]) -> Result<(), DataIntegrityError> {
+fn validate_applied_history(applied: &[SqliteAppliedMigration]) -> Result<(), DataIntegrityError> {
     let mut prev_version: Option<i64> = None;
     for row in applied {
         if row.version <= 0 {
@@ -228,8 +232,8 @@ mod tests {
     const M2: Migration = Migration::new(2, "add_name", "ALTER TABLE items ADD COLUMN name TEXT;");
     const M3: Migration = Migration::new(3, "add_idx", "CREATE INDEX idx_items ON items(name);");
 
-    fn applied(m: Migration) -> AppliedMigration {
-        AppliedMigration {
+    fn applied(m: Migration) -> SqliteAppliedMigration {
+        SqliteAppliedMigration {
             version: m.version,
             name: m.name.to_owned(),
             checksum_sha256: m.checksum_sha256(),
@@ -285,7 +289,7 @@ mod tests {
         assert_eq!(err.field, "version");
 
         // Invalid checksum stored in history
-        let bad_hash = AppliedMigration {
+        let bad_hash = SqliteAppliedMigration {
             checksum_sha256: "not-a-sha256".to_owned(),
             ..applied(M1)
         };
