@@ -1438,6 +1438,7 @@ mod tests {
     fn pure_core_path_matcher_covers_core_auth_http_pure_parsers_and_excludes_tests() {
         for included in [
             "crates/base/core/src/lib.rs",
+            "crates/base/core/src/money.rs",
             "crates/security/auth/src/decision.rs",
             "crates/security/iam/src/lib.rs",
             "crates/security/iam/src/access.rs",

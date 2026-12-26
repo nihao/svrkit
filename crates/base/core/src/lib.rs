@@ -12,6 +12,7 @@ pub mod crypto;
 pub mod error;
 pub mod id;
 pub mod idempotency;
+pub mod money;
 pub mod outbox;
 pub mod pagination;
 pub mod retry;
@@ -30,6 +31,11 @@ pub use idempotency::{
     IdempotencyScopeError, MAX_PRINTABLE_IDEMPOTENCY_KEY_LEN, MAX_SAFE_IDEMPOTENCY_KEY_LEN,
     MAX_SCOPE_KEY_LEN, MAX_SCOPE_KIND_LEN, StoredIdempotencyRecord, compute_payload_sha256,
     compute_payload_sha256_bytes, evaluate_digest_binding, evaluate_idempotency_replay,
+};
+pub use money::{
+    BasisPoints, CurrencyCode, MAX_BASIS_POINTS, MinorAmount, Money, MoneyError,
+    NonNegativeMinorAmount, RoundingMode, allocate_equal, allocate_weighted, amortize_unit,
+    apply_bps, ceil_to_quantum,
 };
 pub use outbox::{
     MAX_OUTBOX_DEDUP_KEY_LEN, MAX_OUTBOX_ERROR_LEN, MAX_OUTBOX_OWNER_LEN, MAX_OUTBOX_TOPIC_LEN,
