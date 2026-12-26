@@ -380,6 +380,11 @@ impl JsonTransport {
         if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
             return Err(TransportError::Cancelled);
         }
+        if let Some(policy) = &self.config.outbound_policy
+            && let Err(err) = policy.check_url(url.as_str())
+        {
+            return Err(TransportError::from_outbound_policy_error(&err));
+        }
 
         let first_byte_timeout = options
             .first_byte_timeout
@@ -1204,6 +1209,55 @@ mod tests {
                 too_big,
                 Err(TransportError::ResponseTooLarge { max_bytes: 8 })
             );
+        }
+
+        #[tokio::test]
+        async fn outbound_url_policy_blocks_before_dispatch_without_io() {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use svrkit_core::{ApplicationError, ErrorKind};
+            use svrkit_http::OutboundUrlPolicy;
+
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_ref = Arc::clone(&hits);
+            let app = axum::Router::new().route(
+                "/v1/ping",
+                get(move || {
+                    let hits_ref = Arc::clone(&hits_ref);
+                    async move {
+                        hits_ref.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "ok": true }))
+                    }
+                }),
+            );
+            let policy = OutboundUrlPolicy::new().allow_host("api.allowed.example");
+            let transport = JsonTransport::from_router(
+                TransportConfig::default().with_outbound_policy(policy),
+                app,
+            );
+
+            let blocked_url =
+                HttpBaseUrl::parse("https://evil.blocked.example/v1/ping").expect("url");
+            let err = transport
+                .get::<Value>(&blocked_url, &RequestOptions::new())
+                .await
+                .expect_err("policy must reject disallowed host");
+            assert!(matches!(err, TransportError::OutboundPolicyDenied { .. }));
+            assert!(!err.to_string().contains("evil.blocked.example"));
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+            let app_err: ApplicationError = err.into();
+            assert_eq!(app_err.kind(), ErrorKind::Internal);
+            assert!(app_err.is_internal());
+
+            let allowed_url =
+                HttpBaseUrl::parse("https://api.allowed.example/v1/ping").expect("url");
+            let body: Value = transport
+                .get(&allowed_url, &RequestOptions::new())
+                .await
+                .expect("allowed host succeeds");
+            assert_eq!(body["ok"], true);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
         }
     }
 }

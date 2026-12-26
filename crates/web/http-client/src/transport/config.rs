@@ -3,7 +3,8 @@
 use std::fmt;
 use std::time::Duration;
 
-use svrkit_core::SecretString;
+use svrkit_core::{ApplicationError, ErrorKind, SecretString};
+use svrkit_http::{OutboundUrlError, OutboundUrlPolicy};
 use svrkit_runtime::cancel::CancellationToken;
 
 use crate::url::HttpBaseUrlError;
@@ -25,6 +26,7 @@ pub struct TransportConfig {
     pub total_wall_timeout: Duration,
     pub max_response_bytes: usize,
     pub no_proxy: bool,
+    pub outbound_policy: Option<OutboundUrlPolicy>,
 }
 
 impl Default for TransportConfig {
@@ -35,6 +37,7 @@ impl Default for TransportConfig {
             total_wall_timeout: DEFAULT_TOTAL_WALL_TIMEOUT,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             no_proxy: false,
+            outbound_policy: None,
         }
     }
 }
@@ -72,6 +75,13 @@ impl TransportConfig {
     #[must_use]
     pub const fn with_no_proxy(mut self, no_proxy: bool) -> Self {
         self.no_proxy = no_proxy;
+        self
+    }
+
+    /// Attaches an [`OutboundUrlPolicy`] enforced on every outbound request prior to network I/O.
+    #[must_use]
+    pub fn with_outbound_policy(mut self, policy: OutboundUrlPolicy) -> Self {
+        self.outbound_policy = Some(policy);
         self
     }
 }
@@ -115,6 +125,8 @@ impl fmt::Display for TransportFailureKind {
 pub enum TransportError {
     #[error("invalid endpoint URL: {0}")]
     InvalidUrl(#[from] HttpBaseUrlError),
+    #[error("outbound request denied by URL policy: {reason}")]
+    OutboundPolicyDenied { reason: &'static str },
     #[error("TLS client configuration failed")]
     TlsConfig,
     #[error("invalid outbound request: {reason}")]
@@ -139,6 +151,72 @@ pub enum TransportError {
     ResponseDeserialization,
     #[error("transport failure: {kind}")]
     Transport { kind: TransportFailureKind },
+}
+
+impl TransportError {
+    pub(crate) const fn from_outbound_policy_error(err: &OutboundUrlError) -> Self {
+        let reason = match err {
+            OutboundUrlError::InvalidSyntax(msg) => msg,
+            OutboundUrlError::HttpsRequired => "plaintext http:// scheme disallowed",
+            OutboundUrlError::PrivateOrLoopbackHost { .. } => "private or loopback host disallowed",
+            OutboundUrlError::HostNotAllowed { .. } => "host not permitted by outbound allowlist",
+        };
+        Self::OutboundPolicyDenied { reason }
+    }
+}
+
+impl From<TransportError> for ApplicationError {
+    fn from(err: TransportError) -> Self {
+        match &err {
+            TransportError::FirstByteTimeout { .. }
+            | TransportError::ChunkIdleTimeout { .. }
+            | TransportError::TotalWallTimeout { .. } => Self::new(
+                ErrorKind::GatewayTimeout,
+                "UPSTREAM_TIMEOUT",
+                "Upstream request timed out",
+            )
+            .with_source(err),
+            TransportError::Cancelled => Self::new(
+                ErrorKind::Unavailable,
+                "UPSTREAM_CANCELLED",
+                "Upstream request cancelled",
+            )
+            .with_source(err),
+            TransportError::HttpStatus { status } if *status == 429 => Self::new(
+                ErrorKind::Unavailable,
+                "UPSTREAM_RATE_LIMITED",
+                "Upstream service temporarily rate limited",
+            )
+            .with_source(err),
+            TransportError::HttpStatus { status } if *status == 503 => Self::new(
+                ErrorKind::Unavailable,
+                "UPSTREAM_UNAVAILABLE",
+                "Upstream service unavailable",
+            )
+            .with_source(err),
+            TransportError::HttpStatus { status } if *status == 504 => Self::new(
+                ErrorKind::GatewayTimeout,
+                "UPSTREAM_TIMEOUT",
+                "Upstream request timed out",
+            )
+            .with_source(err),
+            TransportError::HttpStatus { .. }
+            | TransportError::ResponseTooLarge { .. }
+            | TransportError::InvalidUtf8
+            | TransportError::ResponseDeserialization
+            | TransportError::Transport { .. } => Self::new(
+                ErrorKind::BadGateway,
+                "UPSTREAM_ERROR",
+                "Upstream service request failed",
+            )
+            .with_source(err),
+            TransportError::InvalidUrl(_)
+            | TransportError::OutboundPolicyDenied { .. }
+            | TransportError::TlsConfig
+            | TransportError::InvalidRequest { .. }
+            | TransportError::RequestSerialization => Self::internal_with_source(err),
+        }
+    }
 }
 
 /// HTTP method supported by [`super::JsonTransport`].

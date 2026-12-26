@@ -9,10 +9,9 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode
 use axum::routing::{get, post};
 use http_body_util::BodyExt as _;
 use serde::Deserialize;
-use svrkit_axum::admission::ConcurrencyBudget;
-use svrkit_axum::cors::CorsPolicy;
 use svrkit_axum::headers::PROBLEM_JSON_CONTENT_TYPE;
 use svrkit_axum::health::health_router;
+use svrkit_axum::middleware::admission::ConcurrencyBudget;
 use svrkit_axum::middleware::{
     HstsConfig, HttpMetricsCollector, RateLimitConfig, RateLimitKeyExtractor, RateLimiter,
     SecurityHeadersConfig,
@@ -31,6 +30,7 @@ use svrkit_axum::response::{
     conditional_immutable_response, spawn_sequenced_sse_response, spawn_sse_response,
 };
 use svrkit_axum::routing::{RouteGroup, RouteModule, RouterBuilder};
+use svrkit_axum::security::cors::CorsPolicy;
 use svrkit_axum::security::{
     CredentialConflictPolicy, OriginGuardConfig, SecurityAuditEvent, SecurityAuditKind,
     SecurityAuditSink, clear_host_cookie_header, concealed_not_found, extract_host_cookie,

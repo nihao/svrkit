@@ -320,7 +320,6 @@ pub const RUSTLS_RING_FORBIDDEN: &[&str] = &[
 pub const HTTP_CLIENT_FORBIDDEN: &[&str] = &[
     "svrkit-llm",
     "axum",
-    "svrkit-http",
     "svrkit-axum",
     "svrkit-server",
     "svrkit-testing",
@@ -364,7 +363,6 @@ pub const NOTIFY_HTTP_FORBIDDEN: &[&str] = &[
 pub const IAM_OIDC_FORBIDDEN: &[&str] = &[
     "svrkit-llm",
     "axum",
-    "svrkit-http",
     "svrkit-axum",
     "svrkit-server",
     "svrkit-testing",
@@ -384,7 +382,6 @@ pub const HTTP_CLIENT_ROUTER_FORBIDDEN: &[&str] = &[
     "svrkit-iam",
     "argon2",
     "svrkit-llm",
-    "svrkit-http",
     "svrkit-axum",
     "svrkit-server",
     "svrkit-testing",

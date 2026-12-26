@@ -20,6 +20,7 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 svrkit-core.workspace = true
+svrkit-http.workspace = true
 svrkit-runtime = { workspace = true, features = ["tokio"] }
 thiserror.workspace = true
 tokio.workspace = true

@@ -40,7 +40,10 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
         "svrkit-testing",
         &["svrkit-axum", "svrkit-http", "svrkit-runtime"],
     ),
-    ("svrkit-http-client", &["svrkit-core", "svrkit-runtime"]),
+    (
+        "svrkit-http-client",
+        &["svrkit-core", "svrkit-http", "svrkit-runtime"],
+    ),
     (
         "svrkit-notify",
         &[

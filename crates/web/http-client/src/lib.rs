@@ -5,9 +5,9 @@
 //! # Security Boundary
 //!
 //! [`HttpBaseUrl::parse`] validates syntactic base-URL hygiene only (strict `http`/`https`,
-//! non-empty host, no userinfo/query/fragment/ambiguous paths). It is **not** outbound
-//! authorization and is **not** sufficient on its own to prevent SSRF; enforce host/IP/egress
-//! policy separately.
+//! non-empty host, no userinfo/query/fragment/ambiguous paths). Attach an [`OutboundUrlPolicy`]
+//! via [`TransportConfig::with_outbound_policy`] (or `OidcHttpClient::with_outbound_url_policy`)
+//! to enforce host/scheme/private-IP allowlisting prior to any network I/O.
 //!
 //! # Example
 //!
@@ -41,6 +41,7 @@ pub mod url;
 
 pub use reqwest;
 pub use retry::{classify_http_status, is_transient_http_status};
+pub use svrkit_http::{OutboundUrlError, OutboundUrlPolicy};
 pub use transport::client;
 pub use transport::{
     BoundedReadError, DEFAULT_CHUNK_IDLE_TIMEOUT, DEFAULT_FIRST_BYTE_TIMEOUT,

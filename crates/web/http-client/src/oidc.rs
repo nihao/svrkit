@@ -20,6 +20,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use oauth2::{AsyncHttpClient, HttpRequest, HttpResponse};
+use svrkit_core::{ApplicationError, ErrorKind};
+use svrkit_http::OutboundUrlPolicy;
 use url::{Host, Url};
 
 use crate::transport::TransportFailureKind;
@@ -134,6 +136,28 @@ pub enum OidcHttpError {
     Transport { kind: TransportFailureKind },
 }
 
+impl From<OidcHttpError> for ApplicationError {
+    fn from(err: OidcHttpError) -> Self {
+        match &err {
+            OidcHttpError::Timeout => Self::new(
+                ErrorKind::GatewayTimeout,
+                "OIDC_UPSTREAM_TIMEOUT",
+                "Identity provider request timed out",
+            )
+            .with_source(err),
+            OidcHttpError::ResponseTooLarge { .. } | OidcHttpError::Transport { .. } => Self::new(
+                ErrorKind::BadGateway,
+                "OIDC_UPSTREAM_ERROR",
+                "Identity provider request failed",
+            )
+            .with_source(err),
+            OidcHttpError::InvalidConfig { .. }
+            | OidcHttpError::TlsConfig
+            | OidcHttpError::Boundary { .. } => Self::internal_with_source(err),
+        }
+    }
+}
+
 /// Validates an already-parsed [`url::Url`] against strict HTTPS, userinfo, fragment, and optional
 /// test-only `http://127.0.0.1` rules.
 ///
@@ -216,6 +240,7 @@ type OutboundPolicyFn = Arc<dyn Fn(&Url) -> bool + Send + Sync>;
 pub struct OidcHttpClient {
     client: reqwest::Client,
     config: OidcHttpConfig,
+    outbound_url_policy: Option<OutboundUrlPolicy>,
     outbound_policy: Option<OutboundPolicyFn>,
 }
 
@@ -223,7 +248,10 @@ impl fmt::Debug for OidcHttpClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OidcHttpClient")
             .field("config", &self.config)
-            .field("has_outbound_policy", &self.outbound_policy.is_some())
+            .field(
+                "has_outbound_policy",
+                &(self.outbound_url_policy.is_some() || self.outbound_policy.is_some()),
+            )
             .finish()
     }
 }
@@ -242,6 +270,7 @@ impl OidcHttpClient {
         Ok(Self {
             client,
             config,
+            outbound_url_policy: None,
             outbound_policy: None,
         })
     }
@@ -251,8 +280,20 @@ impl OidcHttpClient {
         Self::new(OidcHttpConfig::default())
     }
 
+    /// Attaches a unified [`OutboundUrlPolicy`] evaluated after built-in URL validation and before
+    /// any network I/O.
+    #[must_use]
+    pub fn with_outbound_url_policy(mut self, policy: OutboundUrlPolicy) -> Self {
+        self.outbound_url_policy = Some(policy);
+        self
+    }
+
     /// Attaches a product-assembled outbound allowlist evaluated after built-in URL validation
     /// and before any network I/O.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use `with_outbound_url_policy(OutboundUrlPolicy)` for unified outbound authorization"
+    )]
     #[must_use]
     pub fn with_outbound_policy<F>(mut self, policy: F) -> Self
     where
@@ -275,6 +316,13 @@ impl OidcHttpClient {
         )
         .map_err(|violation| OidcHttpError::Boundary { violation })?;
 
+        if let Some(policy) = &self.outbound_url_policy
+            && policy.check_url(url.as_str()).is_err()
+        {
+            return Err(OidcHttpError::Boundary {
+                violation: OidcBoundaryViolation::OutboundPolicyDenied,
+            });
+        }
         if let Some(policy) = &self.outbound_policy
             && !policy(&url)
         {
@@ -476,7 +524,7 @@ mod tests {
 
         let gated = OidcHttpClient::with_defaults()
             .expect("client")
-            .with_outbound_policy(|u| u.host_str() == Some("allowed.idp.example"));
+            .with_outbound_url_policy(OutboundUrlPolicy::new().allow_host("allowed.idp.example"));
         let denied = gated
             .send(req(
                 Method::POST,
@@ -492,6 +540,10 @@ mod tests {
             }
         );
         assert_redacted(&denied, &[secret, "blocked.idp.example"]);
+
+        let app_err: ApplicationError = denied.into();
+        assert_eq!(app_err.kind(), ErrorKind::Internal);
+        assert!(app_err.is_internal());
     }
 
     #[tokio::test]
