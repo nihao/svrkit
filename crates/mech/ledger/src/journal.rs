@@ -427,6 +427,7 @@ impl LedgerAccount {
         self.balance_minor.saturating_sub(self.held_minor)
     }
 
+    #[cfg(any(feature = "sqlite", feature = "postgres", feature = "testing", test))]
     pub(crate) fn new_zero(spec: &NewLedgerAccount, now: EpochMs) -> Self {
         Self {
             account_id: spec.account_id.clone(),
@@ -801,6 +802,7 @@ impl PostedJournal {
         self.occurred_at
     }
 
+    #[cfg(any(feature = "sqlite", feature = "postgres", feature = "testing", test))]
     pub(crate) fn from_validated(validated: &ValidatedJournal) -> Self {
         let draft = validated.draft();
         Self {

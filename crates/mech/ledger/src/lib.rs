@@ -3,18 +3,14 @@
 //! - **Pure ledger core** ([`journal`], [`hold`]): account directions, same-currency
 //!   `sum(debit) == sum(credit)` conservation, immutable reversals, `Hold -> Capture / Release`
 //!   reservation invariants, and deterministic ascending `account_id` lock ordering.
-//! - [`sqlite`] (`sqlite` feature): in-transaction SQLite persistence adapter operating on caller
-//!   `&rusqlite::Transaction<'_>`.
-//! - [`postgres`] (`postgres` feature): schema-qualified PostgreSQL persistence adapter operating
-//!   on caller `&mut sqlx::Transaction<'_, Postgres>` with ascending `FOR UPDATE` locking.
+//! - [`sql`] (`sqlite` or `postgres` feature): unified SQLite/PostgreSQL persistence adapter
+//!   operating on caller `&mut DbTx<'_>` with ascending `FOR UPDATE` locking on PostgreSQL.
 
 pub mod hold;
 pub mod journal;
 pub mod port;
-#[cfg(feature = "postgres")]
-pub mod postgres;
-#[cfg(feature = "sqlite")]
-pub mod sqlite;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub mod sql;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -30,8 +26,5 @@ pub use journal::{
 };
 pub use port::{LedgerStore, LedgerStoreError};
 
-#[cfg(feature = "sqlite")]
-pub use sqlite::{SqliteLedgerError, SqliteLedgerPoolStore, SqliteLedgerStore};
-
-#[cfg(feature = "postgres")]
-pub use postgres::{PgLedgerError, PgLedgerPoolStore, PgLedgerStore};
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub use sql::{LEDGER_SCHEMA_DDL, SqlLedgerError, SqlLedgerPoolStore, SqlLedgerStore};

@@ -5,16 +5,13 @@
 //! - [`approval`]: multi-step, multi-mode (`AnyOf` / `AllOf` / `Quorum`) approval engine with
 //!   separation-of-duties defaults, delegation, withdrawal, rejection, pure deadline evaluation,
 //!   optimistic `version`, and structured [`ApprovalEvent`] audit trail.
-//! - [`sqlite`] (`sqlite` feature): in-transaction SQLite persistence adapter.
-//! - [`postgres`] (`postgres` feature): schema-qualified PostgreSQL persistence adapter.
+//! - [`sql`] (`sqlite` or `postgres` feature): unified SQLite/PostgreSQL persistence adapter.
 
 pub mod approval;
 pub mod fsm;
 pub mod port;
-#[cfg(feature = "postgres")]
-pub mod postgres;
-#[cfg(feature = "sqlite")]
-pub mod sqlite;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub mod sql;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -27,8 +24,5 @@ pub use approval::{
 pub use fsm::{FsmError, FsmTransition, StateMachine, StateMachineBuilder};
 pub use port::{WorkflowStore, WorkflowStoreError};
 
-#[cfg(feature = "sqlite")]
-pub use sqlite::{SqliteWorkflowError, SqliteWorkflowPoolStore, SqliteWorkflowStore};
-
-#[cfg(feature = "postgres")]
-pub use postgres::{PgWorkflowError, PgWorkflowPoolStore, PgWorkflowStore};
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub use sql::{SqlWorkflowError, SqlWorkflowPoolStore, SqlWorkflowStore, WORKFLOW_SCHEMA_DDL};

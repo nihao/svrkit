@@ -7,18 +7,14 @@
 //! - [`port`]: 4-method RPITIT [`PaymentGateway`] + object-safe [`DynPaymentGateway`] +
 //!   [`PaymentStore`] with merchant trade/refund numbers as first-class query keys and
 //!   protocol-neutral [`NextAction`].
-//! - [`sqlite`] (`sqlite` feature): in-transaction SQLite persistence adapter with `CHECK` +
-//!   conditional-update over-refund protection and atomic `provider_event_id` deduplication.
-//! - [`postgres`] (`postgres` feature): schema-qualified PostgreSQL persistence adapter with
-//!   `SELECT ... FOR UPDATE` + `CHECK` over-refund protection and atomic event deduplication.
+//! - [`sql`] (`sqlite` or `postgres` feature): unified SQLite/PostgreSQL persistence adapter
+//!   with conditional-update + `CHECK` over-refund protection and atomic event deduplication.
 
 pub mod intent;
 pub mod port;
-#[cfg(feature = "postgres")]
-pub mod postgres;
 pub mod reconcile;
-#[cfg(feature = "sqlite")]
-pub mod sqlite;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub mod sql;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -40,8 +36,5 @@ pub use reconcile::{
     ReconciliationReport, reconcile_settlements,
 };
 
-#[cfg(feature = "sqlite")]
-pub use sqlite::{SqlitePaymentError, SqlitePaymentPoolStore, SqlitePaymentStore};
-
-#[cfg(feature = "postgres")]
-pub use postgres::{PgPaymentError, PgPaymentPoolStore, PgPaymentStore};
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub use sql::{PAYMENT_SCHEMA_DDL, SqlPaymentError, SqlPaymentPoolStore, SqlPaymentStore};

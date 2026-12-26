@@ -8,13 +8,13 @@ description = "Zero-Tokio channel-neutral payment & refund intent state machine,
 [package.metadata.svrkit]
 role = "mechanism"
 pure_default = true
-io_modules = ["postgres", "sqlite", "testing"]
+io_modules = ["sql", "testing"]
 
 [features]
 default = []
 testing = []
-sqlite = ["dep:svrkit-sqlite"]
-postgres = ["dep:svrkit-postgres"]
+sqlite = ["dep:svrkit-db", "svrkit-db/sqlite"]
+postgres = ["dep:svrkit-db", "svrkit-db/postgres"]
 
 [dependencies]
 serde.workspace = true
@@ -22,8 +22,7 @@ serde_json.workspace = true
 svrkit-core = { workspace = true, features = ["money"] }
 thiserror.workspace = true
 
-svrkit-postgres = { workspace = true, optional = true }
-svrkit-sqlite = { workspace = true, optional = true }
+svrkit-db = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = "3"

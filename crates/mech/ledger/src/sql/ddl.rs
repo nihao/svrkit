@@ -1,16 +1,18 @@
-//! Explicit SQLite DDL for double-entry ledger tables.
+//! Portable SQLite + PostgreSQL DDL for double-entry ledger tables.
 
-pub(super) const LEDGER_SCHEMA_DDL: &str = "\
+/// Explicit idempotent DDL creating `ledger_accounts`, `ledger_journals`, `ledger_entries`, and
+/// `ledger_holds` across both SQLite and PostgreSQL.
+pub const LEDGER_SCHEMA_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS ledger_accounts (
     account_id TEXT PRIMARY KEY,
     currency TEXT NOT NULL,
     normal_balance TEXT NOT NULL CHECK (normal_balance IN ('debit', 'credit')),
     balance_policy TEXT NOT NULL CHECK (balance_policy IN ('unrestricted', 'non_negative_available')),
-    balance_minor INTEGER NOT NULL DEFAULT 0,
-    held_minor INTEGER NOT NULL DEFAULT 0 CHECK (held_minor >= 0),
-    version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
-    created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL,
+    balance_minor BIGINT NOT NULL DEFAULT 0,
+    held_minor BIGINT NOT NULL DEFAULT 0 CHECK (held_minor >= 0),
+    version BIGINT NOT NULL DEFAULT 1 CHECK (version >= 1),
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
     CHECK (balance_policy <> 'non_negative_available' OR balance_minor - held_minor >= 0)
 );
 CREATE TABLE IF NOT EXISTS ledger_journals (
@@ -20,15 +22,15 @@ CREATE TABLE IF NOT EXISTS ledger_journals (
     payload_sha256 TEXT NOT NULL,
     reverses_journal_id TEXT UNIQUE,
     metadata_json TEXT NOT NULL,
-    occurred_at_ms INTEGER NOT NULL,
+    occurred_at_ms BIGINT NOT NULL,
     FOREIGN KEY (reverses_journal_id) REFERENCES ledger_journals(journal_id)
 );
 CREATE TABLE IF NOT EXISTS ledger_entries (
     journal_id TEXT NOT NULL,
-    line_index INTEGER NOT NULL CHECK (line_index >= 0),
+    line_index BIGINT NOT NULL CHECK (line_index >= 0),
     account_id TEXT NOT NULL,
     direction TEXT NOT NULL CHECK (direction IN ('debit', 'credit')),
-    amount_minor INTEGER NOT NULL CHECK (amount_minor > 0),
+    amount_minor BIGINT NOT NULL CHECK (amount_minor > 0),
     memo TEXT,
     PRIMARY KEY (journal_id, line_index),
     FOREIGN KEY (journal_id) REFERENCES ledger_journals(journal_id),
@@ -41,13 +43,13 @@ CREATE TABLE IF NOT EXISTS ledger_holds (
     hold_key TEXT NOT NULL UNIQUE,
     account_id TEXT NOT NULL,
     currency TEXT NOT NULL,
-    amount_minor INTEGER NOT NULL CHECK (amount_minor > 0),
-    captured_minor INTEGER NOT NULL DEFAULT 0 CHECK (captured_minor >= 0),
-    released_minor INTEGER NOT NULL DEFAULT 0 CHECK (released_minor >= 0),
+    amount_minor BIGINT NOT NULL CHECK (amount_minor > 0),
+    captured_minor BIGINT NOT NULL DEFAULT 0 CHECK (captured_minor >= 0),
+    released_minor BIGINT NOT NULL DEFAULT 0 CHECK (released_minor >= 0),
     status TEXT NOT NULL CHECK (status IN ('active', 'captured', 'released', 'expired')),
-    expires_at_ms INTEGER,
-    created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL,
+    expires_at_ms BIGINT,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
     CHECK (captured_minor + released_minor <= amount_minor),
     FOREIGN KEY (account_id) REFERENCES ledger_accounts(account_id)
 );";
