@@ -10,7 +10,6 @@ default = []
 iam-identity = ["dep:svrkit-auth", "dep:svrkit-iam", "svrkit-iam/identity"]
 iam-access = ["dep:svrkit-iam", "svrkit-iam/access"]
 iam = ["iam-identity", "iam-access"]
-workflow = ["dep:svrkit-workflow"]
 
 [dependencies]
 serde.workspace = true
@@ -20,7 +19,6 @@ svrkit-auth = { workspace = true, optional = true }
 svrkit-core.workspace = true
 svrkit-iam = { workspace = true, optional = true }
 svrkit-runtime = { workspace = true, features = ["tokio"] }
-svrkit-workflow = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "svrkit-workflow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Zero-Tokio pure finite state machine, multi-mode approval workflow engine, and optional SQL persistence adapters for svrkit"
+
+[features]
+default = []
+sqlite = ["dep:svrkit-sqlite"]
+postgres = ["dep:svrkit-postgres"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+svrkit-core.workspace = true
+thiserror.workspace = true
+
+svrkit-postgres = { workspace = true, optional = true }
+svrkit-sqlite = { workspace = true, optional = true }
+
+[lints]
+workspace = true

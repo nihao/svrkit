@@ -1323,11 +1323,11 @@ async fn workflow_outbox_notify_end_to_end_contract() {
     use svrkit::runtime::{OutboxWorker, OutboxWorkerConfig};
     use svrkit::sqlite::{
         SqliteOutboxError, SqliteOutboxStore, SqlitePool, SqlitePoolOutboxStore,
-        SqliteWorkflowStore, outbox_jobs_migration, workflow_schema_migration,
+        outbox_jobs_migration,
     };
     use svrkit::workflow::{
         ApprovalCommand, ApprovalInstance, ApprovalPolicy, ApprovalStatus, ApprovalStepMode,
-        ApprovalStepSpec,
+        ApprovalStepSpec, SqliteWorkflowError, SqliteWorkflowStore, workflow_schema_migration,
     };
 
     let pool = SqlitePool::open_in_memory().expect("open sqlite");
@@ -1450,7 +1450,7 @@ async fn workflow_outbox_notify_end_to_end_contract() {
 
     // 4. Approve the workflow instance and verify optimistic-concurrency commit.
     let loaded = pool
-        .read_tx::<_, svrkit::sqlite::SqliteWorkflowError, _>(|tx| {
+        .read_tx::<_, SqliteWorkflowError, _>(|tx| {
             SqliteWorkflowStore::load_instance(tx, "apr-e2e-1")
         })
         .expect("load")
@@ -1463,7 +1463,7 @@ async fn workflow_outbox_notify_end_to_end_contract() {
         })
         .expect("approve");
     assert_eq!(approved.next.status, ApprovalStatus::Approved);
-    pool.write_tx::<_, svrkit::sqlite::SqliteWorkflowError, _>(|tx| {
+    pool.write_tx::<_, SqliteWorkflowError, _>(|tx| {
         SqliteWorkflowStore::commit_transition(tx, loaded.version, &approved)
     })
     .expect("commit approval");

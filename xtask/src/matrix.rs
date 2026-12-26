@@ -46,7 +46,6 @@ pub const PURE_FOUNDATION_CRATES: &[&str] = &[
     "svrkit-http",
     "svrkit-config",
     "svrkit-runtime",
-    "svrkit-workflow",
 ];
 
 /// Optional-feature and downstream sub-crates verified individually under `--no-default-features`
@@ -54,6 +53,7 @@ pub const PURE_FOUNDATION_CRATES: &[&str] = &[
 pub const NO_DEFAULT_SUBCRATES: &[&str] = &[
     "svrkit-iam",
     "svrkit-notify",
+    "svrkit-workflow",
     "svrkit-object-store",
     "svrkit-openapi",
     "svrkit-http-client",
@@ -86,12 +86,12 @@ pub const SUBCRATE_ISOLATED_FEATURES: &[(&str, &str)] = &[
     ("svrkit-sqlite", "iam-identity"),
     ("svrkit-sqlite", "iam-access"),
     ("svrkit-sqlite", "iam"),
-    ("svrkit-sqlite", "workflow"),
     ("svrkit-postgres", "iam-identity"),
     ("svrkit-postgres", "iam-access"),
     ("svrkit-postgres", "iam"),
-    ("svrkit-postgres", "workflow"),
     ("svrkit-notify", "http"),
+    ("svrkit-workflow", "sqlite"),
+    ("svrkit-workflow", "postgres"),
 ];
 
 // ---------- Shared forbidden normal-dependency groups ----------
@@ -555,7 +555,7 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
     TreeCheck::default_of("svrkit-core", NO_TOKIO_OR_IO),
     TreeCheck::default_of("svrkit-auth", NO_TOKIO_OR_IO),
     TreeCheck::default_of("svrkit-http", NO_TOKIO_OR_IO),
-    TreeCheck::default_of("svrkit-workflow", NO_TOKIO_OR_IO),
+    TreeCheck::no_default("svrkit-workflow", NO_TOKIO_OR_IO),
     TreeCheck::no_default("svrkit-notify", NO_TOKIO_OR_IO),
     TreeCheck::no_default("svrkit-config", NO_TOKIO_OR_IO),
     TreeCheck::no_default("svrkit-runtime", NO_TOKIO_OR_IO),
@@ -645,11 +645,17 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
     // MCP: zero server/testing/db/client/llm/storage/openapi/auth
     TreeCheck::default_of("svrkit-mcp-gateway", MCP_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "mcp-gateway", MCP_FORBIDDEN),
-    // DB adapters: mutually isolated, default excludes IAM/auth, and zero HTTP/server/axum/client/mcp
-    TreeCheck::default_of("svrkit-sqlite", SQLITE_FORBIDDEN)
-        .with_extra_forbidden(&["svrkit-iam", "svrkit-auth"]),
-    TreeCheck::single_feature("svrkit", "sqlite", SQLITE_FORBIDDEN)
-        .with_extra_forbidden(&["svrkit-iam", "svrkit-auth"]),
+    // DB adapters: mutually isolated, default excludes IAM/auth/ext, and zero HTTP/server/axum/client/mcp
+    TreeCheck::default_of("svrkit-sqlite", SQLITE_FORBIDDEN).with_extra_forbidden(&[
+        "svrkit-iam",
+        "svrkit-auth",
+        "svrkit-workflow",
+    ]),
+    TreeCheck::single_feature("svrkit", "sqlite", SQLITE_FORBIDDEN).with_extra_forbidden(&[
+        "svrkit-iam",
+        "svrkit-auth",
+        "svrkit-workflow",
+    ]),
     TreeCheck::single_feature("svrkit-sqlite", "iam", SQLITE_FORBIDDEN)
         .with_required(&["svrkit-iam", "svrkit-auth"]),
     TreeCheck::single_feature("svrkit", "iam,sqlite", SQLITE_FORBIDDEN).with_required(&[
@@ -660,13 +666,22 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
     TreeCheck::single_feature("svrkit", "iam-access,sqlite", SQLITE_FORBIDDEN)
         .with_extra_forbidden(&["svrkit-auth"])
         .with_required(&["svrkit-sqlite", "svrkit-iam"]),
+    TreeCheck::single_feature("svrkit-workflow", "sqlite", SQLITE_FORBIDDEN)
+        .with_extra_forbidden(&["svrkit-iam", "svrkit-auth"])
+        .with_required(&["svrkit-sqlite", "svrkit-core"]),
     TreeCheck::single_feature("svrkit", "workflow,sqlite", SQLITE_FORBIDDEN)
         .with_extra_forbidden(&["svrkit-iam", "svrkit-auth"])
         .with_required(&["svrkit-sqlite", "svrkit-workflow"]),
-    TreeCheck::default_of("svrkit-postgres", POSTGRES_FORBIDDEN)
-        .with_extra_forbidden(&["svrkit-iam", "svrkit-auth"]),
-    TreeCheck::single_feature("svrkit", "postgres", POSTGRES_FORBIDDEN)
-        .with_extra_forbidden(&["svrkit-iam", "svrkit-auth"]),
+    TreeCheck::default_of("svrkit-postgres", POSTGRES_FORBIDDEN).with_extra_forbidden(&[
+        "svrkit-iam",
+        "svrkit-auth",
+        "svrkit-workflow",
+    ]),
+    TreeCheck::single_feature("svrkit", "postgres", POSTGRES_FORBIDDEN).with_extra_forbidden(&[
+        "svrkit-iam",
+        "svrkit-auth",
+        "svrkit-workflow",
+    ]),
     TreeCheck::single_feature("svrkit-postgres", "iam", POSTGRES_FORBIDDEN)
         .with_required(&["svrkit-iam", "svrkit-auth"]),
     TreeCheck::single_feature("svrkit", "iam,postgres", POSTGRES_FORBIDDEN).with_required(&[
@@ -677,6 +692,9 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
     TreeCheck::single_feature("svrkit", "iam-access,postgres", POSTGRES_FORBIDDEN)
         .with_extra_forbidden(&["svrkit-auth"])
         .with_required(&["svrkit-postgres", "svrkit-iam"]),
+    TreeCheck::single_feature("svrkit-workflow", "postgres", POSTGRES_FORBIDDEN)
+        .with_extra_forbidden(&["svrkit-iam", "svrkit-auth"])
+        .with_required(&["svrkit-postgres", "svrkit-core"]),
     TreeCheck::single_feature("svrkit", "workflow,postgres", POSTGRES_FORBIDDEN)
         .with_extra_forbidden(&["svrkit-iam", "svrkit-auth"])
         .with_required(&["svrkit-postgres", "svrkit-workflow"]),
@@ -1349,14 +1367,15 @@ mod tests {
             .collect();
         assert_eq!(
             subcrate_labels[0],
-            "svrkit-core,svrkit-auth,svrkit-http,svrkit-config,svrkit-runtime,svrkit-workflow --no-default-features"
+            "svrkit-core,svrkit-auth,svrkit-http,svrkit-config,svrkit-runtime --no-default-features"
         );
         for expected in [
             "svrkit-iam --no-default-features",
             "svrkit-notify --no-default-features",
             "svrkit-notify --no-default-features --features http",
-            "svrkit-sqlite --no-default-features --features workflow",
-            "svrkit-postgres --no-default-features --features workflow",
+            "svrkit-workflow --no-default-features",
+            "svrkit-workflow --no-default-features --features sqlite",
+            "svrkit-workflow --no-default-features --features postgres",
             "svrkit-iam --no-default-features --features access",
             "svrkit-iam --no-default-features --features identity",
             "svrkit-iam --no-default-features --features password",

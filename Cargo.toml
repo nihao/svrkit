@@ -4,7 +4,6 @@ members = [
     "crates/base/core",
     "crates/base/config",
     "crates/base/runtime",
-    "crates/base/workflow",
     "crates/security/auth",
     "crates/security/iam",
     "crates/web/http",
@@ -19,6 +18,7 @@ members = [
     "crates/ai/llm",
     "crates/ai/mcp-gateway",
     "crates/ext/notify",
+    "crates/ext/workflow",
     "xtask",
 ]
 
@@ -63,7 +63,7 @@ svrkit-runtime = { path = "crates/base/runtime", version = "0.3.0", default-feat
 svrkit-server = { path = "crates/web/server", version = "0.3.0" }
 svrkit-sqlite = { path = "crates/storage/sqlite", version = "0.3.0" }
 svrkit-testing = { path = "crates/web/testing", version = "0.3.0" }
-svrkit-workflow = { path = "crates/base/workflow", version = "0.3.0" }
+svrkit-workflow = { path = "crates/ext/workflow", version = "0.3.0", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -109,12 +109,12 @@ openapi-axum = ["openapi", "svrkit-openapi/axum"]
 openapi-utoipa = ["openapi", "svrkit-openapi/utoipa"]
 openapi-schemars = ["openapi", "svrkit-openapi/schemars"]
 openapi-scalar = ["openapi-axum", "svrkit-openapi/scalar"]
-sqlite = ["dep:svrkit-sqlite"]
-postgres = ["dep:svrkit-postgres"]
+sqlite = ["dep:svrkit-sqlite", "svrkit-workflow?/sqlite"]
+postgres = ["dep:svrkit-postgres", "svrkit-workflow?/postgres"]
 mcp-gateway = ["axum", "dep:svrkit-mcp-gateway"]
 notify = ["dep:svrkit-notify"]
 notify-http = ["notify", "http-client", "svrkit-notify/http"]
-workflow = ["dep:svrkit-workflow", "svrkit-sqlite?/workflow", "svrkit-postgres?/workflow"]
+workflow = ["dep:svrkit-workflow"]
 dotenv = ["svrkit-config/dotenv"]
 toml = ["svrkit-config/toml"]
 testing = ["axum", "dep:svrkit-testing"]

@@ -12,7 +12,10 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
     ("svrkit-auth", &["svrkit-core"]),
     ("svrkit-config", &["svrkit-core"]),
     ("svrkit-runtime", &["svrkit-core"]),
-    ("svrkit-workflow", &["svrkit-core"]),
+    (
+        "svrkit-workflow",
+        &["svrkit-core", "svrkit-sqlite", "svrkit-postgres"],
+    ),
     ("svrkit-http", &["svrkit-core"]),
     (
         "svrkit-axum",
@@ -55,23 +58,11 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
     ("svrkit-openapi", &["svrkit-core"]),
     (
         "svrkit-sqlite",
-        &[
-            "svrkit-core",
-            "svrkit-runtime",
-            "svrkit-auth",
-            "svrkit-iam",
-            "svrkit-workflow",
-        ],
+        &["svrkit-core", "svrkit-runtime", "svrkit-auth", "svrkit-iam"],
     ),
     (
         "svrkit-postgres",
-        &[
-            "svrkit-core",
-            "svrkit-runtime",
-            "svrkit-auth",
-            "svrkit-iam",
-            "svrkit-workflow",
-        ],
+        &["svrkit-core", "svrkit-runtime", "svrkit-auth", "svrkit-iam"],
     ),
     ("svrkit-iam", &["svrkit-core", "svrkit-auth"]),
     (
@@ -104,14 +95,8 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
     ("xtask", &[]),
 ];
 
-/// Pure L0 crates whose normal dependencies are audited under `SK-AR-02`.
-const PURE_CORE_CRATES: &[&str] = &[
-    "svrkit-core",
-    "svrkit-auth",
-    "svrkit-http",
-    "svrkit-iam",
-    "svrkit-workflow",
-];
+/// Pure L0/L1/L2 crates whose entire normal dependency set is audited under `SK-AR-02`.
+const PURE_CORE_CRATES: &[&str] = &["svrkit-core", "svrkit-auth", "svrkit-http", "svrkit-iam"];
 
 /// Explicitly permitted cross-group same-tier workspace edges under the directory-tier partial
 /// order `L0 base < L1 security < L2 {web, storage} < L3 {ai, ext}`.
@@ -248,6 +233,10 @@ const FORBIDDEN_DEFAULT_FACADE_TARGETS: &[&str] = &[
     "workflow",
     "dep:svrkit-workflow",
     "svrkit-workflow",
+    "svrkit-workflow/sqlite",
+    "svrkit-workflow?/sqlite",
+    "svrkit-workflow/postgres",
+    "svrkit-workflow?/postgres",
     "svrkit-sqlite/workflow",
     "svrkit-sqlite?/workflow",
     "svrkit-postgres/workflow",
@@ -476,6 +465,7 @@ pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
             "svrkit-openapi" => verify_openapi_features(pkg)?,
             "svrkit-http-client" => verify_http_client_features(pkg)?,
             "svrkit-notify" => verify_notify_features(pkg)?,
+            "svrkit-workflow" => verify_ext_sql_features(pkg)?,
             "svrkit-iam" => verify_iam_features(pkg)?,
             "svrkit-object-store" => verify_object_store_features(pkg)?,
             "svrkit-sqlite" => verify_sqlite_features(pkg)?,
@@ -704,6 +694,30 @@ fn verify_root_facade_features(pkg: &Package) -> Result<(), String> {
         }
     }
 
+    {
+        let (ext_feat, crate_name) = ("workflow", "svrkit-workflow");
+        let sqlite_target = format!("{crate_name}/sqlite");
+        let postgres_target = format!("{crate_name}/postgres");
+        if feature_enables_any(
+            &pkg.features,
+            ext_feat,
+            &[
+                "sqlite",
+                "postgres",
+                "dep:svrkit-sqlite",
+                "svrkit-sqlite",
+                "dep:svrkit-postgres",
+                "svrkit-postgres",
+                sqlite_target.as_str(),
+                postgres_target.as_str(),
+            ],
+        ) {
+            return Err(format!(
+                "root feature `{ext_feat}` must stay zero-Tokio without unconditionally enabling sqlite/postgres"
+            ));
+        }
+    }
+
     require_exact_features(pkg, ROOT_IAM_EXACT_FEATURES)
 }
 
@@ -871,6 +885,38 @@ fn verify_notify_features(pkg: &Package) -> Result<(), String> {
     Ok(())
 }
 
+fn verify_ext_sql_features(pkg: &Package) -> Result<(), String> {
+    require_optional_deps(
+        pkg,
+        &["svrkit-sqlite", "svrkit-postgres", "rusqlite", "sqlx"],
+    )?;
+    if feature_enables_any(
+        &pkg.features,
+        "default",
+        &[
+            "sqlite",
+            "postgres",
+            "dep:svrkit-sqlite",
+            "svrkit-sqlite",
+            "dep:svrkit-postgres",
+            "svrkit-postgres",
+        ],
+    ) {
+        return Err(format!(
+            "SK-AR-01 violation: `{}` default features must not enable `sqlite` / `postgres`",
+            pkg.name
+        ));
+    }
+    require_exact_features(
+        pkg,
+        &[
+            ("default", &[]),
+            ("sqlite", &["dep:svrkit-sqlite"]),
+            ("postgres", &["dep:svrkit-postgres"]),
+        ],
+    )
+}
+
 fn verify_iam_features(pkg: &Package) -> Result<(), String> {
     require_optional_deps(pkg, &["svrkit-auth", "svrkit-core", "argon2", "secrecy"])?;
     for dep in pkg
@@ -1026,7 +1072,7 @@ fn verify_axum_iam_feature_gating(pkg: &Package, dep: &Dependency) -> Result<(),
 }
 
 fn verify_sqlite_features(pkg: &Package) -> Result<(), String> {
-    require_optional_deps(pkg, &["svrkit-auth", "svrkit-iam", "svrkit-workflow"])?;
+    require_optional_deps(pkg, &["svrkit-auth", "svrkit-iam"])?;
     if feature_enables_any(
         &pkg.features,
         "default",
@@ -1038,14 +1084,10 @@ fn verify_sqlite_features(pkg: &Package) -> Result<(), String> {
             "svrkit-iam",
             "dep:svrkit-auth",
             "svrkit-auth",
-            "workflow",
-            "dep:svrkit-workflow",
-            "svrkit-workflow",
         ],
     ) {
         return Err(
-            "SK-AR-01 violation: `svrkit-sqlite` default features must not enable `iam` / `workflow`"
-                .to_owned(),
+            "SK-AR-01 violation: `svrkit-sqlite` default features must not enable `iam`".to_owned(),
         );
     }
     if pkg.features.contains_key("iam")
@@ -1068,7 +1110,7 @@ fn verify_sqlite_features(pkg: &Package) -> Result<(), String> {
 }
 
 fn verify_postgres_features(pkg: &Package) -> Result<(), String> {
-    require_optional_deps(pkg, &["svrkit-auth", "svrkit-iam", "svrkit-workflow"])?;
+    require_optional_deps(pkg, &["svrkit-auth", "svrkit-iam"])?;
     if feature_enables_any(
         &pkg.features,
         "default",
@@ -1080,13 +1122,10 @@ fn verify_postgres_features(pkg: &Package) -> Result<(), String> {
             "svrkit-iam",
             "dep:svrkit-auth",
             "svrkit-auth",
-            "workflow",
-            "dep:svrkit-workflow",
-            "svrkit-workflow",
         ],
     ) {
         return Err(
-            "SK-AR-01 violation: `svrkit-postgres` default features must not enable `iam` / `workflow`"
+            "SK-AR-01 violation: `svrkit-postgres` default features must not enable `iam`"
                 .to_owned(),
         );
     }
@@ -1887,6 +1926,75 @@ mod tests {
         assert_dag_err("svrkit-http-client", |p| {
             p.features.remove("oidc");
         });
+        assert_dag_err("svrkit-workflow", |p| {
+            dep_mut(p, "svrkit-sqlite").optional = false;
+        });
+        assert_dag_err("svrkit-workflow", |p| {
+            p.features
+                .get_mut("default")
+                .expect("default")
+                .push("sqlite".into());
+        });
+        assert_dag_err("svrkit-sqlite", |p| add_dep(p, "svrkit-workflow"));
+        assert_dag_err("svrkit-postgres", |p| add_dep(p, "svrkit-workflow"));
+        assert_dag_err("svrkit-notify", |p| add_dep(p, "svrkit-workflow"));
+
+        for pkg in base.workspace_packages() {
+            if pkg.name != "svrkit" && pkg.name != "xtask" {
+                assert!(
+                    crate_directory_tier(&pkg.manifest_path)
+                        .expect("valid tier")
+                        .is_some(),
+                    "expected directory tier for `{}` (`{}`)",
+                    pkg.name,
+                    pkg.manifest_path.display()
+                );
+            }
+        }
+        assert_eq!(
+            crate_directory_tier(Path::new("/ws/crates/ext/workflow/Cargo.toml")).unwrap(),
+            Some((3, "ext"))
+        );
+        assert_eq!(
+            crate_directory_tier(Path::new("/ws/crates/ext/notify/Cargo.toml")).unwrap(),
+            Some((3, "ext"))
+        );
+        assert!(crate_directory_tier(Path::new("/ws/crates/engine/workflow/Cargo.toml")).is_err());
+        assert!(
+            verify_directory_tier_edge(
+                "svrkit-workflow",
+                (3, "ext"),
+                "svrkit-sqlite",
+                (2, "storage")
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_directory_tier_edge(
+                "svrkit-object-store",
+                (2, "storage"),
+                "svrkit-http-client",
+                (2, "web")
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_directory_tier_edge(
+                "svrkit-sqlite",
+                (2, "storage"),
+                "svrkit-workflow",
+                (3, "ext")
+            )
+            .is_err()
+        );
+        assert!(
+            verify_directory_tier_edge("svrkit-notify", (3, "ext"), "svrkit-workflow", (3, "ext"))
+                .is_err()
+        );
+        assert!(
+            verify_directory_tier_edge("svrkit-core", (0, "base"), "svrkit-auth", (1, "security"))
+                .is_err()
+        );
 
         // Pure-core dep & required target negative mutations.
         for forbidden in ["oauth2", "getrandom"] {

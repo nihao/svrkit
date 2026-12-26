@@ -17,8 +17,6 @@ pub mod sqlstate;
 pub mod timestamp;
 #[doc(hidden)]
 pub mod unnest;
-#[cfg(feature = "workflow")]
-pub mod workflow;
 
 pub use error::{PgError, PgSqlxError};
 #[cfg(feature = "iam-access")]
@@ -68,10 +66,6 @@ pub use roles::{
 };
 pub use sqlstate::{classify_sqlstate, classify_sqlstate_in_phase};
 pub use timestamp::{PG_EPOCH_UNIX_MICROS, PgTimestamp};
-#[cfg(feature = "workflow")]
-pub use workflow::{
-    PgWorkflowError, PgWorkflowStore, WORKFLOW_EVENTS_TABLE, WORKFLOW_INSTANCES_TABLE,
-};
 
 /// Re-exported `sqlx` crate for downstream callers sharing the exact PostgreSQL driver version.
 pub use sqlx;

@@ -1,24 +1,19 @@
-//! Schema-qualified PostgreSQL persistence adapter for [`svrkit_workflow::ApprovalInstance`]
-//! snapshots and structured [`svrkit_workflow::ApprovalEvent`] audit trails.
+//! Schema-qualified PostgreSQL persistence adapter for [`crate::ApprovalInstance`]
+//! snapshots and structured [`crate::ApprovalEvent`] audit trails.
 //!
 //! All SQL statements use schema-qualified tables (`"{schema}"."{table}"`) so operations work
-//! cleanly under [`crate::PgPoolConfig::hardened`] (`search_path = pg_catalog`).
+//! cleanly under [`svrkit_postgres::PgPoolConfig::hardened`] (`search_path = pg_catalog`).
 
-use sqlx::{Postgres, Transaction};
 use svrkit_core::{ClassifyRetry, DataIntegrityError, EpochMs, RetryClass, contains_corrupt_fact};
-use svrkit_workflow::{
-    ApprovalEvent, ApprovalEventKind, ApprovalInstance, ApprovalStatus, ApprovalTransition,
+use svrkit_postgres::sqlx::{self, Postgres, Transaction};
+use svrkit_postgres::{
+    IdentifierError, PgTimestamp, QualifiedTable, classify_sqlx_error, validate_pg_identifier,
 };
 
-use crate::pure::{IdentifierError, QualifiedTable, validate_pg_identifier};
-use crate::retry::classify_sqlx_error;
-use crate::timestamp::PgTimestamp;
-
-/// Default PostgreSQL table name for persisted workflow instances.
-pub const WORKFLOW_INSTANCES_TABLE: &str = "workflow_instances";
-
-/// Default PostgreSQL table name for persisted workflow audit events.
-pub const WORKFLOW_EVENTS_TABLE: &str = "workflow_events";
+use crate::pure::{
+    ApprovalEvent, ApprovalEventKind, ApprovalInstance, ApprovalStatus, ApprovalTransition,
+};
+pub use crate::pure::{WORKFLOW_EVENTS_TABLE, WORKFLOW_INSTANCES_TABLE};
 
 type PgWorkflowEventRow = (
     i64,

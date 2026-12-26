@@ -250,10 +250,15 @@ pub fn is_db_adapter_source_path(rel: &Path) -> bool {
         return false;
     }
     let parts = path_components(rel);
-    matches!(
-        split_crate_src_path(&parts),
-        Some(("sqlite" | "postgres", _))
-    )
+    match split_crate_src_path(&parts) {
+        Some(("sqlite" | "postgres", _)) => true,
+        Some((_, ["sqlite.rs" | "postgres.rs"])) | Some((_, ["sqlite" | "postgres", ..]))
+            if parts.get(1) == Some(&"ext") =>
+        {
+            true
+        }
+        _ => false,
+    }
 }
 
 pub fn is_pure_core_source_path(rel: &Path) -> bool {
@@ -264,7 +269,7 @@ pub fn is_pure_core_source_path(rel: &Path) -> bool {
 
     if let Some((crate_dir, src_rel)) = split_crate_src_path(&parts) {
         match (crate_dir, src_rel) {
-            ("core" | "auth" | "http" | "iam" | "workflow", _)
+            ("core" | "auth" | "http" | "iam", _)
             | ("config", ["template.rs"])
             | ("http-client", ["url.rs" | "retry.rs"])
             | ("llm", ["chat.rs" | "sse.rs"])
@@ -1473,6 +1478,9 @@ mod tests {
             "crates/ai/mcp-gateway/src/protocol/codec.rs",
             "crates/ext/notify/src/pure/mod.rs",
             "crates/ext/notify/src/pure/signing.rs",
+            "crates/ext/workflow/src/pure/mod.rs",
+            "crates/ext/workflow/src/pure/fsm.rs",
+            "crates/ext/workflow/src/pure/approval.rs",
         ] {
             assert!(
                 is_pure_core_source_path(Path::new(included)),
@@ -1494,6 +1502,8 @@ mod tests {
             "crates/security/iam/tests/contracts.rs",
             "crates/web/testing/src/lib.rs",
             "crates/ext/notify/src/providers/webhook.rs",
+            "crates/ext/workflow/src/sqlite.rs",
+            "crates/ext/workflow/src/postgres.rs",
         ] {
             assert!(
                 !is_pure_core_source_path(Path::new(excluded)),
@@ -1520,6 +1530,15 @@ mod tests {
         )));
         assert!(is_db_adapter_source_path(Path::new(
             "crates/storage/postgres/src/pool.rs"
+        )));
+        assert!(is_db_adapter_source_path(Path::new(
+            "crates/ext/workflow/src/sqlite.rs"
+        )));
+        assert!(is_db_adapter_source_path(Path::new(
+            "crates/ext/workflow/src/postgres.rs"
+        )));
+        assert!(!is_db_adapter_source_path(Path::new(
+            "crates/ext/workflow/src/pure/fsm.rs"
         )));
         assert!(!is_db_adapter_source_path(Path::new(
             "crates/storage/postgres/tests/postgres.rs"
@@ -1562,6 +1581,8 @@ mod tests {
             "crates/storage/object-store/src/pure/list.rs",
             "crates/ai/mcp-gateway/src/gateway.rs",
             "crates/ext/notify/src/pure/signing.rs",
+            "crates/ext/workflow/src/pure/fsm.rs",
+            "crates/ext/workflow/src/sqlite.rs",
         ] {
             assert!(rels.contains(Path::new(expected)), "missing `{expected}`");
         }
@@ -1623,6 +1644,18 @@ mod tests {
             audit_db_http_isolation_source,
             "crates/storage/sqlite/src/idempotency.rs",
             "use svrkit_http::IdempotencyMismatchPolicy;",
+        );
+        assert_catches(
+            is_db_adapter_source_path,
+            audit_db_http_isolation_source,
+            "crates/ext/workflow/src/sqlite.rs",
+            "use svrkit_http::ProblemDetails;",
+        );
+        assert_catches(
+            is_pure_core_source_path,
+            audit_pure_core_source,
+            "crates/ext/workflow/src/pure/fsm.rs",
+            "use tokio::sync::Mutex;",
         );
         assert_catches(
             |p| !is_test_source_path(p),

@@ -1,5 +1,5 @@
-//! In-transaction SQLite persistence adapter for [`svrkit_workflow::ApprovalInstance`] snapshots
-//! and structured [`svrkit_workflow::ApprovalEvent`] audit trails.
+//! In-transaction SQLite persistence adapter for [`crate::ApprovalInstance`] snapshots
+//! and structured [`crate::ApprovalEvent`] audit trails.
 //!
 //! # Contract
 //! - **Caller-owned schema**: explicitly include [`WORKFLOW_SCHEMA_DDL`] or
@@ -8,20 +8,14 @@
 //!   `version = expected_version` before updating and returns [`SqliteWorkflowError::VersionConflict`]
 //!   on concurrent mutation.
 
-use rusqlite::{OptionalExtension as _, Transaction, params};
 use svrkit_core::{ClassifyRetry, DataIntegrityError, EpochMs, RetryClass, contains_corrupt_fact};
-use svrkit_workflow::{
+use svrkit_sqlite::rusqlite::{self, OptionalExtension as _, Transaction, params};
+use svrkit_sqlite::{Migration, SqliteError, classify_sqlite_error_chain};
+
+use crate::pure::{
     ApprovalEvent, ApprovalEventKind, ApprovalInstance, ApprovalStatus, ApprovalTransition,
 };
-
-use crate::error::{SqliteError, classify_sqlite_error_chain};
-use crate::pure::Migration;
-
-/// Canonical SQLite table name for persisted approval workflow instances.
-pub const WORKFLOW_INSTANCES_TABLE: &str = "workflow_instances";
-
-/// Canonical SQLite table name for persisted workflow audit events.
-pub const WORKFLOW_EVENTS_TABLE: &str = "workflow_events";
+pub use crate::pure::{WORKFLOW_EVENTS_TABLE, WORKFLOW_INSTANCES_TABLE};
 
 /// Explicit DDL for `workflow_instances` and `workflow_events` tables and indexes.
 pub const WORKFLOW_SCHEMA_DDL: &str = "\
@@ -349,12 +343,12 @@ fn insert_event(tx: &Transaction<'_>, event: &ApprovalEvent) -> Result<(), Sqlit
 
 #[cfg(test)]
 mod tests {
-    use svrkit_workflow::{
-        ApprovalCommand, ApprovalPolicy, ApprovalStepMode, ApprovalStepSpec, TimeoutAction,
-    };
+    use svrkit_sqlite::SqlitePool;
 
     use super::*;
-    use crate::SqlitePool;
+    use crate::pure::{
+        ApprovalCommand, ApprovalPolicy, ApprovalStepMode, ApprovalStepSpec, TimeoutAction,
+    };
 
     #[test]
     fn sqlite_workflow_persists_transitions_detects_version_conflict_and_finds_overdue() {
