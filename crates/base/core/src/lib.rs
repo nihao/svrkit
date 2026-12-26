@@ -10,6 +10,7 @@
 
 pub mod crypto;
 pub mod error;
+pub mod future;
 pub mod id;
 pub mod idempotency;
 pub mod money;
@@ -24,13 +25,15 @@ pub use error::{
     DiagnosticRedactor, ErrorDefinition, ErrorExposure, ErrorKind, InvalidParameter,
     SafeDiagnostic, ValidationErrors, format_safe_diagnostic,
 };
+pub use future::BoxFuture;
 pub use id::{IdFormatError, MAX_ID_LEN, TypedId, is_valid_token};
 pub use idempotency::{
     DigestBindingOutcome, GLOBAL_SCOPE_KIND, IdempotencyKey, IdempotencyKeyCharset,
     IdempotencyKeyError, IdempotencyOutcome, IdempotencyPolicy, IdempotencyScope,
-    IdempotencyScopeError, MAX_PRINTABLE_IDEMPOTENCY_KEY_LEN, MAX_SAFE_IDEMPOTENCY_KEY_LEN,
-    MAX_SCOPE_KEY_LEN, MAX_SCOPE_KIND_LEN, StoredIdempotencyRecord, compute_payload_sha256,
-    compute_payload_sha256_bytes, evaluate_digest_binding, evaluate_idempotency_replay,
+    IdempotencyScopeError, IdempotentExecution, MAX_PRINTABLE_IDEMPOTENCY_KEY_LEN,
+    MAX_SAFE_IDEMPOTENCY_KEY_LEN, MAX_SCOPE_KEY_LEN, MAX_SCOPE_KIND_LEN, StoredIdempotencyRecord,
+    compute_payload_sha256, compute_payload_sha256_bytes, evaluate_digest_binding,
+    evaluate_idempotency_replay,
 };
 pub use money::{
     BasisPoints, CurrencyCode, MAX_BASIS_POINTS, MinorAmount, Money, MoneyError,

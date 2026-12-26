@@ -382,6 +382,53 @@ impl<T> IdempotencyOutcome<T> {
     }
 }
 
+/// Pure, protocol-agnostic outcome of executing a transactional idempotent operation.
+///
+/// Shared across storage adapters (`SqliteIdempotencyStore`, `PgIdempotencyStore`) so callers
+/// match on a single canonical three-branch outcome without turning business mismatch into `Err`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdempotentExecution<R> {
+    /// Fresh mutation ran and its receipt was persisted in the active transaction.
+    Executed(R),
+    /// Stored receipt matched `(operation/resource_kind, digest)`; work was not executed.
+    Replayed(R),
+    /// Stored receipt bound the key to a different operation or digest; work was not executed.
+    Mismatch,
+}
+
+impl<R> IdempotentExecution<R> {
+    #[must_use]
+    pub const fn is_executed(&self) -> bool {
+        matches!(self, Self::Executed(_))
+    }
+
+    #[must_use]
+    pub const fn is_replayed(&self) -> bool {
+        matches!(self, Self::Replayed(_))
+    }
+
+    #[must_use]
+    pub const fn is_mismatch(&self) -> bool {
+        matches!(self, Self::Mismatch)
+    }
+
+    #[must_use]
+    pub const fn receipt(&self) -> Option<&R> {
+        match self {
+            Self::Executed(receipt) | Self::Replayed(receipt) => Some(receipt),
+            Self::Mismatch => None,
+        }
+    }
+
+    #[must_use]
+    pub fn into_receipt(self) -> Option<R> {
+        match self {
+            Self::Executed(receipt) | Self::Replayed(receipt) => Some(receipt),
+            Self::Mismatch => None,
+        }
+    }
+}
+
 /// Pure, protocol-agnostic decision from validating a stored binary 32-byte digest binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DigestBindingOutcome {
