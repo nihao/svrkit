@@ -151,4 +151,20 @@ impl SqlIamStore {
             super::ddl::IAM_AUTHZ_AUDIT_SCHEMA_DDL,
         )
     }
+
+    #[cfg(feature = "access")]
+    #[must_use]
+    pub const fn grants_schema_ddl(&self) -> &'static str {
+        super::ddl::IAM_GRANTS_SCHEMA_DDL
+    }
+
+    #[cfg(feature = "access")]
+    #[must_use]
+    pub const fn grants_migration(&self, version: i64) -> Migration {
+        Migration::new(
+            version,
+            "create_iam_grants",
+            super::ddl::IAM_GRANTS_SCHEMA_DDL,
+        )
+    }
 }

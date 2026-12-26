@@ -30,17 +30,18 @@ async fn postgres_iam_store_passes_shared_contracts() {
         .await
         .expect("connect");
     let iam = SqlIamStore::new();
-    db.migrate(&[iam.identity_migration(1), iam.authz_audit_migration(2)])
-        .await
-        .expect("migrate");
+    db.migrate(&[
+        iam.identity_migration(1),
+        iam.authz_audit_migration(2),
+        iam.grants_migration(3),
+    ])
+    .await
+    .expect("migrate");
 
     let store = SqlIamPoolStore::new(db.clone());
-    svrkit_iam::testing::contract::run_identity_contract(&store, &store)
+    svrkit_iam::testing::contract::run_all(&store)
         .await
-        .expect("PG identity contract");
-    svrkit_iam::testing::contract::run_audit_contract(&store)
-        .await
-        .expect("PG audit contract");
+        .expect("PG full IAM contract");
 
     db.close().await;
     svrkit_db::sqlx::raw_sql(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE;"))

@@ -10,16 +10,18 @@ use crate::identity::{
     IdentityBinding, VerifiedIdentity,
     account::{AccountRecord, AccountStatus, AccountTransition, ExternalIdentityLink},
 };
-#[cfg(feature = "access")]
-use crate::port::AuditSink;
 #[cfg(any(feature = "identity", feature = "access"))]
 use crate::port::IamStoreError;
 #[cfg(feature = "identity")]
 use crate::port::{
     AccountStore, NewSession, RefreshRotationOutcome, RotateRefreshCommand, SessionStore,
 };
+#[cfg(feature = "access")]
+use crate::port::{AuditSink, GrantStore, OwnedPrincipalSnapshot};
+#[cfg(any(feature = "identity", feature = "access"))]
+use crate::principal::PrincipalId;
 #[cfg(feature = "identity")]
-use crate::principal::{PrincipalId, PrincipalKind, PrincipalSource};
+use crate::principal::{PrincipalKind, PrincipalSource};
 #[cfg(feature = "identity")]
 use svrkit_core::EpochMs;
 
@@ -30,7 +32,7 @@ use super::store::SqlIamError;
 use super::store::SqlIamStore;
 
 /// Pool-backed SQLite/PostgreSQL IAM adapter implementing [`AccountStore`], [`SessionStore`],
-/// and [`AuditSink`] with atomic per-operation transactions.
+/// [`GrantStore`], and [`AuditSink`] with atomic per-operation transactions.
 #[derive(Debug, Clone)]
 pub struct SqlIamPoolStore {
     db: Db,
@@ -270,5 +272,31 @@ impl AuditSink for SqlIamPoolStore {
             .store
             .list_authz_audit_events_for_actor(&mut tx, actor_id, limit_i64)
             .await?)
+    }
+}
+
+#[cfg(feature = "access")]
+impl GrantStore for SqlIamPoolStore {
+    async fn load_principal_snapshot(
+        &self,
+        principal_id: &PrincipalId,
+    ) -> Result<Option<OwnedPrincipalSnapshot>, IamStoreError> {
+        let mut tx = self.db.begin_read().await.map_err(SqlIamError::from)?;
+        Ok(self
+            .store
+            .load_principal_snapshot(&mut tx, principal_id)
+            .await?)
+    }
+
+    async fn replace_principal_grants(
+        &self,
+        snapshot: OwnedPrincipalSnapshot,
+    ) -> Result<(), IamStoreError> {
+        let mut tx = self.db.begin().await.map_err(SqlIamError::from)?;
+        self.store
+            .replace_principal_grants(&mut tx, &snapshot)
+            .await?;
+        tx.commit().await.map_err(SqlIamError::from)?;
+        Ok(())
     }
 }

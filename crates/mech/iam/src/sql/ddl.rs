@@ -71,3 +71,28 @@ CREATE INDEX IF NOT EXISTS idx_iam_authz_audit_events_occurred_at
     ON iam_authz_audit_events (occurred_at_ms);
 CREATE INDEX IF NOT EXISTS idx_iam_authz_audit_events_actor_occurred_at
     ON iam_authz_audit_events (actor_id, occurred_at_ms);";
+
+/// Explicit idempotent DDL creating `iam_principal_snapshots` and `iam_grants` across both SQLite
+/// and PostgreSQL.
+#[cfg(feature = "access")]
+pub const IAM_GRANTS_SCHEMA_DDL: &str = "\
+CREATE TABLE IF NOT EXISTS iam_principal_snapshots (
+    principal_id TEXT PRIMARY KEY,
+    active BOOLEAN NOT NULL,
+    revoked BOOLEAN NOT NULL
+);
+CREATE TABLE IF NOT EXISTS iam_grants (
+    principal_id TEXT NOT NULL REFERENCES iam_principal_snapshots(principal_id) ON DELETE CASCADE,
+    grant_idx BIGINT NOT NULL CHECK (grant_idx >= 0),
+    source_kind TEXT NOT NULL,
+    source_name TEXT NOT NULL,
+    scope_kind TEXT NOT NULL,
+    scope_id TEXT,
+    actions_json TEXT NOT NULL,
+    revoked BOOLEAN NOT NULL DEFAULT FALSE,
+    not_before_ms BIGINT,
+    expires_at_ms BIGINT,
+    PRIMARY KEY (principal_id, grant_idx)
+);
+CREATE INDEX IF NOT EXISTS idx_iam_grants_principal
+    ON iam_grants (principal_id);";
