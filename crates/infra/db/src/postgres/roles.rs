@@ -549,3 +549,65 @@ pub async fn assert_runtime_role(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declarative_table_privilege_policy_validates_and_rejects_malformed_identifiers() {
+        let policy = DbPrivilegePolicy::new()
+            .with_managed_schemas(["app", "ledger"])
+            .with_required_usage_schemas(["app", "ledger"])
+            .with_read_only_tables(["app._schema_migrations"])
+            .with_append_only_tables(["app.idempotency_receipts"])
+            .with_insert_update_tables(["ledger.stateful_entities"])
+            .with_table_rule("ledger.status_cache", TablePrivileges::MUTABLE);
+        policy.validate().expect("valid declarative policy");
+        assert_eq!(
+            policy.table_rules,
+            vec![
+                TablePrivilegeRule::new("ledger.stateful_entities", TablePrivileges::INSERT_UPDATE,),
+                TablePrivilegeRule::new("ledger.status_cache", TablePrivileges::MUTABLE),
+            ]
+        );
+
+        let bad_schema = DbPrivilegePolicy::new().with_managed_schemas(["BadSchema"]);
+        assert!(bad_schema.validate().is_err());
+
+        let bad_table =
+            DbPrivilegePolicy::new().with_table_rule("unqualified", TablePrivileges::READ_ONLY);
+        assert!(bad_table.validate().is_err());
+    }
+
+    #[test]
+    fn role_verification_report_surfaces_every_failed_invariant() {
+        let mut report = RoleVerificationReport {
+            search_path_pinned: true,
+            role_attributes_bounded: true,
+            not_database_owner: true,
+            no_database_temp_privilege: true,
+            no_role_inheritance: true,
+            session_replication_role_locked: true,
+            managed_schemas_bounded: true,
+            required_usage_schemas_ok: true,
+            forbidden_schemas_ok: true,
+            read_only_tables_ok: true,
+            append_only_tables_ok: true,
+            mutable_tables_ok: true,
+            forbidden_tables_ok: true,
+            table_rules_ok: true,
+            no_dangerous_table_privs: true,
+        };
+        assert!(report.is_valid());
+        assert!(report.violations().is_empty());
+
+        report.search_path_pinned = false;
+        report.table_rules_ok = false;
+        assert!(!report.is_valid());
+        assert_eq!(
+            report.violations(),
+            vec!["search_path_pinned", "table_rules_ok"]
+        );
+    }
+}
