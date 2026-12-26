@@ -42,7 +42,7 @@ async fn pg_payment_for_update_prevents_concurrent_over_refund() {
         .await
         .expect("ddl");
 
-    let t0 = EpochMs(1_700_000_000_000);
+    let t0 = EpochMs::from_millis(1_700_000_000_000);
     let amt = NonNegativeMinorAmount::new(1_000).expect("1000");
 
     let mut tx = pool.begin().await.expect("tx");
@@ -92,7 +92,7 @@ async fn pg_payment_for_update_prevents_concurrent_over_refund() {
                     &format!("rf-pg-{idx}"),
                     &format!("mrn-pg-{idx}"),
                     NonNegativeMinorAmount::new(600).expect("600"),
-                    EpochMs(1_700_000_005_000),
+                    EpochMs::from_millis(1_700_000_005_000),
                 )
                 .await;
             match res {

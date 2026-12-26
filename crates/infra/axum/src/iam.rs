@@ -660,7 +660,7 @@ where
         Box::pin(async move {
             match authenticator.authenticate(req.headers()).await {
                 AuthLookupOutcome::Verified(fact) => {
-                    let now = EpochMs(config.clock.now_millis());
+                    let now = EpochMs::from_millis(config.clock.now_millis());
                     match evaluate_identity(
                         &fact.as_fact(),
                         config.expected_binding.as_binding(),

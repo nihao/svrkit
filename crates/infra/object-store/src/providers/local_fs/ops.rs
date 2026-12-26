@@ -65,7 +65,7 @@ fn modified_epoch_ms(meta: &fs::Metadata) -> Option<EpochMs> {
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .map(EpochMs)
+        .map(EpochMs::from_millis)
 }
 
 pub(super) fn verify_root_intact(root: &Path) -> Result<(), StorageError> {

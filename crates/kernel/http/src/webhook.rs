@@ -133,8 +133,8 @@ impl ReplayWindow {
         now: EpochMs,
     ) -> Result<(), WebhookVerificationError> {
         let skew = now
-            .as_ms()
-            .saturating_sub(timestamp.as_ms())
+            .as_millis()
+            .saturating_sub(timestamp.as_millis())
             .saturating_abs();
         if skew > self.max_skew_ms.max(0) {
             return Err(WebhookVerificationError::TimestampOutOfWindow);
@@ -391,15 +391,18 @@ mod tests {
         ];
         let headers = WebhookHeaders::from_pairs(&pairs);
         let meta = verifier
-            .verify(&headers, body, EpochMs(1_700_000_120_000))
+            .verify(&headers, body, EpochMs::from_millis(1_700_000_120_000))
             .expect("rotated secret accepted");
         assert_eq!(meta.provider, "demo-hook");
         assert_eq!(meta.event_id.as_deref(), Some("evt_123"));
-        assert_eq!(meta.timestamp, Some(EpochMs(1_700_000_000_000)));
+        assert_eq!(
+            meta.timestamp,
+            Some(EpochMs::from_millis(1_700_000_000_000))
+        );
 
         // Replay window violation fails closed.
         assert_eq!(
-            verifier.verify(&headers, body, EpochMs(1_700_000_301_000)),
+            verifier.verify(&headers, body, EpochMs::from_millis(1_700_000_301_000)),
             Err(WebhookVerificationError::TimestampOutOfWindow)
         );
 
@@ -408,7 +411,7 @@ mod tests {
             verifier.verify(
                 &headers,
                 br#"{"type":"tampered"}"#,
-                EpochMs(1_700_000_010_000)
+                EpochMs::from_millis(1_700_000_010_000)
             ),
             Err(WebhookVerificationError::InvalidSignature)
         );
@@ -422,7 +425,7 @@ mod tests {
             verifier.verify(
                 &WebhookHeaders::from_pairs(&dup_pairs),
                 body,
-                EpochMs(1_700_000_010_000)
+                EpochMs::from_millis(1_700_000_010_000)
             ),
             Err(WebhookVerificationError::DuplicateHeader {
                 header: DEFAULT_WEBHOOK_SIGNATURE_HEADER,

@@ -156,7 +156,7 @@ impl SqliteLedgerStore {
                 spec.currency.as_str(),
                 spec.normal_balance.as_str(),
                 spec.balance_policy.as_str(),
-                now.as_ms(),
+                now.as_millis(),
             ],
         )?;
         if inserted == 0 {
@@ -322,7 +322,7 @@ impl SqliteLedgerStore {
             "UPDATE ledger_accounts
              SET held_minor = ?1, version = version + 1, updated_at_ms = ?2
              WHERE account_id = ?3",
-            params![plan.next_held_minor, now.as_ms(), account.account_id],
+            params![plan.next_held_minor, now.as_millis(), account.account_id],
         )?;
         tx.execute(
             "INSERT INTO ledger_holds (
@@ -335,8 +335,8 @@ impl SqliteLedgerStore {
                 plan.hold.account_id,
                 plan.hold.currency.as_str(),
                 plan.hold.amount.as_i64(),
-                plan.hold.expires_at.map(EpochMs::as_ms),
-                now.as_ms(),
+                plan.hold.expires_at.map(EpochMs::as_millis),
+                now.as_millis(),
             ],
         )?;
         Ok(plan.hold)
@@ -407,7 +407,11 @@ impl SqliteLedgerStore {
             "UPDATE ledger_accounts
              SET held_minor = ?1, version = version + 1, updated_at_ms = ?2
              WHERE account_id = ?3",
-            params![plan.next_held_minor, now.as_ms(), held_account.account_id],
+            params![
+                plan.next_held_minor,
+                now.as_millis(),
+                held_account.account_id
+            ],
         )?;
         let posted = Self::post_validated_journal(tx, &plan.journal)?;
         tx.execute(
@@ -418,7 +422,7 @@ impl SqliteLedgerStore {
                 plan.next_hold.status.as_str(),
                 plan.next_hold.captured_minor,
                 plan.next_hold.released_minor,
-                now.as_ms(),
+                now.as_millis(),
                 plan.next_hold.hold_id,
             ],
         )?;
@@ -448,7 +452,11 @@ impl SqliteLedgerStore {
             "UPDATE ledger_accounts
              SET held_minor = ?1, version = version + 1, updated_at_ms = ?2
              WHERE account_id = ?3",
-            params![plan.next_held_minor, now.as_ms(), held_account.account_id],
+            params![
+                plan.next_held_minor,
+                now.as_millis(),
+                held_account.account_id
+            ],
         )?;
         tx.execute(
             "UPDATE ledger_holds
@@ -457,7 +465,7 @@ impl SqliteLedgerStore {
             params![
                 plan.next_hold.status.as_str(),
                 plan.next_hold.released_minor,
-                now.as_ms(),
+                now.as_millis(),
                 plan.next_hold.hold_id,
             ],
         )?;
@@ -517,7 +525,7 @@ impl SqliteLedgerStore {
                 validated.payload_sha256(),
                 draft.reverses_journal_id,
                 metadata_json,
-                draft.occurred_at.as_ms(),
+                draft.occurred_at.as_millis(),
             ],
         )?;
 
@@ -543,7 +551,7 @@ impl SqliteLedgerStore {
                 "UPDATE ledger_accounts
                  SET balance_minor = ?1, version = version + 1, updated_at_ms = ?2
                  WHERE account_id = ?3",
-                params![new_balance_minor, draft.occurred_at.as_ms(), account_id],
+                params![new_balance_minor, draft.occurred_at.as_millis(), account_id],
             )?;
         }
 
@@ -604,8 +612,8 @@ fn parse_account_row(row: RawAccountRow) -> Result<LedgerAccount, SqliteLedgerEr
         balance_minor: balance,
         held_minor: held,
         version,
-        created_at: EpochMs(created),
-        updated_at: EpochMs(updated),
+        created_at: EpochMs::from_millis(created),
+        updated_at: EpochMs::from_millis(updated),
     };
     let _ = acct.available_minor()?;
     Ok(acct)
@@ -689,7 +697,7 @@ fn hydrate_journal(
         lines,
         reverses_journal_id,
         metadata,
-        occurred_at: EpochMs(occurred_ms),
+        occurred_at: EpochMs::from_millis(occurred_ms),
     })
 }
 
@@ -773,9 +781,9 @@ fn parse_hold_row(row: RawHoldRow) -> Result<LedgerHold, SqliteLedgerError> {
         captured_minor,
         released_minor,
         status,
-        expires_at: expires_at_ms.map(EpochMs),
-        created_at: EpochMs(created_ms),
-        updated_at: EpochMs(updated_ms),
+        expires_at: expires_at_ms.map(EpochMs::from_millis),
+        created_at: EpochMs::from_millis(created_ms),
+        updated_at: EpochMs::from_millis(updated_ms),
     };
     hold.verify_integrity()?;
     Ok(hold)
@@ -793,7 +801,7 @@ mod tests {
         pool.migrate(&[ledger_schema_migration(1)])
             .expect("migrate");
 
-        let t0 = EpochMs(1_700_000_000_000);
+        let t0 = EpochMs::from_millis(1_700_000_000_000);
         let clearing = NewLedgerAccount::new(
             "clearing:cny",
             CurrencyCode::CNY,
@@ -886,7 +894,7 @@ mod tests {
                 "rev:platform",
                 "j-cap-1",
                 "jk-cap-1",
-                EpochMs(t0.as_ms() + 1_000),
+                EpochMs::from_millis(t0.as_millis() + 1_000),
             )?;
             assert_eq!(captured.status, HoldStatus::Captured);
             assert_eq!(captured.captured_minor, 400);
@@ -899,7 +907,7 @@ mod tests {
                 "j-cap-1",
                 "j-rev-1",
                 "jk-rev-1",
-                EpochMs(t0.as_ms() + 2_000),
+                EpochMs::from_millis(t0.as_millis() + 2_000),
             )?;
             assert!(!rev_out.is_replayed());
             Ok(())

@@ -311,7 +311,10 @@ mod tests {
         assert_eq!(decoded.status, AccountStatus::Active);
         assert_eq!(decoded.version, 2);
         assert_eq!(decoded.auth_version, 3);
-        assert_eq!(decoded.revocation_watermark, Some(EpochMs(10_000)));
+        assert_eq!(
+            decoded.revocation_watermark,
+            Some(EpochMs::from_millis(10_000))
+        );
 
         let bad_accounts = [
             AccountDbRow {
@@ -367,7 +370,7 @@ mod tests {
             base_access.clone(),
             binding,
             PrincipalSource::OpaqueSession,
-            EpochMs(10_000),
+            EpochMs::from_millis(10_000),
         )
         .expect("active session must verify");
         assert_eq!(verified.principal().id.as_str(), "acct-42");
@@ -388,7 +391,7 @@ mod tests {
                 orphan_access,
                 binding,
                 PrincipalSource::OpaqueSession,
-                EpochMs(10_000),
+                EpochMs::from_millis(10_000),
             ),
             Err(PgIamError::Corrupt(_))
         ));
@@ -404,7 +407,7 @@ mod tests {
                     bad_sid_row,
                     binding,
                     PrincipalSource::OpaqueSession,
-                    EpochMs(10_000),
+                    EpochMs::from_millis(10_000),
                 ),
                 Err(PgIamError::Corrupt(_))
             ));
@@ -419,7 +422,7 @@ mod tests {
             stale_auth_ver,
             binding,
             PrincipalSource::OpaqueSession,
-            EpochMs(10_000),
+            EpochMs::from_millis(10_000),
         )
         .expect_err("stale auth_version must be rejected");
         assert!(matches!(
@@ -435,7 +438,7 @@ mod tests {
             corrupt_auth_ver,
             binding,
             PrincipalSource::OpaqueSession,
-            EpochMs(10_000),
+            EpochMs::from_millis(10_000),
         )
         .expect_err("zero session auth_version must fail as Corrupt");
         assert!(matches!(corrupt_err, PgIamError::Corrupt(_)));
@@ -519,10 +522,10 @@ mod tests {
             auth_version: 1,
             access_token_hash: "secret_access_digest_hex",
             refresh_token_hash: Some("secret_refresh_digest_hex"),
-            issued_at: EpochMs(1_000),
-            access_expires_at: EpochMs(5_000),
-            refresh_expires_at: Some(EpochMs(10_000)),
-            absolute_expires_at: Some(EpochMs(20_000)),
+            issued_at: EpochMs::from_millis(1_000),
+            access_expires_at: EpochMs::from_millis(5_000),
+            refresh_expires_at: Some(EpochMs::from_millis(10_000)),
+            absolute_expires_at: Some(EpochMs::from_millis(20_000)),
         };
         assert!(validate_new_session(&valid).is_ok());
 
@@ -541,7 +544,7 @@ mod tests {
                 field: "refresh_expires_at"
             })
         ));
-        for zero_or_inverted in [EpochMs(999), EpochMs(1_000)] {
+        for zero_or_inverted in [EpochMs::from_millis(999), EpochMs::from_millis(1_000)] {
             let bad_access = NewPgSession {
                 access_expires_at: zero_or_inverted,
                 ..valid

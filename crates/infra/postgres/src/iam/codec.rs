@@ -128,9 +128,9 @@ pub(super) fn decode_account_row(row: AccountDbRow) -> Result<AccountRecord, PgI
         status,
         version,
         auth_version,
-        revocation_watermark: row.revocation_watermark_ms.map(EpochMs),
-        created_at: EpochMs(row.created_at_ms),
-        updated_at: EpochMs(row.updated_at_ms),
+        revocation_watermark: row.revocation_watermark_ms.map(EpochMs::from_millis),
+        created_at: EpochMs::from_millis(row.created_at_ms),
+        updated_at: EpochMs::from_millis(row.updated_at_ms),
     })
 }
 
@@ -257,7 +257,7 @@ pub(super) fn evaluate_decoded_access_row(
             || row.revoked_at_ms.is_some()
             || session_auth_version != account.auth_version,
         issued_at_ms: row.issued_at_ms,
-        min_issued_at_ms: account.revocation_watermark.map(EpochMs::as_ms),
+        min_issued_at_ms: account.revocation_watermark.map(EpochMs::as_millis),
         access_expires_at_ms: row.access_expires_at_ms,
         absolute_expires_at_ms: row.absolute_expires_at_ms,
     };
@@ -386,7 +386,7 @@ pub(super) fn decode_refresh_session_row(
         previous_refresh_hash: row.previous_refresh_hash,
         presented_token_consumed,
         issued_at_ms: row.issued_at_ms,
-        min_issued_at_ms: account.revocation_watermark.map(EpochMs::as_ms),
+        min_issued_at_ms: account.revocation_watermark.map(EpochMs::as_millis),
         refresh_expires_at_ms,
         absolute_expires_at_ms: row.absolute_expires_at_ms,
     };
@@ -543,7 +543,7 @@ pub(super) fn decode_authz_audit_row(
             task_name: row.task_name,
             correlation_id: row.correlation_id,
             oauth_constrained: row.oauth_constrained,
-            occurred_at: EpochMs(row.occurred_at_ms),
+            occurred_at: EpochMs::from_millis(row.occurred_at_ms),
         },
     ))
 }

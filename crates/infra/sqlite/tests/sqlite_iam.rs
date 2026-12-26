@@ -102,7 +102,13 @@ mod identity_tests {
 
         let err = pool
             .write_tx::<_, SqliteIamError, _>(|tx| {
-                update_account_status(tx, &acct_id, 1, AccountStatus::Disabled, EpochMs(1_000))
+                update_account_status(
+                    tx,
+                    &acct_id,
+                    1,
+                    AccountStatus::Disabled,
+                    EpochMs::from_millis(1_000),
+                )
             })
             .expect_err("missing account update fails");
         assert!(matches!(
@@ -115,7 +121,12 @@ mod identity_tests {
         // Create account + duplicate conflict.
         let created = pool
             .write_tx::<_, SqliteIamError, _>(|tx| {
-                create_account(tx, acct_id.clone(), PrincipalKind::User, EpochMs(1_000))
+                create_account(
+                    tx,
+                    acct_id.clone(),
+                    PrincipalKind::User,
+                    EpochMs::from_millis(1_000),
+                )
             })
             .expect("create account");
         assert_eq!(created.account.version, 1);
@@ -125,7 +136,12 @@ mod identity_tests {
 
         let dup_err = pool
             .write_tx::<_, SqliteIamError, _>(|tx| {
-                create_account(tx, acct_id.clone(), PrincipalKind::User, EpochMs(1_001))
+                create_account(
+                    tx,
+                    acct_id.clone(),
+                    PrincipalKind::User,
+                    EpochMs::from_millis(1_001),
+                )
             })
             .expect_err("duplicate account fails");
         assert!(matches!(
@@ -146,10 +162,10 @@ mod identity_tests {
                     auth_version: 1,
                     access_token_hash: &a1,
                     refresh_token_hash: Some(&r1),
-                    issued_at: EpochMs(1_100),
-                    access_expires_at: EpochMs(10_000),
-                    refresh_expires_at: Some(EpochMs(50_000)),
-                    absolute_expires_at: Some(EpochMs(100_000)),
+                    issued_at: EpochMs::from_millis(1_100),
+                    access_expires_at: EpochMs::from_millis(10_000),
+                    refresh_expires_at: Some(EpochMs::from_millis(50_000)),
+                    absolute_expires_at: Some(EpochMs::from_millis(100_000)),
                 },
             )
         })
@@ -163,7 +179,7 @@ mod identity_tests {
                     &a1,
                     prod_binding(),
                     PrincipalSource::OpaqueSession,
-                    EpochMs(1_500),
+                    EpochMs::from_millis(1_500),
                 )
             })
             .expect("active session verifies");
@@ -173,7 +189,13 @@ mod identity_tests {
         // CAS version conflict rejected without mutating row.
         let cas_err = pool
             .write_tx::<_, SqliteIamError, _>(|tx| {
-                update_account_status(tx, &acct_id, 99, AccountStatus::Disabled, EpochMs(2_000))
+                update_account_status(
+                    tx,
+                    &acct_id,
+                    99,
+                    AccountStatus::Disabled,
+                    EpochMs::from_millis(2_000),
+                )
             })
             .expect_err("CAS conflict");
         assert!(matches!(
@@ -187,13 +209,22 @@ mod identity_tests {
         // Disable account -> bumps version & auth_version, sets watermark, auto-revokes active sessions.
         let disabled = pool
             .write_tx::<_, SqliteIamError, _>(|tx| {
-                update_account_status(tx, &acct_id, 1, AccountStatus::Disabled, EpochMs(2_000))
+                update_account_status(
+                    tx,
+                    &acct_id,
+                    1,
+                    AccountStatus::Disabled,
+                    EpochMs::from_millis(2_000),
+                )
             })
             .expect("disable account");
         assert!(disabled.invalidate_sessions);
         assert_eq!(disabled.account.version, 2);
         assert_eq!(disabled.account.auth_version, 2);
-        assert_eq!(disabled.account.revocation_watermark, Some(EpochMs(2_000)));
+        assert_eq!(
+            disabled.account.revocation_watermark,
+            Some(EpochMs::from_millis(2_000))
+        );
         assert_eq!(disabled.account.status, AccountStatus::Disabled);
 
         // Session row was revoked in the same tx.
@@ -215,7 +246,7 @@ mod identity_tests {
                     &a1,
                     prod_binding(),
                     PrincipalSource::OpaqueSession,
-                    EpochMs(2_100),
+                    EpochMs::from_millis(2_100),
                 )
             })
             .expect_err("disabled account session denied");
@@ -227,17 +258,32 @@ mod identity_tests {
         // Suspend at an earlier timestamp preserves watermark monotonically.
         let suspended = pool
             .write_tx::<_, SqliteIamError, _>(|tx| {
-                update_account_status(tx, &acct_id, 2, AccountStatus::Suspended, EpochMs(1_800))
+                update_account_status(
+                    tx,
+                    &acct_id,
+                    2,
+                    AccountStatus::Suspended,
+                    EpochMs::from_millis(1_800),
+                )
             })
             .expect("suspend account");
         assert_eq!(suspended.account.version, 3);
         assert_eq!(suspended.account.auth_version, 3);
-        assert_eq!(suspended.account.revocation_watermark, Some(EpochMs(2_000)));
+        assert_eq!(
+            suspended.account.revocation_watermark,
+            Some(EpochMs::from_millis(2_000))
+        );
 
         // Re-enable keeps auth_version & revocation_watermark monotonic.
         let reactivated = pool
             .write_tx::<_, SqliteIamError, _>(|tx| {
-                update_account_status(tx, &acct_id, 3, AccountStatus::Active, EpochMs(3_000))
+                update_account_status(
+                    tx,
+                    &acct_id,
+                    3,
+                    AccountStatus::Active,
+                    EpochMs::from_millis(3_000),
+                )
             })
             .expect("re-enable account");
         assert!(!reactivated.invalidate_sessions);
@@ -245,7 +291,7 @@ mod identity_tests {
         assert_eq!(reactivated.account.auth_version, 3);
         assert_eq!(
             reactivated.account.revocation_watermark,
-            Some(EpochMs(2_000))
+            Some(EpochMs::from_millis(2_000))
         );
 
         let loaded = pool
@@ -262,7 +308,7 @@ mod identity_tests {
                     &a1,
                     prod_binding(),
                     PrincipalSource::OpaqueSession,
-                    EpochMs(3_100),
+                    EpochMs::from_millis(3_100),
                 )
             })
             .expect_err("old session stays revoked after re-enable");
@@ -282,8 +328,8 @@ mod identity_tests {
                     auth_version: 3,
                     access_token_hash: &a2,
                     refresh_token_hash: None,
-                    issued_at: EpochMs(3_000),
-                    access_expires_at: EpochMs(20_000),
+                    issued_at: EpochMs::from_millis(3_000),
+                    access_expires_at: EpochMs::from_millis(20_000),
                     refresh_expires_at: None,
                     absolute_expires_at: None,
                 },
@@ -298,7 +344,7 @@ mod identity_tests {
                     &a2,
                     prod_binding(),
                     PrincipalSource::OpaqueSession,
-                    EpochMs(3_500),
+                    EpochMs::from_millis(3_500),
                 )
             })
             .expect("fresh session verifies");
@@ -315,7 +361,12 @@ mod identity_tests {
         let policy = RefreshRotationPolicy::new(5_000, 30_000).expect("valid policy");
 
         pool.write_tx::<_, SqliteIamError, _>(|tx| {
-            create_account(tx, acct_id.clone(), PrincipalKind::User, EpochMs(1_000))?;
+            create_account(
+                tx,
+                acct_id.clone(),
+                PrincipalKind::User,
+                EpochMs::from_millis(1_000),
+            )?;
             insert_session(
                 tx,
                 &NewSqliteSession {
@@ -325,9 +376,9 @@ mod identity_tests {
                     auth_version: 1,
                     access_token_hash: &a1,
                     refresh_token_hash: Some(&r1),
-                    issued_at: EpochMs(1_200),
-                    access_expires_at: EpochMs(20_000),
-                    refresh_expires_at: Some(EpochMs(60_000)),
+                    issued_at: EpochMs::from_millis(1_200),
+                    access_expires_at: EpochMs::from_millis(20_000),
+                    refresh_expires_at: Some(EpochMs::from_millis(60_000)),
                     absolute_expires_at: None,
                 },
             )
@@ -337,7 +388,7 @@ mod identity_tests {
         // Invalidate credentials atomically bumps auth_version + watermark and revokes active sessions.
         let invalidated = pool
             .write_tx::<_, SqliteIamError, _>(|tx| {
-                invalidate_account_credentials(tx, &acct_id, 1, EpochMs(2_000))
+                invalidate_account_credentials(tx, &acct_id, 1, EpochMs::from_millis(2_000))
             })
             .expect("invalidate credentials");
         assert!(invalidated.invalidate_sessions);
@@ -345,7 +396,7 @@ mod identity_tests {
         assert_eq!(invalidated.account.auth_version, 2);
         assert_eq!(
             invalidated.account.revocation_watermark,
-            Some(EpochMs(2_000))
+            Some(EpochMs::from_millis(2_000))
         );
 
         // Old access token fails closed with Revoked.
@@ -356,7 +407,7 @@ mod identity_tests {
                     &a1,
                     prod_binding(),
                     PrincipalSource::OpaqueSession,
-                    EpochMs(2_500),
+                    EpochMs::from_millis(2_500),
                 )
             })
             .expect_err("invalidated access token rejected");
@@ -375,7 +426,7 @@ mod identity_tests {
                     &hash_opaque_token("next-r"),
                     prod_binding(),
                     policy,
-                    EpochMs(2_500),
+                    EpochMs::from_millis(2_500),
                 )
             })
             .expect_err("invalidated refresh token rejected");
@@ -408,7 +459,7 @@ mod identity_tests {
                     &a2,
                     prod_binding(),
                     PrincipalSource::OpaqueSession,
-                    EpochMs(3_000),
+                    EpochMs::from_millis(3_000),
                 )
             })
             .expect_err("auth_version mismatch rejected");
@@ -431,7 +482,7 @@ mod identity_tests {
         // Binding to non-existent account fails with NotFound.
         let err = pool
             .write_tx::<_, SqliteIamError, _>(|tx| {
-                bind_external_identity(tx, &link1, &acct1, EpochMs(1_000))
+                bind_external_identity(tx, &link1, &acct1, EpochMs::from_millis(1_000))
             })
             .expect_err("missing account fails");
         assert!(matches!(
@@ -448,10 +499,20 @@ mod identity_tests {
         assert_eq!(none, None);
 
         pool.write_tx::<_, SqliteIamError, _>(|tx| {
-            create_account(tx, acct1.clone(), PrincipalKind::User, EpochMs(1_000))?;
-            create_account(tx, acct2.clone(), PrincipalKind::Service, EpochMs(1_000))?;
-            bind_external_identity(tx, &link1, &acct1, EpochMs(1_100))?;
-            bind_external_identity(tx, &link2, &acct1, EpochMs(1_200))?;
+            create_account(
+                tx,
+                acct1.clone(),
+                PrincipalKind::User,
+                EpochMs::from_millis(1_000),
+            )?;
+            create_account(
+                tx,
+                acct2.clone(),
+                PrincipalKind::Service,
+                EpochMs::from_millis(1_000),
+            )?;
+            bind_external_identity(tx, &link1, &acct1, EpochMs::from_millis(1_100))?;
+            bind_external_identity(tx, &link2, &acct1, EpochMs::from_millis(1_200))?;
             Ok(())
         })
         .expect("create accounts and bind links");
@@ -470,7 +531,7 @@ mod identity_tests {
         // Duplicate link (even targeting another account) fails with AlreadyExists.
         let dup = pool
             .write_tx::<_, SqliteIamError, _>(|tx| {
-                bind_external_identity(tx, &link1, &acct2, EpochMs(1_300))
+                bind_external_identity(tx, &link1, &acct2, EpochMs::from_millis(1_300))
             })
             .expect_err("duplicate link fails");
         assert!(matches!(
@@ -489,7 +550,12 @@ mod identity_tests {
         let binding = prod_binding();
 
         pool.write_tx::<_, SqliteIamError, _>(|tx| {
-            create_account(tx, acct_id.clone(), PrincipalKind::User, EpochMs(1_000))?;
+            create_account(
+                tx,
+                acct_id.clone(),
+                PrincipalKind::User,
+                EpochMs::from_millis(1_000),
+            )?;
             insert_session(
                 tx,
                 &NewSqliteSession {
@@ -499,10 +565,10 @@ mod identity_tests {
                     auth_version: 1,
                     access_token_hash: &token_hash,
                     refresh_token_hash: None,
-                    issued_at: EpochMs(1_000),
-                    access_expires_at: EpochMs(10_000),
+                    issued_at: EpochMs::from_millis(1_000),
+                    access_expires_at: EpochMs::from_millis(10_000),
                     refresh_expires_at: None,
-                    absolute_expires_at: Some(EpochMs(8_000)),
+                    absolute_expires_at: Some(EpochMs::from_millis(8_000)),
                 },
             )
         })
@@ -516,14 +582,14 @@ mod identity_tests {
                     &token_hash,
                     binding,
                     PrincipalSource::OpaqueSession,
-                    EpochMs(7_999),
+                    EpochMs::from_millis(7_999),
                 )
             })
             .expect("valid access session");
         assert_eq!(ok.principal().id, acct_id);
         assert_eq!(ok.principal().kind, PrincipalKind::User);
         assert_eq!(ok.principal().source, PrincipalSource::OpaqueSession);
-        assert_eq!(ok.effective_expires_at(), EpochMs(8_000));
+        assert_eq!(ok.effective_expires_at(), EpochMs::from_millis(8_000));
         assert_eq!(ok.binding(), binding);
 
         // Expired at exact effective expiry boundary.
@@ -534,7 +600,7 @@ mod identity_tests {
                     &token_hash,
                     binding,
                     PrincipalSource::OpaqueSession,
-                    EpochMs(8_000),
+                    EpochMs::from_millis(8_000),
                 )
             })
             .expect_err("expired session");
@@ -551,7 +617,7 @@ mod identity_tests {
                     &hash_opaque_token("unknown-token"),
                     binding,
                     PrincipalSource::OpaqueSession,
-                    EpochMs(2_000),
+                    EpochMs::from_millis(2_000),
                 )
             })
             .expect_err("unknown token");
@@ -571,7 +637,7 @@ mod identity_tests {
                         bad,
                         binding,
                         PrincipalSource::OpaqueSession,
-                        EpochMs(2_000),
+                        EpochMs::from_millis(2_000),
                     )
                 })
                 .expect_err("bad digest rejected");
@@ -609,7 +675,7 @@ mod identity_tests {
                         &token_hash,
                         wrong_binding,
                         PrincipalSource::OpaqueSession,
-                        EpochMs(2_000),
+                        EpochMs::from_millis(2_000),
                     )
                 })
                 .expect_err("wrong binding rejected");
@@ -632,7 +698,7 @@ mod identity_tests {
                     &token_hash,
                     binding,
                     PrincipalSource::OpaqueSession,
-                    EpochMs(2_000),
+                    EpochMs::from_millis(2_000),
                 )
             })
             .expect_err("disabled account fails");
@@ -660,7 +726,7 @@ mod identity_tests {
                     &token_hash,
                     binding,
                     PrincipalSource::OpaqueSession,
-                    EpochMs(2_000),
+                    EpochMs::from_millis(2_000),
                 )
             })
             .expect_err("revocation watermark fails");
@@ -677,7 +743,12 @@ mod identity_tests {
         let token_hash = hash_opaque_token("access-corrupt-1");
 
         pool.write_tx::<_, SqliteIamError, _>(|tx| {
-            create_account(tx, acct_id.clone(), PrincipalKind::User, EpochMs(1_000))?;
+            create_account(
+                tx,
+                acct_id.clone(),
+                PrincipalKind::User,
+                EpochMs::from_millis(1_000),
+            )?;
             insert_session(
                 tx,
                 &NewSqliteSession {
@@ -687,8 +758,8 @@ mod identity_tests {
                     auth_version: 1,
                     access_token_hash: &token_hash,
                     refresh_token_hash: None,
-                    issued_at: EpochMs(1_000),
-                    access_expires_at: EpochMs(10_000),
+                    issued_at: EpochMs::from_millis(1_000),
+                    access_expires_at: EpochMs::from_millis(10_000),
                     refresh_expires_at: None,
                     absolute_expires_at: None,
                 },
@@ -720,7 +791,7 @@ mod identity_tests {
                     &token_hash,
                     prod_binding(),
                     PrincipalSource::OpaqueSession,
-                    EpochMs(2_000),
+                    EpochMs::from_millis(2_000),
                 )
             })
             .expect_err("verify fails closed on corrupt status");
@@ -808,7 +879,7 @@ mod identity_tests {
                     &token_hash,
                     prod_binding(),
                     PrincipalSource::OpaqueSession,
-                    EpochMs(2_000),
+                    EpochMs::from_millis(2_000),
                 )
             })
             .expect_err("corrupt revoked flag fails closed");
@@ -847,7 +918,7 @@ mod identity_tests {
                     &orphan_hash,
                     prod_binding(),
                     PrincipalSource::OpaqueSession,
-                    EpochMs(2_000),
+                    EpochMs::from_millis(2_000),
                 )
             })
             .expect_err("orphan session fails closed");
@@ -873,7 +944,12 @@ mod identity_tests {
         let r3 = hash_opaque_token("refresh-3");
 
         pool.write_tx::<_, SqliteIamError, _>(|tx| {
-            create_account(tx, acct_id.clone(), PrincipalKind::User, EpochMs(1_000))?;
+            create_account(
+                tx,
+                acct_id.clone(),
+                PrincipalKind::User,
+                EpochMs::from_millis(1_000),
+            )?;
             insert_session(
                 tx,
                 &NewSqliteSession {
@@ -883,10 +959,10 @@ mod identity_tests {
                     auth_version: 1,
                     access_token_hash: &a1,
                     refresh_token_hash: Some(&r1),
-                    issued_at: EpochMs(1_000),
-                    access_expires_at: EpochMs(6_000),
-                    refresh_expires_at: Some(EpochMs(21_000)),
-                    absolute_expires_at: Some(EpochMs(25_000)),
+                    issued_at: EpochMs::from_millis(1_000),
+                    access_expires_at: EpochMs::from_millis(6_000),
+                    refresh_expires_at: Some(EpochMs::from_millis(21_000)),
+                    absolute_expires_at: Some(EpochMs::from_millis(25_000)),
                 },
             )
         })
@@ -902,7 +978,7 @@ mod identity_tests {
                     &r2,
                     IdentityBinding::new("https://id.example", "core-service", "dev"),
                     policy,
-                    EpochMs(4_000),
+                    EpochMs::from_millis(4_000),
                 )
             })
             .expect_err("wrong binding rejected");
@@ -914,7 +990,15 @@ mod identity_tests {
         // Step 1: Legitimate rotation with r1 -> r2 (capped by absolute_expires_at = 25_000? 4_000+20_000=24_000).
         let rotated = pool
             .write_tx::<_, SqliteIamError, _>(|tx| {
-                rotate_refresh_token_hash(tx, &r1, &a2, &r2, binding, policy, EpochMs(4_000))
+                rotate_refresh_token_hash(
+                    tx,
+                    &r1,
+                    &a2,
+                    &r2,
+                    binding,
+                    policy,
+                    EpochMs::from_millis(4_000),
+                )
             })
             .expect("rotate r1 -> r2");
         assert_eq!(
@@ -923,8 +1007,8 @@ mod identity_tests {
                 session_id: "sess-rfc9700-1".to_owned(),
                 principal_id: acct_id.clone(),
                 auth_version: 1,
-                access_expires_at: EpochMs(9_000),
-                refresh_expires_at: EpochMs(24_000),
+                access_expires_at: EpochMs::from_millis(9_000),
+                refresh_expires_at: EpochMs::from_millis(24_000),
             }
         );
 
@@ -936,7 +1020,7 @@ mod identity_tests {
                     &a1,
                     binding,
                     PrincipalSource::OpaqueSession,
-                    EpochMs(4_500),
+                    EpochMs::from_millis(4_500),
                 )
             })
             .expect_err("old access hash replaced");
@@ -953,16 +1037,27 @@ mod identity_tests {
                     &a2,
                     binding,
                     PrincipalSource::OpaqueSession,
-                    EpochMs(4_500),
+                    EpochMs::from_millis(4_500),
                 )
             })
             .expect("new access hash verifies");
-        assert_eq!(active_a2.effective_expires_at(), EpochMs(9_000));
+        assert_eq!(
+            active_a2.effective_expires_at(),
+            EpochMs::from_millis(9_000)
+        );
 
         // Step 2: Replay of previous refresh token r1 -> Ok(FamilyRevoked) committed across write_tx!
         let replay_outcome = pool
             .write_tx::<_, SqliteIamError, _>(|tx| {
-                rotate_refresh_token_hash(tx, &r1, &a3, &r3, binding, policy, EpochMs(5_000))
+                rotate_refresh_token_hash(
+                    tx,
+                    &r1,
+                    &a3,
+                    &r3,
+                    binding,
+                    policy,
+                    EpochMs::from_millis(5_000),
+                )
             })
             .expect("replay returns Ok(FamilyRevoked) so tx commits revocation");
         assert_eq!(
@@ -981,7 +1076,7 @@ mod identity_tests {
                     &a2,
                     binding,
                     PrincipalSource::OpaqueSession,
-                    EpochMs(5_001),
+                    EpochMs::from_millis(5_001),
                 )
             })
             .expect_err("access token denied after family revocation");
@@ -992,7 +1087,15 @@ mod identity_tests {
 
         let refresh_after_replay = pool
             .write_tx::<_, SqliteIamError, _>(|tx| {
-                rotate_refresh_token_hash(tx, &r2, &a3, &r3, binding, policy, EpochMs(5_001))
+                rotate_refresh_token_hash(
+                    tx,
+                    &r2,
+                    &a3,
+                    &r3,
+                    binding,
+                    policy,
+                    EpochMs::from_millis(5_001),
+                )
             })
             .expect_err("legitimate refresh token denied after family revocation");
         assert!(matches!(
@@ -1018,9 +1121,9 @@ mod identity_tests {
             auth_version: 1,
             access_token_hash: &a1,
             refresh_token_hash: Some(&r1),
-            issued_at: EpochMs(1_000),
-            access_expires_at: EpochMs(5_000),
-            refresh_expires_at: Some(EpochMs(10_000)),
+            issued_at: EpochMs::from_millis(1_000),
+            access_expires_at: EpochMs::from_millis(5_000),
+            refresh_expires_at: Some(EpochMs::from_millis(10_000)),
             absolute_expires_at: None,
         };
         let dbg_str = format!("{spec:?}");
@@ -1029,7 +1132,12 @@ mod identity_tests {
         assert!(!dbg_str.contains(&r1));
 
         pool.write_tx::<_, SqliteIamError, _>(|tx| {
-            create_account(tx, acct_id.clone(), PrincipalKind::Client, EpochMs(1_000))?;
+            create_account(
+                tx,
+                acct_id.clone(),
+                PrincipalKind::Client,
+                EpochMs::from_millis(1_000),
+            )?;
             Ok(())
         })
         .expect("create account");
@@ -1040,7 +1148,7 @@ mod identity_tests {
                 insert_session(
                     tx,
                     &NewSqliteSession {
-                        access_expires_at: EpochMs(1_000),
+                        access_expires_at: EpochMs::from_millis(1_000),
                         ..spec
                     },
                 )
@@ -1111,11 +1219,15 @@ mod identity_tests {
 
         // Revoke sess-h-1 idempotently.
         let first = pool
-            .write_tx::<_, SqliteIamError, _>(|tx| revoke_session(tx, "sess-h-1", EpochMs(2_000)))
+            .write_tx::<_, SqliteIamError, _>(|tx| {
+                revoke_session(tx, "sess-h-1", EpochMs::from_millis(2_000))
+            })
             .expect("revoke first");
         assert!(first);
         let second = pool
-            .write_tx::<_, SqliteIamError, _>(|tx| revoke_session(tx, "sess-h-1", EpochMs(3_000)))
+            .write_tx::<_, SqliteIamError, _>(|tx| {
+                revoke_session(tx, "sess-h-1", EpochMs::from_millis(3_000))
+            })
             .expect("revoke second is idempotent");
         assert!(!second);
 
@@ -1134,14 +1246,14 @@ mod identity_tests {
         // Revoke remaining account sessions (only sess-h-2 is active).
         let count = pool
             .write_tx::<_, SqliteIamError, _>(|tx| {
-                revoke_all_account_sessions(tx, &acct_id, EpochMs(4_000))
+                revoke_all_account_sessions(tx, &acct_id, EpochMs::from_millis(4_000))
             })
             .expect("revoke all");
         assert_eq!(count, 1);
 
         let count_again = pool
             .write_tx::<_, SqliteIamError, _>(|tx| {
-                revoke_all_account_sessions(tx, &acct_id, EpochMs(5_000))
+                revoke_all_account_sessions(tx, &acct_id, EpochMs::from_millis(5_000))
             })
             .expect("revoke all again");
         assert_eq!(count_again, 0);
@@ -1171,8 +1283,13 @@ mod identity_tests {
                 .expect("migrate WAL DB");
 
             pool.write_tx::<_, SqliteIamError, _>(|tx| {
-                create_account(tx, acct_id.clone(), PrincipalKind::User, EpochMs(10_000))?;
-                bind_external_identity(tx, &link, &acct_id, EpochMs(10_100))?;
+                create_account(
+                    tx,
+                    acct_id.clone(),
+                    PrincipalKind::User,
+                    EpochMs::from_millis(10_000),
+                )?;
+                bind_external_identity(tx, &link, &acct_id, EpochMs::from_millis(10_100))?;
                 insert_session(
                     tx,
                     &NewSqliteSession {
@@ -1182,10 +1299,10 @@ mod identity_tests {
                         auth_version: 1,
                         access_token_hash: &a1,
                         refresh_token_hash: Some(&r1),
-                        issued_at: EpochMs(10_200),
-                        access_expires_at: EpochMs(20_200),
-                        refresh_expires_at: Some(EpochMs(70_200)),
-                        absolute_expires_at: Some(EpochMs(200_000)),
+                        issued_at: EpochMs::from_millis(10_200),
+                        access_expires_at: EpochMs::from_millis(20_200),
+                        refresh_expires_at: Some(EpochMs::from_millis(70_200)),
+                        absolute_expires_at: Some(EpochMs::from_millis(200_000)),
                     },
                 )
             })
@@ -1204,7 +1321,7 @@ mod identity_tests {
                         &a1,
                         binding,
                         PrincipalSource::OpaqueSession,
-                        EpochMs(15_000),
+                        EpochMs::from_millis(15_000),
                     )
                 })
                 .expect("verify on WAL reader");
@@ -1213,14 +1330,30 @@ mod identity_tests {
             // Rotate r1 -> r2, then replay r1 -> FamilyRevoked committed to WAL.
             let rotated = pool
                 .write_tx::<_, SqliteIamError, _>(|tx| {
-                    rotate_refresh_token_hash(tx, &r1, &a2, &r2, binding, policy, EpochMs(16_000))
+                    rotate_refresh_token_hash(
+                        tx,
+                        &r1,
+                        &a2,
+                        &r2,
+                        binding,
+                        policy,
+                        EpochMs::from_millis(16_000),
+                    )
                 })
                 .expect("rotate on WAL writer");
             assert!(matches!(rotated, SqliteRefreshOutcome::Rotated { .. }));
 
             let revoked = pool
                 .write_tx::<_, SqliteIamError, _>(|tx| {
-                    rotate_refresh_token_hash(tx, &r1, &a3, &r3, binding, policy, EpochMs(17_000))
+                    rotate_refresh_token_hash(
+                        tx,
+                        &r1,
+                        &a3,
+                        &r3,
+                        binding,
+                        policy,
+                        EpochMs::from_millis(17_000),
+                    )
                 })
                 .expect("replay revoke commits on WAL writer");
             assert_eq!(
@@ -1247,7 +1380,7 @@ mod identity_tests {
                     &a2,
                     binding,
                     PrincipalSource::OpaqueSession,
-                    EpochMs(18_000),
+                    EpochMs::from_millis(18_000),
                 )
             })
             .expect_err("revoked access token still denied after reopen");
@@ -1257,7 +1390,15 @@ mod identity_tests {
         ));
         let err_r2 = reopened
             .write_tx::<_, SqliteIamError, _>(|tx| {
-                rotate_refresh_token_hash(tx, &r2, &a3, &r3, binding, policy, EpochMs(18_000))
+                rotate_refresh_token_hash(
+                    tx,
+                    &r2,
+                    &a3,
+                    &r3,
+                    binding,
+                    policy,
+                    EpochMs::from_millis(18_000),
+                )
             })
             .expect_err("revoked refresh token still denied after reopen");
         assert!(matches!(
@@ -1274,7 +1415,12 @@ mod identity_tests {
         let access_hash = hash_opaque_token("raw-check-access");
 
         pool.write_tx::<_, SqliteIamError, _>(|tx| {
-            create_account(tx, acct_id.clone(), PrincipalKind::User, EpochMs(1_000))?;
+            create_account(
+                tx,
+                acct_id.clone(),
+                PrincipalKind::User,
+                EpochMs::from_millis(1_000),
+            )?;
             insert_session(
                 tx,
                 &NewSqliteSession {
@@ -1284,8 +1430,8 @@ mod identity_tests {
                     auth_version: 1,
                     access_token_hash: &access_hash,
                     refresh_token_hash: None,
-                    issued_at: EpochMs(1_000),
-                    access_expires_at: EpochMs(50_000),
+                    issued_at: EpochMs::from_millis(1_000),
+                    access_expires_at: EpochMs::from_millis(50_000),
                     refresh_expires_at: None,
                     absolute_expires_at: None,
                 },
@@ -1329,7 +1475,7 @@ mod identity_tests {
                     &access_hash,
                     binding,
                     PrincipalSource::OpaqueSession,
-                    EpochMs(3_000),
+                    EpochMs::from_millis(3_000),
                 )
             })
             .expect_err("revoked_at_ms alone must reject as Revoked");
@@ -1364,7 +1510,7 @@ mod access_audit_tests {
             task_name: None,
             correlation_id: Some("corr-sqlite-audit".to_owned()),
             oauth_constrained: false,
-            occurred_at: EpochMs(occurred_at_ms),
+            occurred_at: EpochMs::from_millis(occurred_at_ms),
         }
     }
 

@@ -45,7 +45,7 @@ mod access_contracts {
 
     #[test]
     fn scoped_role_global_isolation_oauth_and_delegation_workflow() {
-        let now = EpochMs(500);
+        let now = EpochMs::from_millis(500);
         let project = Scope::resource("project", "alpha");
         let lead = user_principal("u-lead", PrincipalSource::OpaqueSession);
         let session_editor = user_principal("u-editor", PrincipalSource::OpaqueSession);
@@ -71,8 +71,8 @@ mod access_contracts {
             delegator: &lead.id,
             delegatee: &session_editor.id,
             revoked: false,
-            not_before: Some(EpochMs(100)),
-            expires_at: EpochMs(1_000),
+            not_before: Some(EpochMs::from_millis(100)),
+            expires_at: EpochMs::from_millis(1_000),
             scope: project,
             allowed_actions: &["deploy", "rotate_key"],
             delegator_snapshot: active_snapshot(&lead.id, &lead_grants),
@@ -164,12 +164,13 @@ mod identity_contracts {
             binding: expected,
             principal_kind: PrincipalKind::User,
             source: PrincipalSource::OpaqueSession,
-            revocation_watermark: Some(EpochMs(100)),
+            revocation_watermark: Some(EpochMs::from_millis(100)),
         };
 
-        let verified = evaluate_identity(&fact, expected, EpochMs(150)).expect("valid identity");
+        let verified =
+            evaluate_identity(&fact, expected, EpochMs::from_millis(150)).expect("valid identity");
         assert_eq!(verified.principal().id.as_str(), "u-member-1");
-        assert_eq!(verified.effective_expires_at(), EpochMs(180));
+        assert_eq!(verified.effective_expires_at(), EpochMs::from_millis(180));
         assert_eq!(
             IdentityBinding::new("https://other.example", "core-api", "prod")
                 .verify_against(expected),
@@ -196,7 +197,7 @@ mod combined_iam_contracts {
     #[test]
     fn post_login_oauth_delegation_scope_and_immediate_revocation() {
         let expected = IdentityBinding::new("https://idp.example", "core-api", "prod");
-        let now = EpochMs(20);
+        let now = EpochMs::from_millis(20);
         let workspace = Scope::resource("workspace", "ws-42");
         let lead = user_principal("u-lead", PrincipalSource::OpaqueSession);
         let session_record = active_session_record("u-operator-7", 10, 80);
@@ -206,7 +207,7 @@ mod combined_iam_contracts {
             binding: expected,
             principal_kind: PrincipalKind::User,
             source: PrincipalSource::OAuthToken,
-            revocation_watermark: Some(EpochMs(10)),
+            revocation_watermark: Some(EpochMs::from_millis(10)),
         };
         let verified =
             evaluate_identity(&identity_fact, expected, now).expect("verified oauth login");
@@ -217,7 +218,7 @@ mod combined_iam_contracts {
             &["deploy"],
         )];
         let actor_grants = [Grant {
-            validity: ValidityWindow::between(EpochMs(10), EpochMs(50)),
+            validity: ValidityWindow::between(EpochMs::from_millis(10), EpochMs::from_millis(50)),
             ..active_grant(GrantSource::Role("operator"), workspace, &["deploy"])
         }];
         let revoked_grants = [Grant {
@@ -235,8 +236,8 @@ mod combined_iam_contracts {
                 delegator: &lead.id,
                 delegatee: &verified.principal().id,
                 revoked: false,
-                not_before: Some(EpochMs(15)),
-                expires_at: EpochMs(40),
+                not_before: Some(EpochMs::from_millis(15)),
+                expires_at: EpochMs::from_millis(40),
                 scope: workspace,
                 allowed_actions: &["deploy"],
                 delegator_snapshot: active_snapshot(&lead.id, &lead_grants),
@@ -257,16 +258,16 @@ mod combined_iam_contracts {
             Err(DenyReason::DelegationScopeExceeded)
         );
         assert_eq!(
-            evaluate_access(&base, EpochMs(14)),
+            evaluate_access(&base, EpochMs::from_millis(14)),
             Err(DenyReason::DelegationNotYetValid)
         );
         assert_eq!(
-            evaluate_access(&base, EpochMs(40)),
+            evaluate_access(&base, EpochMs::from_millis(40)),
             Err(DenyReason::DelegationExpired)
         );
 
         // Immediate revocation across identity watermark, delegation, and grant layers.
-        identity_fact.revocation_watermark = Some(EpochMs(11));
+        identity_fact.revocation_watermark = Some(EpochMs::from_millis(11));
         assert_eq!(
             evaluate_identity(&identity_fact, expected, now),
             Err(IdentityRejectReason::Session(SessionRejectReason::Revoked))
@@ -338,7 +339,11 @@ mod account_and_execution_contracts {
     #[test]
     fn account_lifecycle_task_lease_and_audit_record_contract() {
         let user_id = PrincipalId::parse("acct-100").expect("valid id");
-        let created = AccountRecord::create(user_id.clone(), PrincipalKind::User, EpochMs(1_000));
+        let created = AccountRecord::create(
+            user_id.clone(),
+            PrincipalKind::User,
+            EpochMs::from_millis(1_000),
+        );
         assert_eq!(created.account.version, 1);
         assert_eq!(created.account.auth_version, 1);
         assert!(!created.invalidate_sessions);
@@ -349,7 +354,7 @@ mod account_and_execution_contracts {
         assert_eq!(
             created
                 .account
-                .set_status(99, AccountStatus::Disabled, EpochMs(2_000)),
+                .set_status(99, AccountStatus::Disabled, EpochMs::from_millis(2_000)),
             Err(AccountError::VersionConflict {
                 expected: 99,
                 actual: 1
@@ -357,11 +362,14 @@ mod account_and_execution_contracts {
         );
         let disabled = created
             .account
-            .set_status(1, AccountStatus::Disabled, EpochMs(2_000))
+            .set_status(1, AccountStatus::Disabled, EpochMs::from_millis(2_000))
             .expect("disable account");
         assert!(disabled.invalidate_sessions);
         assert_eq!(disabled.account.auth_version, 2);
-        assert_eq!(disabled.account.revocation_watermark, Some(EpochMs(2_000)));
+        assert_eq!(
+            disabled.account.revocation_watermark,
+            Some(EpochMs::from_millis(2_000))
+        );
 
         // Task execution lease acting on behalf of an owner, with audit record output.
         let owner = user_principal("u-owner", PrincipalSource::OpaqueSession);
@@ -386,9 +394,9 @@ mod account_and_execution_contracts {
                 execution_id: "exec-001",
                 task_name: "routine:reconcile",
                 executor: &worker,
-                issued_at: EpochMs(1_000),
-                not_before: Some(EpochMs(1_000)),
-                expires_at: EpochMs(121_000),
+                issued_at: EpochMs::from_millis(1_000),
+                not_before: Some(EpochMs::from_millis(1_000)),
+                expires_at: EpochMs::from_millis(121_000),
                 max_lease_duration_ms: Some(120_000),
                 revoked: false,
                 allowed_scope: scope,
@@ -398,8 +406,8 @@ mod account_and_execution_contracts {
                     delegator: &owner.id,
                     delegatee: &worker.id,
                     revoked: false,
-                    not_before: Some(EpochMs(1_000)),
-                    expires_at: EpochMs(121_000),
+                    not_before: Some(EpochMs::from_millis(1_000)),
+                    expires_at: EpochMs::from_millis(121_000),
                     scope,
                     allowed_actions: &["job.run"],
                     delegator_snapshot: PrincipalSnapshot {
@@ -416,18 +424,26 @@ mod account_and_execution_contracts {
             oauth_allowed_actions: None,
         };
 
-        let evidence = evaluate_task_execution(&req, EpochMs(5_000)).expect("task lease allowed");
-        let allow_audit =
-            AuthzAuditRecord::from_task_allow(&evidence, EpochMs(5_000), Some("corr-1"));
+        let evidence =
+            evaluate_task_execution(&req, EpochMs::from_millis(5_000)).expect("task lease allowed");
+        let allow_audit = AuthzAuditRecord::from_task_allow(
+            &evidence,
+            EpochMs::from_millis(5_000),
+            Some("corr-1"),
+        );
         assert_eq!(allow_audit.outcome, AuthzOutcome::Allowed);
         assert_eq!(allow_audit.execution_id.as_deref(), Some("exec-001"));
         assert_eq!(allow_audit.delegator_id.as_deref(), Some("u-owner"));
 
-        let deny =
-            evaluate_task_execution(&req, EpochMs(121_000)).expect_err("lease expired at boundary");
+        let deny = evaluate_task_execution(&req, EpochMs::from_millis(121_000))
+            .expect_err("lease expired at boundary");
         assert_eq!(deny, TaskDenyReason::LeaseExpired);
-        let deny_audit =
-            AuthzAuditRecord::from_task_deny(&req, deny, EpochMs(121_000), Some("corr-2"));
+        let deny_audit = AuthzAuditRecord::from_task_deny(
+            &req,
+            deny,
+            EpochMs::from_millis(121_000),
+            Some("corr-2"),
+        );
         assert_eq!(
             deny_audit.outcome,
             AuthzOutcome::Denied {
@@ -471,7 +487,7 @@ mod iam_axum_contracts {
                     binding: OwnedIdentityBinding::new("https://idp.example", "core-api", "prod"),
                     principal_kind: PrincipalKind::User,
                     source: PrincipalSource::OpaqueSession,
-                    revocation_watermark: Some(EpochMs(100)),
+                    revocation_watermark: Some(EpochMs::from_millis(100)),
                 }),
                 Some("Bearer down") => AuthLookupOutcome::ServiceUnavailable,
                 _ => AuthLookupOutcome::Unauthenticated,
@@ -584,9 +600,13 @@ mod iam_sqlite_contracts {
         let link_c = link.clone();
         pool.write_tx(
             move |tx| -> Result<(), svrkit::sqlite::iam::SqliteIamError> {
-                let created =
-                    create_account(tx, uid_c.clone(), PrincipalKind::User, EpochMs(1_000))?;
-                bind_external_identity(tx, &link_c, &uid_c, EpochMs(1_000))?;
+                let created = create_account(
+                    tx,
+                    uid_c.clone(),
+                    PrincipalKind::User,
+                    EpochMs::from_millis(1_000),
+                )?;
+                bind_external_identity(tx, &link_c, &uid_c, EpochMs::from_millis(1_000))?;
                 insert_session(
                     tx,
                     &NewSqliteSession {
@@ -596,10 +616,10 @@ mod iam_sqlite_contracts {
                         auth_version: created.account.auth_version,
                         access_token_hash: "acc_hash_1",
                         refresh_token_hash: Some("ref_hash_1"),
-                        issued_at: EpochMs(1_000),
-                        access_expires_at: EpochMs(10_000),
-                        refresh_expires_at: Some(EpochMs(50_000)),
-                        absolute_expires_at: Some(EpochMs(100_000)),
+                        issued_at: EpochMs::from_millis(1_000),
+                        access_expires_at: EpochMs::from_millis(10_000),
+                        refresh_expires_at: Some(EpochMs::from_millis(50_000)),
+                        absolute_expires_at: Some(EpochMs::from_millis(100_000)),
                     },
                 )?;
                 Ok(())
@@ -619,7 +639,7 @@ mod iam_sqlite_contracts {
                     "acc_hash_1",
                     binding,
                     PrincipalSource::OpaqueSession,
-                    EpochMs(2_000),
+                    EpochMs::from_millis(2_000),
                 )
             })
             .expect("read");
@@ -635,7 +655,7 @@ mod iam_sqlite_contracts {
                     "ref_hash_2",
                     binding,
                     policy,
-                    EpochMs(3_000),
+                    EpochMs::from_millis(3_000),
                 )
             })
             .expect("tx rotate");
@@ -651,7 +671,7 @@ mod iam_sqlite_contracts {
                     "ref_hash_3",
                     binding,
                     policy,
-                    EpochMs(4_000),
+                    EpochMs::from_millis(4_000),
                 )
             })
             .expect("tx replay");
@@ -663,7 +683,7 @@ mod iam_sqlite_contracts {
                 "acc_hash_2",
                 binding,
                 PrincipalSource::OpaqueSession,
-                EpochMs(4_001),
+                EpochMs::from_millis(4_001),
             )
         });
         assert!(post_replay.is_err());
@@ -672,7 +692,13 @@ mod iam_sqlite_contracts {
         let uid_d = uid.clone();
         let disabled = pool
             .write_tx(move |tx| {
-                update_account_status(tx, &uid_d, 1, AccountStatus::Disabled, EpochMs(5_000))
+                update_account_status(
+                    tx,
+                    &uid_d,
+                    1,
+                    AccountStatus::Disabled,
+                    EpochMs::from_millis(5_000),
+                )
             })
             .expect("tx disable");
         assert_eq!(disabled.account.auth_version, 2);
@@ -706,13 +732,13 @@ mod iam_sqlite_access_contracts {
             task_name: None,
             correlation_id: Some("corr-access-1".to_owned()),
             oauth_constrained: false,
-            occurred_at: EpochMs(10_000),
+            occurred_at: EpochMs::from_millis(10_000),
         };
         let deny = AuthzAuditRecord {
             outcome: AuthzOutcome::Denied {
                 reason_code: "NO_MATCHING_GRANT".to_owned(),
             },
-            occurred_at: EpochMs(12_000),
+            occurred_at: EpochMs::from_millis(12_000),
             ..allow.clone()
         };
 

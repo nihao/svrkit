@@ -49,7 +49,7 @@ impl PgIamStore {
             .bind(&record.task_name)
             .bind(&record.correlation_id)
             .bind(record.oauth_constrained)
-            .bind(record.occurred_at.as_ms())
+            .bind(record.occurred_at.as_millis())
             .execute(executor)
             .await
             .map_err(|err| {

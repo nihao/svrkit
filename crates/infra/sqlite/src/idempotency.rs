@@ -256,7 +256,7 @@ impl SqliteIdempotencyStore {
             command_digest.as_slice(),
             i64::from(receipt.code),
             receipt_json,
-            created_at.as_ms(),
+            created_at.as_millis(),
         ])?;
         Ok(())
     }
@@ -351,7 +351,7 @@ mod tests {
                     "order.create",
                     &key,
                     &digest_1,
-                    EpochMs(1_000),
+                    EpochMs::from_millis(1_000),
                     |_tx| {
                         Ok(SqliteIdempotencyReceipt::with_code(
                             201,

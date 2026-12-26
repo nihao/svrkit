@@ -39,7 +39,7 @@
 //!
 //! let key = IdempotencyKey::parse_printable_128("req-1")?;
 //! let digest = compute_payload_sha256_bytes(&"create-item")?;
-//! let now = EpochMs(1_700_000_000_000);
+//! let now = EpochMs::from_millis(1_700_000_000_000);
 //! let out = pool.write_tx::<_, ApplicationError, _>(|tx| {
 //!     store.execute(tx, &IdempotencyScope::GLOBAL, "create_item", &key, &digest, now, |tx| {
 //!         tx.execute("INSERT INTO items (id) VALUES (1)", [])

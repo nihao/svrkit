@@ -428,7 +428,7 @@ mod tests {
     #[tokio::test]
     async fn worker_drains_ack_retry_and_dead_letter_and_stops_on_shutdown() {
         let store = Arc::new(MemoryOutboxStore::default());
-        let now = EpochMs(1_700_000_000_000);
+        let now = EpochMs::from_millis(1_700_000_000_000);
         let topic = OutboxTopic::parse("notify.webhook").expect("topic");
         store.push(
             "job-ack",
@@ -447,7 +447,7 @@ mod tests {
             now,
         );
 
-        let clock = EpochClock::fixed_millis(now.as_ms());
+        let clock = EpochClock::fixed_millis(now.as_millis());
         let cfg = OutboxWorkerConfig::new("worker-test")
             .expect("config")
             .with_poll_interval(Duration::from_millis(5));

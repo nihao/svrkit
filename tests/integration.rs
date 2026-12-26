@@ -1336,7 +1336,7 @@ async fn workflow_outbox_notify_end_to_end_contract() {
     pool.migrate(&[outbox_jobs_migration(1), workflow_schema_migration(2)])
         .expect("migrate");
 
-    let now = EpochMs(1_700_000_000_000);
+    let now = EpochMs::from_millis(1_700_000_000_000);
     let policy = ApprovalPolicy::new(vec![ApprovalStepSpec::new(
         "finance",
         ApprovalStepMode::AnyOf,
@@ -1388,7 +1388,7 @@ async fn workflow_outbox_notify_end_to_end_contract() {
     );
 
     let secret = SecretString::from_str_value("whsec_e2e_secret");
-    let clock = EpochClock::fixed_millis(now.as_ms());
+    let clock = EpochClock::fixed_millis(now.as_millis());
     let transport = JsonTransport::from_router(TransportConfig::default(), webhook_app);
     let wh_cfg = WebhookChannelConfig::new(
         HttpBaseUrl::parse("https://hooks.example.com/events").expect("url"),
@@ -1462,7 +1462,7 @@ async fn workflow_outbox_notify_end_to_end_contract() {
         .apply(ApprovalCommand::Approve {
             actor_id: "approver-1".to_owned(),
             comment: Some("approved".to_owned()),
-            now: EpochMs(now.as_ms() + 1_000),
+            now: EpochMs::from_millis(now.as_millis() + 1_000),
         })
         .expect("approve");
     assert_eq!(approved.next.status, ApprovalStatus::Approved);
@@ -1642,7 +1642,7 @@ async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contra
                 currency: CurrencyCode::CNY,
                 amount: NonNegativeMinorAmount::new(2_500).expect("2500"),
                 status: ProviderChargeStatus::Succeeded,
-                occurred_at: EpochMs(1_700_000_005_000),
+                occurred_at: EpochMs::from_millis(1_700_000_005_000),
             })
         }
 
@@ -1667,7 +1667,7 @@ async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contra
                 currency: CurrencyCode::CNY,
                 amount: NonNegativeMinorAmount::new(1_000).expect("1000"),
                 status: ProviderRefundStatus::Succeeded,
-                occurred_at: EpochMs(1_700_000_010_000),
+                occurred_at: EpochMs::from_millis(1_700_000_010_000),
             })
         }
     }
@@ -1680,7 +1680,7 @@ async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contra
     ])
     .expect("migrate");
 
-    let t0 = EpochMs(1_700_000_000_000);
+    let t0 = EpochMs::from_millis(1_700_000_000_000);
     let amt = NonNegativeMinorAmount::new(2_500).expect("2500");
 
     // Seed accounts + Tx1: create PaymentIntent in PendingSubmission and release DB lock.
@@ -1745,7 +1745,7 @@ async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contra
             "mtn-e2e-1",
             None,
             true,
-            EpochMs(t0.as_ms() + 1_000),
+            EpochMs::from_millis(t0.as_millis() + 1_000),
         )?;
         assert_eq!(conv.next.status, PaymentStatus::OutcomeUnknown);
         Ok(())

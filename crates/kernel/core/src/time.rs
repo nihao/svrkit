@@ -22,7 +22,7 @@ pub struct EpochSecs(pub i64);
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
 #[serde(transparent)]
-pub struct EpochMs(pub i64);
+pub struct EpochMs(i64);
 
 /// Wall-clock UTC timestamp in microseconds since UNIX epoch.
 #[derive(
@@ -135,8 +135,39 @@ impl EpochMs {
     pub const MAX: Self = Self(i64::MAX);
 
     #[must_use]
-    pub const fn as_ms(self) -> i64 {
+    pub const fn from_millis(ms: i64) -> Self {
+        Self(ms)
+    }
+
+    #[must_use]
+    pub const fn as_millis(self) -> i64 {
         self.0
+    }
+
+    #[must_use]
+    pub const fn checked_add(self, delta_ms: i64) -> Option<Self> {
+        match self.0.checked_add(delta_ms) {
+            Some(ms) => Some(Self(ms)),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn checked_sub(self, delta_ms: i64) -> Option<Self> {
+        match self.0.checked_sub(delta_ms) {
+            Some(ms) => Some(Self(ms)),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn saturating_add(self, delta_ms: i64) -> Self {
+        Self(self.0.saturating_add(delta_ms))
+    }
+
+    #[must_use]
+    pub const fn saturating_sub(self, delta_ms: i64) -> Self {
+        Self(self.0.saturating_sub(delta_ms))
     }
 
     #[must_use]
@@ -372,6 +403,17 @@ mod tests {
 
         assert_eq!(EpochMs::MAX.saturating_add_ms(1), EpochMs::MAX);
         assert_eq!(EpochMs::MIN.saturating_sub_ms(1), EpochMs::MIN);
+        assert_eq!(EpochMs::MAX.checked_add(1), None);
+        assert_eq!(EpochMs::MIN.checked_sub(1), None);
+        assert_eq!(
+            EpochMs::from_millis(100).checked_add(50),
+            Some(EpochMs::from_millis(150))
+        );
+        assert_eq!(
+            EpochMs::from_millis(100).saturating_sub(40),
+            EpochMs::from_millis(60)
+        );
+        assert_eq!(EpochMs::from_millis(123).as_millis(), 123);
         assert_eq!(
             EpochMicros::MAX.saturating_add_duration(Duration::MAX),
             EpochMicros::MAX

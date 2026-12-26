@@ -234,7 +234,7 @@ mod tests {
             .build()
             .expect("build");
 
-        let now = EpochMs(1_700_000_000_000);
+        let now = EpochMs::from_millis(1_700_000_000_000);
         let t1 = fsm
             .apply(&OrderState::Draft, OrderAction::Submit, now)
             .expect("submit");

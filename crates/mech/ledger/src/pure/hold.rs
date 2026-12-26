@@ -345,8 +345,8 @@ mod tests {
             balance_minor: balance,
             held_minor: held,
             version: 1,
-            created_at: EpochMs(1_700_000_000_000),
-            updated_at: EpochMs(1_700_000_000_000),
+            created_at: EpochMs::from_millis(1_700_000_000_000),
+            updated_at: EpochMs::from_millis(1_700_000_000_000),
         }
     }
 
@@ -359,14 +359,14 @@ mod tests {
             balance_minor: 0,
             held_minor: 0,
             version: 1,
-            created_at: EpochMs(1_700_000_000_000),
-            updated_at: EpochMs(1_700_000_000_000),
+            created_at: EpochMs::from_millis(1_700_000_000_000),
+            updated_at: EpochMs::from_millis(1_700_000_000_000),
         }
     }
 
     #[test]
     fn hold_partial_capture_and_release_preserve_invariants() {
-        let now = EpochMs(1_700_000_000_000);
+        let now = EpochMs::from_millis(1_700_000_000_000);
         let acct = wallet(1_000, 0);
         let placed = plan_place_hold(
             &acct,
@@ -388,7 +388,7 @@ mod tests {
             NonNegativeMinorAmount::new(250).expect("250"),
             "j-cap-1",
             "jk-cap-1",
-            EpochMs(now.as_ms() + 1_000),
+            EpochMs::from_millis(now.as_millis() + 1_000),
         )
         .expect("capture");
         assert_eq!(cap.next_held_minor, 0);

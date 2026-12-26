@@ -117,9 +117,9 @@ impl PgIamStore {
             .bind(acct.status.as_str())
             .bind(version)
             .bind(auth_version)
-            .bind(acct.revocation_watermark.map(EpochMs::as_ms))
-            .bind(acct.created_at.as_ms())
-            .bind(acct.updated_at.as_ms())
+            .bind(acct.revocation_watermark.map(EpochMs::as_millis))
+            .bind(acct.created_at.as_millis())
+            .bind(acct.updated_at.as_millis())
             .execute(&mut **tx)
             .await
             .map_err(|err| {
@@ -225,7 +225,7 @@ impl PgIamStore {
             .bind(link.tenant_or_app())
             .bind(link.external_subject())
             .bind(principal_id.as_str())
-            .bind(now.as_ms())
+            .bind(now.as_millis())
             .execute(&mut **tx)
             .await
             .map_err(|err| {
@@ -316,10 +316,10 @@ impl PgIamStore {
             .bind(auth_version)
             .bind(session.access_token_hash)
             .bind(session.refresh_token_hash)
-            .bind(session.issued_at.as_ms())
-            .bind(session.access_expires_at.as_ms())
-            .bind(session.refresh_expires_at.map(EpochMs::as_ms))
-            .bind(session.absolute_expires_at.map(EpochMs::as_ms))
+            .bind(session.issued_at.as_millis())
+            .bind(session.access_expires_at.as_millis())
+            .bind(session.refresh_expires_at.map(EpochMs::as_millis))
+            .bind(session.absolute_expires_at.map(EpochMs::as_millis))
             .execute(&mut **tx)
             .await
             .map_err(|err| {
@@ -545,7 +545,7 @@ impl PgIamStore {
         match decide_refresh_rotation(
             Some(&refresh_record),
             presented_refresh_hash,
-            now.as_ms(),
+            now.as_millis(),
             &policy,
         ) {
             RefreshDecision::Rotated {
@@ -592,8 +592,8 @@ impl PgIamStore {
                     session_id,
                     principal_id: account.principal_id,
                     principal_kind: account.kind,
-                    access_expires_at: EpochMs(next_access_expires_at_ms),
-                    refresh_expires_at: EpochMs(next_refresh_expires_at_ms),
+                    access_expires_at: EpochMs::from_millis(next_access_expires_at_ms),
+                    refresh_expires_at: EpochMs::from_millis(next_refresh_expires_at_ms),
                 })
             }
             RefreshDecision::RevokeFamilyAndReject {
@@ -626,7 +626,7 @@ impl PgIamStore {
                 Ok(PgRefreshOutcome::FamilyRevoked {
                     session_id,
                     principal_id: account.principal_id,
-                    revoked_at: EpochMs(revoked_at_ms),
+                    revoked_at: EpochMs::from_millis(revoked_at_ms),
                     reason,
                 })
             }
@@ -655,7 +655,7 @@ impl PgIamStore {
              WHERE session_id = $2 AND revoked = false"
         );
         let rows = sqlx::query(&sql)
-            .bind(now.as_ms())
+            .bind(now.as_millis())
             .bind(session_id)
             .execute(&mut **tx)
             .await?
@@ -687,7 +687,7 @@ impl PgIamStore {
              WHERE s.session_id = locked.session_id"
         );
         let rows = sqlx::query(&sql)
-            .bind(now.as_ms())
+            .bind(now.as_millis())
             .bind(principal_id.as_str())
             .execute(&mut **tx)
             .await?
@@ -764,8 +764,8 @@ impl PgIamStore {
             .bind(acct.status.as_str())
             .bind(next_version)
             .bind(next_auth_version)
-            .bind(acct.revocation_watermark.map(EpochMs::as_ms))
-            .bind(acct.updated_at.as_ms())
+            .bind(acct.revocation_watermark.map(EpochMs::as_millis))
+            .bind(acct.updated_at.as_millis())
             .bind(acct.principal_id.as_str())
             .bind(expected_version_i64)
             .execute(&mut **tx)
@@ -800,7 +800,7 @@ fn reject_unrecognized_refresh(
     now: EpochMs,
     policy: &RefreshRotationPolicy,
 ) -> Result<PgRefreshOutcome, PgIamError> {
-    match decide_refresh_rotation(None, "", now.as_ms(), policy) {
+    match decide_refresh_rotation(None, "", now.as_millis(), policy) {
         RefreshDecision::RejectUnauthorized { reason } => Err(PgIamError::Session(reason)),
         RefreshDecision::Rotated { .. } | RefreshDecision::RevokeFamilyAndReject { .. } => {
             Err(PgIamError::Session(SessionRejectReason::Unrecognized))

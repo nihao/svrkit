@@ -259,15 +259,15 @@ fn main() {
     use svrkit::iam::{PrincipalKind, PrincipalSource};
 
     let expected = IdentityBinding::new("https://idp.example", "core-api", "prod");
-    let now = EpochMs(1_760_000_000_000);
+    let now = EpochMs::from_millis(1_760_000_000_000);
     let session = AccessSessionRecord {
         session_id: "sess-1".to_owned(),
         subject_id: "u-42".to_owned(),
         subject_active: true,
         revoked: false,
-        issued_at_ms: now.as_ms() - 10_000,
+        issued_at_ms: now.as_millis() - 10_000,
         min_issued_at_ms: None,
-        access_expires_at_ms: now.as_ms() + 60_000,
+        access_expires_at_ms: now.as_millis() + 60_000,
         absolute_expires_at_ms: None,
     };
     let verified = evaluate_identity(

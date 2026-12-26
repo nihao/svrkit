@@ -353,7 +353,7 @@ fn file_mode_same_key_idempotency_race_applies_only_once() {
 
         handles.push(thread::spawn(move || {
             b.wait();
-            let now = EpochMs(p.clock().now_millis());
+            let now = EpochMs::from_millis(p.clock().now_millis());
             p.write_tx::<IdempotentExecution<SqliteIdempotencyReceipt<OrderResp>>, ApplicationError, _>(
                 |tx| {
                     store.execute(tx, &scope, "create_order", &key, &digest, now, |tx| {
@@ -457,7 +457,7 @@ fn file_mode_transaction_rollback_and_idempotency_rollback() {
                     "create_order",
                     &key,
                     &digest,
-                    EpochMs(1_700_000_000_000),
+                    EpochMs::from_millis(1_700_000_000_000),
                     |tx| {
                         tx.execute(
                             "INSERT INTO orders (id, sku, qty) VALUES ('ord-fail', 'ball', 2)",
@@ -502,7 +502,7 @@ fn file_mode_transaction_rollback_and_idempotency_rollback() {
                     "create_order",
                     &key,
                     &digest,
-                    EpochMs(1_700_000_000_250),
+                    EpochMs::from_millis(1_700_000_000_250),
                     |tx| {
                         tx.execute(
                             "INSERT INTO orders (id, sku, qty) VALUES ('ord-bad-code', 'ball', 2)",
@@ -553,7 +553,7 @@ fn file_mode_transaction_rollback_and_idempotency_rollback() {
                     "create_order",
                     &key,
                     &digest,
-                    EpochMs(1_700_000_000_500),
+                    EpochMs::from_millis(1_700_000_000_500),
                     |tx| {
                         tx.execute(
                             "INSERT INTO orders (id, sku, qty) VALUES ('ord-ok', 'ball', 2)",
@@ -631,7 +631,7 @@ fn file_mode_idempotency_replay_mismatches_and_corrupt_facts() {
                     "POST /v1/orders",
                     &key,
                     &digest_a,
-                    EpochMs(1_700_000_000_000),
+                    EpochMs::from_millis(1_700_000_000_000),
                     |_tx| {
                         called_c.fetch_add(1, Ordering::AcqRel);
                         Ok(SqliteIdempotencyReceipt::new(OrderResp {
@@ -665,7 +665,7 @@ fn file_mode_idempotency_replay_mismatches_and_corrupt_facts() {
                     "POST /v1/orders",
                     &key,
                     &digest_b,
-                    EpochMs(1_700_000_000_000),
+                    EpochMs::from_millis(1_700_000_000_000),
                     |_tx| unreachable!("must not execute on digest mismatch"),
                 )
             },
@@ -690,7 +690,7 @@ fn file_mode_idempotency_replay_mismatches_and_corrupt_facts() {
                     "POST /v1/orders",
                     &key,
                     &digest_b,
-                    EpochMs(1_700_000_000_000),
+                    EpochMs::from_millis(1_700_000_000_000),
                     |_tx| unreachable!("must not execute on digest mismatch"),
                 )? {
                     IdempotentExecution::Mismatch => Err(ApplicationError::conflict(
@@ -720,7 +720,7 @@ fn file_mode_idempotency_replay_mismatches_and_corrupt_facts() {
                     "POST /v1/orders",
                     &key,
                     &digest_a,
-                    EpochMs(1_700_000_000_000),
+                    EpochMs::from_millis(1_700_000_000_000),
                     |_tx| unreachable!("must replay"),
                 )
             },
@@ -739,7 +739,7 @@ fn file_mode_idempotency_replay_mismatches_and_corrupt_facts() {
                     "POST /v1/orders",
                     &key,
                     &digest_b,
-                    EpochMs(1_700_000_000_000),
+                    EpochMs::from_millis(1_700_000_000_000),
                     |_tx| {
                         Ok(SqliteIdempotencyReceipt::with_code(
                             202,
@@ -820,7 +820,7 @@ fn file_mode_idempotency_replay_mismatches_and_corrupt_facts() {
                         "POST /v1/orders",
                         &k,
                         &digest_a,
-                        EpochMs(1_700_000_000_000),
+                        EpochMs::from_millis(1_700_000_000_000),
                         |_tx| unreachable!("must fail with DataIntegrityError"),
                     )
                 },
@@ -1046,7 +1046,7 @@ fn in_memory_single_connection_mode_supports_writes_reads_query_only_and_idempot
                     "create_order",
                     &key,
                     &digest,
-                    EpochMs(pool.clock().now_millis()),
+                    EpochMs::from_millis(pool.clock().now_millis()),
                     |tx| {
                         tx.execute(
                             "INSERT INTO orders (id, sku, qty) VALUES ('mem-1', 'ball', 5)",
@@ -1077,7 +1077,7 @@ fn in_memory_single_connection_mode_supports_writes_reads_query_only_and_idempot
                     "create_order",
                     &key,
                     &digest,
-                    EpochMs(pool.clock().now_millis()),
+                    EpochMs::from_millis(pool.clock().now_millis()),
                     |_tx| unreachable!("must replay"),
                 )
             },

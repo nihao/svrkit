@@ -231,7 +231,7 @@ mod tests {
             "alice@example.com",
             "Welcome",
             "Hello Alice",
-            EpochMs(1_700_000_000_000),
+            EpochMs::from_millis(1_700_000_000_000),
         )
         .expect("msg");
         let result = channel.send(&msg).await.expect("send");

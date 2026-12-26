@@ -173,7 +173,10 @@ pub fn evaluate_identity(
     now: EpochMs,
 ) -> Result<VerifiedIdentity, IdentityRejectReason> {
     fact.binding.verify_against(expected)?;
-    let active = match (fact.session, fact.revocation_watermark.map(EpochMs::as_ms)) {
+    let active = match (
+        fact.session,
+        fact.revocation_watermark.map(EpochMs::as_millis),
+    ) {
         (Some(record), Some(watermark))
             if record.min_issued_at_ms.is_none_or(|min| watermark > min) =>
         {
@@ -192,7 +195,7 @@ pub fn evaluate_identity(
     Ok(VerifiedIdentity {
         principal: Principal::new(principal_id, fact.principal_kind, fact.source),
         session_id: active.session_id,
-        effective_expires_at: EpochMs(active.effective_expires_at_ms),
+        effective_expires_at: EpochMs::from_millis(active.effective_expires_at_ms),
         issuer: fact.binding.issuer.to_owned(),
         application: fact.binding.application.to_owned(),
         environment: fact.binding.environment.to_owned(),
@@ -262,27 +265,31 @@ mod tests {
             binding: expected,
             principal_kind: PrincipalKind::User,
             source: PrincipalSource::OpaqueSession,
-            revocation_watermark: Some(EpochMs(10_000)),
+            revocation_watermark: Some(EpochMs::from_millis(10_000)),
         };
 
-        let verified = evaluate_identity(&base, expected, EpochMs(39_999)).expect("valid");
+        let verified =
+            evaluate_identity(&base, expected, EpochMs::from_millis(39_999)).expect("valid");
         assert_eq!(verified.principal().id.as_str(), "acct-42");
         assert_eq!(verified.session_id(), "sess-1");
-        assert_eq!(verified.effective_expires_at(), EpochMs(40_000));
+        assert_eq!(
+            verified.effective_expires_at(),
+            EpochMs::from_millis(40_000)
+        );
         assert_eq!(verified.binding(), expected);
 
         let mut fact = base;
-        fact.revocation_watermark = Some(EpochMs(8_000));
-        assert!(evaluate_identity(&fact, expected, EpochMs(20_000)).is_ok());
+        fact.revocation_watermark = Some(EpochMs::from_millis(8_000));
+        assert!(evaluate_identity(&fact, expected, EpochMs::from_millis(20_000)).is_ok());
 
         let mut fact = base;
         fact.session = None;
         assert_eq!(
-            evaluate_identity(&fact, invalid_expected, EpochMs(20_000)),
+            evaluate_identity(&fact, invalid_expected, EpochMs::from_millis(20_000)),
             Err(IdentityRejectReason::InvalidBinding)
         );
         assert_eq!(
-            evaluate_identity(&fact, expected, EpochMs(20_000)),
+            evaluate_identity(&fact, expected, EpochMs::from_millis(20_000)),
             Err(IdentityRejectReason::Session(
                 SessionRejectReason::Unrecognized
             ))
@@ -290,32 +297,32 @@ mod tests {
 
         fact.binding = IdentityBinding::new("https://other", "core-api", "prod");
         assert_eq!(
-            evaluate_identity(&fact, expected, EpochMs(20_000)),
+            evaluate_identity(&fact, expected, EpochMs::from_millis(20_000)),
             Err(IdentityRejectReason::IssuerMismatch)
         );
 
         let mut fact = base;
-        fact.revocation_watermark = Some(EpochMs(10_001));
+        fact.revocation_watermark = Some(EpochMs::from_millis(10_001));
         assert_eq!(
-            evaluate_identity(&fact, expected, EpochMs(20_000)),
+            evaluate_identity(&fact, expected, EpochMs::from_millis(20_000)),
             Err(IdentityRejectReason::Session(SessionRejectReason::Revoked))
         );
 
         fact.session = Some(&record_without_min);
         assert_eq!(
-            evaluate_identity(&fact, expected, EpochMs(20_000)),
+            evaluate_identity(&fact, expected, EpochMs::from_millis(20_000)),
             Err(IdentityRejectReason::Session(SessionRejectReason::Revoked))
         );
 
         assert_eq!(
-            evaluate_identity(&base, expected, EpochMs(40_000)),
+            evaluate_identity(&base, expected, EpochMs::from_millis(40_000)),
             Err(IdentityRejectReason::Session(SessionRejectReason::Expired))
         );
 
         let mut fact = base;
         fact.session = Some(&record_bad_subject);
         assert_eq!(
-            evaluate_identity(&fact, expected, EpochMs(20_000)),
+            evaluate_identity(&fact, expected, EpochMs::from_millis(20_000)),
             Err(IdentityRejectReason::InvalidPrincipalId)
         );
     }

@@ -1104,14 +1104,19 @@ mod tests {
 
     #[test]
     fn payment_and_refund_fsm_enforces_monotonicity_unknown_outcome_and_refund_ceiling() {
-        let t0 = EpochMs(1_700_000_000_000);
+        let t0 = EpochMs::from_millis(1_700_000_000_000);
         let amt = NonNegativeMinorAmount::new(1_000).expect("1000");
         let intent = plan_create_payment("pi-1", "mtn-1", "demo-gw", CurrencyCode::CNY, amt, t0)
             .expect("plan");
 
         // Network timeout on create_charge -> OutcomeUnknown.
-        let unk =
-            record_charge_outcome(&intent, None, true, EpochMs(t0.as_ms() + 500)).expect("unknown");
+        let unk = record_charge_outcome(
+            &intent,
+            None,
+            true,
+            EpochMs::from_millis(t0.as_millis() + 500),
+        )
+        .expect("unknown");
         assert_eq!(unk.next.status, PaymentStatus::OutcomeUnknown);
 
         // Query / webhook converges directly to Succeeded.
@@ -1121,10 +1126,14 @@ mod tests {
             currency: CurrencyCode::CNY,
             amount: amt,
             status: ProviderChargeStatus::Succeeded,
-            occurred_at: EpochMs(t0.as_ms() + 1_000),
+            occurred_at: EpochMs::from_millis(t0.as_millis() + 1_000),
         };
-        let paid = converge_payment(&unk.next, &succ_snap, EpochMs(t0.as_ms() + 1_000))
-            .expect("converge succeeded");
+        let paid = converge_payment(
+            &unk.next,
+            &succ_snap,
+            EpochMs::from_millis(t0.as_millis() + 1_000),
+        )
+        .expect("converge succeeded");
         assert_eq!(paid.effect, ConvergenceEffect::Transitioned);
         assert_eq!(paid.next.status, PaymentStatus::Succeeded);
         assert_eq!(paid.next.captured_minor, 1_000);
@@ -1134,8 +1143,12 @@ mod tests {
             status: ProviderChargeStatus::Pending,
             ..succ_snap.clone()
         };
-        let noop = converge_payment(&paid.next, &stale_snap, EpochMs(t0.as_ms() + 2_000))
-            .expect("stale pending");
+        let noop = converge_payment(
+            &paid.next,
+            &stale_snap,
+            EpochMs::from_millis(t0.as_millis() + 2_000),
+        )
+        .expect("stale pending");
         assert_eq!(noop.effect, ConvergenceEffect::NoOp);
         assert_eq!(noop.next.status, PaymentStatus::Succeeded);
 
@@ -1145,7 +1158,11 @@ mod tests {
             ..succ_snap
         };
         assert!(matches!(
-            converge_payment(&paid.next, &conflict_snap, EpochMs(t0.as_ms() + 2_000)),
+            converge_payment(
+                &paid.next,
+                &conflict_snap,
+                EpochMs::from_millis(t0.as_millis() + 2_000)
+            ),
             Err(PaymentError::ConflictingTerminalState { .. })
         ));
 
@@ -1155,7 +1172,7 @@ mod tests {
             "rf-1",
             "mrn-1",
             NonNegativeMinorAmount::new(600).expect("600"),
-            EpochMs(t0.as_ms() + 3_000),
+            EpochMs::from_millis(t0.as_millis() + 3_000),
         )
         .expect("r1");
         assert_eq!(p_after_r1.pending_refund_minor, 600);
@@ -1168,7 +1185,7 @@ mod tests {
                 "rf-over",
                 "mrn-over",
                 NonNegativeMinorAmount::new(401).expect("401"),
-                EpochMs(t0.as_ms() + 3_100),
+                EpochMs::from_millis(t0.as_millis() + 3_100),
             ),
             Err(PaymentError::RefundExceedsCaptured {
                 requested_minor: 401,
@@ -1187,9 +1204,9 @@ mod tests {
                 currency: CurrencyCode::CNY,
                 amount: r1.amount,
                 status: ProviderRefundStatus::Succeeded,
-                occurred_at: EpochMs(t0.as_ms() + 4_000),
+                occurred_at: EpochMs::from_millis(t0.as_millis() + 4_000),
             },
-            EpochMs(t0.as_ms() + 4_000),
+            EpochMs::from_millis(t0.as_millis() + 4_000),
         )
         .expect("r1 done");
         assert_eq!(r1_done.next_payment.pending_refund_minor, 0);

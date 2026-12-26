@@ -1152,7 +1152,7 @@ mod sqlite_contracts {
                     endpoint,
                     &key,
                     &digest_a,
-                    EpochMs(1_760_000_000_000),
+                    EpochMs::from_millis(1_760_000_000_000),
                     |tx| {
                         let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
                         let booking_id = format!("bk-{n:03}");
@@ -1186,7 +1186,7 @@ mod sqlite_contracts {
                     endpoint,
                     &key,
                     &digest_a,
-                    EpochMs(1_760_000_005_000),
+                    EpochMs::from_millis(1_760_000_005_000),
                     |_tx| {
                         calls.fetch_add(1, Ordering::SeqCst);
                         Ok(SqliteIdempotencyReceipt::with_code(
@@ -1215,7 +1215,7 @@ mod sqlite_contracts {
                     endpoint,
                     &key,
                     &digest_b,
-                    EpochMs(1_760_000_006_000),
+                    EpochMs::from_millis(1_760_000_006_000),
                     |tx| {
                         let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
                         let booking_id = format!("bk-{n:03}");
@@ -1250,7 +1250,7 @@ mod sqlite_contracts {
                         endpoint,
                         &key,
                         &digest_b,
-                        EpochMs(1_760_000_007_000),
+                        EpochMs::from_millis(1_760_000_007_000),
                         |_tx| unreachable!("must not run on mismatch"),
                     )
                 },
@@ -1319,7 +1319,7 @@ mod sqlite_contracts {
                         endpoint,
                         &key,
                         &digest_a,
-                        EpochMs(1_760_000_009_000),
+                        EpochMs::from_millis(1_760_000_009_000),
                         |_tx| unreachable!("must not run on corrupt row"),
                     )
                 },
@@ -1337,7 +1337,7 @@ mod sqlite_contracts {
                         endpoint,
                         &key,
                         &digest_b,
-                        EpochMs(1_760_000_010_000),
+                        EpochMs::from_millis(1_760_000_010_000),
                         |_tx| unreachable!("must not run on corrupt receipt code"),
                     )
                 },
@@ -1446,7 +1446,7 @@ mod http_sqlite_e2e {
                             endpoint,
                             k,
                             &digest,
-                            EpochMs(1_760_000_000_000),
+                            EpochMs::from_millis(1_760_000_000_000),
                             run_create,
                         )
                     }

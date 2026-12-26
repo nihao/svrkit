@@ -1187,7 +1187,12 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
             let pid = PrincipalId::parse("acct-pg-001").expect("valid principal id");
             let mut tx = pool.begin().await.expect("begin create account");
             let created = store
-                .create_account(&mut tx, pid.clone(), PrincipalKind::User, EpochMs(1_000))
+                .create_account(
+                    &mut tx,
+                    pid.clone(),
+                    PrincipalKind::User,
+                    EpochMs::from_millis(1_000),
+                )
                 .await
                 .expect("create account");
             assert_eq!(created.account.version, 1);
@@ -1200,7 +1205,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                     &mut dup_tx,
                     pid.clone(),
                     PrincipalKind::User,
-                    EpochMs(1_100),
+                    EpochMs::from_millis(1_100),
                 )
                 .await
                 .expect_err("duplicate account must fail");
@@ -1225,14 +1230,14 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                     .expect("valid missing link");
             let mut ext_tx = pool.begin().await.expect("begin bind ext");
             store
-                .bind_external_identity(&mut ext_tx, &link, &pid, EpochMs(1_200))
+                .bind_external_identity(&mut ext_tx, &link, &pid, EpochMs::from_millis(1_200))
                 .await
                 .expect("bind external identity");
             ext_tx.commit().await.expect("commit bind ext");
 
             let mut dup_ext_tx = pool.begin().await.expect("begin dup ext");
             let dup_ext = store
-                .bind_external_identity(&mut dup_ext_tx, &link, &pid, EpochMs(1_300))
+                .bind_external_identity(&mut dup_ext_tx, &link, &pid, EpochMs::from_millis(1_300))
                 .await
                 .expect_err("duplicate external link must fail");
             assert!(matches!(
@@ -1275,10 +1280,10 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                         auth_version: 1,
                         access_token_hash: &a1,
                         refresh_token_hash: Some(&r1),
-                        issued_at: EpochMs(2_000),
-                        access_expires_at: EpochMs(12_000),
-                        refresh_expires_at: Some(EpochMs(62_000)),
-                        absolute_expires_at: Some(EpochMs(100_000)),
+                        issued_at: EpochMs::from_millis(2_000),
+                        access_expires_at: EpochMs::from_millis(12_000),
+                        refresh_expires_at: Some(EpochMs::from_millis(62_000)),
+                        absolute_expires_at: Some(EpochMs::from_millis(100_000)),
                     },
                 )
                 .await
@@ -1291,7 +1296,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                     &a1,
                     binding,
                     PrincipalSource::OpaqueSession,
-                    EpochMs(5_000),
+                    EpochMs::from_millis(5_000),
                 )
                 .await
                 .expect("verify active access token");
@@ -1305,7 +1310,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                     &a1,
                     wrong_binding,
                     PrincipalSource::OpaqueSession,
-                    EpochMs(5_000),
+                    EpochMs::from_millis(5_000),
                 )
                 .await
                 .expect_err("wrong environment must fail");
@@ -1330,7 +1335,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                     &r2,
                     binding,
                     policy,
-                    EpochMs(6_000),
+                    EpochMs::from_millis(6_000),
                 )
                 .await
                 .expect("rotate r1 -> r2");
@@ -1340,8 +1345,8 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                     session_id: "sess-pg-1".to_owned(),
                     principal_id: pid.clone(),
                     principal_kind: PrincipalKind::User,
-                    access_expires_at: EpochMs(16_000),
-                    refresh_expires_at: EpochMs(66_000),
+                    access_expires_at: EpochMs::from_millis(16_000),
+                    refresh_expires_at: EpochMs::from_millis(66_000),
                 }
             );
             rot_tx.commit().await.expect("commit rotation");
@@ -1354,7 +1359,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                         &a1,
                         binding,
                         PrincipalSource::OpaqueSession,
-                        EpochMs(7_000),
+                        EpochMs::from_millis(7_000),
                     )
                     .await,
                 Err(PgIamError::Identity(IdentityRejectReason::Session(
@@ -1368,7 +1373,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                         &a2,
                         binding,
                         PrincipalSource::OpaqueSession,
-                        EpochMs(7_000),
+                        EpochMs::from_millis(7_000),
                     )
                     .await
                     .is_ok()
@@ -1384,7 +1389,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                     &r3,
                     binding,
                     policy,
-                    EpochMs(8_000),
+                    EpochMs::from_millis(8_000),
                 )
                 .await
                 .expect("replay detection returns FamilyRevoked");
@@ -1393,7 +1398,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                 PgRefreshOutcome::FamilyRevoked {
                     session_id: "sess-pg-1".to_owned(),
                     principal_id: pid.clone(),
-                    revoked_at: EpochMs(8_000),
+                    revoked_at: EpochMs::from_millis(8_000),
                     reason: SessionRejectReason::ReplayDetected,
                 }
             );
@@ -1409,7 +1414,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                     &r3,
                     binding,
                     policy,
-                    EpochMs(8_500),
+                    EpochMs::from_millis(8_500),
                 )
                 .await
                 .expect_err("r2 must be revoked after replay");
@@ -1429,7 +1434,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                         &a2,
                         binding,
                         PrincipalSource::OpaqueSession,
-                        EpochMs(8_500),
+                        EpochMs::from_millis(8_500),
                     )
                     .await,
                 Err(PgIamError::Identity(IdentityRejectReason::Session(
@@ -1450,8 +1455,8 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                         auth_version: 1,
                         access_token_hash: &a_fresh,
                         refresh_token_hash: None,
-                        issued_at: EpochMs(9_000),
-                        access_expires_at: EpochMs(30_000),
+                        issued_at: EpochMs::from_millis(9_000),
+                        access_expires_at: EpochMs::from_millis(30_000),
                         refresh_expires_at: None,
                         absolute_expires_at: None,
                     },
@@ -1467,7 +1472,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                     &pid,
                     99,
                     AccountStatus::Disabled,
-                    EpochMs(10_000),
+                    EpochMs::from_millis(10_000),
                 )
                 .await
                 .expect_err("wrong expected_version must fail");
@@ -1487,7 +1492,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                     &pid,
                     1,
                     AccountStatus::Disabled,
-                    EpochMs(10_000),
+                    EpochMs::from_millis(10_000),
                 )
                 .await
                 .expect("disable account");
@@ -1509,8 +1514,8 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                         auth_version: 2,
                         access_token_hash: &a_disabled,
                         refresh_token_hash: None,
-                        issued_at: EpochMs(10_200),
-                        access_expires_at: EpochMs(40_000),
+                        issued_at: EpochMs::from_millis(10_200),
+                        access_expires_at: EpochMs::from_millis(40_000),
                         refresh_expires_at: None,
                         absolute_expires_at: None,
                     },
@@ -1535,7 +1540,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                         &a_fresh,
                         binding,
                         PrincipalSource::OpaqueSession,
-                        EpochMs(10_500),
+                        EpochMs::from_millis(10_500),
                     )
                     .await,
                 Err(PgIamError::Identity(IdentityRejectReason::Session(
@@ -1550,7 +1555,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                     &pid,
                     2,
                     AccountStatus::Active,
-                    EpochMs(11_000),
+                    EpochMs::from_millis(11_000),
                 )
                 .await
                 .expect("reactivate account");
@@ -1572,8 +1577,8 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                         auth_version: 1,
                         access_token_hash: &a_v2,
                         refresh_token_hash: None,
-                        issued_at: EpochMs(11_500),
-                        access_expires_at: EpochMs(40_000),
+                        issued_at: EpochMs::from_millis(11_500),
+                        access_expires_at: EpochMs::from_millis(40_000),
                         refresh_expires_at: None,
                         absolute_expires_at: None,
                     },
@@ -1603,8 +1608,8 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                         auth_version: 2,
                         access_token_hash: &a_v2,
                         refresh_token_hash: None,
-                        issued_at: EpochMs(11_500),
-                        access_expires_at: EpochMs(40_000),
+                        issued_at: EpochMs::from_millis(11_500),
+                        access_expires_at: EpochMs::from_millis(40_000),
                         refresh_expires_at: None,
                         absolute_expires_at: None,
                     },
@@ -1628,7 +1633,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                     &mut race_seed,
                     race_pid.clone(),
                     PrincipalKind::User,
-                    EpochMs(11_000),
+                    EpochMs::from_millis(11_000),
                 )
                 .await
                 .expect("create race account");
@@ -1642,10 +1647,10 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                         auth_version: 1,
                         access_token_hash: &race_a1,
                         refresh_token_hash: Some(&race_r1),
-                        issued_at: EpochMs(11_100),
-                        access_expires_at: EpochMs(50_000),
-                        refresh_expires_at: Some(EpochMs(90_000)),
-                        absolute_expires_at: Some(EpochMs(120_000)),
+                        issued_at: EpochMs::from_millis(11_100),
+                        access_expires_at: EpochMs::from_millis(50_000),
+                        refresh_expires_at: Some(EpochMs::from_millis(90_000)),
+                        absolute_expires_at: Some(EpochMs::from_millis(120_000)),
                     },
                 )
                 .await
@@ -1660,8 +1665,8 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                         auth_version: 1,
                         access_token_hash: &race_a_other,
                         refresh_token_hash: None,
-                        issued_at: EpochMs(11_100),
-                        access_expires_at: EpochMs(50_000),
+                        issued_at: EpochMs::from_millis(11_100),
+                        access_expires_at: EpochMs::from_millis(50_000),
                         refresh_expires_at: None,
                         absolute_expires_at: None,
                     },
@@ -1683,7 +1688,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                         &disabler_pid,
                         1,
                         AccountStatus::Disabled,
-                        EpochMs(11_500),
+                        EpochMs::from_millis(11_500),
                     )
                     .await
                     .expect("disable race account");
@@ -1715,7 +1720,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                         &r2_c,
                         binding,
                         policy,
-                        EpochMs(11_600),
+                        EpochMs::from_millis(11_600),
                     )
                     .await;
                 let _ = tx.rollback().await;
@@ -1745,7 +1750,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
 
             let mut inv_tx = pool.begin().await.expect("begin invalidate tx");
             let invalidated = store
-                .invalidate_account_credentials(&mut inv_tx, &pid, 3, EpochMs(12_000))
+                .invalidate_account_credentials(&mut inv_tx, &pid, 3, EpochMs::from_millis(12_000))
                 .await
                 .expect("invalidate credentials");
             assert_eq!(invalidated.account.version, 4);
@@ -1759,7 +1764,7 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                         &a_v2,
                         binding,
                         PrincipalSource::OpaqueSession,
-                        EpochMs(12_500),
+                        EpochMs::from_millis(12_500),
                     )
                     .await,
                 Err(PgIamError::Identity(IdentityRejectReason::Session(
@@ -1793,19 +1798,24 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
                 oauth_allowed_actions: None,
                 delegation: None,
             };
-            let allow_ev = evaluate_access(&allow_req, EpochMs(20_000)).expect("allowed");
-            let allow_rec =
-                AuthzAuditRecord::from_access_allow(&allow_ev, EpochMs(20_000), Some("corr-allow"));
+            let allow_ev =
+                evaluate_access(&allow_req, EpochMs::from_millis(20_000)).expect("allowed");
+            let allow_rec = AuthzAuditRecord::from_access_allow(
+                &allow_ev,
+                EpochMs::from_millis(20_000),
+                Some("corr-allow"),
+            );
 
             let deny_req = AccessRequest {
                 action: "doc.delete",
                 ..allow_req
             };
-            let deny_reason = evaluate_access(&deny_req, EpochMs(21_000)).expect_err("denied");
+            let deny_reason =
+                evaluate_access(&deny_req, EpochMs::from_millis(21_000)).expect_err("denied");
             let deny_rec = AuthzAuditRecord::from_access_deny(
                 &deny_req,
                 deny_reason,
-                EpochMs(21_000),
+                EpochMs::from_millis(21_000),
                 Some("corr-deny"),
             );
 

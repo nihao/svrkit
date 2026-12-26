@@ -135,7 +135,7 @@ impl AsyncNotificationChannel for ImWebhookChannel {
             }
             ImWebhookFormat::DingTalk { signing_secret } => {
                 if let Some(secret) = signing_secret {
-                    let ts_ms = self.clock.now().as_ms();
+                    let ts_ms = self.clock.now().as_millis();
                     let sign = sign_dingtalk_timestamp(secret, ts_ms);
                     opts = opts
                         .with_query_param("timestamp", ts_ms.to_string())
@@ -213,7 +213,7 @@ mod tests {
             "oncall",
             "Disk Alert",
             "Usage > 90%",
-            EpochMs(1_700_000_000_000),
+            EpochMs::from_millis(1_700_000_000_000),
         )
         .expect("msg");
         channel.send(&msg).await.expect("send");

@@ -82,7 +82,7 @@ impl EpochClock {
     /// Returns a deterministic mutable clock initialized to typed [`EpochMs`].
     #[must_use]
     pub fn fixed(ms: EpochMs) -> Self {
-        Self::fixed_millis(ms.as_ms())
+        Self::fixed_millis(ms.as_millis())
     }
 
     /// Returns a deterministic mutable clock initialized to typed [`EpochMicros`].
@@ -128,7 +128,7 @@ impl EpochClock {
     /// Returns the current timestamp as a typed [`EpochMs`].
     #[must_use]
     pub fn now(&self) -> EpochMs {
-        EpochMs(self.now_millis())
+        EpochMs::from_millis(self.now_millis())
     }
 
     /// Returns the current timestamp as a typed [`EpochMicros`].
@@ -230,8 +230,8 @@ mod tests {
 
     #[test]
     fn typed_epoch_constructors_and_getters_match_raw_units() {
-        let from_ms = EpochClock::fixed(EpochMs(1_700_000_000_500));
-        assert_eq!(from_ms.now(), EpochMs(1_700_000_000_500));
+        let from_ms = EpochClock::fixed(EpochMs::from_millis(1_700_000_000_500));
+        assert_eq!(from_ms.now(), EpochMs::from_millis(1_700_000_000_500));
         assert_eq!(
             from_ms.now_epoch_micros(),
             EpochMicros(1_700_000_000_500_000)
@@ -243,12 +243,12 @@ mod tests {
             from_us.now_epoch_micros(),
             EpochMicros(1_700_000_000_123_456)
         );
-        assert_eq!(from_us.now(), EpochMs(1_700_000_000_123));
+        assert_eq!(from_us.now(), EpochMs::from_millis(1_700_000_000_123));
         assert_eq!(from_us.now_epoch_secs(), EpochSecs(1_700_000_000));
 
         let from_secs = EpochClock::fixed_epoch_secs(EpochSecs(1_700_000_042));
         assert_eq!(from_secs.now_epoch_secs(), EpochSecs(1_700_000_042));
-        assert_eq!(from_secs.now(), EpochMs(1_700_000_042_000));
+        assert_eq!(from_secs.now(), EpochMs::from_millis(1_700_000_042_000));
         assert_eq!(
             from_secs.now_epoch_micros(),
             EpochMicros(1_700_000_042_000_000)

@@ -149,7 +149,7 @@ pub fn evaluate_task_execution<'a>(
 
     if let Some(max_ms) = lease.max_lease_duration_ms {
         let duration_ms =
-            i128::from(lease.expires_at.as_ms()) - i128::from(lease.issued_at.as_ms());
+            i128::from(lease.expires_at.as_millis()) - i128::from(lease.issued_at.as_millis());
         if duration_ms > i128::from(max_ms) {
             return Err(TaskDenyReason::LeaseDurationExceeded);
         }
@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn task_lease_denial_precedence_and_edge_cases() {
-        let now = EpochMs(5_000);
+        let now = EpochMs::from_millis(5_000);
         let scope = Scope::resource("job", "j-1");
         let other_scope = Scope::resource("job", "j-2");
         let user = principal("u-1", PrincipalKind::User, PrincipalSource::OpaqueSession);
@@ -247,9 +247,9 @@ mod tests {
                 execution_id: "",
                 task_name: " ",
                 executor: &user,
-                issued_at: EpochMs(1_000),
-                not_before: Some(EpochMs(6_000)),
-                expires_at: EpochMs(1_000),
+                issued_at: EpochMs::from_millis(1_000),
+                not_before: Some(EpochMs::from_millis(6_000)),
+                expires_at: EpochMs::from_millis(1_000),
                 max_lease_duration_ms: Some(0),
                 revoked: true,
                 allowed_scope: Scope::resource("", "x"),
@@ -287,7 +287,7 @@ mod tests {
             evaluate_task_execution(&req, now),
             Err(TaskDenyReason::InvalidLease)
         );
-        req.lease.expires_at = EpochMs(10_000);
+        req.lease.expires_at = EpochMs::from_millis(10_000);
         assert_eq!(
             evaluate_task_execution(&req, now),
             Err(TaskDenyReason::InvalidLease)
@@ -326,11 +326,11 @@ mod tests {
 
         // `now = 10_000 >= expires_at = 10_000`.
         assert_eq!(
-            evaluate_task_execution(&req, EpochMs(10_000)),
+            evaluate_task_execution(&req, EpochMs::from_millis(10_000)),
             Err(TaskDenyReason::LeaseExpired)
         );
 
-        req.lease.not_before = Some(EpochMs(2_000));
+        req.lease.not_before = Some(EpochMs::from_millis(2_000));
         assert_eq!(
             evaluate_task_execution(&req, now),
             Err(TaskDenyReason::LeaseScopeExceeded)
@@ -343,16 +343,17 @@ mod tests {
         );
 
         req.lease.allowed_actions = &["job.run"];
-        let evidence = evaluate_task_execution(&req, EpochMs(9_999)).expect("authorized");
+        let evidence =
+            evaluate_task_execution(&req, EpochMs::from_millis(9_999)).expect("authorized");
         assert_eq!(evidence.execution_id, "exec-1");
         assert_eq!(evidence.task_name, "nightly-sync");
-        assert_eq!(evidence.lease_expires_at, EpochMs(10_000));
+        assert_eq!(evidence.lease_expires_at, EpochMs::from_millis(10_000));
         assert_eq!(evidence.access.actor, &svc.id);
         assert!(evidence.access.delegation.is_none());
 
         // Inverted not_before == expires_at -> InvalidLease.
         let mut inverted = req;
-        inverted.lease.not_before = Some(EpochMs(10_000));
+        inverted.lease.not_before = Some(EpochMs::from_millis(10_000));
         assert_eq!(
             evaluate_task_execution(&inverted, now),
             Err(TaskDenyReason::InvalidLease)
@@ -360,9 +361,9 @@ mod tests {
 
         // Extreme timestamp span does not overflow i64 during duration check.
         let mut wide = req;
-        wide.lease.issued_at = EpochMs(i64::MIN);
+        wide.lease.issued_at = EpochMs::from_millis(i64::MIN);
         wide.lease.not_before = None;
-        wide.lease.expires_at = EpochMs(10);
+        wide.lease.expires_at = EpochMs::from_millis(10);
         wide.lease.max_lease_duration_ms = Some(i64::MAX);
         assert_eq!(
             evaluate_task_execution(&wide, now),
@@ -380,7 +381,7 @@ mod tests {
 
     #[test]
     fn acting_on_behalf_of_enforces_non_amplification_and_reason_codes() {
-        let now = EpochMs(5_000);
+        let now = EpochMs::from_millis(5_000);
         let workspace = Scope::resource("workspace", "ws-9");
         let delegator = principal(
             "u-owner",
@@ -413,8 +414,8 @@ mod tests {
             delegator: &delegator.id,
             delegatee: &svc.id,
             revoked: false,
-            not_before: Some(EpochMs(1_000)),
-            expires_at: EpochMs(20_000),
+            not_before: Some(EpochMs::from_millis(1_000)),
+            expires_at: EpochMs::from_millis(20_000),
             scope: workspace,
             allowed_actions: &["report.read", "report.export", "report.purge"],
             delegator_snapshot: active_snapshot(&delegator.id, &delegator_grants),
@@ -425,9 +426,9 @@ mod tests {
                 execution_id: "exec-99",
                 task_name: "export-worker",
                 executor: &svc,
-                issued_at: EpochMs(1_000),
+                issued_at: EpochMs::from_millis(1_000),
                 not_before: None,
-                expires_at: EpochMs(10_000),
+                expires_at: EpochMs::from_millis(10_000),
                 max_lease_duration_ms: Some(120_000),
                 revoked: false,
                 allowed_scope: workspace,

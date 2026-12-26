@@ -121,7 +121,7 @@ impl AsyncNotificationChannel for WebhookChannel {
             body: &message.body,
             severity: message.severity.as_str(),
             metadata: &message.metadata,
-            created_at_ms: message.created_at.as_ms(),
+            created_at_ms: message.created_at.as_millis(),
         };
 
         let mut opts = RequestOptions::new();
@@ -217,7 +217,7 @@ mod tests {
             "ops-team",
             "Approval Pending",
             "Order #42 awaits review",
-            EpochMs(1_700_000_000_000),
+            EpochMs::from_millis(1_700_000_000_000),
         )
         .expect("msg")
         .with_dedup_key("order:42:pending")

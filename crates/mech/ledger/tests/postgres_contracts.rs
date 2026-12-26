@@ -42,7 +42,7 @@ async fn pg_ledger_concurrent_opposite_direction_postings_do_not_deadlock() {
         .await
         .expect("ddl");
 
-    let t0 = EpochMs(1_700_000_000_000);
+    let t0 = EpochMs::from_millis(1_700_000_000_000);
     let mut tx = pool.begin().await.expect("tx");
     store
         .create_account(

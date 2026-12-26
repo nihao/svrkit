@@ -273,7 +273,7 @@ pub fn evaluate_access_session_at(
     record: Option<&AccessSessionRecord>,
     now: EpochMs,
 ) -> Result<ActiveAccessSession, SessionRejectReason> {
-    evaluate_access_session(record, now.as_ms())
+    evaluate_access_session(record, now.as_millis())
 }
 
 /// Pure RFC 9700 refresh token rotation and replay-detection decision at explicit `now_ms`.
@@ -394,7 +394,7 @@ pub fn decide_refresh_rotation_at(
     now: EpochMs,
     policy: &RefreshRotationPolicy,
 ) -> RefreshDecision {
-    decide_refresh_rotation(record, presented_refresh_hash, now.as_ms(), policy)
+    decide_refresh_rotation(record, presented_refresh_hash, now.as_millis(), policy)
 }
 
 #[cfg(test)]
@@ -447,11 +447,11 @@ mod tests {
             })
         );
         assert_eq!(
-            evaluate_access_session_at(Some(&base), EpochMs(4_999)),
+            evaluate_access_session_at(Some(&base), EpochMs::from_millis(4_999)),
             evaluate_access_session(Some(&base), 4_999)
         );
         assert_eq!(
-            evaluate_access_session_at(Some(&base), EpochMs(5_000)),
+            evaluate_access_session_at(Some(&base), EpochMs::from_millis(5_000)),
             Err(SessionRejectReason::Expired)
         );
 
@@ -530,7 +530,7 @@ mod tests {
             }
         );
         assert_eq!(
-            decide_refresh_rotation_at(Some(&rec), &h2, EpochMs(5_000), &policy),
+            decide_refresh_rotation_at(Some(&rec), &h2, EpochMs::from_millis(5_000), &policy),
             decide_refresh_rotation(Some(&rec), &h2, 5_000, &policy)
         );
 

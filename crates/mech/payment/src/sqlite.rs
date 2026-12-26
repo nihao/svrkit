@@ -177,7 +177,7 @@ impl SqlitePaymentStore {
                 planned.provider,
                 planned.currency.as_str(),
                 planned.amount.as_i64(),
-                now.as_ms(),
+                now.as_millis(),
             ],
         )?;
         Ok(planned)
@@ -253,7 +253,7 @@ impl SqlitePaymentStore {
             "INSERT OR IGNORE INTO payment_provider_events (
                 provider, provider_event_id, payload_sha256, received_at_ms
              ) VALUES (?1, ?2, ?3, ?4)",
-            params![provider, provider_event_id, payload_sha256, now.as_ms()],
+            params![provider, provider_event_id, payload_sha256, now.as_millis()],
         )?;
         if inserted == 0 {
             Ok(ProviderEventReceipt::Duplicate)
@@ -329,7 +329,7 @@ impl SqlitePaymentStore {
             params![
                 amount.as_i64(),
                 i64::try_from(next_payment.version).unwrap_or(i64::MAX),
-                now.as_ms(),
+                now.as_millis(),
                 payment.intent_id,
                 i64::try_from(payment.version).unwrap_or(i64::MAX),
             ],
@@ -358,7 +358,7 @@ impl SqlitePaymentStore {
                 refund.provider,
                 refund.currency.as_str(),
                 refund.amount.as_i64(),
-                now.as_ms(),
+                now.as_millis(),
             ],
         )?;
         Ok((next_payment, refund))
@@ -464,7 +464,7 @@ fn persist_payment_update(
             next.pending_refund_minor,
             next.status.as_str(),
             i64::try_from(next.version).unwrap_or(i64::MAX),
-            next.updated_at.as_ms(),
+            next.updated_at.as_millis(),
             next.intent_id,
             i64::try_from(expected_version).unwrap_or(i64::MAX),
         ],
@@ -495,7 +495,7 @@ fn persist_refund_update(
             next.provider_refund_no,
             next.status.as_str(),
             i64::try_from(next.version).unwrap_or(i64::MAX),
-            next.updated_at.as_ms(),
+            next.updated_at.as_millis(),
             next.refund_id,
             i64::try_from(expected_version).unwrap_or(i64::MAX),
         ],
@@ -584,8 +584,8 @@ fn parse_payment_row(row: RawPaymentRow) -> Result<PaymentIntent, SqlitePaymentE
         pending_refund_minor,
         status,
         version,
-        created_at: EpochMs(created_ms),
-        updated_at: EpochMs(updated_ms),
+        created_at: EpochMs::from_millis(created_ms),
+        updated_at: EpochMs::from_millis(updated_ms),
     };
     intent.verify_integrity()?;
     Ok(intent)
@@ -665,8 +665,8 @@ fn parse_refund_row(row: RawRefundRow) -> Result<RefundIntent, SqlitePaymentErro
         amount,
         status,
         version,
-        created_at: EpochMs(created_ms),
-        updated_at: EpochMs(updated_ms),
+        created_at: EpochMs::from_millis(created_ms),
+        updated_at: EpochMs::from_millis(updated_ms),
     };
     refund.verify_integrity()?;
     Ok(refund)
@@ -689,7 +689,7 @@ mod tests {
         pool.migrate(&[payment_schema_migration(1)])
             .expect("migrate");
 
-        let t0 = EpochMs(1_700_000_000_000);
+        let t0 = EpochMs::from_millis(1_700_000_000_000);
         let amt = NonNegativeMinorAmount::new(1_000).expect("1000");
 
         pool.write_tx::<_, SqlitePaymentError, _>(|tx| {
@@ -742,7 +742,7 @@ mod tests {
                         &format!("rf-{idx}"),
                         &format!("mrn-{idx}"),
                         NonNegativeMinorAmount::new(600).expect("600"),
-                        EpochMs(1_700_000_005_000),
+                        EpochMs::from_millis(1_700_000_005_000),
                     )
                 })
             }));

@@ -108,7 +108,7 @@ pub async fn create_item(
                     CREATE_OPERATION,
                     key,
                     &digest,
-                    EpochMs(now_ms),
+                    EpochMs::from_millis(now_ms),
                     work,
                 ),
                 None => Ok(IdempotentExecution::Executed(work(tx)?)),
@@ -232,7 +232,7 @@ mod tests {
                     CREATE_OPERATION,
                     &key,
                     &digest_a,
-                    EpochMs(1_000),
+                    EpochMs::from_millis(1_000),
                     |tx| {
                         side_effects.fetch_add(1, Ordering::AcqRel);
                         let existing = load_item_in_tx(tx, &cmd_a.id)?;
@@ -254,7 +254,7 @@ mod tests {
                     CREATE_OPERATION,
                     &key,
                     &digest_a,
-                    EpochMs(2_000),
+                    EpochMs::from_millis(2_000),
                     |tx| {
                         side_effects.fetch_add(1, Ordering::AcqRel);
                         let existing = load_item_in_tx(tx, &cmd_a.id)?;
@@ -277,7 +277,7 @@ mod tests {
                     CREATE_OPERATION,
                     &key,
                     &digest_b,
-                    EpochMs(3_000),
+                    EpochMs::from_millis(3_000),
                     |tx| {
                         side_effects.fetch_add(1, Ordering::AcqRel);
                         let existing = load_item_in_tx(tx, &cmd_b.id)?;

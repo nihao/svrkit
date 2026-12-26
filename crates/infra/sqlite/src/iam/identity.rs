@@ -187,9 +187,9 @@ impl SqliteIamStore {
             acct.status.as_str(),
             version,
             auth_version,
-            acct.revocation_watermark.map(EpochMs::as_ms),
-            acct.created_at.as_ms(),
-            acct.updated_at.as_ms(),
+            acct.revocation_watermark.map(EpochMs::as_millis),
+            acct.created_at.as_millis(),
+            acct.updated_at.as_millis(),
         ]) {
             Ok(_) => Ok(transition),
             Err(err) if is_unique_constraint(&err) => Err(SqliteIamError::AlreadyExists {
@@ -293,7 +293,7 @@ impl SqliteIamStore {
             link.tenant_or_app(),
             link.external_subject(),
             principal_id.as_str(),
-            now.as_ms(),
+            now.as_millis(),
         ]) {
             Ok(_) => Ok(()),
             Err(err) if is_unique_constraint(&err) => Err(SqliteIamError::AlreadyExists {
@@ -437,10 +437,10 @@ impl SqliteIamStore {
             auth_version,
             session.access_token_hash,
             session.refresh_token_hash,
-            session.issued_at.as_ms(),
-            session.access_expires_at.as_ms(),
-            session.refresh_expires_at.map(EpochMs::as_ms),
-            session.absolute_expires_at.map(EpochMs::as_ms),
+            session.issued_at.as_millis(),
+            session.access_expires_at.as_millis(),
+            session.refresh_expires_at.map(EpochMs::as_millis),
+            session.absolute_expires_at.map(EpochMs::as_millis),
         ]) {
             Ok(_) => Ok(()),
             Err(err) if is_unique_constraint(&err) => Err(SqliteIamError::AlreadyExists {
@@ -586,8 +586,12 @@ impl SqliteIamStore {
 
         let loaded = load_refresh_session(tx, presented_refresh_hash)?;
         let Some(loaded) = loaded else {
-            return match decide_refresh_rotation(None, presented_refresh_hash, now.as_ms(), &policy)
-            {
+            return match decide_refresh_rotation(
+                None,
+                presented_refresh_hash,
+                now.as_millis(),
+                &policy,
+            ) {
                 RefreshDecision::RejectUnauthorized { reason } => {
                     Err(SqliteIamError::Session(reason))
                 }
@@ -611,7 +615,7 @@ impl SqliteIamStore {
             previous_refresh_hash: loaded.previous_refresh_hash,
             presented_token_consumed: false,
             issued_at_ms: loaded.issued_at_ms,
-            min_issued_at_ms: loaded.account.revocation_watermark.map(EpochMs::as_ms),
+            min_issued_at_ms: loaded.account.revocation_watermark.map(EpochMs::as_millis),
             refresh_expires_at_ms: loaded.refresh_expires_at_ms,
             absolute_expires_at_ms: loaded.absolute_expires_at_ms,
         };
@@ -619,7 +623,7 @@ impl SqliteIamStore {
         match decide_refresh_rotation(
             Some(&refresh_record),
             presented_refresh_hash,
-            now.as_ms(),
+            now.as_millis(),
             &policy,
         ) {
             RefreshDecision::Rotated {
@@ -669,8 +673,8 @@ impl SqliteIamStore {
                     session_id,
                     principal_id: loaded.account.principal_id,
                     auth_version: loaded.auth_version,
-                    access_expires_at: EpochMs(next_access_expires_at_ms),
-                    refresh_expires_at: EpochMs(next_refresh_expires_at_ms),
+                    access_expires_at: EpochMs::from_millis(next_access_expires_at_ms),
+                    refresh_expires_at: EpochMs::from_millis(next_refresh_expires_at_ms),
                 })
             }
             RefreshDecision::RevokeFamilyAndReject {
@@ -722,7 +726,7 @@ impl SqliteIamStore {
             .map_err(SqliteError::from)?;
 
         let updated = stmt
-            .execute(params![now.as_ms(), session_id])
+            .execute(params![now.as_millis(), session_id])
             .map_err(SqliteError::from)?;
         Ok(updated > 0)
     }
@@ -745,7 +749,7 @@ impl SqliteIamStore {
             .map_err(SqliteError::from)?;
 
         let updated = stmt
-            .execute(params![now.as_ms(), principal_id.as_str()])
+            .execute(params![now.as_millis(), principal_id.as_str()])
             .map_err(SqliteError::from)?;
         Ok(updated)
     }
@@ -1031,8 +1035,8 @@ fn persist_account_transition(
             acct.status.as_str(),
             next_version,
             next_auth_version,
-            acct.revocation_watermark.map(EpochMs::as_ms),
-            acct.updated_at.as_ms(),
+            acct.revocation_watermark.map(EpochMs::as_millis),
+            acct.updated_at.as_millis(),
             principal_id.as_str(),
             expected_version_i64,
         ])
@@ -1126,9 +1130,9 @@ fn decode_account_row(row: &Row<'_>, offset: usize) -> Result<AccountRecord, Sql
         status,
         version,
         auth_version,
-        revocation_watermark: revocation_watermark_ms.map(EpochMs),
-        created_at: EpochMs(created_at_ms),
-        updated_at: EpochMs(updated_at_ms),
+        revocation_watermark: revocation_watermark_ms.map(EpochMs::from_millis),
+        created_at: EpochMs::from_millis(created_at_ms),
+        updated_at: EpochMs::from_millis(updated_at_ms),
     })
 }
 

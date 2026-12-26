@@ -298,7 +298,6 @@ pub const TELEMETRY_FORBIDDEN: &[&str] = &[
     "axum",
     "svrkit-axum",
     "svrkit-server",
-    "svrkit-config",
     "rustls",
     "webpki-roots",
     "ring",
@@ -319,7 +318,6 @@ pub const RUSTLS_RING_FORBIDDEN: &[&str] = &[
     "axum",
     "svrkit-axum",
     "svrkit-server",
-    "svrkit-config",
     "tracing-subscriber",
     "svrkit-auth",
     "svrkit-testing",
@@ -654,10 +652,12 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
     TreeCheck::no_default("svrkit-testing", TESTING_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "testing", TESTING_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "testing,auth", TESTING_AUTH_FORBIDDEN),
-    // Telemetry (tracing-only) and rustls-ring stay in svrkit-runtime (zero server/axum/tokio) and mutually independent
-    TreeCheck::single_feature("svrkit-runtime", "telemetry", TELEMETRY_FORBIDDEN),
+    // Telemetry (tracing-only) and rustls-ring stay in svrkit-runtime (zero server/axum/tokio/config) and mutually independent
+    TreeCheck::single_feature("svrkit-runtime", "telemetry", TELEMETRY_FORBIDDEN)
+        .with_extra_forbidden(&["svrkit-config"]),
     TreeCheck::single_feature("svrkit", "telemetry", TELEMETRY_FORBIDDEN),
-    TreeCheck::single_feature("svrkit-runtime", "rustls-ring", RUSTLS_RING_FORBIDDEN),
+    TreeCheck::single_feature("svrkit-runtime", "rustls-ring", RUSTLS_RING_FORBIDDEN)
+        .with_extra_forbidden(&["svrkit-config"]),
     TreeCheck::single_feature("svrkit", "rustls-ring", RUSTLS_RING_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "llm,telemetry", LLM_FORBIDDEN)
         .with_required(&["svrkit-llm", "tracing-subscriber"]),

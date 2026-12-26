@@ -157,8 +157,8 @@ impl SqliteOutboxStore {
                     dedup_key,
                     payload_json,
                     max_attempts,
-                    spec.available_at.as_ms(),
-                    now.as_ms(),
+                    spec.available_at.as_millis(),
+                    now.as_millis(),
                 ],
             )?;
             if inserted == 0 {
@@ -192,8 +192,8 @@ impl SqliteOutboxStore {
                 spec.topic.as_str(),
                 payload_json,
                 max_attempts,
-                spec.available_at.as_ms(),
-                now.as_ms(),
+                spec.available_at.as_millis(),
+                now.as_millis(),
             ],
         )?;
         Ok(OutboxEnqueueOutcome::Enqueued)
@@ -222,7 +222,7 @@ impl SqliteOutboxStore {
                  ORDER BY available_at_ms ASC, job_id ASC
                  LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![now.as_ms(), limit_i64], |row| row.get(0))?;
+            let rows = stmt.query_map(params![now.as_millis(), limit_i64], |row| row.get(0))?;
             let mut ids = Vec::new();
             for row in rows {
                 ids.push(row?);
@@ -242,7 +242,7 @@ impl SqliteOutboxStore {
                  WHERE job_id = ?4
                    AND ((status = 'pending' AND available_at_ms <= ?3)
                      OR (status = 'leased' AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?3))",
-                params![owner, lease_until.as_ms(), now.as_ms(), id],
+                params![owner, lease_until.as_millis(), now.as_millis(), id],
             )?;
             if updated == 1
                 && let Some(job) = Self::load_job(tx, &id)?
@@ -268,7 +268,7 @@ impl SqliteOutboxStore {
             "UPDATE outbox_jobs
              SET lease_until_ms = ?1, updated_at_ms = ?2
              WHERE job_id = ?3 AND status = 'leased' AND lease_owner = ?4",
-            params![lease_until.as_ms(), now.as_ms(), job_id, owner],
+            params![lease_until.as_millis(), now.as_millis(), job_id, owner],
         )?;
         Ok(updated == 1)
     }
@@ -289,7 +289,7 @@ impl SqliteOutboxStore {
                  lease_until_ms = NULL,
                  updated_at_ms = ?1
              WHERE job_id = ?2 AND status = 'leased' AND lease_owner = ?3",
-            params![now.as_ms(), job_id, owner],
+            params![now.as_millis(), job_id, owner],
         )?;
         Ok(updated == 1)
     }
@@ -346,7 +346,13 @@ impl SqliteOutboxStore {
                          last_error = ?2,
                          updated_at_ms = ?3
                      WHERE job_id = ?4 AND status = 'leased' AND lease_owner = ?5",
-                    params![next_at.as_ms(), safe_reason, now.as_ms(), job_id, owner],
+                    params![
+                        next_at.as_millis(),
+                        safe_reason,
+                        now.as_millis(),
+                        job_id,
+                        owner
+                    ],
                 )?;
             }
             OutboxFailureAction::DeadLetter => {
@@ -358,7 +364,7 @@ impl SqliteOutboxStore {
                          last_error = ?1,
                          updated_at_ms = ?2
                      WHERE job_id = ?3 AND status = 'leased' AND lease_owner = ?4",
-                    params![safe_reason, now.as_ms(), job_id, owner],
+                    params![safe_reason, now.as_millis(), job_id, owner],
                 )?;
             }
         }
@@ -381,7 +387,7 @@ impl SqliteOutboxStore {
                  lease_until_ms = NULL,
                  updated_at_ms = ?1
              WHERE job_id = ?2 AND status = 'dead_lettered'",
-            params![now.as_ms(), job_id],
+            params![now.as_millis(), job_id],
         )?;
         Ok(updated == 1)
     }
@@ -393,7 +399,7 @@ impl SqliteOutboxStore {
     ) -> Result<u64, SqliteOutboxError> {
         let deleted = tx.execute(
             "DELETE FROM outbox_jobs WHERE status = 'completed' AND updated_at_ms < ?1",
-            params![cutoff.as_ms()],
+            params![cutoff.as_millis()],
         )?;
         Ok(u64::try_from(deleted).unwrap_or(u64::MAX))
     }
@@ -484,12 +490,12 @@ fn decode_outbox_row(row: &Row<'_>) -> rusqlite::Result<Result<OutboxJob, Sqlite
             status,
             attempts,
             max_attempts,
-            available_at: EpochMs(available_at_ms),
-            lease_until: lease_until_ms.map(EpochMs),
+            available_at: EpochMs::from_millis(available_at_ms),
+            lease_until: lease_until_ms.map(EpochMs::from_millis),
             lease_owner,
             last_error,
-            created_at: EpochMs(created_at_ms),
-            updated_at: EpochMs(updated_at_ms),
+            created_at: EpochMs::from_millis(created_at_ms),
+            updated_at: EpochMs::from_millis(updated_at_ms),
         })
     })();
 
@@ -569,7 +575,7 @@ mod tests {
         let pool = SqlitePool::open_in_memory().expect("open");
         pool.migrate(&[outbox_jobs_migration(1)]).expect("migrate");
 
-        let t0 = EpochMs(1_700_000_000_000);
+        let t0 = EpochMs::from_millis(1_700_000_000_000);
         let topic = OutboxTopic::parse("notify.email").expect("topic");
         let spec = OutboxJobSpec::new(topic, serde_json::json!({"to": "a@example.com"}), t0)
             .with_dedup_key("welcome:u-1")
@@ -607,13 +613,19 @@ mod tests {
         // Another worker cannot claim before lease expiry.
         let empty = pool
             .write_tx::<_, SqliteOutboxError, _>(|tx| {
-                SqliteOutboxStore::claim_batch(tx, "w-2", 4, lease, EpochMs(t0.as_ms() + 5_000))
+                SqliteOutboxStore::claim_batch(
+                    tx,
+                    "w-2",
+                    4,
+                    lease,
+                    EpochMs::from_millis(t0.as_millis() + 5_000),
+                )
             })
             .expect("claim before expiry");
         assert!(empty.is_empty());
 
         // Lease expires -> w-2 reclaims (attempts becomes 2).
-        let t_exp = EpochMs(t0.as_ms() + 10_000);
+        let t_exp = EpochMs::from_millis(t0.as_millis() + 10_000);
         let reclaimed = pool
             .write_tx::<_, SqliteOutboxError, _>(|tx| {
                 SqliteOutboxStore::claim_batch(tx, "w-2", 4, lease, t_exp)
@@ -643,12 +655,16 @@ mod tests {
         // Operator requeues dead-lettered job, then w-3 claims & acks it.
         let requeued = pool
             .write_tx::<_, SqliteOutboxError, _>(|tx| {
-                SqliteOutboxStore::requeue_dead_letter(tx, "job-1", EpochMs(t_exp.as_ms() + 1_000))
+                SqliteOutboxStore::requeue_dead_letter(
+                    tx,
+                    "job-1",
+                    EpochMs::from_millis(t_exp.as_millis() + 1_000),
+                )
             })
             .expect("requeue");
         assert!(requeued);
 
-        let t3 = EpochMs(t_exp.as_ms() + 1_000);
+        let t3 = EpochMs::from_millis(t_exp.as_millis() + 1_000);
         let claimed3 = pool
             .write_tx::<_, SqliteOutboxError, _>(|tx| {
                 SqliteOutboxStore::claim_batch(tx, "w-3", 4, lease, t3)
@@ -666,7 +682,10 @@ mod tests {
 
         let purged = pool
             .write_tx::<_, SqliteOutboxError, _>(|tx| {
-                SqliteOutboxStore::purge_completed_before(tx, EpochMs(t3.as_ms() + 1))
+                SqliteOutboxStore::purge_completed_before(
+                    tx,
+                    EpochMs::from_millis(t3.as_millis() + 1),
+                )
             })
             .expect("purge");
         assert_eq!(purged, 1);
@@ -676,7 +695,7 @@ mod tests {
     async fn sqlite_pool_outbox_store_drives_runtime_worker() {
         let pool = SqlitePool::open_in_memory().expect("open");
         pool.migrate(&[outbox_jobs_migration(1)]).expect("migrate");
-        let now = EpochMs(1_700_000_000_000);
+        let now = EpochMs::from_millis(1_700_000_000_000);
         let spec = OutboxJobSpec::new(
             OutboxTopic::parse("workflow.notify").expect("topic"),
             serde_json::json!({"ok": true}),
@@ -691,7 +710,7 @@ mod tests {
         let worker = OutboxWorker::new(
             store,
             |_job| async { OutboxDispatchOutcome::Ack },
-            EpochClock::fixed_millis(now.as_ms()),
+            EpochClock::fixed_millis(now.as_millis()),
             OutboxWorkerConfig::new("sqlite-worker").expect("cfg"),
         );
         let summary = worker.run_once().await.expect("run_once");

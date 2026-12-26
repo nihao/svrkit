@@ -502,7 +502,7 @@ mod tests {
 
     #[test]
     fn scope_grant_and_oauth_boundaries() {
-        let now = EpochMs(5_000);
+        let now = EpochMs::from_millis(5_000);
         let workspace = Scope::resource("workspace", "ws-1");
         let other_workspace = Scope::resource("workspace", "ws-2");
         assert!(Scope::Global.matches(Scope::Global));
@@ -515,10 +515,16 @@ mod tests {
             scope: workspace,
             actions: &["item.write"],
             revoked: false,
-            validity: ValidityWindow::between(EpochMs(6_000), EpochMs(9_000)),
+            validity: ValidityWindow::between(
+                EpochMs::from_millis(6_000),
+                EpochMs::from_millis(9_000),
+            ),
         };
         let expired = Grant {
-            validity: ValidityWindow::between(EpochMs(1_000), EpochMs(5_000)),
+            validity: ValidityWindow::between(
+                EpochMs::from_millis(1_000),
+                EpochMs::from_millis(5_000),
+            ),
             ..future
         };
         let revoked = Grant {
@@ -527,11 +533,17 @@ mod tests {
             ..future
         };
         let inverted = Grant {
-            validity: ValidityWindow::between(EpochMs(5_000), EpochMs(5_000)),
+            validity: ValidityWindow::between(
+                EpochMs::from_millis(5_000),
+                EpochMs::from_millis(5_000),
+            ),
             ..future
         };
         let valid = Grant {
-            validity: ValidityWindow::between(EpochMs(1_000), EpochMs(9_000)),
+            validity: ValidityWindow::between(
+                EpochMs::from_millis(1_000),
+                EpochMs::from_millis(9_000),
+            ),
             ..future
         };
         assert_eq!(
@@ -583,11 +595,11 @@ mod tests {
             Err(DenyReason::ActorGrant(GrantRejectCause::NotGranted))
         );
         assert_eq!(
-            evaluate_access(&base, EpochMs(999)),
+            evaluate_access(&base, EpochMs::from_millis(999)),
             Err(DenyReason::ActorGrant(GrantRejectCause::NotYetValid))
         );
         assert_eq!(
-            evaluate_access(&base, EpochMs(9_000)),
+            evaluate_access(&base, EpochMs::from_millis(9_000)),
             Err(DenyReason::ActorGrant(GrantRejectCause::Expired))
         );
 
@@ -619,8 +631,8 @@ mod tests {
 
     #[test]
     fn delegation_bounds_and_strict_denial_precedence() {
-        let now = EpochMs(5_000);
-        let expired_now = EpochMs(10_000);
+        let now = EpochMs::from_millis(5_000);
+        let expired_now = EpochMs::from_millis(10_000);
         let workspace = Scope::resource("workspace", "ws-1");
         let other_workspace = Scope::resource("workspace", "ws-2");
         let owner = user_principal("u-owner", PrincipalSource::OpaqueSession);
@@ -660,7 +672,7 @@ mod tests {
                 delegator: &owner.id,
                 delegatee: &other_actor.id,
                 revoked: true,
-                not_before: Some(EpochMs(1_000)),
+                not_before: Some(EpochMs::from_millis(1_000)),
                 expires_at: expired_now,
                 scope: workspace,
                 allowed_actions: &["item.write", "item.delete"],
@@ -779,7 +791,7 @@ mod tests {
             Err(DenyReason::ActorGrant(GrantRejectCause::NotGranted))
         );
         assert_eq!(
-            evaluate_access(&req, EpochMs(999)),
+            evaluate_access(&req, EpochMs::from_millis(999)),
             Err(DenyReason::DelegationNotYetValid)
         );
 

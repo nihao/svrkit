@@ -645,8 +645,8 @@ mod tests {
             balance_minor,
             held_minor,
             version: 1,
-            created_at: EpochMs(1_700_000_000_000),
-            updated_at: EpochMs(1_700_000_000_000),
+            created_at: EpochMs::from_millis(1_700_000_000_000),
+            updated_at: EpochMs::from_millis(1_700_000_000_000),
         }
     }
 
@@ -664,7 +664,7 @@ mod tests {
                 PostingLine::debit("acct-b", amt_100).expect("d"),
                 PostingLine::credit("acct-a", amt_60).expect("c"),
             ],
-            EpochMs(1_700_000_000_000),
+            EpochMs::from_millis(1_700_000_000_000),
         );
         assert!(matches!(
             validate_journal(&unbalanced),
@@ -683,7 +683,7 @@ mod tests {
                 PostingLine::credit("acct-a", amt_60).expect("c1"),
                 PostingLine::credit("acct-m", amt_40).expect("c2"),
             ],
-            EpochMs(1_700_000_000_000),
+            EpochMs::from_millis(1_700_000_000_000),
         );
         let validated = validate_journal(&balanced).expect("valid");
         assert_eq!(validated.total_minor(), 100);
@@ -760,10 +760,15 @@ mod tests {
             ],
             reverses_journal_id: None,
             metadata: serde_json::Value::Null,
-            occurred_at: EpochMs(1_700_000_000_000),
+            occurred_at: EpochMs::from_millis(1_700_000_000_000),
         };
-        let rev = build_reversal_draft(&posted, "j-rev", "k-rev", EpochMs(1_700_000_005_000))
-            .expect("reversal");
+        let rev = build_reversal_draft(
+            &posted,
+            "j-rev",
+            "k-rev",
+            EpochMs::from_millis(1_700_000_005_000),
+        )
+        .expect("reversal");
         assert_eq!(rev.reverses_journal_id.as_deref(), Some("j-orig"));
         assert_eq!(rev.lines[0].direction, EntryDirection::Credit);
         assert_eq!(rev.lines[1].direction, EntryDirection::Debit);

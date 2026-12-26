@@ -537,14 +537,18 @@ mod tests {
 
     #[test]
     fn lifecycle_transitions_cas_monotonicity_and_session_standing() {
-        let created = AccountRecord::create(pid("acct-1"), PrincipalKind::User, EpochMs(1_000));
+        let created = AccountRecord::create(
+            pid("acct-1"),
+            PrincipalKind::User,
+            EpochMs::from_millis(1_000),
+        );
         assert!(!created.invalidate_sessions);
         assert_eq!(created.account.status, AccountStatus::Active);
         assert_eq!(created.account.version, 1);
         assert_eq!(created.account.auth_version, 1);
         assert_eq!(created.account.revocation_watermark, None);
-        assert_eq!(created.account.created_at, EpochMs(1_000));
-        assert_eq!(created.account.updated_at, EpochMs(1_000));
+        assert_eq!(created.account.created_at, EpochMs::from_millis(1_000));
+        assert_eq!(created.account.updated_at, EpochMs::from_millis(1_000));
         assert_eq!(created.audit_event.kind, AccountAuditKind::Created);
         assert_eq!(created.audit_event.previous_version, 0);
         assert_eq!(created.audit_event.new_version, 1);
@@ -554,13 +558,13 @@ mod tests {
         assert!(
             created
                 .account
-                .check_session_standing(Some(1), EpochMs(1_000))
+                .check_session_standing(Some(1), EpochMs::from_millis(1_000))
                 .is_ok()
         );
         assert!(
             created
                 .account
-                .check_session_standing(None, EpochMs(500))
+                .check_session_standing(None, EpochMs::from_millis(500))
                 .is_ok()
         );
 
@@ -568,23 +572,27 @@ mod tests {
         assert_eq!(
             created
                 .account
-                .set_status(99, AccountStatus::Disabled, EpochMs(2_000)),
+                .set_status(99, AccountStatus::Disabled, EpochMs::from_millis(2_000)),
             Err(AccountError::VersionConflict {
                 expected: 99,
                 actual: 1
             })
         );
         assert_eq!(
-            created.account.invalidate_credentials(0, EpochMs(2_000)),
+            created
+                .account
+                .invalidate_credentials(0, EpochMs::from_millis(2_000)),
             Err(AccountError::VersionConflict {
                 expected: 0,
                 actual: 1
             })
         );
         assert_eq!(
-            created
-                .account
-                .advance_revocation_watermark(2, EpochMs(2_000), EpochMs(2_000)),
+            created.account.advance_revocation_watermark(
+                2,
+                EpochMs::from_millis(2_000),
+                EpochMs::from_millis(2_000)
+            ),
             Err(AccountError::VersionConflict {
                 expected: 2,
                 actual: 1
@@ -594,14 +602,17 @@ mod tests {
         // Suspending invalidates sessions, advances auth_version and watermark.
         let suspended = created
             .account
-            .set_status(1, AccountStatus::Suspended, EpochMs(2_000))
+            .set_status(1, AccountStatus::Suspended, EpochMs::from_millis(2_000))
             .expect("suspend");
         assert!(suspended.invalidate_sessions);
         assert_eq!(suspended.account.status, AccountStatus::Suspended);
         assert_eq!(suspended.account.version, 2);
         assert_eq!(suspended.account.auth_version, 2);
-        assert_eq!(suspended.account.revocation_watermark, Some(EpochMs(2_000)));
-        assert_eq!(suspended.account.updated_at, EpochMs(2_000));
+        assert_eq!(
+            suspended.account.revocation_watermark,
+            Some(EpochMs::from_millis(2_000))
+        );
+        assert_eq!(suspended.account.updated_at, EpochMs::from_millis(2_000));
         assert_eq!(suspended.audit_event.kind, AccountAuditKind::StatusChanged);
         assert_eq!(suspended.audit_event.previous_version, 1);
         assert_eq!(suspended.audit_event.new_version, 2);
@@ -611,7 +622,7 @@ mod tests {
         assert_eq!(
             suspended
                 .account
-                .check_session_standing(Some(1), EpochMs(1_000)),
+                .check_session_standing(Some(1), EpochMs::from_millis(1_000)),
             Err(AccountError::AccountInactive {
                 status: AccountStatus::Suspended
             })
@@ -620,18 +631,21 @@ mod tests {
         // Disabling with an earlier timestamp keeps the existing higher watermark monotonically.
         let disabled = suspended
             .account
-            .set_status(2, AccountStatus::Disabled, EpochMs(1_500))
+            .set_status(2, AccountStatus::Disabled, EpochMs::from_millis(1_500))
             .expect("disable");
         assert!(disabled.invalidate_sessions);
         assert_eq!(disabled.account.version, 3);
         assert_eq!(disabled.account.auth_version, 3);
-        assert_eq!(disabled.account.revocation_watermark, Some(EpochMs(2_000)));
-        assert_eq!(disabled.account.updated_at, EpochMs(1_500));
+        assert_eq!(
+            disabled.account.revocation_watermark,
+            Some(EpochMs::from_millis(2_000))
+        );
+        assert_eq!(disabled.account.updated_at, EpochMs::from_millis(1_500));
 
         // Re-enabling preserves auth_version & revocation_watermark monotonically, no session invalidation.
         let reactivated = disabled
             .account
-            .set_status(3, AccountStatus::Active, EpochMs(3_000))
+            .set_status(3, AccountStatus::Active, EpochMs::from_millis(3_000))
             .expect("reactivate");
         assert!(!reactivated.invalidate_sessions);
         assert_eq!(reactivated.account.status, AccountStatus::Active);
@@ -639,7 +653,7 @@ mod tests {
         assert_eq!(reactivated.account.auth_version, 3);
         assert_eq!(
             reactivated.account.revocation_watermark,
-            Some(EpochMs(2_000))
+            Some(EpochMs::from_millis(2_000))
         );
         assert!(!reactivated.audit_event.invalidate_sessions);
 
@@ -648,7 +662,7 @@ mod tests {
         assert_eq!(
             reactivated
                 .account
-                .check_session_standing(Some(1), EpochMs(1_000)),
+                .check_session_standing(Some(1), EpochMs::from_millis(1_000)),
             Err(AccountError::AuthVersionMismatch {
                 expected: 3,
                 presented: 1
@@ -658,40 +672,40 @@ mod tests {
         assert_eq!(
             reactivated
                 .account
-                .check_session_standing(Some(3), EpochMs(1_999)),
+                .check_session_standing(Some(3), EpochMs::from_millis(1_999)),
             Err(AccountError::RevokedByWatermark {
-                watermark: EpochMs(2_000),
-                issued_at: EpochMs(1_999)
+                watermark: EpochMs::from_millis(2_000),
+                issued_at: EpochMs::from_millis(1_999)
             })
         );
         assert_eq!(
             reactivated
                 .account
-                .check_session_standing(None, EpochMs(1_999)),
+                .check_session_standing(None, EpochMs::from_millis(1_999)),
             Err(AccountError::RevokedByWatermark {
-                watermark: EpochMs(2_000),
-                issued_at: EpochMs(1_999)
+                watermark: EpochMs::from_millis(2_000),
+                issued_at: EpochMs::from_millis(1_999)
             })
         );
         // 3. Exact boundary `issued_at == watermark` is permitted.
         assert!(
             reactivated
                 .account
-                .check_session_standing(Some(3), EpochMs(2_000))
+                .check_session_standing(Some(3), EpochMs::from_millis(2_000))
                 .is_ok()
         );
 
         // Explicit credential invalidation bumps auth_version and watermark monotonically.
         let invalidated = reactivated
             .account
-            .invalidate_credentials(4, EpochMs(4_000))
+            .invalidate_credentials(4, EpochMs::from_millis(4_000))
             .expect("invalidate");
         assert!(invalidated.invalidate_sessions);
         assert_eq!(invalidated.account.version, 5);
         assert_eq!(invalidated.account.auth_version, 4);
         assert_eq!(
             invalidated.account.revocation_watermark,
-            Some(EpochMs(4_000))
+            Some(EpochMs::from_millis(4_000))
         );
         assert_eq!(
             invalidated.audit_event.kind,
@@ -700,21 +714,30 @@ mod tests {
 
         // Watermark advancement rejects backward movement, allows equal and forward movement.
         assert_eq!(
-            invalidated
-                .account
-                .advance_revocation_watermark(5, EpochMs(3_999), EpochMs(5_000)),
+            invalidated.account.advance_revocation_watermark(
+                5,
+                EpochMs::from_millis(3_999),
+                EpochMs::from_millis(5_000)
+            ),
             Err(AccountError::NonMonotonicWatermark {
-                current: EpochMs(4_000),
-                requested: EpochMs(3_999),
+                current: EpochMs::from_millis(4_000),
+                requested: EpochMs::from_millis(3_999),
             })
         );
         let same_wm = invalidated
             .account
-            .advance_revocation_watermark(5, EpochMs(4_000), EpochMs(5_000))
+            .advance_revocation_watermark(
+                5,
+                EpochMs::from_millis(4_000),
+                EpochMs::from_millis(5_000),
+            )
             .expect("equal watermark");
         assert_eq!(same_wm.account.version, 6);
         assert_eq!(same_wm.account.auth_version, 4);
-        assert_eq!(same_wm.account.revocation_watermark, Some(EpochMs(4_000)));
+        assert_eq!(
+            same_wm.account.revocation_watermark,
+            Some(EpochMs::from_millis(4_000))
+        );
         assert!(same_wm.invalidate_sessions);
         assert_eq!(
             same_wm.audit_event.kind,
@@ -723,43 +746,58 @@ mod tests {
 
         let advanced = same_wm
             .account
-            .advance_revocation_watermark(6, EpochMs(6_000), EpochMs(6_000))
+            .advance_revocation_watermark(
+                6,
+                EpochMs::from_millis(6_000),
+                EpochMs::from_millis(6_000),
+            )
             .expect("forward watermark");
         assert_eq!(advanced.account.version, 7);
-        assert_eq!(advanced.account.revocation_watermark, Some(EpochMs(6_000)));
+        assert_eq!(
+            advanced.account.revocation_watermark,
+            Some(EpochMs::from_millis(6_000))
+        );
     }
 
     #[test]
     fn version_and_auth_version_overflow_are_rejected_and_reason_codes_are_stable() {
-        let mut acct =
-            AccountRecord::create(pid("acct-max"), PrincipalKind::Service, EpochMs(1)).account;
+        let mut acct = AccountRecord::create(
+            pid("acct-max"),
+            PrincipalKind::Service,
+            EpochMs::from_millis(1),
+        )
+        .account;
         acct.version = u64::MAX;
         assert_eq!(
-            acct.set_status(u64::MAX, AccountStatus::Active, EpochMs(2)),
+            acct.set_status(u64::MAX, AccountStatus::Active, EpochMs::from_millis(2)),
             Err(AccountError::VersionOverflow)
         );
         assert_eq!(
-            acct.invalidate_credentials(u64::MAX, EpochMs(2)),
+            acct.invalidate_credentials(u64::MAX, EpochMs::from_millis(2)),
             Err(AccountError::VersionOverflow)
         );
         assert_eq!(
-            acct.advance_revocation_watermark(u64::MAX, EpochMs(2), EpochMs(2)),
+            acct.advance_revocation_watermark(
+                u64::MAX,
+                EpochMs::from_millis(2),
+                EpochMs::from_millis(2)
+            ),
             Err(AccountError::VersionOverflow)
         );
 
         acct.version = 1;
         acct.auth_version = u64::MAX;
         assert_eq!(
-            acct.set_status(1, AccountStatus::Disabled, EpochMs(2)),
+            acct.set_status(1, AccountStatus::Disabled, EpochMs::from_millis(2)),
             Err(AccountError::VersionOverflow)
         );
         assert_eq!(
-            acct.invalidate_credentials(1, EpochMs(2)),
+            acct.invalidate_credentials(1, EpochMs::from_millis(2)),
             Err(AccountError::VersionOverflow)
         );
         // Re-enabling / staying active does not touch auth_version so version 1 -> 2 succeeds.
         assert!(
-            acct.set_status(1, AccountStatus::Active, EpochMs(2))
+            acct.set_status(1, AccountStatus::Active, EpochMs::from_millis(2))
                 .is_ok()
         );
 
@@ -778,8 +816,8 @@ mod tests {
             (AccountError::VersionOverflow, "ACCOUNT_VERSION_OVERFLOW"),
             (
                 AccountError::NonMonotonicWatermark {
-                    current: EpochMs(2),
-                    requested: EpochMs(1),
+                    current: EpochMs::from_millis(2),
+                    requested: EpochMs::from_millis(1),
                 },
                 "ACCOUNT_NON_MONOTONIC_WATERMARK",
             ),
@@ -798,8 +836,8 @@ mod tests {
             ),
             (
                 AccountError::RevokedByWatermark {
-                    watermark: EpochMs(2),
-                    issued_at: EpochMs(1),
+                    watermark: EpochMs::from_millis(2),
+                    issued_at: EpochMs::from_millis(1),
                 },
                 "ACCOUNT_REVOKED_BY_WATERMARK",
             ),

@@ -280,7 +280,7 @@ mod identity_and_middleware_tests {
             binding: expected_binding(),
             principal_kind: PrincipalKind::User,
             source: PrincipalSource::OpaqueSession,
-            revocation_watermark: Some(EpochMs(10_000)),
+            revocation_watermark: Some(EpochMs::from_millis(10_000)),
         }
     }
 
@@ -307,7 +307,7 @@ mod identity_and_middleware_tests {
                 }
                 Some("revoked-watermark") => {
                     let mut fact = valid_fact();
-                    fact.revocation_watermark = Some(EpochMs(10_001));
+                    fact.revocation_watermark = Some(EpochMs::from_millis(10_001));
                     AuthLookupOutcome::Verified(fact)
                 }
                 Some("disabled-account") => {
@@ -366,8 +366,8 @@ mod identity_and_middleware_tests {
 
         let non_mono = account_error_to_error(
             AccountError::NonMonotonicWatermark {
-                current: EpochMs(200),
-                requested: EpochMs(100),
+                current: EpochMs::from_millis(200),
+                requested: EpochMs::from_millis(100),
             },
             IamErrorPolicy::concealed(),
         );
@@ -404,8 +404,8 @@ mod identity_and_middleware_tests {
                 presented: 1,
             },
             AccountError::RevokedByWatermark {
-                watermark: EpochMs(5_000),
-                issued_at: EpochMs(4_000),
+                watermark: EpochMs::from_millis(5_000),
+                issued_at: EpochMs::from_millis(4_000),
             },
         ];
 
@@ -491,7 +491,7 @@ mod identity_and_middleware_tests {
         let verified: VerifiedIdentity = evaluate_identity(
             &fact.as_fact(),
             expected_binding().as_binding(),
-            EpochMs(20_000),
+            EpochMs::from_millis(20_000),
         )
         .expect("valid identity");
 
@@ -513,7 +513,7 @@ mod identity_and_middleware_tests {
             evaluate_identity(
                 &fact.as_fact(),
                 expected_binding().as_binding(),
-                EpochMs(20_000),
+                EpochMs::from_millis(20_000),
             )
             .expect("valid")
             .principal()

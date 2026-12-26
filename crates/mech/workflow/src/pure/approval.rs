@@ -782,7 +782,7 @@ mod tests {
                 vec!["carol".to_owned(), "dave".to_owned()],
             ),
         ]);
-        let t0 = EpochMs(1_700_000_000_000);
+        let t0 = EpochMs::from_millis(1_700_000_000_000);
         let created =
             ApprovalInstance::start("apr-1", "purchase_order", "po-42", "alice", policy, t0)
                 .expect("start");
@@ -805,7 +805,7 @@ mod tests {
             .apply(ApprovalCommand::Delegate {
                 actor_id: "alice".to_owned(),
                 to_actor_id: "eve".to_owned(),
-                now: EpochMs(t0.as_ms() + 1_000),
+                now: EpochMs::from_millis(t0.as_millis() + 1_000),
             })
             .expect("delegate");
         assert_eq!(delegated.event.kind, ApprovalEventKind::Delegated);
@@ -816,7 +816,7 @@ mod tests {
             .apply(ApprovalCommand::Approve {
                 actor_id: "eve".to_owned(),
                 comment: Some("checked".to_owned()),
-                now: EpochMs(t0.as_ms() + 2_000),
+                now: EpochMs::from_millis(t0.as_millis() + 2_000),
             })
             .expect("eve approve");
         assert_eq!(s1.event.kind, ApprovalEventKind::StepApproved);
@@ -828,7 +828,7 @@ mod tests {
             .apply(ApprovalCommand::Approve {
                 actor_id: "bob".to_owned(),
                 comment: None,
-                now: EpochMs(t0.as_ms() + 3_000),
+                now: EpochMs::from_millis(t0.as_millis() + 3_000),
             })
             .expect("bob approve");
         assert_eq!(s2.event.kind, ApprovalEventKind::StepAdvanced);
@@ -840,7 +840,7 @@ mod tests {
             .apply(ApprovalCommand::Approve {
                 actor_id: "carol".to_owned(),
                 comment: Some("lgtm".to_owned()),
-                now: EpochMs(t0.as_ms() + 4_000),
+                now: EpochMs::from_millis(t0.as_millis() + 4_000),
             })
             .expect("carol approve");
         assert_eq!(done.event.kind, ApprovalEventKind::Approved);
@@ -863,13 +863,13 @@ mod tests {
                 },
             ),
         ]);
-        let t0 = EpochMs(1_700_000_000_000);
+        let t0 = EpochMs::from_millis(1_700_000_000_000);
         let created = ApprovalInstance::start("apr-2", "expense", "exp-9", "emp-1", policy, t0)
             .expect("start");
 
         assert_eq!(
             created.next.apply(ApprovalCommand::EvaluateTimeout {
-                now: EpochMs(t0.as_ms() + 59_999),
+                now: EpochMs::from_millis(t0.as_millis() + 59_999),
             }),
             Err(ApprovalError::DeadlineNotReached)
         );
@@ -877,7 +877,7 @@ mod tests {
         let escalated = created
             .next
             .apply(ApprovalCommand::EvaluateTimeout {
-                now: EpochMs(t0.as_ms() + 60_000),
+                now: EpochMs::from_millis(t0.as_millis() + 60_000),
             })
             .expect("escalate");
         assert_eq!(escalated.event.kind, ApprovalEventKind::Escalated);
@@ -888,7 +888,7 @@ mod tests {
             .apply(ApprovalCommand::Approve {
                 actor_id: "director-1".to_owned(),
                 comment: Some("approved on escalation".to_owned()),
-                now: EpochMs(t0.as_ms() + 61_000),
+                now: EpochMs::from_millis(t0.as_millis() + 61_000),
             })
             .expect("approve");
         assert_eq!(done.next.status, ApprovalStatus::Approved);

@@ -448,7 +448,7 @@ mod tests {
             .with_initial_backoff(Duration::from_secs(2))
             .with_max_backoff(Duration::from_secs(60))
             .with_jitter_ratio_pct(0);
-        let now = EpochMs(1_700_000_000_000);
+        let now = EpochMs::from_millis(1_700_000_000_000);
 
         assert_eq!(
             decide_outbox_failure("job-1", 1, 5, now, RetryClass::Permanent, policy),
@@ -460,15 +460,15 @@ mod tests {
         );
         assert_eq!(
             decide_outbox_failure("job-1", 1, 5, now, RetryClass::Transient, policy),
-            OutboxFailureAction::RetryAt(EpochMs(1_700_000_002_000))
+            OutboxFailureAction::RetryAt(EpochMs::from_millis(1_700_000_002_000))
         );
         assert_eq!(
             decide_outbox_failure("job-1", 3, 5, now, RetryClass::Transient, policy),
-            OutboxFailureAction::RetryAt(EpochMs(1_700_000_008_000))
+            OutboxFailureAction::RetryAt(EpochMs::from_millis(1_700_000_008_000))
         );
         assert_eq!(
             decide_outbox_failure("job-1", 10, 20, now, RetryClass::Transient, policy),
-            OutboxFailureAction::RetryAt(EpochMs(1_700_000_060_000))
+            OutboxFailureAction::RetryAt(EpochMs::from_millis(1_700_000_060_000))
         );
     }
 
@@ -477,14 +477,14 @@ mod tests {
         let policy = OutboxRetryPolicy::default()
             .with_initial_backoff(Duration::from_secs(10))
             .with_jitter_ratio_pct(20);
-        let now = EpochMs(1_000_000);
+        let now = EpochMs::from_millis(1_000_000);
         let first = decide_outbox_failure("job-abc", 1, 5, now, RetryClass::Transient, policy);
         let second = decide_outbox_failure("job-abc", 1, 5, now, RetryClass::Transient, policy);
         assert_eq!(first, second);
         let OutboxFailureAction::RetryAt(at) = first else {
             panic!("expected retry");
         };
-        assert!(at.as_ms() >= 1_008_000 && at.as_ms() <= 1_012_000);
+        assert!(at.as_millis() >= 1_008_000 && at.as_millis() <= 1_012_000);
     }
 
     #[test]

@@ -153,9 +153,9 @@ impl SqliteWorkflowStore {
                 current_step,
                 version,
                 state_json,
-                inst.step_deadline_at.map(EpochMs::as_ms),
-                inst.created_at.as_ms(),
-                inst.updated_at.as_ms(),
+                inst.step_deadline_at.map(EpochMs::as_millis),
+                inst.created_at.as_millis(),
+                inst.updated_at.as_millis(),
             ],
         )?;
         insert_event(tx, &created.event)?;
@@ -195,8 +195,8 @@ impl SqliteWorkflowStore {
                 current_step,
                 new_version,
                 state_json,
-                inst.step_deadline_at.map(EpochMs::as_ms),
-                inst.updated_at.as_ms(),
+                inst.step_deadline_at.map(EpochMs::as_millis),
+                inst.updated_at.as_millis(),
                 inst.instance_id,
                 expected_v,
             ],
@@ -312,7 +312,7 @@ impl SqliteWorkflowStore {
                 step_index,
                 actor_id,
                 detail,
-                occurred_at: EpochMs(occurred_ms),
+                occurred_at: EpochMs::from_millis(occurred_ms),
             });
         }
         Ok(events)
@@ -336,7 +336,7 @@ impl SqliteWorkflowStore {
              ORDER BY deadline_at_ms ASC, instance_id ASC
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![now.as_ms(), limit_i64], |row| row.get(0))?;
+        let rows = stmt.query_map(params![now.as_millis(), limit_i64], |row| row.get(0))?;
         let mut ids = Vec::new();
         for row in rows {
             ids.push(row?);
@@ -359,7 +359,7 @@ fn insert_event(tx: &Transaction<'_>, event: &ApprovalEvent) -> Result<(), Sqlit
             step_index,
             event.actor_id,
             event.detail,
-            event.occurred_at.as_ms(),
+            event.occurred_at.as_millis(),
         ],
     )?;
     Ok(())
@@ -381,7 +381,7 @@ mod tests {
         pool.migrate(&[workflow_schema_migration(1)])
             .expect("migrate");
 
-        let t0 = EpochMs(1_700_000_000_000);
+        let t0 = EpochMs::from_millis(1_700_000_000_000);
         let policy = ApprovalPolicy::new(vec![
             ApprovalStepSpec::new("review", ApprovalStepMode::AnyOf, vec!["bob".to_owned()])
                 .with_timeout(30_000, TimeoutAction::Expire),
@@ -396,14 +396,22 @@ mod tests {
 
         let overdue_early = pool
             .read_tx::<_, SqliteWorkflowError, _>(|tx| {
-                SqliteWorkflowStore::list_overdue_instance_ids(tx, EpochMs(t0.as_ms() + 10_000), 10)
+                SqliteWorkflowStore::list_overdue_instance_ids(
+                    tx,
+                    EpochMs::from_millis(t0.as_millis() + 10_000),
+                    10,
+                )
             })
             .expect("overdue early");
         assert!(overdue_early.is_empty());
 
         let overdue_due = pool
             .read_tx::<_, SqliteWorkflowError, _>(|tx| {
-                SqliteWorkflowStore::list_overdue_instance_ids(tx, EpochMs(t0.as_ms() + 30_000), 10)
+                SqliteWorkflowStore::list_overdue_instance_ids(
+                    tx,
+                    EpochMs::from_millis(t0.as_millis() + 30_000),
+                    10,
+                )
             })
             .expect("overdue due");
         assert_eq!(overdue_due, vec!["wf-1"]);
@@ -419,7 +427,7 @@ mod tests {
             .apply(ApprovalCommand::Approve {
                 actor_id: "bob".to_owned(),
                 comment: Some("ok".to_owned()),
-                now: EpochMs(t0.as_ms() + 5_000),
+                now: EpochMs::from_millis(t0.as_millis() + 5_000),
             })
             .expect("approve");
 

@@ -208,7 +208,7 @@ pub fn parse_s3_list_objects_v2_xml(xml: &str) -> Result<ListObjectsPage, S3List
                 } else {
                     let ts = Timestamp::from_str(trimmed)
                         .map_err(|_| S3ListXmlError::InvalidLastModified)?;
-                    Some(EpochMs(ts.as_millisecond()))
+                    Some(EpochMs::from_millis(ts.as_millisecond()))
                 }
             }
             None => None,
@@ -404,7 +404,7 @@ mod tests {
         assert_eq!(page.objects[0].etag.as_deref(), Some("\"etag-1\""));
         assert_eq!(
             page.objects[0].last_modified,
-            Some(EpochMs(
+            Some(EpochMs::from_millis(
                 Timestamp::from_str("2026-01-15T08:30:45.500Z")
                     .unwrap()
                     .as_millisecond()

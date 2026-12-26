@@ -100,7 +100,7 @@ impl SqliteIamStore {
             &record.task_name,
             &record.correlation_id,
             i64::from(record.oauth_constrained),
-            record.occurred_at.as_ms(),
+            record.occurred_at.as_millis(),
         ]) {
             Ok(n) => n as u64,
             Err(err) if is_unique_constraint(&err) => {
@@ -209,7 +209,7 @@ fn validate_authz_audit_input<'a>(
             return Err(SqliteIamError::InvalidInput { field });
         }
     }
-    if record.occurred_at.as_ms() < 0 {
+    if record.occurred_at.as_millis() < 0 {
         return Err(SqliteIamError::InvalidInput {
             field: "occurred_at_ms",
         });
@@ -342,7 +342,7 @@ fn decode_authz_audit_row(row: &Row<'_>) -> Result<(String, AuthzAuditRecord), S
             task_name,
             correlation_id,
             oauth_constrained,
-            occurred_at: EpochMs(occurred_at_ms),
+            occurred_at: EpochMs::from_millis(occurred_at_ms),
         },
     ))
 }
@@ -370,7 +370,7 @@ mod tests {
             task_name: None,
             correlation_id: Some("corr-1".to_owned()),
             oauth_constrained: false,
-            occurred_at: EpochMs(occurred_at_ms),
+            occurred_at: EpochMs::from_millis(occurred_at_ms),
         }
     }
 
@@ -392,7 +392,7 @@ mod tests {
             outcome: AuthzOutcome::Denied {
                 reason_code: "NO_MATCHING_GRANT".to_owned(),
             },
-            occurred_at: EpochMs(2_000),
+            occurred_at: EpochMs::from_millis(2_000),
             ..sample_allow_record(2_000)
         };
 

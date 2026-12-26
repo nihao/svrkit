@@ -170,7 +170,7 @@ mod tests {
 
     #[test]
     fn access_allow_and_deny_audit_records_and_serde_roundtrip() {
-        let now = EpochMs(12_345);
+        let now = EpochMs::from_millis(12_345);
         let actor = principal("u-1", PrincipalKind::User, PrincipalSource::OpaqueSession);
         let global_grants = [Grant {
             source: GrantSource::Role("admin"),
@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn task_allow_and_deny_audit_records_capture_execution_and_delegation() {
-        let now = EpochMs(5_000);
+        let now = EpochMs::from_millis(5_000);
         let scope = Scope::resource("doc", "doc-7");
         let owner = principal("u-owner", PrincipalKind::User, PrincipalSource::SignedToken);
         let svc = principal(
@@ -275,7 +275,7 @@ mod tests {
             delegatee: &svc.id,
             revoked: false,
             not_before: None,
-            expires_at: EpochMs(10_000),
+            expires_at: EpochMs::from_millis(10_000),
             scope,
             allowed_actions: &["doc.sync"],
             delegator_snapshot: PrincipalSnapshot {
@@ -290,9 +290,9 @@ mod tests {
                 execution_id: "exec-77",
                 task_name: "sync-doc",
                 executor: &svc,
-                issued_at: EpochMs(1_000),
+                issued_at: EpochMs::from_millis(1_000),
                 not_before: None,
-                expires_at: EpochMs(9_000),
+                expires_at: EpochMs::from_millis(9_000),
                 max_lease_duration_ms: Some(10_000),
                 revoked: false,
                 allowed_scope: scope,
