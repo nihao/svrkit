@@ -6,6 +6,7 @@
 pub mod cancel;
 pub mod clock;
 pub mod readiness;
+pub mod timer;
 
 #[cfg(feature = "tokio")]
 pub mod blocking;
@@ -23,6 +24,7 @@ pub use readiness::{
     ProbeCriticality, ProbeDiagnostic, ProbeOutcome, ProbeSpec, ReadinessCode,
     ReadinessRegistrationError, ReadinessReport, ReadinessSnapshot, ReadinessState,
 };
+pub use timer::{MAX_TIMER_DURATION, clamp_timer_duration};
 
 #[cfg(feature = "tokio")]
 pub use blocking::{
@@ -32,6 +34,10 @@ pub use blocking::{
 #[cfg(feature = "tokio")]
 pub use lifecycle::{Lifecycle, ShutdownListener, ShutdownSignal};
 #[cfg(feature = "tokio")]
+#[expect(
+    deprecated,
+    reason = "re-export deprecated BoxOutboxFuture alias until 0.5"
+)]
 pub use outbox::{
     AsyncOutboxStore, BoxOutboxFuture, OutboxStore, OutboxWorker, OutboxWorkerConfig,
 };
@@ -39,27 +45,5 @@ pub use outbox::{
 pub use readiness::ReadinessRegistry;
 #[cfg(feature = "tokio")]
 pub use supervisor::{OneShotFailurePolicy, PeriodicTask, TaskSupervisionError, TaskSupervisor};
-
-/// Safe upper bound applied to Tokio timer durations (30 years) so `Instant + Duration`
-/// never overflows or panics on extreme caller-supplied budgets such as [`std::time::Duration::MAX`].
-pub const MAX_TIMER_DURATION: std::time::Duration =
-    std::time::Duration::from_secs(60 * 60 * 24 * 365 * 30);
-
-/// Clamps `duration` to [`MAX_TIMER_DURATION`] so timer calculations never overflow.
-#[must_use]
-pub fn clamp_timer_duration(duration: std::time::Duration) -> std::time::Duration {
-    duration.min(MAX_TIMER_DURATION)
-}
-
-/// Computes `start + duration` safely without panicking on [`std::time::Duration::MAX`] or
-/// platform `Instant` overflow.
 #[cfg(feature = "tokio")]
-#[must_use]
-pub fn checked_deadline(
-    start: tokio::time::Instant,
-    duration: std::time::Duration,
-) -> tokio::time::Instant {
-    start
-        .checked_add(clamp_timer_duration(duration))
-        .unwrap_or(start)
-}
+pub use timer::checked_deadline;

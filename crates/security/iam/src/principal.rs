@@ -7,7 +7,15 @@ use core::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::is_valid_token;
+#[cfg(any(feature = "access", feature = "identity", feature = "password"))]
+pub(crate) use svrkit_core::is_valid_token;
+
+/// Returns `true` when `value` is non-empty, has no leading/trailing whitespace, and contains no
+/// Unicode control characters.
+#[cfg(not(any(feature = "access", feature = "identity", feature = "password")))]
+pub(crate) fn is_valid_token(value: &str) -> bool {
+    !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
+}
 
 /// Maximum UTF-8 byte length permitted for a [`PrincipalId`].
 pub const MAX_PRINCIPAL_ID_LEN: usize = 128;

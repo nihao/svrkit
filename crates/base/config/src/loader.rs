@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 
 use super::os_env_lookup;
-use super::template::{TemplateError, try_expand_env_template};
+use super::template::{ConfigTemplateError, try_expand_env_template};
 
 /// Origin of the raw TOML document resolved by [`TomlConfigLoader`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +63,7 @@ pub enum ConfigLoadError {
     Interpolation {
         source_desc: ConfigSource,
         #[source]
-        source: Box<TemplateError>,
+        source: Box<ConfigTemplateError>,
     },
     #[error("invalid configuration schema in {source_desc}: {source}")]
     TomlSchema {
@@ -79,20 +79,23 @@ pub fn parse_toml_str<T: DeserializeOwned>(raw: &str) -> Result<T, toml::de::Err
 }
 
 /// Recursively expands `${...}` placeholders across all string leaf nodes in a [`toml::Value`].
-pub fn interpolate_toml_value<F>(value: &mut toml::Value, lookup: F) -> Result<(), TemplateError>
+pub fn interpolate_toml_value<F>(
+    value: &mut toml::Value,
+    lookup: F,
+) -> Result<(), ConfigTemplateError>
 where
     F: Fn(&str) -> Option<String>,
 {
     try_interpolate_toml_value(value, &|key| Ok(lookup(key)))
 }
 
-/// Fallible counterpart to [`interpolate_toml_value`] for lookups that may return [`TemplateError`].
+/// Fallible counterpart to [`interpolate_toml_value`] for lookups that may return [`ConfigTemplateError`].
 pub fn try_interpolate_toml_value<F>(
     value: &mut toml::Value,
     lookup: &F,
-) -> Result<(), TemplateError>
+) -> Result<(), ConfigTemplateError>
 where
-    F: Fn(&str) -> Result<Option<String>, TemplateError>,
+    F: Fn(&str) -> Result<Option<String>, ConfigTemplateError>,
 {
     match value {
         toml::Value::String(text) => {
@@ -160,7 +163,7 @@ fn parse_source_toml<T, F>(
 ) -> Result<T, ConfigLoadError>
 where
     T: DeserializeOwned,
-    F: Fn(&str) -> Result<Option<String>, TemplateError>,
+    F: Fn(&str) -> Result<Option<String>, ConfigTemplateError>,
 {
     let mut ast: toml::Value =
         toml::from_str(raw_toml).map_err(|source| ConfigLoadError::TomlSyntax {
@@ -242,7 +245,7 @@ impl<'a> TomlConfigLoader<'a> {
     ) -> Result<(T, ConfigSource), ConfigLoadError>
     where
         T: DeserializeOwned,
-        F: Fn(&str) -> Result<Option<String>, TemplateError>,
+        F: Fn(&str) -> Result<Option<String>, ConfigTemplateError>,
     {
         let (source_desc, raw_toml) = self.resolve_raw_toml(lookup)?;
         let parsed = parse_source_toml(source_desc.clone(), &raw_toml, lookup)?;
@@ -294,7 +297,7 @@ impl<'a> TomlConfigLoader<'a> {
 
     fn resolve_raw_toml<F>(&self, lookup: &F) -> Result<(ConfigSource, String), ConfigLoadError>
     where
-        F: Fn(&str) -> Result<Option<String>, TemplateError>,
+        F: Fn(&str) -> Result<Option<String>, ConfigTemplateError>,
     {
         if let Some(ref path) = self.explicit_path {
             let source_desc = ConfigSource::ExplicitPath(path.clone());
@@ -307,7 +310,7 @@ impl<'a> TomlConfigLoader<'a> {
 
         if let Some(ref var) = self.env_override_var {
             let maybe_val = lookup(var).map_err(|err| match err {
-                TemplateError::NonUnicodeEnv { name } => {
+                ConfigTemplateError::NonUnicodeEnv { name } => {
                     ConfigLoadError::InvalidOverrideEnvUnicode { name }
                 }
                 other => ConfigLoadError::Interpolation {

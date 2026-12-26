@@ -6,7 +6,7 @@
 
 /// Errors returned while expanding `${...}` placeholders in configuration strings.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum TemplateError {
+pub enum ConfigTemplateError {
     #[error("unclosed `${{...}}` placeholder in `{template}`")]
     UnclosedPlaceholder { template: String },
     #[error("invalid environment variable name in placeholder `${{{placeholder}}}`")]
@@ -24,6 +24,10 @@ pub enum TemplateError {
     NonUnicodeEnv { name: String },
 }
 
+/// Deprecated alias for [`ConfigTemplateError`].
+#[deprecated(since = "0.4.0", note = "use `ConfigTemplateError` instead")]
+pub type TemplateError = ConfigTemplateError;
+
 fn format_missing_required(name: &str, message: Option<&str>) -> String {
     match message {
         Some(detail) if !detail.is_empty() => {
@@ -40,12 +44,12 @@ fn format_missing_required(name: &str, message: Option<&str>) -> String {
 /// - `${VAR:-default}`: substitutes `lookup("VAR")` when non-empty (after trimming whitespace);
 ///   otherwise expands `default`.
 /// - `${VAR:?message}`: substitutes `lookup("VAR")` when non-empty (after trimming whitespace);
-///   otherwise fails with [`TemplateError::MissingRequired`].
+///   otherwise fails with [`ConfigTemplateError::MissingRequired`].
 /// - `$$`: emits a literal `$`.
 /// - Bare `$` not followed by `$` or `{` is preserved verbatim.
 ///
 /// Values returned by `lookup` are emitted verbatim and never re-scanned for `${...}`.
-pub fn expand_env_template<F>(template: &str, lookup: F) -> Result<String, TemplateError>
+pub fn expand_env_template<F>(template: &str, lookup: F) -> Result<String, ConfigTemplateError>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -53,10 +57,10 @@ where
 }
 
 /// Fallible counterpart to [`expand_env_template`] for lookups that may report errors such as
-/// [`TemplateError::NonUnicodeEnv`].
-pub fn try_expand_env_template<F>(template: &str, lookup: &F) -> Result<String, TemplateError>
+/// [`ConfigTemplateError::NonUnicodeEnv`].
+pub fn try_expand_env_template<F>(template: &str, lookup: &F) -> Result<String, ConfigTemplateError>
 where
-    F: Fn(&str) -> Result<Option<String>, TemplateError>,
+    F: Fn(&str) -> Result<Option<String>, ConfigTemplateError>,
 {
     if !template.contains('$') {
         return Ok(template.to_owned());
@@ -103,7 +107,7 @@ where
     Ok(out)
 }
 
-fn find_matching_brace(template: &str, start: usize) -> Result<usize, TemplateError> {
+fn find_matching_brace(template: &str, start: usize) -> Result<usize, ConfigTemplateError> {
     let mut depth = 1_usize;
     for (offset, ch) in template[start..].char_indices() {
         match ch {
@@ -117,18 +121,18 @@ fn find_matching_brace(template: &str, start: usize) -> Result<usize, TemplateEr
             _ => {}
         }
     }
-    Err(TemplateError::UnclosedPlaceholder {
+    Err(ConfigTemplateError::UnclosedPlaceholder {
         template: template.to_owned(),
     })
 }
 
-fn eval_placeholder<F>(inner: &str, lookup: &F) -> Result<String, TemplateError>
+fn eval_placeholder<F>(inner: &str, lookup: &F) -> Result<String, ConfigTemplateError>
 where
-    F: Fn(&str) -> Result<Option<String>, TemplateError>,
+    F: Fn(&str) -> Result<Option<String>, ConfigTemplateError>,
 {
     let var_len = parse_ascii_identifier_len(inner);
     if var_len == 0 {
-        return Err(TemplateError::InvalidVariableName {
+        return Err(ConfigTemplateError::InvalidVariableName {
             placeholder: inner.to_owned(),
         });
     }
@@ -152,13 +156,13 @@ where
             return Ok(val);
         }
         let detail = err_msg.trim();
-        return Err(TemplateError::MissingRequired {
+        return Err(ConfigTemplateError::MissingRequired {
             name: var_name.to_owned(),
             message: (!detail.is_empty()).then(|| detail.to_owned()),
         });
     }
 
-    Err(TemplateError::UnsupportedOperator {
+    Err(ConfigTemplateError::UnsupportedOperator {
         placeholder: inner.to_owned(),
     })
 }
@@ -233,7 +237,7 @@ mod tests {
             expand_env_template("${BLANK_VAR:?must be set in .env}", lookup).unwrap_err();
         assert_eq!(
             missing_custom,
-            TemplateError::MissingRequired {
+            ConfigTemplateError::MissingRequired {
                 name: "BLANK_VAR".into(),
                 message: Some("must be set in .env".into()),
             }
@@ -243,7 +247,7 @@ mod tests {
         let missing_plain = expand_env_template("${UNSET_KEY:?}", lookup).unwrap_err();
         assert_eq!(
             missing_plain,
-            TemplateError::MissingRequired {
+            ConfigTemplateError::MissingRequired {
                 name: "UNSET_KEY".into(),
                 message: None,
             }
@@ -252,19 +256,19 @@ mod tests {
 
         assert!(matches!(
             expand_env_template("${UNCLOSED", lookup),
-            Err(TemplateError::UnclosedPlaceholder { .. })
+            Err(ConfigTemplateError::UnclosedPlaceholder { .. })
         ));
         assert!(matches!(
             expand_env_template("${}", lookup),
-            Err(TemplateError::InvalidVariableName { .. })
+            Err(ConfigTemplateError::InvalidVariableName { .. })
         ));
         assert!(matches!(
             expand_env_template("${9INVALID}", lookup),
-            Err(TemplateError::InvalidVariableName { .. })
+            Err(ConfigTemplateError::InvalidVariableName { .. })
         ));
         assert!(matches!(
             expand_env_template("${VAR:+alt}", lookup),
-            Err(TemplateError::UnsupportedOperator { .. })
+            Err(ConfigTemplateError::UnsupportedOperator { .. })
         ));
     }
 }

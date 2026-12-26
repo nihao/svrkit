@@ -2,20 +2,21 @@
 //! and [`crate::TaskSupervisor`].
 
 use std::future::Future;
-use std::pin::Pin;
 use std::time::Duration;
 
-use svrkit_core::{
-    EpochMs, OutboxBatchSummary, OutboxDispatchOutcome, OutboxFailureAction, OutboxJob,
-    OutboxRetryPolicy, OutboxValidationError, RetryClass, validate_outbox_owner,
+use svrkit_core::outbox::{
+    OutboxBatchSummary, OutboxDispatchOutcome, OutboxFailureAction, OutboxJob, OutboxRetryPolicy,
+    OutboxValidationError, validate_outbox_owner,
 };
+use svrkit_core::{BoxFuture, EpochMs, RetryClass};
 
 use crate::clamp_timer_duration;
 use crate::clock::EpochClock;
 use crate::lifecycle::ShutdownSignal;
 
-/// Boxed future alias for object-safe [`OutboxStore`] operations.
-pub type BoxOutboxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+/// Deprecated alias for [`svrkit_core::BoxFuture`].
+#[deprecated(since = "0.4.0", note = "use `svrkit_core::BoxFuture` instead")]
+pub type BoxOutboxFuture<'a, T> = BoxFuture<'a, T>;
 
 /// Configuration for [`OutboxWorker`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,14 +70,14 @@ pub trait OutboxStore: Send + Sync {
         limit: usize,
         lease_duration: Duration,
         now: EpochMs,
-    ) -> BoxOutboxFuture<'a, Result<Vec<OutboxJob>, Self::Error>>;
+    ) -> BoxFuture<'a, Result<Vec<OutboxJob>, Self::Error>>;
 
     fn ack<'a>(
         &'a self,
         job_id: &'a str,
         owner: &'a str,
         now: EpochMs,
-    ) -> BoxOutboxFuture<'a, Result<bool, Self::Error>>;
+    ) -> BoxFuture<'a, Result<bool, Self::Error>>;
 
     fn fail<'a>(
         &'a self,
@@ -86,7 +87,7 @@ pub trait OutboxStore: Send + Sync {
         retry_class: RetryClass,
         policy: OutboxRetryPolicy,
         now: EpochMs,
-    ) -> BoxOutboxFuture<'a, Result<OutboxFailureAction, Self::Error>>;
+    ) -> BoxFuture<'a, Result<OutboxFailureAction, Self::Error>>;
 }
 
 /// RPITIT extension trait for ergonomic async [`OutboxStore`] implementations without manual
@@ -129,7 +130,7 @@ impl<T: AsyncOutboxStore> OutboxStore for T {
         limit: usize,
         lease_duration: Duration,
         now: EpochMs,
-    ) -> BoxOutboxFuture<'a, Result<Vec<OutboxJob>, Self::Error>> {
+    ) -> BoxFuture<'a, Result<Vec<OutboxJob>, Self::Error>> {
         Box::pin(AsyncOutboxStore::claim_batch(
             self,
             owner,
@@ -144,7 +145,7 @@ impl<T: AsyncOutboxStore> OutboxStore for T {
         job_id: &'a str,
         owner: &'a str,
         now: EpochMs,
-    ) -> BoxOutboxFuture<'a, Result<bool, Self::Error>> {
+    ) -> BoxFuture<'a, Result<bool, Self::Error>> {
         Box::pin(AsyncOutboxStore::ack(self, job_id, owner, now))
     }
 
@@ -156,7 +157,7 @@ impl<T: AsyncOutboxStore> OutboxStore for T {
         retry_class: RetryClass,
         policy: OutboxRetryPolicy,
         now: EpochMs,
-    ) -> BoxOutboxFuture<'a, Result<OutboxFailureAction, Self::Error>> {
+    ) -> BoxFuture<'a, Result<OutboxFailureAction, Self::Error>> {
         Box::pin(AsyncOutboxStore::fail(
             self,
             job_id,
@@ -310,7 +311,7 @@ where
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use svrkit_core::{OutboxJobSpec, OutboxStatus, OutboxTopic, decide_outbox_failure};
+    use svrkit_core::outbox::{OutboxJobSpec, OutboxStatus, OutboxTopic, decide_outbox_failure};
 
     use super::*;
     use crate::lifecycle::Lifecycle;

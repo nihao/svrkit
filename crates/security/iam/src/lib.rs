@@ -63,12 +63,4 @@ pub use principal::{
     MAX_PRINCIPAL_ID_LEN, Principal, PrincipalId, PrincipalIdError, PrincipalKind, PrincipalSource,
 };
 
-#[cfg(any(feature = "access", feature = "identity", feature = "password"))]
-pub(crate) use svrkit_core::is_valid_token;
-
-/// Returns `true` when `value` is non-empty, has no leading/trailing whitespace, and contains no
-/// Unicode control characters.
-#[cfg(not(any(feature = "access", feature = "identity", feature = "password")))]
-pub(crate) fn is_valid_token(value: &str) -> bool {
-    !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
-}
+pub(crate) use principal::is_valid_token;
