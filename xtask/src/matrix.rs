@@ -88,6 +88,7 @@ pub const SUBCRATE_ISOLATED_FEATURES: &[(&str, &str)] = &[
     ("svrkit-iam", "identity,postgres"),
     ("svrkit-iam", "access,postgres"),
     ("svrkit-iam", "identity,access,postgres"),
+    ("svrkit-iam", "identity,tower"),
     ("svrkit-iam", "access,axum"),
     ("svrkit-iam", "identity,axum"),
     ("svrkit-iam", "identity,access,axum"),

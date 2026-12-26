@@ -1,8 +1,8 @@
 #![cfg(all(feature = "sqlite", any(feature = "identity", feature = "access")))]
 #![forbid(unsafe_code)]
-#![expect(clippy::expect_used, reason = "test suite assertions and helpers")]
 
 #[cfg(feature = "identity")]
+#[expect(clippy::expect_used, reason = "test suite assertions and helpers")]
 mod identity_tests {
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1610,5 +1610,167 @@ mod access_audit_tests {
             })
             .expect_err("corrupt row must fail closed");
         assert!(matches!(corrupt, SqliteIamError::Corrupt(_)));
+    }
+}
+
+#[cfg(all(feature = "identity", feature = "access", feature = "testing"))]
+mod shared_port_contracts {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use svrkit_core::EpochMs;
+    use svrkit_iam::identity::{IdentityBinding, RefreshRotationPolicy, SessionRejectReason};
+    use svrkit_iam::port::{
+        AccountStore as _, IamStoreError, NewSession, RefreshRotationOutcome, RotateRefreshCommand,
+        SessionStore as _,
+    };
+    use svrkit_iam::sqlite::{
+        SqliteIamPoolStore, authz_audit_schema_migration, iam_schema_migration,
+    };
+    use svrkit_iam::testing::contract::{run_audit_contract, run_identity_contract};
+    use svrkit_iam::{PrincipalId, PrincipalKind, PrincipalSource, hash_opaque_token};
+    use svrkit_sqlite::SqlitePool;
+
+    #[tokio::test]
+    async fn sqlite_pool_store_passes_shared_iam_identity_and_audit_contracts() {
+        let pool = SqlitePool::open_in_memory().expect("open in-memory sqlite");
+        pool.migrate(&[iam_schema_migration(1), authz_audit_schema_migration(2)])
+            .expect("apply iam migrations");
+        let store = SqliteIamPoolStore::new(pool);
+
+        run_identity_contract(&store, &store)
+            .await
+            .expect("sqlite store must pass shared identity contract");
+        run_audit_contract(&store)
+            .await
+            .expect("sqlite store must pass shared audit contract");
+    }
+
+    #[tokio::test]
+    async fn sqlite_refresh_rotation_future_drop_is_cancellation_safe() {
+        let pool = SqlitePool::open_in_memory().expect("open in-memory sqlite");
+        pool.migrate(&[iam_schema_migration(1)])
+            .expect("apply iam migration");
+        let store = SqliteIamPoolStore::new(pool);
+
+        let pid = PrincipalId::parse("acct-cancel-1").expect("valid pid");
+        let binding = IdentityBinding::new("https://id.cancel.test", "api", "prod");
+        store
+            .create_account(
+                pid.clone(),
+                PrincipalKind::User,
+                EpochMs::from_millis(1_000),
+            )
+            .await
+            .expect("create account");
+
+        let a1 = hash_opaque_token("cancel-access-1");
+        let r1 = hash_opaque_token("cancel-refresh-1");
+        let a2 = hash_opaque_token("cancel-access-2");
+        let r2 = hash_opaque_token("cancel-refresh-2");
+        let a3 = hash_opaque_token("cancel-access-3");
+        let r3 = hash_opaque_token("cancel-refresh-3");
+
+        store
+            .insert_session(&NewSession {
+                session_id: "sess-cancel-1".to_owned(),
+                principal_id: pid.clone(),
+                issuer: binding.issuer.to_owned(),
+                application: binding.application.to_owned(),
+                environment: binding.environment.to_owned(),
+                auth_version: 1,
+                access_token_hash: a1.clone(),
+                refresh_token_hash: Some(r1.clone()),
+                issued_at: EpochMs::from_millis(1_000),
+                access_expires_at: EpochMs::from_millis(60_000),
+                refresh_expires_at: Some(EpochMs::from_millis(600_000)),
+                absolute_expires_at: Some(EpochMs::from_millis(1_000_000)),
+            })
+            .await
+            .expect("insert session");
+
+        let policy = RefreshRotationPolicy::new(50_000, 500_000).expect("policy");
+        let cmd = RotateRefreshCommand {
+            presented_refresh_hash: &r1,
+            next_access_hash: &a2,
+            next_refresh_hash: &r2,
+            expected_binding: binding,
+            now: EpochMs::from_millis(10_000),
+            policy,
+        };
+
+        // Poll the rotation future once and drop it immediately mid-`.await`.
+        let cancelled_mid_flight = {
+            let mut fut = pin!(store.rotate_refresh_token_hash(&cmd));
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            matches!(fut.as_mut().poll(&mut cx), Poll::Pending)
+        };
+        assert!(
+            cancelled_mid_flight,
+            "offloaded SQLite write_tx_async must yield Pending on first poll"
+        );
+
+        // Wait briefly for any in-flight blocking closure to settle.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // Post-cancellation DB state MUST be strictly atomic: either cleanly rotated to (a2, r2)
+        // or cleanly unrotated at (a1, r1) — never corrupted or half-written.
+        let a2_ok = store
+            .verify_access_token_hash(
+                &a2,
+                binding,
+                PrincipalSource::OpaqueSession,
+                EpochMs::from_millis(15_000),
+            )
+            .await
+            .is_ok();
+        let a1_ok = store
+            .verify_access_token_hash(
+                &a1,
+                binding,
+                PrincipalSource::OpaqueSession,
+                EpochMs::from_millis(15_000),
+            )
+            .await
+            .is_ok();
+        assert!(
+            a2_ok ^ a1_ok,
+            "exactly one of old (a1={a1_ok}) or new (a2={a2_ok}) access tokens must be active"
+        );
+
+        if a2_ok {
+            // Replaying r1 now MUST trigger RFC 9700 family revocation and commit cleanly.
+            let replay = store
+                .rotate_refresh_token_hash(&RotateRefreshCommand {
+                    presented_refresh_hash: &r1,
+                    next_access_hash: &a3,
+                    next_refresh_hash: &r3,
+                    expected_binding: binding,
+                    now: EpochMs::from_millis(20_000),
+                    policy,
+                })
+                .await
+                .expect("replay check succeeds with FamilyRevoked");
+            assert!(matches!(
+                replay,
+                RefreshRotationOutcome::FamilyRevoked { .. }
+            ));
+
+            let after = store
+                .rotate_refresh_token_hash(&RotateRefreshCommand {
+                    presented_refresh_hash: &r2,
+                    next_access_hash: &a3,
+                    next_refresh_hash: &r3,
+                    expected_binding: binding,
+                    now: EpochMs::from_millis(21_000),
+                    policy,
+                })
+                .await;
+            assert!(matches!(
+                after,
+                Err(IamStoreError::Session(SessionRejectReason::Revoked))
+            ));
+        }
     }
 }

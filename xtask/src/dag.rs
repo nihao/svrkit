@@ -294,15 +294,10 @@ const IAM_EXACT_FEATURES: &[(&str, &[&str])] = &[
     ("testing", &[]),
     ("sqlite", &["dep:svrkit-sqlite"]),
     ("postgres", &["dep:svrkit-postgres", "dep:uuid"]),
+    ("tower", &["dep:http", "dep:tower", "dep:svrkit-runtime"]),
     (
         "axum",
-        &[
-            "dep:svrkit-axum",
-            "dep:svrkit-http",
-            "dep:svrkit-runtime",
-            "dep:axum",
-            "dep:tower",
-        ],
+        &["tower", "dep:svrkit-axum", "dep:svrkit-http", "dep:axum"],
     ),
 ];
 
@@ -991,6 +986,7 @@ fn verify_iam_features(pkg: &Package) -> Result<(), String> {
             "svrkit-http",
             "svrkit-runtime",
             "axum",
+            "http",
             "tower",
             "uuid",
         ],
@@ -1343,13 +1339,8 @@ mod tests {
                             "testing": [],
                             "sqlite": ["dep:svrkit-sqlite"],
                             "postgres": ["dep:svrkit-postgres", "dep:uuid"],
-                            "axum": [
-                                "dep:svrkit-axum",
-                                "dep:svrkit-http",
-                                "dep:svrkit-runtime",
-                                "dep:axum",
-                                "dep:tower"
-                            ]
+                            "tower": ["dep:http", "dep:tower", "dep:svrkit-runtime"],
+                            "axum": ["tower", "dep:svrkit-axum", "dep:svrkit-http", "dep:axum"]
                         },
                         "dependencies": [
                             { "name": "svrkit-core", "kind": null },

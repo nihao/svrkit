@@ -1,3 +1,4 @@
+#![cfg(all(feature = "axum", any(feature = "access", feature = "identity")))]
 #![expect(
     clippy::expect_used,
     clippy::indexing_slicing,

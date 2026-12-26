@@ -23,6 +23,7 @@
 mod audit;
 #[cfg(feature = "identity")]
 mod identity;
+mod port_impl;
 
 use svrkit_core::{ClassifyRetry, DataIntegrityError, RetryClass, contains_corrupt_fact};
 use svrkit_sqlite::rusqlite::{ErrorCode, Row, ffi};
@@ -61,6 +62,7 @@ pub use identity::{
     load_account, resolve_external_identity, revoke_all_account_sessions, revoke_session,
     rotate_refresh_token_hash, update_account_status, verify_access_token_hash,
 };
+pub use port_impl::SqliteIamPoolStore;
 
 /// Protocol-agnostic error returned by SQLite IAM persistence operations.
 ///

@@ -1,9 +1,6 @@
 #![cfg(all(feature = "postgres", feature = "identity", feature = "access"))]
 #![forbid(unsafe_code)]
-#![expect(
-    clippy::indexing_slicing,
-    reason = "test suite assertions and helpers"
-)]
+#![expect(clippy::indexing_slicing, reason = "test suite assertions and helpers")]
 //! Conditional real PostgreSQL integration contracts for `svrkit-iam`.
 
 use std::time::Duration;
@@ -729,4 +726,49 @@ async fn iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_p
     })
     .await
     .expect("iam_identity_sessions_rfc9700_rotation_and_authz_audit_under_hardened_pool timed out");
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+#[ignore = "requires SVRKIT_TEST_PG_URL"]
+async fn pg_pool_store_passes_shared_iam_identity_and_audit_contracts() {
+    use svrkit_iam::postgres::{PgIamPoolStore, PgIamStore};
+    use svrkit_iam::testing::contract::{run_audit_contract, run_identity_contract};
+
+    timeout(TEST_TIMEOUT, async {
+        let url = test_pg_url();
+        let pool = connect_pool(&url, &PgPoolConfig::hardened(4))
+            .await
+            .expect("connect hardened pool");
+        let schema = ephemeral_name("svrkit_test_iam_port");
+
+        let result = async {
+            pool.execute(format!("CREATE SCHEMA {schema}").as_str())
+                .await
+                .expect("create schema");
+
+            let raw_store = PgIamStore::new(&schema).expect("valid iam store");
+            pool.execute(raw_store.identity_schema_ddl().as_str())
+                .await
+                .expect("apply identity ddl");
+            pool.execute(raw_store.authz_audit_schema_ddl().as_str())
+                .await
+                .expect("apply audit ddl");
+
+            let store = PgIamPoolStore::new(pool.clone(), raw_store);
+            run_identity_contract(&store, &store)
+                .await
+                .expect("postgres store must pass shared identity contract");
+            run_audit_contract(&store)
+                .await
+                .expect("postgres store must pass shared audit contract");
+        };
+
+        result.await;
+
+        drop_schema_cascade(&pool, &schema).await;
+        pool.close().await;
+    })
+    .await
+    .expect("pg_pool_store_passes_shared_iam_identity_and_audit_contracts timed out");
 }

@@ -28,6 +28,7 @@ mod codec;
 mod ddl;
 #[cfg(feature = "identity")]
 mod identity;
+mod port_impl;
 
 use svrkit_core::{ClassifyRetry, DataIntegrityError, RetryClass, contains_corrupt_fact};
 use thiserror::Error;
@@ -36,6 +37,7 @@ use thiserror::Error;
 pub use audit::MAX_AUTHZ_AUDIT_LIST_LIMIT;
 #[cfg(feature = "identity")]
 pub use identity::{NewPgSession, PgRefreshOutcome};
+pub use port_impl::PgIamPoolStore;
 
 #[cfg(feature = "identity")]
 use crate::account::AccountError;

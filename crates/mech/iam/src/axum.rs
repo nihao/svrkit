@@ -36,18 +36,19 @@ use std::task::{Context, Poll};
 #[cfg(feature = "identity")]
 use crate::account::AccountError;
 #[cfg(feature = "identity")]
-use crate::identity::{
-    AccessSessionRecord, IdentityBinding, IdentityFact, IdentityRejectReason, VerifiedIdentity,
-    evaluate_identity,
-};
+use crate::identity::{IdentityRejectReason, VerifiedIdentity, evaluate_identity};
 #[cfg(feature = "identity")]
-use crate::principal::{Principal, PrincipalKind, PrincipalSource};
+use crate::principal::Principal;
+#[cfg(feature = "identity")]
+pub use crate::tower::{
+    AsyncIdentityAuthenticator, AuthLookupOutcome, AuthRejection, AuthenticateLayer,
+    AuthenticateService, ErasedAuthenticator, IdentityAuthenticator, OwnedIdentityBinding,
+    OwnedIdentityFact,
+};
 #[cfg(feature = "identity")]
 use ::axum::Router;
 #[cfg(feature = "identity")]
 use ::axum::extract::FromRequestParts;
-#[cfg(feature = "identity")]
-use ::axum::http::HeaderMap;
 #[cfg(feature = "identity")]
 use ::axum::http::request::Parts;
 #[cfg(feature = "identity")]
@@ -375,118 +376,6 @@ where
     }
 }
 
-/// Owned deployment context binding `(issuer, application, environment)` for middleware
-/// configuration and async authenticator outputs.
-#[cfg(feature = "identity")]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct OwnedIdentityBinding {
-    pub issuer: String,
-    pub application: String,
-    pub environment: String,
-}
-
-#[cfg(feature = "identity")]
-impl OwnedIdentityBinding {
-    /// Creates a new [`OwnedIdentityBinding`].
-    #[must_use]
-    pub fn new(
-        issuer: impl Into<String>,
-        application: impl Into<String>,
-        environment: impl Into<String>,
-    ) -> Self {
-        Self {
-            issuer: issuer.into(),
-            application: application.into(),
-            environment: environment.into(),
-        }
-    }
-
-    /// Borrows this binding as a `svrkit-iam` [`IdentityBinding`].
-    #[must_use]
-    pub fn as_binding(&self) -> IdentityBinding<'_> {
-        IdentityBinding::new(&self.issuer, &self.application, &self.environment)
-    }
-}
-
-/// Owned upstream-verified identity and session snapshot returned by an [`IdentityAuthenticator`]
-/// and evaluated by [`crate::identity::evaluate_identity`].
-#[cfg(feature = "identity")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OwnedIdentityFact {
-    pub session: Option<AccessSessionRecord>,
-    pub binding: OwnedIdentityBinding,
-    pub principal_kind: PrincipalKind,
-    pub source: PrincipalSource,
-    pub revocation_watermark: Option<EpochMs>,
-}
-
-#[cfg(feature = "identity")]
-impl OwnedIdentityFact {
-    /// Borrows this owned snapshot as a `svrkit-iam` [`IdentityFact`].
-    #[must_use]
-    pub fn as_fact(&self) -> IdentityFact<'_> {
-        IdentityFact::new(
-            self.session.as_ref(),
-            self.binding.as_binding(),
-            self.principal_kind,
-            self.source,
-        )
-        .with_revocation_watermark(self.revocation_watermark)
-    }
-}
-
-/// Outcome returned by [`IdentityAuthenticator::authenticate`].
-#[cfg(feature = "identity")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AuthLookupOutcome {
-    /// Authoritative upstream credential/session snapshot to evaluate against expected binding
-    /// and current time via [`crate::identity::evaluate_identity`].
-    Verified(OwnedIdentityFact),
-    /// Request lacks credentials or presented an unrecognized credential (`401` fail-closed).
-    Unauthenticated,
-    /// Identity store or backing dependency is unavailable (`503 SERVICE_NOT_READY` fail-closed).
-    ServiceUnavailable,
-    /// Unexpected internal error or corrupt upstream state (`500 INTERNAL_ERROR` fail-closed).
-    Internal,
-}
-
-/// Pluggable asynchronous authenticator resolving HTTP request headers into an
-/// [`AuthLookupOutcome`] for [`IdentityAuthLayer`].
-#[cfg(feature = "identity")]
-pub trait IdentityAuthenticator: Send + Sync + 'static {
-    /// Inspects `headers` and loads the authoritative identity/session fact from upstream stores
-    /// or cryptographic verification.
-    fn authenticate<'a>(
-        &'a self,
-        headers: &'a HeaderMap,
-    ) -> Pin<Box<dyn Future<Output = AuthLookupOutcome> + Send + 'a>>;
-}
-
-/// Rust 2024 native `async fn` / RPITIT counterpart to [`IdentityAuthenticator`].
-///
-/// Implement this trait with plain `async fn authenticate(...)` without manual `Box::pin`
-/// boilerplate; a blanket implementation automatically provides [`IdentityAuthenticator`] for
-/// dyn-compatible storage in [`IdentityAuthLayer`].
-#[cfg(feature = "identity")]
-pub trait AsyncIdentityAuthenticator: Send + Sync + 'static {
-    /// Inspects `headers` and loads the authoritative identity/session fact from upstream stores
-    /// or cryptographic verification.
-    fn authenticate<'a>(
-        &'a self,
-        headers: &'a HeaderMap,
-    ) -> impl Future<Output = AuthLookupOutcome> + Send + 'a;
-}
-
-#[cfg(feature = "identity")]
-impl<T: AsyncIdentityAuthenticator> IdentityAuthenticator for T {
-    fn authenticate<'a>(
-        &'a self,
-        headers: &'a HeaderMap,
-    ) -> Pin<Box<dyn Future<Output = AuthLookupOutcome> + Send + 'a>> {
-        Box::pin(AsyncIdentityAuthenticator::authenticate(self, headers))
-    }
-}
-
 /// Configuration for [`IdentityAuthLayer`] and [`IdentityAuthService`].
 #[cfg(feature = "identity")]
 #[derive(Debug, Clone)]
@@ -708,7 +597,7 @@ where
     }
 }
 
-/// Wraps `router` with [`IdentityAuthLayer`].
+/// Wraps `router` with [`IdentityAuthLayer`] (type-erased authenticator).
 #[cfg(feature = "identity")]
 pub fn with_identity_auth<S>(
     router: Router<S>,
@@ -719,4 +608,48 @@ where
     S: Clone + Send + Sync + 'static,
 {
     router.layer(IdentityAuthLayer::new(authenticator, config))
+}
+
+/// Wraps `router` with static-generic [`AuthenticateLayer`] backed by `A: AsyncIdentityAuthenticator`
+/// without per-request vtable dispatch on the authenticator.
+#[cfg(feature = "identity")]
+pub fn with_static_identity_auth<S, A>(
+    router: Router<S>,
+    authenticator: A,
+    config: IdentityAuthConfig,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+    A: AsyncIdentityAuthenticator + Clone,
+{
+    let binding = config.expected_binding.clone();
+    let clock = config.clock.clone();
+    let cfg = Arc::new(config);
+    router.layer(AuthenticateLayer::new(
+        authenticator,
+        binding,
+        clock,
+        move |rejection: AuthRejection, extensions: &::axum::http::Extensions| {
+            let err = match rejection {
+                AuthRejection::IdentityRejected(reason) => {
+                    identity_reject_to_api_error(reason, cfg.error_policy)
+                }
+                AuthRejection::Unauthenticated => ApiError::new(ApplicationError::unauthenticated(
+                    "UNAUTHENTICATED",
+                    "Authentication required",
+                ))
+                .with_no_store(),
+                AuthRejection::ServiceUnavailable => ApiError::new(
+                    ApplicationError::service_not_ready("Authentication service unavailable"),
+                )
+                .with_no_store(),
+                AuthRejection::Internal => ApiError::new(ApplicationError::internal(
+                    "INTERNAL_ERROR",
+                    "Internal Server Error",
+                ))
+                .with_no_store(),
+            };
+            render_auth_rejection(err, &cfg, extensions)
+        },
+    ))
 }
