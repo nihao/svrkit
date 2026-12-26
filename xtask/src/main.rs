@@ -80,8 +80,103 @@ fn redact_secret(text: &str, secret: Option<&str>) -> String {
     }
 }
 
+struct CargoOutput {
+    stdout: String,
+    stderr: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PgGateTarget {
+    package: &'static str,
+    all_features: bool,
+    features: Option<&'static str>,
+    test_target: &'static str,
+    min_passed: usize,
+}
+
+impl PgGateTarget {
+    fn label(self) -> String {
+        match (self.all_features, self.features) {
+            (true, _) => format!(
+                "{} --all-features --test {} --ignored",
+                self.package, self.test_target
+            ),
+            (false, Some(f)) => format!(
+                "{} --features {f} --test {} --ignored",
+                self.package, self.test_target
+            ),
+            (false, None) => format!("{} --test {} --ignored", self.package, self.test_target),
+        }
+    }
+
+    fn cargo_args(self) -> Vec<String> {
+        let mut args = vec!["test".to_owned(), "-p".to_owned(), self.package.to_owned()];
+        if self.all_features {
+            args.push("--all-features".to_owned());
+        } else if let Some(features) = self.features {
+            args.push("--features".to_owned());
+            args.push(features.to_owned());
+        }
+        args.extend(
+            ["--test", self.test_target, "--", "--ignored"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        args
+    }
+}
+
+const PG_GATE_TARGETS: &[PgGateTarget] = &[
+    PgGateTarget {
+        package: "svrkit-postgres",
+        all_features: true,
+        features: None,
+        test_target: "postgres",
+        min_passed: MIN_PG_IGNORED_TESTS,
+    },
+    PgGateTarget {
+        package: "svrkit-ledger",
+        all_features: false,
+        features: Some("postgres"),
+        test_target: "postgres_contracts",
+        min_passed: 1,
+    },
+    PgGateTarget {
+        package: "svrkit-payment",
+        all_features: false,
+        features: Some("postgres"),
+        test_target: "postgres_contracts",
+        min_passed: 1,
+    },
+];
+
+/// Injects `--locked` right after the cargo subcommand for every Cargo command that accepts it
+/// (`cargo fmt` forwards flags to `rustfmt` and does not accept `--locked`).
+fn inject_locked_arg(args: &[String]) -> Vec<String> {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Vec::new();
+    };
+    if subcommand == "fmt" {
+        return args.to_vec();
+    }
+    let before_sep_end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    if args
+        .get(..before_sep_end)
+        .is_some_and(|prefix| prefix.iter().any(|a| a == "--locked"))
+    {
+        return args.to_vec();
+    }
+    let mut out = Vec::with_capacity(args.len() + 1);
+    out.push(subcommand.to_owned());
+    out.push("--locked".to_owned());
+    if let Some(rest) = args.get(1..) {
+        out.extend(rest.iter().cloned());
+    }
+    out
+}
+
 fn run_cargo_output(root: &Path, args: &[String]) -> Result<String, String> {
-    run_cargo_output_redacted(root, args, None)
+    run_cargo_output_full(root, args, None).map(|out| out.stdout)
 }
 
 fn run_cargo_output_redacted(
@@ -89,11 +184,20 @@ fn run_cargo_output_redacted(
     args: &[String],
     secret: Option<&str>,
 ) -> Result<String, String> {
+    run_cargo_output_full(root, args, secret).map(|out| out.stdout)
+}
+
+fn run_cargo_output_full(
+    root: &Path,
+    args: &[String],
+    secret: Option<&str>,
+) -> Result<CargoOutput, String> {
+    let locked_args = inject_locked_arg(args);
     let output = Command::new(cargo_bin())
         .current_dir(root)
-        .args(args)
+        .args(&locked_args)
         .output()
-        .map_err(|err| format!("failed to spawn `cargo {}`: {err}", args.join(" ")))?;
+        .map_err(|err| format!("failed to spawn `cargo {}`: {err}", locked_args.join(" ")))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -102,7 +206,7 @@ fn run_cargo_output_redacted(
         let diag_err = redact_secret(stderr.trim(), secret);
         let mut msg = format!(
             "`cargo {}` failed with status {}",
-            args.join(" "),
+            locked_args.join(" "),
             output.status
         );
         if !diag_out.is_empty() {
@@ -116,8 +220,19 @@ fn run_cargo_output_redacted(
         return Err(msg);
     }
 
-    String::from_utf8(output.stdout)
-        .map_err(|err| format!("`cargo {}` produced non-UTF8 stdout: {err}", args.join(" ")))
+    let stdout = String::from_utf8(output.stdout).map_err(|err| {
+        format!(
+            "`cargo {}` produced non-UTF8 stdout: {err}",
+            locked_args.join(" ")
+        )
+    })?;
+    let stderr = String::from_utf8(output.stderr).map_err(|err| {
+        format!(
+            "`cargo {}` produced non-UTF8 stderr: {err}",
+            locked_args.join(" ")
+        )
+    })?;
+    Ok(CargoOutput { stdout, stderr })
 }
 
 fn run_feature_run(root: &Path, run: &FeatureRun) -> Result<(), String> {
@@ -157,24 +272,18 @@ fn run_postgres_gate(root: &Path) -> Result<(), String> {
     };
 
     log_stdout("==> [PostgreSQL] Running ignored integration tests (`SVRKIT_TEST_PG_URL` set)");
-    let args = owned_args(&[
-        "test",
-        "-p",
-        "svrkit-postgres",
-        "--test",
-        "postgres",
-        "--",
-        "--ignored",
-    ]);
-    let stdout = run_cargo_output_redacted(root, &args, Some(&secret_url))?;
-    let summary = matrix::verify_min_passed(
-        "svrkit-postgres --test postgres --ignored",
-        &stdout,
-        MIN_PG_IGNORED_TESTS,
-    )?;
+    let mut total_passed = 0usize;
+    for &target in PG_GATE_TARGETS {
+        let args = target.cargo_args();
+        let label = target.label();
+        let stdout = run_cargo_output_redacted(root, &args, Some(&secret_url))?;
+        let summary = matrix::verify_min_passed(&label, &stdout, target.min_passed)?;
+        total_passed += summary.passed;
+        log_stdout(&format!("  ok: {label} ({} passed)", summary.passed));
+    }
     log_stdout(&format!(
-        "SVRKIT_TEST_PG_URL integration test: ran (passed) ({} passed)",
-        summary.passed
+        "SVRKIT_TEST_PG_URL integration test: ran (passed) ({total_passed} passed across {} targets)",
+        PG_GATE_TARGETS.len()
     ));
     Ok(())
 }
@@ -239,7 +348,7 @@ fn run_verify() -> Result<(), String> {
     }
 
     log_stdout("==> [Workspace] Running shared `cargo test --workspace --all-features`");
-    let ws_out = run_cargo_output(
+    let ws_out = run_cargo_output_full(
         &root,
         &owned_args(&[
             "test",
@@ -249,11 +358,37 @@ fn run_verify() -> Result<(), String> {
             "--bins",
             "--tests",
         ]),
+        None,
     )?;
-    let ws_summary = matrix::verify_min_passed("workspace --all-features", &ws_out, 1)?;
+    let ws_summary = matrix::verify_min_passed("workspace --all-features", &ws_out.stdout, 1)?;
     log_stdout(&format!(
         "  ok: workspace --all-features ({} passed, {} ignored)",
         ws_summary.passed, ws_summary.ignored
+    ));
+
+    log_stdout("==> [Contracts] Verifying integration & compatibility suites from workspace run");
+    let ws_sections = matrix::parse_workspace_test_sections(&ws_out.stdout, &ws_out.stderr)?;
+    let int_section = matrix::extract_integration_target_section(&ws_sections, "integration")?;
+    let int_summary = matrix::verify_min_passed("integration", int_section, 1)?;
+    log_stdout(&format!(
+        "  ok: integration ({} passed)",
+        int_summary.passed
+    ));
+
+    let compat_section = matrix::extract_integration_target_section(&ws_sections, "compatibility")?;
+    let compat = matrix::verify_compatibility_output(compat_section)?;
+    log_stdout(&format!(
+        "  ok: compatibility ({} passed: {})",
+        compat.summary.passed,
+        format_suite_counts(&compat.suite_counts)
+    ));
+
+    let iam_section = matrix::extract_integration_target_section(&ws_sections, "iam_contracts")?;
+    let iam_contracts = matrix::verify_iam_contracts_output(iam_section)?;
+    log_stdout(&format!(
+        "  ok: iam_contracts ({} passed: {})",
+        iam_contracts.summary.passed,
+        format_suite_counts(&iam_contracts.suite_counts)
     ));
 
     log_stdout("==> [Doctests] Running `cargo test --workspace --doc --all-features`");
@@ -292,60 +427,6 @@ fn run_verify() -> Result<(), String> {
         ));
     }
 
-    log_stdout("==> [Contracts] Running integration & compatibility test suites");
-    let int_out = run_cargo_output(
-        &root,
-        &owned_args(&[
-            "test",
-            "-p",
-            "svrkit",
-            "--test",
-            "integration",
-            "--all-features",
-        ]),
-    )?;
-    let int_summary = matrix::verify_min_passed("integration", &int_out, 1)?;
-    log_stdout(&format!(
-        "  ok: integration ({} passed)",
-        int_summary.passed
-    ));
-
-    let compat_out = run_cargo_output(
-        &root,
-        &owned_args(&[
-            "test",
-            "-p",
-            "svrkit",
-            "--test",
-            "compatibility",
-            "--all-features",
-        ]),
-    )?;
-    let compat = matrix::verify_compatibility_output(&compat_out)?;
-    log_stdout(&format!(
-        "  ok: compatibility ({} passed: {})",
-        compat.summary.passed,
-        format_suite_counts(&compat.suite_counts)
-    ));
-
-    let iam_out = run_cargo_output(
-        &root,
-        &owned_args(&[
-            "test",
-            "-p",
-            "svrkit",
-            "--test",
-            "iam_contracts",
-            "--all-features",
-        ]),
-    )?;
-    let iam_contracts = matrix::verify_iam_contracts_output(&iam_out)?;
-    log_stdout(&format!(
-        "  ok: iam_contracts ({} passed: {})",
-        iam_contracts.summary.passed,
-        format_suite_counts(&iam_contracts.suite_counts)
-    ));
-
     log_stdout("==> [Matrix] Running independent root `svrkit` feature checks & tests");
     for run in matrix::build_root_feature_matrix(&metadata)? {
         run_feature_run(&root, &run)?;
@@ -374,5 +455,76 @@ mod tests {
         assert!(!masked.contains("supersecret"));
         assert!(masked.contains("[REDACTED_SVRKIT_TEST_PG_URL]"));
         assert_eq!(redact_secret("plain", None), "plain");
+    }
+
+    #[test]
+    fn inject_locked_arg_covers_cargo_subcommands_and_skips_fmt() {
+        assert_eq!(
+            inject_locked_arg(&owned_args(&["test", "--workspace"])),
+            owned_args(&["test", "--locked", "--workspace"])
+        );
+        assert_eq!(
+            inject_locked_arg(&owned_args(&["metadata", "--no-deps"])),
+            owned_args(&["metadata", "--locked", "--no-deps"])
+        );
+        assert_eq!(
+            inject_locked_arg(&owned_args(&["test", "--locked", "--workspace"])),
+            owned_args(&["test", "--locked", "--workspace"])
+        );
+        assert_eq!(
+            inject_locked_arg(&owned_args(&["test", "--", "--locked"])),
+            owned_args(&["test", "--locked", "--", "--locked"])
+        );
+        assert_eq!(
+            inject_locked_arg(&owned_args(&["fmt", "--all", "--", "--check"])),
+            owned_args(&["fmt", "--all", "--", "--check"])
+        );
+    }
+
+    #[test]
+    fn pg_gate_table_covers_postgres_all_features_and_ext_contracts() {
+        assert_eq!(PG_GATE_TARGETS.len(), 3);
+        let pg = PG_GATE_TARGETS.first().expect("svrkit-postgres target");
+        assert_eq!(
+            pg.cargo_args(),
+            owned_args(&[
+                "test",
+                "-p",
+                "svrkit-postgres",
+                "--all-features",
+                "--test",
+                "postgres",
+                "--",
+                "--ignored",
+            ])
+        );
+        assert_eq!(
+            PG_GATE_TARGETS.get(1).map(|t| t.cargo_args()),
+            Some(owned_args(&[
+                "test",
+                "-p",
+                "svrkit-ledger",
+                "--features",
+                "postgres",
+                "--test",
+                "postgres_contracts",
+                "--",
+                "--ignored",
+            ]))
+        );
+        assert_eq!(
+            PG_GATE_TARGETS.get(2).map(|t| t.cargo_args()),
+            Some(owned_args(&[
+                "test",
+                "-p",
+                "svrkit-payment",
+                "--features",
+                "postgres",
+                "--test",
+                "postgres_contracts",
+                "--",
+                "--ignored",
+            ]))
+        );
     }
 }

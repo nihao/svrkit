@@ -1113,6 +1113,86 @@ fn matches_contract_suite(test_name: &str, suite: &str) -> bool {
         .any(|seg| seg == suite || seg.starts_with(suite))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestTargetSection {
+    pub descriptor: String,
+    pub stdout: String,
+}
+
+/// Pairs each `Running <descriptor> (<bin>)` target banner from Cargo's stderr with its
+/// corresponding `running N tests ... test result: ...` stdout section in execution order.
+pub fn parse_workspace_test_sections(
+    stdout: &str,
+    stderr: &str,
+) -> Result<Vec<TestTargetSection>, String> {
+    let mut descriptors = Vec::new();
+    for raw_line in stderr.lines() {
+        let trimmed = raw_line.trim();
+        let Some(rest) = trimmed.strip_prefix("Running ") else {
+            continue;
+        };
+        let desc = rest
+            .split_once(" (")
+            .map_or(rest, |(head, _)| head)
+            .trim()
+            .to_owned();
+        if !desc.is_empty() {
+            descriptors.push(desc);
+        }
+    }
+
+    let mut sections = Vec::new();
+    let mut current = String::new();
+    for line in stdout.lines() {
+        current.push_str(line);
+        current.push('\n');
+        if line.trim().starts_with("test result: ") {
+            sections.push(std::mem::take(&mut current));
+        }
+    }
+
+    if descriptors.len() != sections.len() {
+        return Err(format!(
+            "cargo test section mismatch: stderr reported {} `Running` target(s) but stdout contained {} `test result:` section(s)",
+            descriptors.len(),
+            sections.len()
+        ));
+    }
+
+    Ok(descriptors
+        .into_iter()
+        .zip(sections)
+        .map(|(descriptor, stdout)| TestTargetSection { descriptor, stdout })
+        .collect())
+}
+
+/// Extracts the unique stdout section for an integration test target named `target_name`
+/// (matching `tests/<target_name>.rs` or `tests/<target_name>/main.rs`).
+pub fn extract_integration_target_section<'a>(
+    sections: &'a [TestTargetSection],
+    target_name: &str,
+) -> Result<&'a str, String> {
+    let flat = format!("tests/{target_name}.rs");
+    let nested = format!("tests/{target_name}/main.rs");
+    let mut matched = None;
+    for section in sections {
+        let normalized = section.descriptor.replace('\\', "/");
+        if normalized == flat || normalized == nested {
+            if matched.is_some() {
+                return Err(format!(
+                    "multiple workspace test sections matched integration target `{target_name}`"
+                ));
+            }
+            matched = Some(section.stdout.as_str());
+        }
+    }
+    matched.ok_or_else(|| {
+        format!(
+            "workspace test output missing required integration test target `{target_name}` (`{flat}` or `{nested}`)"
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1584,5 +1664,67 @@ test result: ok. 3 passed; 0 failed; 0 ignored;
         let pg_failed =
             "test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;\n";
         assert!(verify_min_passed("postgres", pg_failed, MIN_PG_IGNORED_TESTS).is_err());
+    }
+
+    #[test]
+    fn workspace_test_sections_pair_stderr_targets_with_stdout_summaries() {
+        let stderr = "\
+   Compiling svrkit v0.4.0
+    Finished `test` profile
+     Running unittests src/lib.rs (target/debug/deps/svrkit-111)
+     Running tests/compatibility/main.rs (target/debug/deps/compatibility-222)
+     Running tests/iam_contracts.rs (target/debug/deps/iam_contracts-333)
+     Running tests/integration.rs (target/debug/deps/integration-444)
+";
+        let stdout = "\
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;
+
+running 2 tests
+test sport_contracts::a ... ok
+test tproject_contracts::b ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;
+
+running 1 test
+test access_contracts::a ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;
+
+running 1 test
+test integration_smoke ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;
+";
+        let sections =
+            parse_workspace_test_sections(stdout, stderr).expect("sections parse cleanly");
+        assert_eq!(sections.len(), 4);
+
+        let compat_sec = extract_integration_target_section(&sections, "compatibility")
+            .expect("compatibility section");
+        let compat = verify_compatibility_output(compat_sec).expect("compat ok");
+        assert_eq!(compat.summary.passed, 2);
+
+        let int_sec = extract_integration_target_section(&sections, "integration")
+            .expect("integration section");
+        let int_sum = verify_min_passed("integration", int_sec, 1).expect("int ok");
+        assert_eq!(int_sum.passed, 1);
+
+        assert!(extract_integration_target_section(&sections, "missing").is_err());
+
+        // Count mismatch between stderr Running banners and stdout test results must fail closed.
+        assert!(
+            parse_workspace_test_sections(stdout, "     Running tests/only_one.rs (x)\n").is_err()
+        );
+
+        // Duplicate target descriptor must fail closed.
+        let dup = vec![
+            TestTargetSection {
+                descriptor: "tests/integration.rs".to_owned(),
+                stdout: "test result: ok. 1 passed; 0 failed; 0 ignored;\n".to_owned(),
+            },
+            TestTargetSection {
+                descriptor: "tests/integration/main.rs".to_owned(),
+                stdout: "test result: ok. 1 passed; 0 failed; 0 ignored;\n".to_owned(),
+            },
+        ];
+        assert!(extract_integration_target_section(&dup, "integration").is_err());
     }
 }
