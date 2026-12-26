@@ -310,6 +310,7 @@ const IAM_EXACT_FEATURES: &[(&str, &[&str])] = &[
     ("access", &[]),
     ("identity", &[]),
     ("password", &["dep:argon2"]),
+    ("testing", &[]),
 ];
 
 /// Required executable examples registered in Cargo metadata.
@@ -1331,7 +1332,8 @@ mod tests {
                             "default": [],
                             "access": [],
                             "identity": [],
-                            "password": ["dep:argon2"]
+                            "password": ["dep:argon2"],
+                            "testing": []
                         },
                         "dependencies": [
                             { "name": "svrkit-core", "kind": null },

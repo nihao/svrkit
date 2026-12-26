@@ -32,7 +32,11 @@
 //!
 //! [`EpochMs`]: svrkit_core::EpochMs
 
+pub mod engine;
+pub mod port;
 pub mod proto;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use proto::credential::{
     self, DEFAULT_MAX_TOKEN_PAYLOAD_BYTES, ExpiringClaims, MAX_TOKEN_PREFIX_LEN, SignedTokenCodec,
@@ -52,4 +56,5 @@ pub use proto::credential::password;
 #[cfg(feature = "identity")]
 pub use proto::identity::{self, account, session};
 
+#[cfg(any(feature = "access", feature = "identity"))]
 pub(crate) use proto::principal::is_valid_token;
