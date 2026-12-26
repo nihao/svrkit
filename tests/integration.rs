@@ -1468,3 +1468,370 @@ async fn workflow_outbox_notify_end_to_end_contract() {
     })
     .expect("commit approval");
 }
+
+#[cfg(all(feature = "axum", feature = "http-client-router"))]
+#[tokio::test]
+async fn money_outbound_policy_send_raw_and_verified_webhook_contract() {
+    use std::sync::Arc;
+
+    use axum::Json;
+    use axum::body::Bytes;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use serde_json::{Value, json};
+    use svrkit::axum::response::ApiError;
+    use svrkit::axum::webhook::{VerifiedWebhook, WebhookVerifyConfig, WebhookVerifyLayer};
+    use svrkit::core::{
+        BasisPoints, CurrencyCode, EpochSecs, MinorAmount, Money, RoundingMode, allocate_weighted,
+    };
+    use svrkit::http::{
+        HmacSha256WebhookVerifier, OutboundUrlPolicy, ReplayWindow, sign_hmac_webhook_payload,
+    };
+    use svrkit::http_client::{
+        HttpBaseUrl, HttpMethod, JsonTransport, RequestOptions, TransportConfig,
+    };
+
+    // 1. Exact money arithmetic & 100%-conserving allocation.
+    let total = Money::from_minor(10_000, CurrencyCode::CNY);
+    let fee = total
+        .apply_bps(
+            BasisPoints::new(60).expect("60 bps"),
+            RoundingMode::HalfEven,
+        )
+        .expect("fee");
+    assert_eq!(fee.amount(), MinorAmount(60));
+    let split = allocate_weighted(total.amount(), &[1, 2, 3]).expect("weighted split");
+    assert_eq!(split.iter().map(|m| m.as_i64()).sum::<i64>(), 10_000);
+
+    // 2. OutboundUrlPolicy validates gateway host before outbound send_raw.
+    let policy = OutboundUrlPolicy::default().allow_host("hooks.gateway.example");
+    let url = HttpBaseUrl::parse("https://hooks.gateway.example/v1/webhooks").expect("url");
+    assert_eq!(
+        policy.check_url(url.as_str()).expect("allowed host"),
+        "hooks.gateway.example"
+    );
+
+    // 3. VerifiedWebhook + send_raw roundtrip over zero-port in-memory router.
+    let secret = SecretString::from_str_value("whsec_phase1_e2e");
+    let clock = EpochClock::fixed_millis(1_700_000_030_000);
+    let verifier = Arc::new(
+        HmacSha256WebhookVerifier::new("gateway", secret.clone())
+            .with_event_id_header("x-event-id")
+            .with_replay_window(ReplayWindow::from_secs(300)),
+    );
+    let app = axum::Router::new()
+        .route(
+            "/v1/webhooks",
+            post(|hook: VerifiedWebhook| async move {
+                let body: Value = hook.json()?;
+                Ok::<_, ApiError>((
+                    StatusCode::ACCEPTED,
+                    [("x-ack-provider", hook.meta.provider)],
+                    Json(json!({
+                        "event_id": hook.meta.event_id,
+                        "amount_minor": body["amount_minor"],
+                    })),
+                ))
+            }),
+        )
+        .layer(WebhookVerifyLayer::new(
+            WebhookVerifyConfig::new(verifier)
+                .with_clock(clock)
+                .with_max_body_bytes(4096),
+        ));
+
+    let payload = br#"{"amount_minor":10000}"#;
+    let sig = sign_hmac_webhook_payload(&secret, EpochSecs(1_700_000_000), payload);
+    let transport = JsonTransport::from_router(TransportConfig::default(), app);
+
+    let opts = RequestOptions::new()
+        .with_header("x-webhook-signature", sig)
+        .with_header("x-event-id", "evt-phase1-1")
+        .with_query_param("mode", "live");
+    assert_eq!(
+        url.canonical_path_and_query(&[("mode".to_owned(), "live".to_owned())]),
+        "/v1/webhooks?mode=live"
+    );
+
+    let raw = transport
+        .send_raw(
+            HttpMethod::Post,
+            &url,
+            Some(Bytes::from_static(payload)),
+            &opts,
+        )
+        .await
+        .expect("send_raw");
+    assert_eq!(raw.status(), 202);
+    assert_eq!(raw.header("x-ack-provider"), Some("gateway"));
+    let ack: Value = raw.json().expect("ack json");
+    assert_eq!(ack["event_id"], "evt-phase1-1");
+    assert_eq!(ack["amount_minor"], 10_000);
+
+    // Invalid signature returns 401 RFC 9457 Problem via send_raw without dropping body.
+    let bad_raw = transport
+        .send_raw(
+            HttpMethod::Post,
+            &url,
+            Some(Bytes::from_static(payload)),
+            &RequestOptions::new().with_header("x-webhook-signature", "t=1700000000,v1=deadbeef"),
+        )
+        .await
+        .expect("401 raw response");
+    assert_eq!(bad_raw.status(), 401);
+    let bad_json: Value = bad_raw.json().expect("problem json");
+    assert_eq!(bad_json["code"], "WEBHOOK_SIGNATURE_INVALID");
+}
+
+#[cfg(all(feature = "ledger", feature = "payment", feature = "sqlite"))]
+#[tokio::test]
+async fn payment_ledger_outbox_single_tx_unknown_outcome_and_corrupt_fact_contract() {
+    use std::sync::Arc;
+
+    use svrkit::core::{
+        ClassifyRetry, CurrencyCode, EpochMs, NonNegativeMinorAmount, OutboxJobSpec, OutboxTopic,
+        RetryClass, contains_corrupt_fact,
+    };
+    use svrkit::ledger::{
+        AccountBalancePolicy, JournalDraft, NewLedgerAccount, NormalBalance, PostingLine,
+        SqliteLedgerError, SqliteLedgerStore, ledger_schema_migration,
+    };
+    use svrkit::payment::{
+        AsyncPaymentGateway, ChargeCreated, ConvergenceEffect, CreateChargeRequest,
+        CreateRefundRequest, GatewayError, LocalSettlementRecord, NextAction, PaymentDomainEvent,
+        PaymentGateway, PaymentStatus, ProviderChargeSnapshot, ProviderChargeStatus,
+        ProviderEventReceipt, ProviderRefundSnapshot, ProviderRefundStatus,
+        ProviderSettlementRecord, QueryChargeRequest, QueryRefundRequest, RefundCreated,
+        SqlitePaymentError, SqlitePaymentStore, payment_schema_migration, reconcile_settlements,
+    };
+    use svrkit::sqlite::{SqliteOutboxStore, SqlitePool, outbox_jobs_migration};
+
+    /// Deterministic in-memory gateway exercising RPITIT `AsyncPaymentGateway` -> `Arc<dyn PaymentGateway>`.
+    struct StubGateway;
+
+    impl AsyncPaymentGateway for StubGateway {
+        fn provider_name(&self) -> &str {
+            "stub-gw"
+        }
+
+        async fn create_charge(
+            &self,
+            _request: &CreateChargeRequest,
+        ) -> Result<ChargeCreated, GatewayError> {
+            // Simulate outbound network timeout -> UnknownOutcome (forbids blind re-charge).
+            Err(GatewayError::UnknownOutcome {
+                detail: "gateway socket timed out".to_owned(),
+            })
+        }
+
+        async fn query_charge(
+            &self,
+            request: &QueryChargeRequest,
+        ) -> Result<ProviderChargeSnapshot, GatewayError> {
+            Ok(ProviderChargeSnapshot {
+                merchant_trade_no: request.merchant_trade_no.clone(),
+                provider_trade_no: Some("gw-tx-777".to_owned()),
+                currency: CurrencyCode::CNY,
+                amount: NonNegativeMinorAmount::new(2_500).expect("2500"),
+                status: ProviderChargeStatus::Succeeded,
+                occurred_at: EpochMs(1_700_000_005_000),
+            })
+        }
+
+        async fn create_refund(
+            &self,
+            _request: &CreateRefundRequest,
+        ) -> Result<RefundCreated, GatewayError> {
+            Ok(RefundCreated {
+                provider_refund_no: Some("gw-rf-888".to_owned()),
+                status: ProviderRefundStatus::Succeeded,
+            })
+        }
+
+        async fn query_refund(
+            &self,
+            request: &QueryRefundRequest,
+        ) -> Result<ProviderRefundSnapshot, GatewayError> {
+            Ok(ProviderRefundSnapshot {
+                merchant_refund_no: request.merchant_refund_no.clone(),
+                merchant_trade_no: request.merchant_trade_no.clone(),
+                provider_refund_no: Some("gw-rf-888".to_owned()),
+                currency: CurrencyCode::CNY,
+                amount: NonNegativeMinorAmount::new(1_000).expect("1000"),
+                status: ProviderRefundStatus::Succeeded,
+                occurred_at: EpochMs(1_700_000_010_000),
+            })
+        }
+    }
+
+    let pool = SqlitePool::open_in_memory().expect("open");
+    pool.migrate(&[
+        outbox_jobs_migration(1),
+        ledger_schema_migration(2),
+        payment_schema_migration(3),
+    ])
+    .expect("migrate");
+
+    let t0 = EpochMs(1_700_000_000_000);
+    let amt = NonNegativeMinorAmount::new(2_500).expect("2500");
+
+    // Seed accounts + Tx1: create PaymentIntent in PendingSubmission and release DB lock.
+    pool.write_tx::<_, SqlitePaymentError, _>(|tx| {
+        SqliteLedgerStore::create_account(
+            tx,
+            &NewLedgerAccount::new(
+                "asset:gateway_clearing",
+                CurrencyCode::CNY,
+                NormalBalance::Debit,
+                AccountBalancePolicy::Unrestricted,
+            )
+            .expect("clearing"),
+            t0,
+        )
+        .expect("create clearing");
+        SqliteLedgerStore::create_account(
+            tx,
+            &NewLedgerAccount::new(
+                "liability:merchant_payable",
+                CurrencyCode::CNY,
+                NormalBalance::Credit,
+                AccountBalancePolicy::NonNegativeAvailable,
+            )
+            .expect("payable"),
+            t0,
+        )
+        .expect("create payable");
+        SqlitePaymentStore::create_payment_intent(
+            tx,
+            "pi-e2e-1",
+            "mtn-e2e-1",
+            "stub-gw",
+            CurrencyCode::CNY,
+            amt,
+            t0,
+        )?;
+        Ok(())
+    })
+    .expect("tx1");
+
+    // Lock-free outbound RPC via object-safe Arc<dyn PaymentGateway>.
+    let gw: Arc<dyn PaymentGateway> = Arc::new(StubGateway);
+    let charge_err = gw
+        .create_charge(&CreateChargeRequest {
+            merchant_trade_no: "mtn-e2e-1".to_owned(),
+            currency: CurrencyCode::CNY,
+            amount: amt,
+            description: "order-1".to_owned(),
+            notify_url: None,
+            expires_at: None,
+            channel_params: serde_json::Value::Null,
+        })
+        .await
+        .expect_err("timeout -> unknown outcome");
+    assert_eq!(charge_err.retry_class(), RetryClass::UnknownOutcome);
+
+    // Tx2: record OutcomeUnknown.
+    pool.write_tx::<_, SqlitePaymentError, _>(|tx| {
+        let conv = SqlitePaymentStore::record_charge_submission(
+            tx,
+            "mtn-e2e-1",
+            None,
+            true,
+            EpochMs(t0.as_ms() + 1_000),
+        )?;
+        assert_eq!(conv.next.status, PaymentStatus::OutcomeUnknown);
+        Ok(())
+    })
+    .expect("tx2");
+
+    // Recover by querying with merchant_trade_no (provider_trade_no is None).
+    let snap = gw
+        .query_charge(&QueryChargeRequest {
+            merchant_trade_no: "mtn-e2e-1".to_owned(),
+            provider_trade_no: None,
+        })
+        .await
+        .expect("query_charge");
+    let _ = NextAction::None;
+
+    // Single atomic write_tx: provider_event_id dedup + payment convergence + ledger journal + outbox!
+    pool.write_tx::<_, SqlitePaymentError, _>(|tx| {
+        let receipt = SqlitePaymentStore::record_provider_event_once(
+            tx,
+            "stub-gw",
+            "evt-pay-1",
+            "sha256-demo",
+            snap.occurred_at,
+        )?;
+        assert_eq!(receipt, ProviderEventReceipt::FirstSeen);
+
+        let conv = SqlitePaymentStore::converge_payment(tx, &snap, snap.occurred_at)?;
+        assert_eq!(conv.effect, ConvergenceEffect::Transitioned);
+        assert!(matches!(
+            conv.event,
+            Some(PaymentDomainEvent::PaymentSucceeded {
+                captured_minor: 2_500,
+                ..
+            })
+        ));
+
+        let journal = JournalDraft::new(
+            "jrnl-pay-1",
+            "jk-pay-1",
+            CurrencyCode::CNY,
+            vec![
+                PostingLine::debit("asset:gateway_clearing", amt).expect("d"),
+                PostingLine::credit("liability:merchant_payable", amt).expect("c"),
+            ],
+            snap.occurred_at,
+        );
+        SqliteLedgerStore::post_journal(tx, &journal).expect("ledger post");
+
+        let spec = OutboxJobSpec::new(
+            OutboxTopic::parse("payment.succeeded").expect("topic"),
+            serde_json::to_value(&conv.event).expect("event json"),
+            snap.occurred_at,
+        )
+        .with_dedup_key("pi-e2e-1:succeeded")
+        .expect("dedup");
+        SqliteOutboxStore::enqueue(tx, "ob-pay-1", &spec, snap.occurred_at).expect("outbox");
+        Ok(())
+    })
+    .expect("atomic convergence + ledger + outbox");
+
+    // Reconcile local vs provider statement -> clean.
+    let report = reconcile_settlements(
+        &[LocalSettlementRecord {
+            merchant_trade_no: "mtn-e2e-1".to_owned(),
+            currency: CurrencyCode::CNY,
+            amount_minor: 2_500,
+            status: PaymentStatus::Succeeded,
+        }],
+        &[ProviderSettlementRecord {
+            merchant_trade_no: "mtn-e2e-1".to_owned(),
+            provider_trade_no: Some("gw-tx-777".to_owned()),
+            currency: CurrencyCode::CNY,
+            amount_minor: 2_500,
+            status: ProviderChargeStatus::Succeeded,
+        }],
+    );
+    assert!(report.is_clean());
+    assert_eq!(report.matched_count, 1);
+
+    // CorruptFact short-circuit: tamper status column directly -> DataIntegrityError + RetryClass::Permanent.
+    pool.write_tx::<_, SqliteLedgerError, _>(|tx| {
+        tx.execute("PRAGMA ignore_check_constraints = ON", [])?;
+        tx.execute(
+            "UPDATE payment_intents SET captured_minor = 999 WHERE intent_id = 'pi-e2e-1'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("inject corrupt row");
+
+    let err = pool
+        .read_tx::<_, SqlitePaymentError, _>(|tx| SqlitePaymentStore::load_payment(tx, "pi-e2e-1"))
+        .expect_err("corrupt row must fail closed");
+    assert!(contains_corrupt_fact(&err));
+    assert_eq!(err.retry_class(), RetryClass::Permanent);
+}
