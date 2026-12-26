@@ -3,15 +3,17 @@
 use axum::Router;
 use axum::routing::MethodRouter;
 use svrkit_core::{DiagnosticRedactor, IdempotencyPolicy};
-use svrkit_http::ProblemPolicy;
+use svrkit_http::{IdempotencyMismatchPolicy, ProblemPolicy};
+use svrkit_runtime::ReadinessRegistry;
 
+use crate::health::health_router;
 use crate::middleware::limits::apply_global_concurrency_budget_layer;
 use crate::middleware::{
     RateLimitLayer, RateLimiter, SecurityHeadersConfig, SecurityHeadersLayer,
     with_problem_fallbacks,
 };
 use crate::observation::{ObservationConfig, with_observation, with_single_http_trace};
-use crate::request::IdempotencyPolicyLayer;
+use crate::request::{IdempotencyMismatchPolicyLayer, IdempotencyPolicyLayer};
 use crate::response::ProblemPolicyLayer;
 use crate::stack::HttpDefaults;
 
@@ -41,6 +43,7 @@ where
     problem_policy: Option<ProblemPolicy>,
     diagnostic_redactor: Option<DiagnosticRedactor>,
     idempotency_policy: Option<IdempotencyPolicy>,
+    idempotency_mismatch_policy: Option<IdempotencyMismatchPolicy>,
     security_headers: Option<Option<SecurityHeadersConfig>>,
     rate_limiter: Option<RateLimiter>,
     problem_fallbacks: bool,
@@ -61,6 +64,7 @@ where
             problem_policy: None,
             diagnostic_redactor: None,
             idempotency_policy: None,
+            idempotency_mismatch_policy: None,
             security_headers: None,
             rate_limiter: None,
             problem_fallbacks: true,
@@ -103,6 +107,7 @@ where
             problem_policy: None,
             diagnostic_redactor: None,
             idempotency_policy: None,
+            idempotency_mismatch_policy: None,
             security_headers: None,
             rate_limiter: None,
             problem_fallbacks: false,
@@ -129,6 +134,18 @@ where
     pub fn merge_stateless(mut self, router: Router<()>) -> Self {
         self.bound_routers.push(router);
         self
+    }
+
+    /// Mounts the standard `/health/live` and `/health/ready` endpoints backed by `readiness`
+    /// without manual `.merge_stateless(health_router(..., readiness.clone()))` boilerplate.
+    #[must_use]
+    pub fn with_health(
+        self,
+        service_name: impl Into<String>,
+        version: impl Into<String>,
+        readiness: &ReadinessRegistry,
+    ) -> Self {
+        self.merge_stateless(health_router(service_name, version, readiness.clone()))
     }
 
     /// Adds a single stateful route at `path`.
@@ -196,6 +213,17 @@ where
         self
     }
 
+    /// Configures a global default [`IdempotencyMismatchPolicy`] scoped onto requests for
+    /// [`crate::response::ReplyWithEtag::from_idempotent_auto`] (overridden per [`RouteGroup`]).
+    #[must_use]
+    pub const fn with_idempotency_mismatch_policy(
+        mut self,
+        policy: IdempotencyMismatchPolicy,
+    ) -> Self {
+        self.idempotency_mismatch_policy = Some(policy);
+        self
+    }
+
     /// Configures or overrides global security response headers (`nosniff`, `X-Frame-Options`,
     /// `Referrer-Policy`, optional HSTS, CSP, Permissions-Policy).
     ///
@@ -251,6 +279,7 @@ where
             problem_policy: self.problem_policy,
             diagnostic_redactor: self.diagnostic_redactor,
             idempotency_policy: self.idempotency_policy,
+            idempotency_mismatch_policy: self.idempotency_mismatch_policy,
             security_headers: self.security_headers,
             rate_limiter: self.rate_limiter,
             problem_fallbacks: self.problem_fallbacks,
@@ -317,6 +346,9 @@ where
 
         if let Some(policy) = self.idempotency_policy {
             combined = combined.layer(IdempotencyPolicyLayer::new(policy));
+        }
+        if let Some(mismatch_policy) = self.idempotency_mismatch_policy {
+            combined = combined.layer(IdempotencyMismatchPolicyLayer::new(mismatch_policy));
         }
 
         if self.problem_fallbacks {
@@ -539,5 +571,116 @@ mod tests {
             ping.headers().get(header::X_FRAME_OPTIONS),
             Some(&HeaderValue::from_static("DENY"))
         );
+    }
+
+    #[tokio::test]
+    async fn with_health_mismatch_policy_into_api_and_typed_id_path_work() {
+        use crate::request::Path;
+        use crate::response::{IntoApiResult as _, ReplyWithEtag};
+        use svrkit_core::{IdFormatError, IdempotentExecution, TypedId};
+        use svrkit_http::IdempotencyMismatchPolicy;
+
+        struct ItemTag;
+        type ItemId = TypedId<ItemTag>;
+
+        let lifecycle = Lifecycle::default();
+        let registry = ReadinessRegistry::new(lifecycle.signal());
+        let _ = registry.refresh_all().await;
+
+        let app = RouterBuilder::new()
+            .with_defaults(HttpDefaults::default().with_trace(false))
+            .with_health("orders", "0.6.0", &registry)
+            .with_idempotency_mismatch_policy(IdempotencyMismatchPolicy::Rejected422)
+            .route(
+                "/mismatch-422",
+                get(|| async {
+                    ReplyWithEtag::<serde_json::Value>::from_idempotent_auto(
+                        IdempotentExecution::<()>::Mismatch,
+                        |()| ReplyWithEtag::ok_version(json!({}), 1),
+                    )
+                }),
+            )
+            .group(
+                RouteGroup::new("/v2")
+                    .with_idempotency_mismatch_policy(IdempotencyMismatchPolicy::Conflict409)
+                    .route(
+                        "/mismatch-409",
+                        get(|| async {
+                            ReplyWithEtag::<serde_json::Value>::from_idempotent_auto(
+                                IdempotentExecution::<()>::Mismatch,
+                                |()| ReplyWithEtag::ok_version(json!({}), 1),
+                            )
+                        }),
+                    ),
+            )
+            .route(
+                "/items/{id}",
+                get(|Path(id): Path<ItemId>| async move {
+                    let _: () = Err::<(), IdFormatError>(IdFormatError::Empty)
+                        .or(Ok::<(), IdFormatError>(()))
+                        .into_api()?;
+                    Ok::<_, crate::ApiError>(id.as_str().to_owned())
+                }),
+            )
+            .build();
+
+        let live = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health/live")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(live.status(), StatusCode::OK);
+
+        let r422 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/mismatch-422")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(r422.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let r409 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/mismatch-409")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(r409.status(), StatusCode::CONFLICT);
+
+        let ok_id = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/items/item-42")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(ok_id.status(), StatusCode::OK);
+
+        let bad_id = app
+            .oneshot(
+                Request::builder()
+                    .uri("/items/%20%20")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(bad_id.status(), StatusCode::BAD_REQUEST);
     }
 }

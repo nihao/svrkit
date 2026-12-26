@@ -247,7 +247,28 @@ impl ApiError {
     pub fn into_error(self) -> ApplicationError {
         self.0.error
     }
+}
 
+/// Ergonomic extension trait converging any `Result<T, E>` where `E: Into<ApplicationError>` into
+/// `Result<T, ApiError>` in a single `.into_api()?` call.
+///
+/// Rust's orphan and coherence rules prevent transitive `From<E> for ApiError` across crate
+/// boundaries; `.into_api()` closes that gap without boilerplate `.map_err(|e| ApiError::new(e.into()))?`.
+pub trait IntoApiResult<T> {
+    /// Converts `Err(e)` into `Err(ApiError::new(e.into()))`.
+    fn into_api(self) -> Result<T, ApiError>;
+}
+
+impl<T, E> IntoApiResult<T> for Result<T, E>
+where
+    E: Into<ApplicationError>,
+{
+    fn into_api(self) -> Result<T, ApiError> {
+        self.map_err(|err| ApiError::new(err.into()))
+    }
+}
+
+impl ApiError {
     /// Renders this error explicitly against `policy` and `trace_ids` without consulting
     /// task-local context.
     #[must_use]

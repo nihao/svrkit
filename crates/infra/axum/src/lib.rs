@@ -50,9 +50,12 @@ pub mod webhook;
 pub use health::{HealthReadyResponse, health_router, liveness_router, readiness_router};
 pub use observation::{ObservationConfig, ObservedContext};
 pub use request::{
-    IfMatchVersion, OptionalIdempotencyKey, ParsedJson, Path, Query, RequiredIdempotencyKey,
+    CursorQuery, CursorRequest, IfMatchVersion, NumberedQuery, NumberedRequest,
+    OptionalIdempotencyKey, ParsedJson, Path, Query, RequiredIdempotencyKey,
 };
-pub use response::{ApiError, ProblemPolicyLayer, ReplyWithEtag, project_idempotent_execution};
+pub use response::{
+    ApiError, IntoApiResult, ProblemPolicyLayer, ReplyWithEtag, project_idempotent_execution,
+};
 pub use routing::{RouteGroup, RouteModule, RouterBuilder};
 pub use stack::HttpDefaults;
 pub use webhook::{

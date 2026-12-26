@@ -128,6 +128,23 @@ impl<T> ReplyWithEtag<T> {
         let (receipt, replayed) = project_idempotent_execution(execution, mismatch_policy)?;
         Ok(build(receipt).with_idempotency_replayed(replayed))
     }
+
+    /// Projects an [`IdempotentExecution`] outcome through the active route-scoped
+    /// [`IdempotencyMismatchPolicy`] (configured via
+    /// [`crate::routing::RouterBuilder::with_idempotency_mismatch_policy`] or
+    /// [`crate::routing::RouteGroup::with_idempotency_mismatch_policy`], defaulting to
+    /// [`IdempotencyMismatchPolicy::Conflict409`]) and attaches `Idempotency-Replayed: true` on
+    /// replay.
+    pub fn from_idempotent_auto<R>(
+        execution: IdempotentExecution<R>,
+        build: impl FnOnce(R) -> Self,
+    ) -> Result<Self, ApiError> {
+        Self::from_idempotent(
+            execution,
+            crate::request::current_idempotency_mismatch_policy(),
+            build,
+        )
+    }
 }
 
 impl<T: Serialize> IntoResponse for ReplyWithEtag<T> {

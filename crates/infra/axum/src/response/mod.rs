@@ -6,9 +6,9 @@ pub mod conditional;
 pub mod sse;
 
 pub use api_error::{
-    ApiError, CURRENT_DIAGNOSTIC_REDACTOR, CURRENT_PROBLEM_POLICY, ProblemObservation,
-    ProblemPolicyLayer, current_diagnostic_redactor, current_problem_policy, scope_problem_policy,
-    trace_ids_from_observed_context,
+    ApiError, CURRENT_DIAGNOSTIC_REDACTOR, CURRENT_PROBLEM_POLICY, IntoApiResult,
+    ProblemObservation, ProblemPolicyLayer, current_diagnostic_redactor, current_problem_policy,
+    scope_problem_policy, trace_ids_from_observed_context,
 };
 pub use conditional::{
     DEFAULT_COOKIE_CACHE_CONTROL, DEFAULT_IMMUTABLE_CACHE_CONTROL, ReplyWithEtag,

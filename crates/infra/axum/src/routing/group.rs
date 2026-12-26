@@ -6,13 +6,14 @@ use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::MethodRouter;
 use svrkit_core::IdempotencyPolicy;
+use svrkit_http::IdempotencyMismatchPolicy;
 use tower::Layer;
 
 use crate::middleware::admission::ConcurrencyBudget;
 use crate::middleware::{
     apply_body_limit_layer, apply_concurrency_budget_layer, apply_timeout_layer,
 };
-use crate::request::IdempotencyPolicyLayer;
+use crate::request::{IdempotencyMismatchPolicyLayer, IdempotencyPolicyLayer};
 
 /// Modular route registrar composed by [`super::RouterBuilder::module`] and [`RouteGroup::module`].
 ///
@@ -113,6 +114,7 @@ where
     request_timeout: Option<Option<(StatusCode, Duration)>>,
     concurrency_budget: Option<(ConcurrencyBudget, Option<Duration>)>,
     idempotency_policy: Option<IdempotencyPolicy>,
+    idempotency_mismatch_policy: Option<IdempotencyMismatchPolicy>,
     layers: Vec<RouterTransform<S>>,
 }
 
@@ -131,6 +133,7 @@ where
             request_timeout: None,
             concurrency_budget: None,
             idempotency_policy: None,
+            idempotency_mismatch_policy: None,
             layers: Vec::new(),
         }
     }
@@ -238,6 +241,17 @@ where
         self
     }
 
+    /// Configures an [`IdempotencyMismatchPolicy`] scoped to all routes in this group (overriding
+    /// any global [`super::RouterBuilder::with_idempotency_mismatch_policy`]).
+    #[must_use]
+    pub const fn with_idempotency_mismatch_policy(
+        mut self,
+        policy: IdempotencyMismatchPolicy,
+    ) -> Self {
+        self.idempotency_mismatch_policy = Some(policy);
+        self
+    }
+
     /// Attaches a custom Tower [`Layer`] isolated to all routes in this group (including routes
     /// added via [`RouteGroup::route`], [`RouteGroup::module`], [`RouteGroup::merge`], and
     /// [`RouteGroup::merge_stateless`]).
@@ -278,6 +292,7 @@ where
             request_timeout: self.request_timeout,
             concurrency_budget: self.concurrency_budget,
             idempotency_policy: self.idempotency_policy,
+            idempotency_mismatch_policy: self.idempotency_mismatch_policy,
             layers: Vec::new(),
         }
     }
@@ -294,6 +309,9 @@ where
 
         if let Some(policy) = bound_group.idempotency_policy {
             router = router.layer(IdempotencyPolicyLayer::new(policy));
+        }
+        if let Some(mismatch_policy) = bound_group.idempotency_mismatch_policy {
+            router = router.layer(IdempotencyMismatchPolicyLayer::new(mismatch_policy));
         }
 
         let effective_body_limit = bound_group.max_body_bytes.or(fallback_body_limit);

@@ -14,6 +14,7 @@ default = []
 
 [dependencies]
 axum.workspace = true
+serde.workspace = true
 svrkit-runtime = { workspace = true, features = ["tokio"] }
 thiserror.workspace = true
 tokio.workspace = true

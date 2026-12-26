@@ -1,11 +1,14 @@
 //! Policy-driven `Idempotency-Key` Axum extractors reusing [`svrkit_core::IdempotencyPolicy`].
 
+use std::future::Future;
+use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use axum::extract::FromRequestParts;
 use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use svrkit_core::{ApplicationError, IdempotencyKey, IdempotencyKeyError, IdempotencyPolicy};
+use svrkit_http::IdempotencyMismatchPolicy;
 use tower::{Layer, Service};
 
 use crate::headers::{HEADER_IDEMPOTENCY_KEY, SingleHeaderError, single_header};
@@ -191,5 +194,74 @@ where
     fn call(&mut self, mut req: axum::http::Request<ReqBody>) -> Self::Future {
         req.extensions_mut().insert(self.policy);
         self.inner.call(req)
+    }
+}
+
+tokio::task_local! {
+    /// Active per-request [`IdempotencyMismatchPolicy`] scoped by [`IdempotencyMismatchPolicyLayer`].
+    pub static CURRENT_IDEMPOTENCY_MISMATCH_POLICY: IdempotencyMismatchPolicy;
+}
+
+/// Returns the active route/router-scoped [`IdempotencyMismatchPolicy`], defaulting to
+/// [`IdempotencyMismatchPolicy::Conflict409`].
+#[must_use]
+pub fn current_idempotency_mismatch_policy() -> IdempotencyMismatchPolicy {
+    CURRENT_IDEMPOTENCY_MISMATCH_POLICY
+        .try_with(|policy| *policy)
+        .unwrap_or_default()
+}
+
+/// Tower [`Layer`] attaching an [`IdempotencyMismatchPolicy`] to both request extensions and the
+/// active task-local scope so handlers using [`crate::response::ReplyWithEtag::from_idempotent_auto`]
+/// do not need to carry HTTP mismatch policies inside `AppState`.
+#[derive(Debug, Clone, Copy)]
+pub struct IdempotencyMismatchPolicyLayer {
+    policy: IdempotencyMismatchPolicy,
+}
+
+impl IdempotencyMismatchPolicyLayer {
+    /// Creates an [`IdempotencyMismatchPolicyLayer`] with `policy`.
+    #[must_use]
+    pub const fn new(policy: IdempotencyMismatchPolicy) -> Self {
+        Self { policy }
+    }
+}
+
+impl<S> Layer<S> for IdempotencyMismatchPolicyLayer {
+    type Service = IdempotencyMismatchPolicyService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        IdempotencyMismatchPolicyService {
+            inner,
+            policy: self.policy,
+        }
+    }
+}
+
+/// Service produced by [`IdempotencyMismatchPolicyLayer`].
+#[derive(Debug, Clone)]
+pub struct IdempotencyMismatchPolicyService<S> {
+    inner: S,
+    policy: IdempotencyMismatchPolicy,
+}
+
+impl<S, ReqBody> Service<axum::http::Request<ReqBody>> for IdempotencyMismatchPolicyService<S>
+where
+    S: Service<axum::http::Request<ReqBody>>,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut req: axum::http::Request<ReqBody>) -> Self::Future {
+        let policy = self.policy;
+        req.extensions_mut().insert(policy);
+        let fut = self.inner.call(req);
+        Box::pin(CURRENT_IDEMPOTENCY_MISMATCH_POLICY.scope(policy, fut))
     }
 }
