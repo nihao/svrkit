@@ -7,6 +7,7 @@ description = "In-process HTTP test context, client, and request/SSE assertion h
 
 [package.metadata.svrkit]
 role = "host"
+pure = false
 
 [features]
 default = []

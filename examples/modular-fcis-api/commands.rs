@@ -117,23 +117,13 @@ pub async fn create_item(
         .await
         .map_err(ApiError::new)?;
 
-    let (receipt, replayed) = match execution {
-        IdempotentExecution::Executed(receipt) => (receipt, false),
-        IdempotentExecution::Replayed(receipt) => (receipt, true),
-        IdempotentExecution::Mismatch => {
-            return Err(ApiError::new(
-                state.idempotency_mismatch_policy.to_application_error(),
-            ));
-        }
-    };
-
-    let status = StatusCode::from_u16(receipt.code).unwrap_or(StatusCode::CREATED);
-    let item = receipt.payload;
-    let location = format!("/v1/items/{}", item.id);
-    let etag = format_version_etag(item.version);
-    Ok(ReplyWithEtag::new(status, item, etag)
-        .with_location(location)
-        .with_idempotency_replayed(replayed))
+    ReplyWithEtag::from_idempotent(execution, state.idempotency_mismatch_policy, |receipt| {
+        let status = StatusCode::from_u16(receipt.code).unwrap_or(StatusCode::CREATED);
+        let item = receipt.payload;
+        let location = format!("/v1/items/{}", item.id);
+        let etag = format_version_etag(item.version);
+        ReplyWithEtag::new(status, item, etag).with_location(location)
+    })
 }
 
 /// `PATCH /v1/items/{id}` — optimistic-locked rename requiring `If-Match: "v<N>"`.

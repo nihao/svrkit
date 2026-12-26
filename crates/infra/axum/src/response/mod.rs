@@ -13,7 +13,7 @@ pub use api_error::{
 pub use conditional::{
     DEFAULT_COOKIE_CACHE_CONTROL, DEFAULT_IMMUTABLE_CACHE_CONTROL, ReplyWithEtag,
     attachment_bytes_response, attachment_response, conditional_cookie_response,
-    conditional_immutable_response,
+    conditional_immutable_response, project_idempotent_execution,
 };
 pub use sse::{
     DEFAULT_SSE_CAPACITY, ManualSseClock, SequencedSseFrame, SequencedSseHub,

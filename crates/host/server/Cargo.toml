@@ -7,6 +7,7 @@ description = "Graceful Axum HTTP server host, bootstrap context, and explicit t
 
 [package.metadata.svrkit]
 role = "host"
+pure = false
 
 [features]
 default = []

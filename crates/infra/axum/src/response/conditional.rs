@@ -7,13 +7,27 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
-use svrkit_core::ApplicationError;
+use svrkit_core::{ApplicationError, IdempotentExecution};
 use svrkit_http::disposition::format_content_disposition_attachment;
 use svrkit_http::etag::{
     ConditionalMethod, IfNoneMatchOutcome, evaluate_if_none_match, format_version_etag,
 };
+use svrkit_http::idempotency::IdempotencyMismatchPolicy;
 
 use crate::response::ApiError;
+
+/// Projects a protocol-agnostic [`IdempotentExecution`] outcome into `(receipt, replayed)` or an
+/// HTTP `409`/`422` [`ApiError`] according to `mismatch_policy`.
+pub fn project_idempotent_execution<R>(
+    execution: IdempotentExecution<R>,
+    mismatch_policy: IdempotencyMismatchPolicy,
+) -> Result<(R, bool), ApiError> {
+    match execution {
+        IdempotentExecution::Executed(receipt) => Ok((receipt, false)),
+        IdempotentExecution::Replayed(receipt) => Ok((receipt, true)),
+        IdempotentExecution::Mismatch => Err(ApiError::new(mismatch_policy.to_application_error())),
+    }
+}
 
 /// Header echoed when a response is replayed from an idempotency store.
 pub const HEADER_IDEMPOTENCY_REPLAYED: &str = "idempotency-replayed";
@@ -102,6 +116,17 @@ impl<T> ReplyWithEtag<T> {
     pub fn with_cache_control(mut self, cache_control: impl Into<String>) -> Self {
         self.cache_control = Some(cache_control.into());
         self
+    }
+
+    /// Projects an [`IdempotentExecution`] outcome through `mismatch_policy` and constructs a
+    /// [`ReplyWithEtag`] with `Idempotency-Replayed: true` attached automatically on replay.
+    pub fn from_idempotent<R>(
+        execution: IdempotentExecution<R>,
+        mismatch_policy: IdempotencyMismatchPolicy,
+        build: impl FnOnce(R) -> Self,
+    ) -> Result<Self, ApiError> {
+        let (receipt, replayed) = project_idempotent_execution(execution, mismatch_policy)?;
+        Ok(build(receipt).with_idempotency_replayed(replayed))
     }
 }
 

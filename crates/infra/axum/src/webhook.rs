@@ -319,7 +319,7 @@ mod tests {
             .layer(WebhookVerifyLayer::new(cfg));
 
         let body = br#"{"id":"evt-1"}"#;
-        let sig = sign_hmac_webhook_payload(&secret, EpochSecs(1_700_000_000), body);
+        let sig = sign_hmac_webhook_payload(&secret, EpochSecs::from_secs(1_700_000_000), body);
 
         let ok_req = HttpRequest::builder()
             .method("POST")
