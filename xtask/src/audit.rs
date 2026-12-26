@@ -272,7 +272,7 @@ pub fn is_pure_core_source_path(rel: &Path) -> bool {
         match (crate_dir, src_rel) {
             ("core" | "http", _)
             | ("config", ["template.rs"])
-            | ("http-client", ["url.rs" | "retry.rs"])
+            | ("http-client", ["retry.rs"])
             | ("llm", ["chat.rs" | "sse.rs"])
             | ("postgres", ["sqlstate.rs"])
             | (
@@ -1464,7 +1464,7 @@ mod tests {
             "crates/web/http/src/origin.rs",
             "crates/web/http/src/idempotency.rs",
             "crates/web/http/src/disposition.rs",
-            "crates/web/http-client/src/url.rs",
+            "crates/kernel/http/src/url.rs",
             "crates/web/http-client/src/retry.rs",
             "crates/ai/llm/src/chat.rs",
             "crates/ai/llm/src/sse.rs",
@@ -1599,7 +1599,7 @@ mod tests {
             "src/lib.rs",
             "crates/kernel/core/src/error.rs",
             "crates/kernel/http/src/problem.rs",
-            "crates/infra/http-client/src/url.rs",
+            "crates/kernel/http/src/url.rs",
             "crates/infra/sqlite/src/idempotency.rs",
             "crates/infra/postgres/src/sqlstate.rs",
             "crates/mech/iam/src/proto/credential/password.rs",

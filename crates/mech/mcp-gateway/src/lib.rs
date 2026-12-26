@@ -26,6 +26,7 @@
 
 mod pure;
 
+#[cfg(feature = "axum")]
 pub mod gateway;
 pub mod jsonrpc;
 pub mod metadata;
@@ -41,6 +42,7 @@ pub mod policy {
     };
 }
 
+#[cfg(feature = "axum")]
 pub use gateway::{
     AsyncBearerVerifier, BearerAuthError, BearerAuthPolicy, BearerVerificationRequest,
     BearerVerifier, McpConfigError, McpGatewayConfig, McpGatewayLayer, McpGatewayService,
@@ -53,9 +55,10 @@ pub use jsonrpc::{
 pub use metadata::{
     DEFAULT_BEARER_METHOD, HeaderSafetyError, MetadataValidationError, ProtectedResourceMetadata,
     ProtectedResourceMetadataBuilder, WELL_KNOWN_OAUTH_PROTECTED_RESOURCE_PREFIX,
-    build_www_authenticate_bearer, is_valid_scope_list, protected_resource_metadata_response,
-    protected_resource_metadata_router,
+    build_www_authenticate_bearer, is_valid_scope_list,
 };
+#[cfg(feature = "axum")]
+pub use metadata::{protected_resource_metadata_response, protected_resource_metadata_router};
 pub use policy::{
     AllowedHost, CookieRejectionSpec, DEFAULT_INTERNAL_ERROR_CODE, DEFAULT_INTERNAL_ERROR_TITLE,
     DEFAULT_MAX_BODY_BYTES, HostCheckError, HostValidationError, McpErrorPolicy, OriginPolicy,

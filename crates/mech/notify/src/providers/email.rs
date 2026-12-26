@@ -6,7 +6,7 @@ use serde_json::json;
 use svrkit_core::SecretString;
 use svrkit_http_client::{HttpBaseUrl, JsonTransport, RequestOptions};
 
-use crate::channel::AsyncNotificationChannel;
+use crate::port::AsyncNotificationChannel;
 use crate::providers::map_transport_error;
 use crate::pure::{
     ChannelKind, NotificationDeliveryResult, NotificationError, NotificationMessage,

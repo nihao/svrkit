@@ -1,7 +1,7 @@
 //! Pure OpenAI Chat Completions wire protocol codec, builders, parsers, and URL resolution.
 
 use serde_json::{Map, Value, json};
-use svrkit_http_client::{HttpBaseUrl, HttpBaseUrlError};
+use svrkit_http::{HttpBaseUrl, HttpBaseUrlError};
 
 use crate::chat::{
     ChatCompletionRequest, ChatCompletionResponse, ChatRole, JsonSchemaSpec, LlmProvider,

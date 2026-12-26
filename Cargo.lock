@@ -2247,6 +2247,7 @@ dependencies = [
  "serde_json",
  "svrkit-core",
  "thiserror 2.0.24",
+ "url",
  "zeroize",
 ]
 

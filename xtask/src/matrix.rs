@@ -60,6 +60,7 @@ pub const NO_DEFAULT_SUBCRATES: &[&str] = &[
     "svrkit-openapi",
     "svrkit-http-client",
     "svrkit-llm",
+    "svrkit-mcp-gateway",
     "svrkit-axum",
     "svrkit-testing",
     "svrkit-server",
@@ -97,12 +98,14 @@ pub const SUBCRATE_ISOLATED_FEATURES: &[(&str, &str)] = &[
     ("svrkit-http-client", "router"),
     ("svrkit-http-client", "oidc"),
     ("svrkit-notify", "http"),
-    ("svrkit-ledger", "sqlite"),
-    ("svrkit-ledger", "postgres"),
-    ("svrkit-payment", "sqlite"),
-    ("svrkit-payment", "postgres"),
-    ("svrkit-workflow", "sqlite"),
-    ("svrkit-workflow", "postgres"),
+    ("svrkit-llm", "http-client"),
+    ("svrkit-mcp-gateway", "axum"),
+    ("svrkit-ledger", "sqlite,testing"),
+    ("svrkit-ledger", "postgres,testing"),
+    ("svrkit-payment", "sqlite,testing"),
+    ("svrkit-payment", "postgres,testing"),
+    ("svrkit-workflow", "sqlite,testing"),
+    ("svrkit-workflow", "postgres,testing"),
 ];
 
 // ---------- Shared forbidden normal-dependency groups ----------
@@ -123,7 +126,6 @@ pub const NO_TOKIO_OR_IO: &[&str] = &[
     "svrkit-server",
     "svrkit-testing",
     "svrkit-http-client",
-    "svrkit-llm",
 ];
 
 const IAM_NO_RNG: &[&str] = &["getrandom", "rand"];
@@ -659,13 +661,19 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
         .with_required(&["oauth2", "reqwest"]),
     TreeCheck::single_feature("svrkit", "http-client-oidc", HTTP_CLIENT_OIDC_FORBIDDEN)
         .with_required(&["svrkit-http-client", "oauth2"]),
-    TreeCheck::default_of("svrkit-llm", LLM_FORBIDDEN),
+    TreeCheck::no_default("svrkit-llm", NO_TOKIO_OR_IO),
+    TreeCheck::single_feature("svrkit-llm", "http-client", LLM_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "llm", LLM_FORBIDDEN),
     // OpenAPI Axum adapter: zero server/svrkit-axum/db/mcp/utoipa/schemars
     TreeCheck::single_feature("svrkit-openapi", "axum", OPENAPI_AXUM_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "openapi-axum", OPENAPI_AXUM_FORBIDDEN),
-    // MCP: zero server/testing/db/client/llm/storage/openapi/auth
-    TreeCheck::default_of("svrkit-mcp-gateway", MCP_FORBIDDEN),
+    // MCP: pure policy/metadata/jsonrpc excludes axum/tower; axum adapter forbids server/testing/db/client/llm/storage/openapi
+    TreeCheck::no_default("svrkit-mcp-gateway", MCP_FORBIDDEN).with_extra_forbidden(&[
+        "axum",
+        "tower",
+        "svrkit-axum",
+    ]),
+    TreeCheck::single_feature("svrkit-mcp-gateway", "axum", MCP_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "mcp-gateway", MCP_FORBIDDEN),
     // DB adapters: mutually isolated, default excludes IAM/auth/ext, and zero HTTP/server/axum/client/mcp
     TreeCheck::default_of("svrkit-sqlite", SQLITE_FORBIDDEN).with_extra_forbidden(&[
@@ -1234,8 +1242,11 @@ mod tests {
             "svrkit --no-default-features --features http-client",
             "svrkit --no-default-features --features http-client-router",
             "svrkit --no-default-features --features http-client-oidc",
-            "svrkit-llm (default)",
+            "svrkit-llm --no-default-features",
+            "svrkit-llm --no-default-features --features http-client",
             "svrkit --no-default-features --features llm",
+            "svrkit-mcp-gateway --no-default-features",
+            "svrkit-mcp-gateway --no-default-features --features axum",
             "svrkit-openapi --no-default-features --features axum",
             "svrkit --no-default-features --features openapi-axum",
         ] {
@@ -1521,19 +1532,22 @@ mod tests {
             "svrkit-notify --no-default-features",
             "svrkit-notify --no-default-features --features http",
             "svrkit-ledger --no-default-features",
-            "svrkit-ledger --no-default-features --features sqlite",
-            "svrkit-ledger --no-default-features --features postgres",
+            "svrkit-ledger --no-default-features --features sqlite,testing",
+            "svrkit-ledger --no-default-features --features postgres,testing",
             "svrkit-payment --no-default-features",
-            "svrkit-payment --no-default-features --features sqlite",
-            "svrkit-payment --no-default-features --features postgres",
+            "svrkit-payment --no-default-features --features sqlite,testing",
+            "svrkit-payment --no-default-features --features postgres,testing",
             "svrkit-workflow --no-default-features",
-            "svrkit-workflow --no-default-features --features sqlite",
-            "svrkit-workflow --no-default-features --features postgres",
+            "svrkit-workflow --no-default-features --features sqlite,testing",
+            "svrkit-workflow --no-default-features --features postgres,testing",
             "svrkit-iam --no-default-features --features access",
             "svrkit-iam --no-default-features --features identity",
             "svrkit-iam --no-default-features --features password",
             "svrkit-iam --no-default-features --features access,identity,password",
             "svrkit-llm --no-default-features",
+            "svrkit-llm --no-default-features --features http-client",
+            "svrkit-mcp-gateway --no-default-features",
+            "svrkit-mcp-gateway --no-default-features --features axum",
             "svrkit-testing --no-default-features",
             "svrkit-openapi --no-default-features --features axum",
             "svrkit-http-client --no-default-features --features router",

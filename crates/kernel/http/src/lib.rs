@@ -17,6 +17,7 @@ pub mod origin;
 pub mod outbound;
 pub mod problem;
 pub mod sse;
+pub mod url;
 pub mod webhook;
 
 pub use csrf::{
@@ -51,6 +52,7 @@ pub use sse::{
     DEFAULT_MAX_SSE_EVENT_BYTES, SseDecodeError, SseDecoder, SseFrame, SseItem, encode_sse_comment,
     format_sse_comment, parse_sse_frames, parse_sse_items,
 };
+pub use url::{HttpBaseUrl, HttpBaseUrlError};
 pub use webhook::{
     DEFAULT_WEBHOOK_REPLAY_WINDOW_MS, DEFAULT_WEBHOOK_SIGNATURE_HEADER, HmacSha256WebhookVerifier,
     ReplayWindow, VerifiedWebhookMeta, WebhookHeaders, WebhookVerificationError, WebhookVerifier,

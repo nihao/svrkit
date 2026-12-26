@@ -10,7 +10,7 @@ pub mod openai;
 use std::fmt::Debug;
 
 use serde_json::Value;
-use svrkit_http_client::HttpBaseUrl;
+use svrkit_http::HttpBaseUrl;
 
 use crate::chat::{
     ChatCompletionRequest, ChatCompletionResponse, LlmProvider, ProtocolError, StreamEvent,

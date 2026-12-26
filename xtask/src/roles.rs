@@ -68,11 +68,8 @@ const R2_ALLOWED_INTRA_INFRA_EDGES: &[(&str, &str)] =
 /// Pre-S5 R2 transitional debt (`infra -> mechanism`), drained to empty in S5.
 const R2_INFRA_TO_MECH_DEBT: &[(&str, &str)] = &[];
 
-/// Pre-S6 R3 transitional debt (non-optional `mechanism -> infra`), drained in S6.
-const R3_NON_OPTIONAL_INFRA_DEBT: &[(&str, &str)] = &[
-    ("svrkit-llm", "svrkit-http-client"),
-    ("svrkit-mcp-gateway", "svrkit-axum"),
-];
+/// Pre-S6 R3 transitional debt (non-optional `mechanism -> infra`), drained to empty in S6.
+const R3_NON_OPTIONAL_INFRA_DEBT: &[(&str, &str)] = &[];
 
 /// Pre-S5 R4 transitional debt (`mechanism -> mechanism`), drained to empty in S5.
 const R4_MECH_TO_MECH_DEBT: &[(&str, &str)] = &[];
@@ -455,6 +452,54 @@ fn collect_create_table_names(sql: &str, out: &mut Vec<String>) {
 }
 
 /// Ensures the first heading in `README.md` matches the workspace root package version.
+/// Persistent mechanism crates required to provide `src/port.rs`, a `testing` feature with
+/// memory reference impl + contract suite, and `tests/postgres_contracts.rs`.
+const PERSISTENT_MECHANISM_CRATES: &[&str] = &[
+    "svrkit-iam",
+    "svrkit-ledger",
+    "svrkit-payment",
+    "svrkit-workflow",
+];
+
+pub fn verify_persistent_mechanism_contracts(
+    root: &Path,
+    metadata: &CargoMetadata,
+) -> Result<(), String> {
+    for &crate_name in PERSISTENT_MECHANISM_CRATES {
+        let pkg = metadata.workspace_package(crate_name)?;
+        let manifest_dir = Path::new(&pkg.manifest_path)
+            .parent()
+            .ok_or_else(|| format!("invalid manifest_path for `{crate_name}`"))?;
+        let dir = if manifest_dir.is_absolute() {
+            manifest_dir.to_path_buf()
+        } else {
+            root.join(manifest_dir)
+        };
+
+        if !dir.join("src/port.rs").is_file() {
+            return Err(format!(
+                "contract coverage violation: persistent mechanism `{crate_name}` is missing `src/port.rs`"
+            ));
+        }
+        if !pkg.features.contains_key("testing") {
+            return Err(format!(
+                "contract coverage violation: persistent mechanism `{crate_name}` is missing `[features].testing`"
+            ));
+        }
+        if !dir.join("src/testing.rs").is_file() && !dir.join("src/testing/mod.rs").is_file() {
+            return Err(format!(
+                "contract coverage violation: persistent mechanism `{crate_name}` is missing `src/testing.rs` or `src/testing/mod.rs`"
+            ));
+        }
+        if !dir.join("tests/postgres_contracts.rs").is_file() {
+            return Err(format!(
+                "contract coverage violation: persistent mechanism `{crate_name}` is missing `tests/postgres_contracts.rs`"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn verify_readme_version_sync(root: &Path, metadata: &CargoMetadata) -> Result<(), String> {
     let root_pkg = metadata.workspace_package("svrkit")?;
     let readme = fs::read_to_string(root.join("README.md"))

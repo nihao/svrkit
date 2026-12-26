@@ -57,7 +57,7 @@ pub enum HttpBaseUrlError {
 /// # Examples
 ///
 /// ```
-/// use svrkit_http_client::{HttpBaseUrl, HttpBaseUrlError};
+/// use svrkit_http::{HttpBaseUrl, HttpBaseUrlError};
 ///
 /// let base = HttpBaseUrl::parse("HTTPS://Api.Example.COM/v1/").unwrap();
 /// assert_eq!(base.as_str(), "https://api.example.com/v1");

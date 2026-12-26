@@ -8,18 +8,28 @@ description = "Streamable HTTP MCP security gateway, RFC 9728 metadata, and JSON
 [package.metadata.svrkit]
 role = "mechanism"
 
+[features]
+default = []
+axum = [
+    "dep:axum",
+    "dep:http-body",
+    "dep:http-body-util",
+    "dep:svrkit-axum",
+    "dep:tower",
+]
+
 [dependencies]
-axum.workspace = true
-http-body = "1"
-http-body-util.workspace = true
+axum = { workspace = true, optional = true }
+http-body = { version = "1", optional = true }
+http-body-util = { workspace = true, optional = true }
 rmcp = { version = "3.10", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
+svrkit-axum = { workspace = true, optional = true }
 svrkit-core.workspace = true
-svrkit-axum.workspace = true
 svrkit-http.workspace = true
 thiserror.workspace = true
-tower.workspace = true
+tower = { workspace = true, optional = true }
 
 [dev-dependencies]
 bytes.workspace = true

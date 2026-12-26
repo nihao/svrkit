@@ -1,3 +1,4 @@
+#![cfg(feature = "axum")]
 #![expect(
     clippy::expect_used,
     clippy::indexing_slicing,

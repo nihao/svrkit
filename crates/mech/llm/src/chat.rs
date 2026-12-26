@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use svrkit_http_client::HttpBaseUrlError;
+use svrkit_http::HttpBaseUrlError;
 
 /// Supported built-in upstream LLM wire protocols.
 ///

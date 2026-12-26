@@ -145,14 +145,21 @@ const PG_GATE_TARGETS: &[PgGateTarget] = &[
     PgGateTarget {
         package: "svrkit-ledger",
         all_features: false,
-        features: Some("postgres"),
+        features: Some("postgres,testing"),
         test_target: "postgres_contracts",
-        min_passed: 1,
+        min_passed: 2,
     },
     PgGateTarget {
         package: "svrkit-payment",
         all_features: false,
-        features: Some("postgres"),
+        features: Some("postgres,testing"),
+        test_target: "postgres_contracts",
+        min_passed: 2,
+    },
+    PgGateTarget {
+        package: "svrkit-workflow",
+        all_features: false,
+        features: Some("postgres,testing"),
         test_target: "postgres_contracts",
         min_passed: 1,
     },
@@ -328,12 +335,15 @@ fn run_verify() -> Result<(), String> {
     log_stdout("==> [Ergonomics] Auditing G1-G6 cognitive-ergonomics structural gates");
     ergonomics::verify_ergonomics_gates(&root, &metadata, &library_files)?;
 
-    log_stdout("==> [Roles] Auditing R1-R5 role-tier DAG, driver DDL allowlist & README version");
+    log_stdout(
+        "==> [Roles] Auditing R1-R5 role-tier DAG, driver DDL allowlist, contracts & README version",
+    );
     let mut role_summary = roles::verify_role_dag(&metadata)?;
     role_summary.r5_debt = roles::verify_driver_ddl_allowlist(&root, &library_files)?;
+    roles::verify_persistent_mechanism_contracts(&root, &metadata)?;
     roles::verify_readme_version_sync(&root, &metadata)?;
     log_stdout(&format!(
-        "  ok: R1-R5 role gates passed (S5/S6 transitional debt: R2={}, R3={}, R4={}, R5={})",
+        "  ok: R1-R5 role gates & mechanism contracts passed (debt: R2={}, R3={}, R4={}, R5={})",
         role_summary.r2_debt, role_summary.r3_debt, role_summary.r4_debt, role_summary.r5_debt
     ));
 
@@ -502,7 +512,7 @@ mod tests {
 
     #[test]
     fn pg_gate_table_covers_postgres_all_features_and_ext_contracts() {
-        assert_eq!(PG_GATE_TARGETS.len(), 4);
+        assert_eq!(PG_GATE_TARGETS.len(), 5);
         let pg = PG_GATE_TARGETS.first().expect("svrkit-postgres target");
         assert_eq!(
             pg.cargo_args(),
@@ -538,7 +548,7 @@ mod tests {
                 "-p",
                 "svrkit-ledger",
                 "--features",
-                "postgres",
+                "postgres,testing",
                 "--test",
                 "postgres_contracts",
                 "--",
@@ -552,7 +562,21 @@ mod tests {
                 "-p",
                 "svrkit-payment",
                 "--features",
-                "postgres",
+                "postgres,testing",
+                "--test",
+                "postgres_contracts",
+                "--",
+                "--ignored",
+            ]))
+        );
+        assert_eq!(
+            PG_GATE_TARGETS.get(4).map(|t| t.cargo_args()),
+            Some(owned_args(&[
+                "test",
+                "-p",
+                "svrkit-workflow",
+                "--features",
+                "postgres,testing",
                 "--test",
                 "postgres_contracts",
                 "--",

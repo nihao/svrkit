@@ -717,4 +717,67 @@ mod tests {
         assert_eq!(summary.claimed, 1);
         assert_eq!(summary.acked, 1);
     }
+
+    #[tokio::test]
+    async fn sqlite_outbox_claim_future_drop_is_cancellation_safe() {
+        use std::future::Future as _;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        let pool = SqlitePool::open_in_memory().expect("open");
+        pool.migrate(&[outbox_jobs_migration(1)]).expect("migrate");
+        let now = EpochMs::from_millis(1_700_000_000_000);
+        let spec = OutboxJobSpec::new(
+            OutboxTopic::parse("order.paid").expect("topic"),
+            serde_json::json!({"id": 1}),
+            now,
+        );
+        pool.write_tx::<_, SqliteOutboxError, _>(|tx| {
+            SqliteOutboxStore::enqueue(tx, "job-cancel-1", &spec, now)
+        })
+        .expect("enqueue");
+
+        let store = SqlitePoolOutboxStore::new(pool.clone());
+        let cancelled = {
+            let mut fut = pin!(store.claim_batch(
+                "worker-cancel",
+                4,
+                std::time::Duration::from_secs(30),
+                now
+            ));
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            matches!(fut.as_mut().poll(&mut cx), Poll::Pending)
+        };
+        assert!(
+            cancelled,
+            "offloaded SQLite outbox claim must yield Pending on first poll"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // Post-cancellation DB state must be strictly atomic: either cleanly pending (unclaimed)
+        // or cleanly leased with valid lease_owner + lease_until, never half-written.
+        let (status, owner, lease_until): (String, Option<String>, Option<i64>) = pool
+            .read::<_, SqliteOutboxError, _>(|conn| {
+                conn.query_row(
+                    "SELECT status, lease_owner, lease_until_ms FROM outbox_jobs WHERE job_id = 'job-cancel-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(SqliteOutboxError::from)
+            })
+            .expect("query job");
+        match status.as_str() {
+            "pending" => {
+                assert!(owner.is_none());
+                assert!(lease_until.is_none());
+            }
+            "leased" => {
+                assert_eq!(owner.as_deref(), Some("worker-cancel"));
+                assert_eq!(lease_until, Some(now.saturating_add(30_000).as_millis()));
+            }
+            other => panic!("unexpected post-cancel status: {other}"),
+        }
+    }
 }

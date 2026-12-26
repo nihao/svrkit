@@ -8,12 +8,12 @@
 //!   (Slack / Feishu / WeCom / DingTalk), and [`HttpEmailChannel`] (pluggable [`EmailApiCodec`]
 //!   with built-in Resend and Postmark codecs) over `svrkit-http-client::JsonTransport`.
 
-pub mod channel;
+pub mod port;
 #[cfg(feature = "http")]
 pub mod providers;
 mod pure;
 
-pub use channel::{AsyncNotificationChannel, ChannelRouter, NotificationChannel};
+pub use port::{AsyncNotificationChannel, ChannelRouter, NotificationChannel};
 #[cfg(feature = "http")]
 pub use providers::{
     EmailApiCodec, HttpEmailChannel, ImWebhookChannel, ImWebhookFormat, PostmarkEmailCodec,

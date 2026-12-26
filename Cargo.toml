@@ -77,8 +77,8 @@ svrkit-http = { path = "crates/kernel/http", version = "0.4.0" }
 svrkit-http-client = { path = "crates/infra/http-client", version = "0.4.0" }
 svrkit-iam = { path = "crates/mech/iam", version = "0.4.0", default-features = false }
 svrkit-ledger = { path = "crates/mech/ledger", version = "0.4.0", default-features = false }
-svrkit-llm = { path = "crates/mech/llm", version = "0.4.0" }
-svrkit-mcp-gateway = { path = "crates/mech/mcp-gateway", version = "0.4.0" }
+svrkit-llm = { path = "crates/mech/llm", version = "0.4.0", default-features = false }
+svrkit-mcp-gateway = { path = "crates/mech/mcp-gateway", version = "0.4.0", default-features = false }
 svrkit-notify = { path = "crates/mech/notify", version = "0.4.0", default-features = false }
 svrkit-object-store = { path = "crates/infra/object-store", version = "0.4.0" }
 svrkit-openapi = { path = "crates/infra/openapi", version = "0.4.0" }
@@ -153,7 +153,7 @@ object-store = ["s3-presign", "svrkit-object-store/backend"]
 http-client = ["dep:svrkit-http-client"]
 http-client-router = ["http-client", "svrkit-http-client/router"]
 http-client-oidc = ["http-client", "svrkit-http-client/oidc"]
-llm = ["http-client", "dep:svrkit-llm"]
+llm = ["http-client", "dep:svrkit-llm", "svrkit-llm/http-client"]
 openapi = ["dep:svrkit-openapi"]
 openapi-export = ["openapi", "svrkit-openapi/fs"]
 openapi-axum = ["openapi", "svrkit-openapi/axum"]
@@ -174,7 +174,7 @@ postgres = [
     "svrkit-ledger?/postgres",
     "svrkit-payment?/postgres",
 ]
-mcp-gateway = ["axum", "dep:svrkit-mcp-gateway"]
+mcp-gateway = ["axum", "dep:svrkit-mcp-gateway", "svrkit-mcp-gateway/axum"]
 ledger = ["money", "dep:svrkit-ledger"]
 notify = ["dep:svrkit-notify"]
 notify-http = ["notify", "http-client", "svrkit-notify/http"]

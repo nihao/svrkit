@@ -8,13 +8,17 @@ description = "Multi-protocol streaming LLM client (OpenAI Chat Completions & Go
 [package.metadata.svrkit]
 role = "mechanism"
 
+[features]
+default = []
+http-client = ["dep:svrkit-http-client", "dep:svrkit-runtime"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 svrkit-core.workspace = true
 svrkit-http.workspace = true
-svrkit-http-client.workspace = true
-svrkit-runtime = { workspace = true, features = ["tokio"] }
+svrkit-http-client = { workspace = true, optional = true }
+svrkit-runtime = { workspace = true, features = ["tokio"], optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]

@@ -2,115 +2,12 @@
 //! backed by minimal serde deserialization of `cargo metadata --no-deps --format-version 1`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::Deserialize;
 
-/// Allowed direct workspace dependency edges (`package -> &[allowed_workspace_deps]`).
-const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
-    ("svrkit-core", &[]),
-    ("svrkit-config", &["svrkit-core"]),
-    ("svrkit-runtime", &["svrkit-core"]),
-    (
-        "svrkit-ledger",
-        &["svrkit-core", "svrkit-sqlite", "svrkit-postgres"],
-    ),
-    (
-        "svrkit-payment",
-        &["svrkit-core", "svrkit-sqlite", "svrkit-postgres"],
-    ),
-    (
-        "svrkit-workflow",
-        &["svrkit-core", "svrkit-sqlite", "svrkit-postgres"],
-    ),
-    ("svrkit-http", &["svrkit-core"]),
-    (
-        "svrkit-axum",
-        &["svrkit-core", "svrkit-http", "svrkit-runtime"],
-    ),
-    ("svrkit-server", &["svrkit-runtime"]),
-    (
-        "svrkit-testing",
-        &["svrkit-axum", "svrkit-http", "svrkit-runtime"],
-    ),
-    (
-        "svrkit-http-client",
-        &["svrkit-core", "svrkit-http", "svrkit-runtime"],
-    ),
-    (
-        "svrkit-notify",
-        &[
-            "svrkit-core",
-            "svrkit-http",
-            "svrkit-http-client",
-            "svrkit-runtime",
-        ],
-    ),
-    (
-        "svrkit-llm",
-        &[
-            "svrkit-core",
-            "svrkit-http",
-            "svrkit-http-client",
-            "svrkit-runtime",
-        ],
-    ),
-    (
-        "svrkit-object-store",
-        &["svrkit-core", "svrkit-runtime", "svrkit-http-client"],
-    ),
-    ("svrkit-openapi", &["svrkit-core"]),
-    ("svrkit-sqlite", &["svrkit-core", "svrkit-runtime"]),
-    ("svrkit-postgres", &["svrkit-core", "svrkit-runtime"]),
-    (
-        "svrkit-iam",
-        &[
-            "svrkit-core",
-            "svrkit-http",
-            "svrkit-runtime",
-            "svrkit-axum",
-            "svrkit-sqlite",
-            "svrkit-postgres",
-        ],
-    ),
-    (
-        "svrkit-mcp-gateway",
-        &["svrkit-core", "svrkit-axum", "svrkit-http"],
-    ),
-    (
-        "svrkit",
-        &[
-            "svrkit-core",
-            "svrkit-config",
-            "svrkit-runtime",
-            "svrkit-http",
-            "svrkit-axum",
-            "svrkit-server",
-            "svrkit-testing",
-            "svrkit-http-client",
-            "svrkit-iam",
-            "svrkit-llm",
-            "svrkit-object-store",
-            "svrkit-openapi",
-            "svrkit-sqlite",
-            "svrkit-postgres",
-            "svrkit-mcp-gateway",
-            "svrkit-ledger",
-            "svrkit-notify",
-            "svrkit-payment",
-            "svrkit-workflow",
-        ],
-    ),
-    ("svrkit-compat", &[]),
-    ("xtask", &[]),
-];
-
 /// Pure kernel crates whose entire normal dependency set is audited under `SK-AR-02`.
 const PURE_CORE_CRATES: &[&str] = &["svrkit-core", "svrkit-http"];
-
-/// Explicitly permitted cross-group / intra-tier edges (`kernel < infra < mech < host`).
-const ALLOWED_CROSS_GROUP_SAME_TIER_EDGES: &[(&str, &str)] =
-    &[("svrkit-object-store", "svrkit-http-client")];
 
 const FORBIDDEN_PURE_DEPS: &[&str] = &[
     "tokio",
@@ -401,22 +298,9 @@ impl CargoMetadata {
 pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
     let ws_pkgs = metadata.workspace_packages();
     let ws_names: BTreeSet<&str> = ws_pkgs.iter().map(|p| p.name.as_str()).collect();
-    let mut pkg_tiers: BTreeMap<&str, (u8, &'static str)> = BTreeMap::new();
-    for pkg in &ws_pkgs {
-        if let Some(tier) = crate_directory_tier(&pkg.manifest_path)? {
-            pkg_tiers.insert(pkg.name.as_str(), tier);
-        }
-    }
     let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for pkg in ws_pkgs {
-        let allowed = allowed_edges_for(&pkg.name).ok_or_else(|| {
-            format!(
-                "workspace crate `{}` is not registered in SK-AR-01 ALLOWED_WORKSPACE_EDGES",
-                pkg.name
-            )
-        })?;
-
         let mut direct_ws_deps = Vec::new();
         for dep in pkg.dependencies.iter().filter(|d| d.is_normal()) {
             if pkg.name == "svrkit" && !ws_names.contains(dep.name.as_str()) {
@@ -446,20 +330,6 @@ pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
                 ));
             }
 
-            if let (Some(&from_tier), Some(&to_tier)) = (
-                pkg_tiers.get(pkg.name.as_str()),
-                pkg_tiers.get(dep.name.as_str()),
-            ) {
-                verify_directory_tier_edge(&pkg.name, from_tier, &dep.name, to_tier)?;
-            }
-
-            if !allowed.contains(&dep.name.as_str()) {
-                return Err(format!(
-                    "SK-AR-01 violation: disallowed direct workspace edge `{}` -> `{}` (allowed: {allowed:?})",
-                    pkg.name, dep.name
-                ));
-            }
-
             if pkg.name == "svrkit"
                 && !matches!(
                     dep.name.as_str(),
@@ -471,10 +341,6 @@ pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
                     "root facade `svrkit` must keep `{}` optional so `--no-default-features` and default `server` stay isolated",
                     dep.name
                 ));
-            }
-
-            if pkg.name == "svrkit-axum" && dep.name == "svrkit-iam" {
-                verify_axum_iam_feature_gating(pkg, dep)?;
             }
 
             direct_ws_deps.push(dep.name.clone());
@@ -499,60 +365,6 @@ pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
     }
 
     detect_cycles(&graph)
-}
-
-/// Maps `crates/<role>/<pkg>/Cargo.toml` to `(tier, role)` under the role-tier partial order:
-/// `L0 kernel < L1 infra < L2 mech < L3 host`.
-pub fn crate_directory_tier(manifest_path: &Path) -> Result<Option<(u8, &'static str)>, String> {
-    if manifest_path.as_os_str().is_empty() {
-        return Ok(None);
-    }
-    let parts: Vec<&str> = manifest_path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => s.to_str(),
-            _ => None,
-        })
-        .collect();
-    let Some(crates_idx) = parts.iter().position(|&seg| seg == "crates") else {
-        return Ok(None);
-    };
-    let Some(&group) = parts.get(crates_idx + 1) else {
-        return Err(format!(
-            "SK-AR-01 violation: malformed crate manifest path `{}`",
-            manifest_path.display()
-        ));
-    };
-    match group {
-        "kernel" => Ok(Some((0, "kernel"))),
-        "infra" => Ok(Some((1, "infra"))),
-        "mech" => Ok(Some((2, "mech"))),
-        "host" => Ok(Some((3, "host"))),
-        other => Err(format!(
-            "SK-AR-01 violation: unrecognized crate directory group `{other}` in `{}` (expected kernel/infra/mech/host)",
-            manifest_path.display()
-        )),
-    }
-}
-
-fn verify_directory_tier_edge(
-    from_pkg: &str,
-    (from_tier, from_group): (u8, &str),
-    to_pkg: &str,
-    (to_tier, to_group): (u8, &str),
-) -> Result<(), String> {
-    if to_tier < from_tier {
-        return Ok(());
-    }
-    if from_group == to_group && matches!(from_group, "kernel") {
-        return Ok(());
-    }
-    if ALLOWED_CROSS_GROUP_SAME_TIER_EDGES.contains(&(from_pkg, to_pkg)) {
-        return Ok(());
-    }
-    Err(format!(
-        "SK-AR-01 directory-tier violation: `{from_pkg}` (L{from_tier} `{from_group}`) must not normal-depend on `{to_pkg}` (L{to_tier} `{to_group}`)"
-    ))
 }
 
 pub fn verify_required_targets(metadata: &CargoMetadata) -> Result<(), String> {
@@ -968,6 +780,7 @@ fn verify_ext_sql_features(pkg: &Package) -> Result<(), String> {
         pkg,
         &[
             ("default", &[]),
+            ("testing", &[]),
             ("sqlite", &["dep:svrkit-sqlite"]),
             ("postgres", &["dep:svrkit-postgres"]),
         ],
@@ -1084,39 +897,6 @@ fn verify_object_store_features(pkg: &Package) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_axum_iam_feature_gating(pkg: &Package, dep: &Dependency) -> Result<(), String> {
-    if !dep.optional {
-        return Err(
-            "SK-AR-01 violation: `svrkit-axum` may only depend on `svrkit-iam` as an optional dependency behind explicit `iam-*` features"
-                .to_owned(),
-        );
-    }
-    if feature_enables_any(
-        &pkg.features,
-        "default",
-        &[
-            "iam",
-            "iam-access",
-            "iam-identity",
-            "dep:svrkit-iam",
-            "svrkit-iam",
-        ],
-    ) {
-        return Err(
-            "SK-AR-01 violation: `svrkit-axum` default features must not enable `iam` / `svrkit-iam`"
-                .to_owned(),
-        );
-    }
-    require_exact_features(
-        pkg,
-        &[
-            ("iam-access", &["dep:svrkit-iam", "svrkit-iam/access"]),
-            ("iam-identity", &["dep:svrkit-iam", "svrkit-iam/identity"]),
-            ("iam", &["iam-access", "iam-identity"]),
-        ],
-    )
-}
-
 fn verify_sqlite_features(pkg: &Package) -> Result<(), String> {
     require_optional_deps(pkg, &["svrkit-iam"])?;
     if feature_enables_any(
@@ -1199,12 +979,6 @@ pub fn verify_pure_core_deps(metadata: &CargoMetadata) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn allowed_edges_for(pkg_name: &str) -> Option<&'static [&'static str]> {
-    ALLOWED_WORKSPACE_EDGES
-        .iter()
-        .find_map(|&(name, allowed)| (name == pkg_name).then_some(allowed))
 }
 
 fn feature_enables_any(
@@ -1504,43 +1278,6 @@ mod tests {
             }"#,
         );
         assert!(verify_workspace_dag(&valid).is_ok());
-    }
-
-    #[test]
-    fn axum_must_not_depend_on_auth() {
-        let bad = parse_meta(
-            r#"{
-                "workspace_members": ["id-auth", "id-axum"],
-                "packages": [
-                    { "id": "id-auth", "name": "svrkit-auth", "dependencies": [] },
-                    {
-                        "id": "id-axum",
-                        "name": "svrkit-axum",
-                        "features": { "default": [], "auth": ["dep:svrkit-auth"] },
-                        "dependencies": [{ "name": "svrkit-auth", "optional": true }]
-                    }
-                ]
-            }"#,
-        );
-        assert!(verify_workspace_dag(&bad).is_err());
-    }
-
-    #[test]
-    fn unregistered_workspace_package_without_deps_is_rejected() {
-        let unregistered = parse_meta(
-            r#"{
-                "workspace_members": ["id-new"],
-                "packages": [{
-                    "id": "id-new",
-                    "name": "svrkit-unregistered",
-                    "dependencies": []
-                }]
-            }"#,
-        );
-        let err = verify_workspace_dag(&unregistered)
-            .expect_err("unregistered workspace package must be rejected");
-        assert!(err.contains("svrkit-unregistered"));
-        assert!(err.contains("ALLOWED_WORKSPACE_EDGES"));
     }
 
     #[test]
@@ -1865,6 +1602,15 @@ mod tests {
             );
         };
 
+        let assert_role_err = |pkg: &str, mutate: fn(&mut Package)| {
+            let mut mutated = base.clone();
+            mutate(pkg_mut(&mut mutated, pkg));
+            assert!(
+                crate::roles::verify_role_dag(&mutated).is_err(),
+                "expected role DAG failure on `{pkg}`"
+            );
+        };
+
         assert_dag_err("svrkit-iam", |p| dep_mut(p, "svrkit-http").optional = false);
         assert_dag_err("svrkit-iam", |p| {
             dep_mut(p, "svrkit-sqlite").optional = false
@@ -1873,9 +1619,9 @@ mod tests {
             dep_mut(p, "svrkit-postgres").optional = false
         });
         assert_dag_err("svrkit-iam", |p| dep_mut(p, "svrkit-axum").optional = false);
-        assert_dag_err("svrkit-axum", |p| add_dep(p, "svrkit-iam"));
-        assert_dag_err("svrkit-sqlite", |p| add_dep(p, "svrkit-iam"));
-        assert_dag_err("svrkit-postgres", |p| add_dep(p, "svrkit-iam"));
+        assert_role_err("svrkit-axum", |p| add_dep(p, "svrkit-iam"));
+        assert_role_err("svrkit-sqlite", |p| add_dep(p, "svrkit-iam"));
+        assert_role_err("svrkit-postgres", |p| add_dep(p, "svrkit-iam"));
         assert_dag_err("svrkit", |p| dep_mut(p, "svrkit-iam").optional = false);
         assert_dag_err("svrkit-iam", |p| dep_mut(p, "argon2").optional = false);
         assert_dag_err("svrkit-iam", |p| {
@@ -1926,14 +1672,19 @@ mod tests {
                 .expect("default")
                 .push("sqlite".into());
         });
-        assert_dag_err("svrkit-sqlite", |p| add_dep(p, "svrkit-workflow"));
-        assert_dag_err("svrkit-postgres", |p| add_dep(p, "svrkit-workflow"));
-        assert_dag_err("svrkit-sqlite", |p| add_dep(p, "svrkit-ledger"));
-        assert_dag_err("svrkit-postgres", |p| add_dep(p, "svrkit-payment"));
-        assert_dag_err("svrkit-notify", |p| add_dep(p, "svrkit-workflow"));
-        assert_dag_err("svrkit-ledger", |p| add_dep(p, "svrkit-payment"));
-        assert_dag_err("svrkit-payment", |p| add_dep(p, "svrkit-ledger"));
-        assert_dag_err("svrkit-payment", |p| add_dep(p, "svrkit-http"));
+        assert_role_err("svrkit-sqlite", |p| add_dep(p, "svrkit-workflow"));
+        assert_role_err("svrkit-postgres", |p| add_dep(p, "svrkit-workflow"));
+        assert_role_err("svrkit-sqlite", |p| add_dep(p, "svrkit-ledger"));
+        assert_role_err("svrkit-postgres", |p| add_dep(p, "svrkit-payment"));
+        assert_role_err("svrkit-notify", |p| add_dep(p, "svrkit-workflow"));
+        assert_role_err("svrkit-ledger", |p| add_dep(p, "svrkit-payment"));
+        assert_role_err("svrkit-payment", |p| add_dep(p, "svrkit-ledger"));
+        assert_role_err("svrkit-llm", |p| {
+            dep_mut(p, "svrkit-http-client").optional = false
+        });
+        assert_role_err("svrkit-mcp-gateway", |p| {
+            dep_mut(p, "svrkit-axum").optional = false
+        });
         assert_dag_err("svrkit-ledger", |p| {
             dep_mut(p, "svrkit-sqlite").optional = false;
         });
@@ -1943,71 +1694,6 @@ mod tests {
                 .expect("default")
                 .push("postgres".into());
         });
-
-        // Every crates/* package must map to a valid kernel/infra/mech/host directory tier.
-        for pkg in base.workspace_packages() {
-            if !matches!(pkg.name.as_str(), "svrkit" | "svrkit-compat" | "xtask") {
-                assert!(
-                    crate_directory_tier(&pkg.manifest_path)
-                        .expect("valid tier")
-                        .is_some(),
-                    "expected directory tier for `{}` (`{}`)",
-                    pkg.name,
-                    pkg.manifest_path.display()
-                );
-            }
-        }
-
-        // Directory-tier partial-order enforcement (L0 kernel < L1 infra < L2 mech < L3 host).
-        assert_eq!(
-            crate_directory_tier(Path::new("/ws/crates/mech/workflow/Cargo.toml")).unwrap(),
-            Some((2, "mech"))
-        );
-        assert_eq!(
-            crate_directory_tier(Path::new("/ws/crates/mech/notify/Cargo.toml")).unwrap(),
-            Some((2, "mech"))
-        );
-        assert!(crate_directory_tier(Path::new("/ws/crates/engine/workflow/Cargo.toml")).is_err());
-        assert!(
-            verify_directory_tier_edge(
-                "svrkit-workflow",
-                (2, "mech"),
-                "svrkit-sqlite",
-                (1, "infra")
-            )
-            .is_ok()
-        );
-        assert!(
-            verify_directory_tier_edge(
-                "svrkit-object-store",
-                (1, "infra"),
-                "svrkit-http-client",
-                (1, "infra")
-            )
-            .is_ok()
-        );
-        assert!(
-            verify_directory_tier_edge(
-                "svrkit-sqlite",
-                (1, "infra"),
-                "svrkit-workflow",
-                (2, "mech")
-            )
-            .is_err()
-        );
-        assert!(
-            verify_directory_tier_edge(
-                "svrkit-notify",
-                (2, "mech"),
-                "svrkit-workflow",
-                (2, "mech")
-            )
-            .is_err()
-        );
-        assert!(
-            verify_directory_tier_edge("svrkit-core", (0, "kernel"), "svrkit-auth", (2, "mech"))
-                .is_err()
-        );
 
         // Pure-core dep & required target negative mutations.
         for forbidden in ["oauth2", "getrandom"] {

@@ -1,14 +1,22 @@
 //! RFC 9728 OAuth 2.0 Protected Resource Metadata builders, `WWW-Authenticate` formatters,
 //! and Axum response / router helpers.
 
+#[cfg(feature = "axum")]
 use std::sync::Arc;
 
+#[cfg(feature = "axum")]
 use axum::Router;
+#[cfg(feature = "axum")]
 use axum::body::Body;
+#[cfg(feature = "axum")]
 use axum::http::{HeaderValue, StatusCode, header};
+#[cfg(feature = "axum")]
 use axum::response::{IntoResponse as _, Response};
+#[cfg(feature = "axum")]
 use axum::routing::get;
+#[cfg(feature = "axum")]
 use svrkit_axum::response::ApiError;
+#[cfg(feature = "axum")]
 use svrkit_core::ApplicationError;
 
 pub use crate::pure::{
@@ -18,6 +26,7 @@ pub use crate::pure::{
 };
 
 /// Builds a `200 OK` `application/json` response with `Cache-Control: no-store` for `metadata`.
+#[cfg(feature = "axum")]
 #[must_use]
 pub fn protected_resource_metadata_response(metadata: &ProtectedResourceMetadata) -> Response {
     match serde_json::to_vec(metadata) {
@@ -51,6 +60,7 @@ pub fn protected_resource_metadata_response(metadata: &ProtectedResourceMetadata
 /// **Discovery boundary**: Mount this route outside Bearer authentication middleware so
 /// unauthenticated OAuth clients can fetch authorization server discovery metadata after
 /// receiving `401` + `WWW-Authenticate: Bearer resource_metadata="..."`.
+#[cfg(feature = "axum")]
 pub fn protected_resource_metadata_router<S>(metadata: ProtectedResourceMetadata) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,

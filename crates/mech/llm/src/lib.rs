@@ -17,6 +17,7 @@
 //! # Example
 //!
 //! ```
+//! # #[cfg(feature = "http-client")]
 //! # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
 //! use axum::Json;
 //! use axum::routing::post;
@@ -48,7 +49,9 @@
 //! ```
 
 pub mod chat;
+#[cfg(feature = "http-client")]
 pub mod client;
+pub mod port;
 pub mod protocol;
 pub mod sse;
 
@@ -61,6 +64,7 @@ pub use chat::{
     ThinkingConfig, ThinkingLevel, TokenUsage, ToolCall, ToolCallAccumulator, ToolCallDelta,
     ToolChoice, ToolDefinition, strip_json_fence,
 };
+#[cfg(feature = "http-client")]
 pub use client::{
     DEFAULT_LLM_TIMEOUT, DEFAULT_MAX_RESPONSE_BYTES, LlmClient, LlmError, LlmEventStream,
 };

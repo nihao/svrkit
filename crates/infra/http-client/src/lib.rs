@@ -37,10 +37,10 @@
 pub mod oidc;
 pub mod retry;
 pub mod transport;
-pub mod url;
 
 pub use reqwest;
 pub use retry::{classify_http_status, is_transient_http_status};
+pub use svrkit_http::url::{self, HttpBaseUrl, HttpBaseUrlError};
 pub use svrkit_http::{OutboundUrlError, OutboundUrlPolicy};
 pub use transport::client;
 pub use transport::{
@@ -50,4 +50,3 @@ pub use transport::{
     TransportError, TransportFailureKind, build_hardened_reqwest_client,
     classify_reqwest_failure_kind, read_bounded_response_bytes,
 };
-pub use url::{HttpBaseUrl, HttpBaseUrlError};

@@ -2,7 +2,7 @@
 //! protocol codec, builders, parsers, and URL resolution.
 
 use serde_json::{Map, Value, json};
-use svrkit_http_client::HttpBaseUrl;
+use svrkit_http::HttpBaseUrl;
 
 use crate::chat::{
     ChatCompletionRequest, ChatCompletionResponse, ChatRole, GeminiSchemaField, JsonSchemaSpec,

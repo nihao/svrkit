@@ -6,7 +6,7 @@ use svrkit_http::webhook::sign_hmac_webhook_payload;
 use svrkit_http_client::{HttpBaseUrl, JsonTransport, RequestOptions};
 use svrkit_runtime::EpochClock;
 
-use crate::channel::AsyncNotificationChannel;
+use crate::port::AsyncNotificationChannel;
 use crate::providers::map_transport_error;
 use crate::pure::{
     ChannelKind, NotificationDeliveryResult, NotificationError, NotificationMessage,
