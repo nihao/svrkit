@@ -123,6 +123,8 @@ pub enum StorageError {
     InvalidConfig(String),
     #[error("invalid object key or signing parameter: {0}")]
     InvalidInput(#[from] PresignError),
+    #[error("unsupported storage operation: {0}")]
+    UnsupportedOperation(&'static str),
     #[error("invalid byte range: {0}")]
     InvalidRange(#[from] RangeError),
     #[error("object not found")]
@@ -165,6 +167,12 @@ impl From<StorageError> for svrkit_core::ApplicationError {
         use svrkit_core::ErrorKind;
         match &err {
             StorageError::NotFound => Self::not_found("OBJECT_NOT_FOUND", "Object not found"),
+            StorageError::UnsupportedOperation(detail) => Self::new(
+                ErrorKind::UnsupportedOperation,
+                "STORAGE_OPERATION_UNSUPPORTED",
+                "Storage operation is not supported by this backend",
+            )
+            .with_detail(*detail),
             StorageError::InvalidInput(_)
             | StorageError::InvalidRange(_)
             | StorageError::RangeOutOfBounds { .. }

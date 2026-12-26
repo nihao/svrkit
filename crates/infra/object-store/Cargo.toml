@@ -8,13 +8,15 @@ description = "Pure synchronous SigV4 presigning and object storage primitives f
 [package.metadata.svrkit]
 role = "infra"
 pure_default = true
-io_modules = ["providers", "storage"]
+io_modules = ["handle", "providers", "storage"]
 
 [features]
 default = []
 backend = [
     "dep:bytes",
     "dep:reqwest",
+    "dep:serde",
+    "dep:svrkit-config",
     "dep:svrkit-http-client",
     "dep:svrkit-runtime",
     "dep:tokio",
@@ -29,6 +31,8 @@ thiserror.workspace = true
 
 bytes = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+svrkit-config = { workspace = true, optional = true }
 svrkit-http-client = { workspace = true, optional = true }
 svrkit-runtime = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }

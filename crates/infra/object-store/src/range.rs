@@ -15,6 +15,12 @@ pub enum RangeError {
     InvalidContentRange(&'static str),
 }
 
+impl From<RangeError> for svrkit_core::ApplicationError {
+    fn from(err: RangeError) -> Self {
+        Self::bad_request("INVALID_BYTE_RANGE", "Invalid byte range").with_detail(err.to_string())
+    }
+}
+
 /// Inclusive, non-empty, overflow-checked HTTP byte range (`bytes=start-end_inclusive`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ByteRange {

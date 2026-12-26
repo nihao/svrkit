@@ -187,6 +187,12 @@ impl LocalFsStorage {
         self.root_dir.as_path()
     }
 
+    /// Returns the configured [`EpochClock`].
+    #[must_use]
+    pub fn clock(&self) -> &EpochClock {
+        &self.clock
+    }
+
     /// Returns currently available read semaphore permits.
     #[must_use]
     pub fn available_read_permits(&self) -> usize {

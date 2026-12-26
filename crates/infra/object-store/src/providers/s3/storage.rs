@@ -260,6 +260,12 @@ impl S3Storage {
         self.write_semaphore.available_permits()
     }
 
+    /// Returns the configured [`EpochClock`].
+    #[must_use]
+    pub fn clock(&self) -> &EpochClock {
+        &self.config.clock
+    }
+
     /// Generates a SigV4 query-string [`PresignedUrl`] using this client's configured endpoint,
     /// credentials, addressing style, and [`EpochClock`].
     pub fn presign_url(
@@ -268,6 +274,24 @@ impl S3Storage {
         key: &ObjectKey,
         expires_in_secs: u64,
         content_type: Option<&str>,
+    ) -> Result<PresignedUrl, PresignError> {
+        self.presign_url_at(
+            method,
+            key,
+            expires_in_secs,
+            content_type,
+            svrkit_core::Clock::now_ms(&self.config.clock),
+        )
+    }
+
+    /// Generates a SigV4 query-string [`PresignedUrl`] anchored at explicit [`svrkit_core::EpochMs`].
+    pub fn presign_url_at(
+        &self,
+        method: SigV4Method,
+        key: &ObjectKey,
+        expires_in_secs: u64,
+        content_type: Option<&str>,
+        now: svrkit_core::EpochMs,
     ) -> Result<PresignedUrl, PresignError> {
         presign_url_unix(&PresignRequestUnixParams {
             method,
@@ -287,7 +311,7 @@ impl S3Storage {
             extra_headers: &[],
             extra_query_params: &[],
             expires_in_secs,
-            now_unix_secs: self.config.clock.now_epoch_secs(),
+            now_unix_secs: now.to_secs(),
         })
     }
 

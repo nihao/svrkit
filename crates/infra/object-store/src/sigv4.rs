@@ -23,6 +23,20 @@ pub enum PresignError {
     InvalidConfig(String),
 }
 
+impl From<PresignError> for svrkit_core::ApplicationError {
+    fn from(err: PresignError) -> Self {
+        match err {
+            PresignError::BadRequest(detail) => {
+                Self::bad_request("INVALID_PRESIGN_REQUEST", "Invalid presign request")
+                    .with_detail(detail)
+            }
+            PresignError::InvalidConfig(msg) => {
+                Self::internal_with_source(PresignError::InvalidConfig(msg))
+            }
+        }
+    }
+}
+
 const AWS_SIGV4_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
@@ -157,6 +171,11 @@ pub struct PresignedUrl(String);
 
 impl PresignedUrl {
     /// Returns the full live presigned URL including query signature parameters.
+    #[cfg(feature = "backend")]
+    pub(crate) fn from_signed_url(url: String) -> Self {
+        Self(url)
+    }
+
     #[must_use]
     pub fn expose_url(&self) -> &str {
         &self.0

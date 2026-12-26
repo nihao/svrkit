@@ -44,6 +44,8 @@
 //! assert!(presigned.redacted_url().ends_with("?[REDACTED]"));
 //! ```
 
+#[cfg(feature = "backend")]
+mod handle;
 mod key;
 mod list;
 #[cfg(feature = "backend")]
@@ -85,6 +87,10 @@ pub use storage::{
     RangeRead, StorageConcurrency, StorageError, get_content_addressed, put_content_addressed,
     register_storage_readiness,
 };
+
+// Unified ObjectStore handle & configuration slice (`backend` feature).
+#[cfg(feature = "backend")]
+pub use handle::{LocalPresignConfig, ObjectStore, ObjectStoreConfig, S3AddressingModeConfig};
 
 // Local filesystem backend (`backend` feature).
 #[cfg(feature = "backend")]
