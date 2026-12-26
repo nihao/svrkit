@@ -1,13 +1,16 @@
-//! Four-role workspace architecture gates (`R1`–`R5`) and README version consistency audit:
+//! Five-role workspace architecture gates (`R1`–`R6`) and README version consistency audit:
 //! - `R1`: `kernel` crates depend only on `kernel`.
 //! - `R2`: `infra` crates depend only on `kernel` (plus explicit intra-infra allowlist);
-//!   `infra -> mechanism` is forbidden.
+//!   `infra -> mechanism` and `infra -> provider` are forbidden.
 //! - `R3`: `mechanism` default deps are `kernel`-only; `mechanism -> infra` edges must be
-//!   optional (feature-gated).
+//!   optional (feature-gated). `mechanism -> provider` is forbidden.
 //! - `R4`: `mechanism -> mechanism` direct edges are forbidden.
-//! - `R5`: `CREATE TABLE` statements in database driver crates (`svrkit-sqlite`, `svrkit-postgres`)
-//!   are restricted to the infrastructure table allowlist (`_schema_migrations`,
-//!   `idempotency_receipts`, `outbox_jobs`).
+//! - `R5`: `CREATE TABLE` statements in database driver crates (`svrkit-db`) are restricted to
+//!   the infrastructure table allowlist (`_schema_migrations`, `idempotency_receipts`,
+//!   `outbox_jobs`, `db_sequences`).
+//! - `R6`: `provider` crates (`crates/providers/*`) may depend on `kernel` plus optional
+//!   `infra` / `mechanism` edges; `provider -> provider`, `provider -> host`, and
+//!   `provider -> tooling` are forbidden.
 //! - Version sync: `README.md` title version must match the workspace version.
 //!
 //! Pre-existing violations scheduled for S5/S6 are tracked in ratchet debt lists: stale entries
@@ -32,6 +35,7 @@ pub enum CrateRole {
     Kernel,
     Infra,
     Mechanism,
+    Provider,
     Host,
     Tooling,
 }
@@ -42,10 +46,11 @@ impl CrateRole {
             "kernel" => Ok(Self::Kernel),
             "infra" => Ok(Self::Infra),
             "mechanism" => Ok(Self::Mechanism),
+            "provider" => Ok(Self::Provider),
             "host" => Ok(Self::Host),
             "tooling" => Ok(Self::Tooling),
             other => Err(format!(
-                "unrecognized `[package.metadata.svrkit].role = {other:?}` (expected kernel/infra/mechanism/host/tooling)"
+                "unrecognized `[package.metadata.svrkit].role = {other:?}` (expected kernel/infra/mechanism/provider/host/tooling)"
             )),
         }
     }
@@ -55,6 +60,7 @@ impl CrateRole {
             Self::Kernel => Some("kernel"),
             Self::Infra => Some("infra"),
             Self::Mechanism => Some("mech"),
+            Self::Provider => Some("providers"),
             Self::Host => Some("host"),
             Self::Tooling => None,
         }
@@ -75,7 +81,12 @@ const R3_NON_OPTIONAL_INFRA_DEBT: &[(&str, &str)] = &[];
 const R4_MECH_TO_MECH_DEBT: &[(&str, &str)] = &[];
 
 /// Infrastructure tables permanently permitted in DB driver crates under R5.
-const R5_INFRA_TABLES: &[&str] = &["_schema_migrations", "idempotency_receipts", "outbox_jobs"];
+const R5_INFRA_TABLES: &[&str] = &[
+    "_schema_migrations",
+    "idempotency_receipts",
+    "outbox_jobs",
+    "db_sequences",
+];
 
 /// Infra driver source files allowed to parameterize their single infrastructure table (`{q}`).
 const R5_DYNAMIC_INFRA_DDL_FILES: &[&str] = &[];
@@ -166,7 +177,7 @@ pub fn verify_role_dag(metadata: &CargoMetadata) -> Result<RoleGateSummary, Stri
                             ));
                         }
                     }
-                    CrateRole::Host | CrateRole::Tooling => {
+                    CrateRole::Provider | CrateRole::Host | CrateRole::Tooling => {
                         return Err(format!(
                             "R2 violation: infra crate `{}` must not depend on `{}` ({to_role:?})",
                             pkg.name, dep.name
@@ -197,9 +208,26 @@ pub fn verify_role_dag(metadata: &CargoMetadata) -> Result<RoleGateSummary, Stri
                             ));
                         }
                     }
-                    CrateRole::Host | CrateRole::Tooling => {
+                    CrateRole::Provider | CrateRole::Host | CrateRole::Tooling => {
                         return Err(format!(
                             "R3 violation: mechanism crate `{}` must not depend on `{}` ({to_role:?})",
+                            pkg.name, dep.name
+                        ));
+                    }
+                },
+                CrateRole::Provider => match to_role {
+                    CrateRole::Kernel => {}
+                    CrateRole::Infra | CrateRole::Mechanism => {
+                        if !dep.optional {
+                            return Err(format!(
+                                "R6 violation: provider crate `{}` must keep `{}` ({to_role:?}) optional (feature-gated)",
+                                pkg.name, dep.name
+                            ));
+                        }
+                    }
+                    CrateRole::Provider | CrateRole::Host | CrateRole::Tooling => {
+                        return Err(format!(
+                            "R6 violation: provider crate `{}` must not depend on `{}` ({to_role:?})",
                             pkg.name, dep.name
                         ));
                     }
@@ -652,6 +680,93 @@ mod tests {
             verify_role_dag(&bad_r4)
                 .expect_err("R4 must fail")
                 .contains("R4 violation")
+        );
+
+        let good_r6 = parse_meta(
+            r#"{
+                "workspace_members": ["k", "i", "m", "p"],
+                "packages": [
+                    {
+                        "id": "k", "name": "svrkit-core", "version": "0.6.0",
+                        "manifest_path": "crates/kernel/core/Cargo.toml",
+                        "metadata": { "svrkit": { "role": "kernel" } },
+                        "dependencies": []
+                    },
+                    {
+                        "id": "i", "name": "svrkit-http-client", "version": "0.6.0",
+                        "manifest_path": "crates/infra/http-client/Cargo.toml",
+                        "metadata": { "svrkit": { "role": "infra" } },
+                        "dependencies": []
+                    },
+                    {
+                        "id": "m", "name": "svrkit-payment", "version": "0.6.0",
+                        "manifest_path": "crates/mech/payment/Cargo.toml",
+                        "metadata": { "svrkit": { "role": "mechanism" } },
+                        "dependencies": []
+                    },
+                    {
+                        "id": "p", "name": "svrkit-wechat", "version": "0.6.0",
+                        "manifest_path": "crates/providers/wechat/Cargo.toml",
+                        "metadata": { "svrkit": { "role": "provider" } },
+                        "dependencies": [
+                            { "name": "svrkit-core", "optional": false },
+                            { "name": "svrkit-http-client", "optional": true },
+                            { "name": "svrkit-payment", "optional": true }
+                        ]
+                    }
+                ]
+            }"#,
+        );
+        verify_role_dag(&good_r6).expect("valid R6 provider graph should pass");
+
+        let bad_r6_peer = parse_meta(
+            r#"{
+                "workspace_members": ["p1", "p2"],
+                "packages": [
+                    {
+                        "id": "p1", "name": "svrkit-wechat", "version": "0.6.0",
+                        "manifest_path": "crates/providers/wechat/Cargo.toml",
+                        "metadata": { "svrkit": { "role": "provider" } },
+                        "dependencies": [{ "name": "svrkit-feishu", "optional": true }]
+                    },
+                    {
+                        "id": "p2", "name": "svrkit-feishu", "version": "0.6.0",
+                        "manifest_path": "crates/providers/feishu/Cargo.toml",
+                        "metadata": { "svrkit": { "role": "provider" } },
+                        "dependencies": []
+                    }
+                ]
+            }"#,
+        );
+        assert!(
+            verify_role_dag(&bad_r6_peer)
+                .expect_err("R6 peer provider edge must fail")
+                .contains("R6 violation")
+        );
+
+        let bad_r3_provider = parse_meta(
+            r#"{
+                "workspace_members": ["m", "p"],
+                "packages": [
+                    {
+                        "id": "m", "name": "svrkit-payment", "version": "0.6.0",
+                        "manifest_path": "crates/mech/payment/Cargo.toml",
+                        "metadata": { "svrkit": { "role": "mechanism" } },
+                        "dependencies": [{ "name": "svrkit-wechat", "optional": true }]
+                    },
+                    {
+                        "id": "p", "name": "svrkit-wechat", "version": "0.6.0",
+                        "manifest_path": "crates/providers/wechat/Cargo.toml",
+                        "metadata": { "svrkit": { "role": "provider" } },
+                        "dependencies": []
+                    }
+                ]
+            }"#,
+        );
+        assert!(
+            verify_role_dag(&bad_r3_provider)
+                .expect_err("mechanism -> provider must fail")
+                .contains("R3 violation")
         );
     }
 }

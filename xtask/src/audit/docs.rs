@@ -239,6 +239,7 @@ fn extract_crate_paths(line: &str) -> Vec<String> {
             "crates/kernel/",
             "crates/infra/",
             "crates/mech/",
+            "crates/providers/",
             "crates/host/",
             "crates/base/",
             "crates/web/",

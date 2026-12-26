@@ -24,7 +24,7 @@ const REQUIRED_IAM_CONTRACT_SUITES: &[&str] = &[
 /// trivial single-feature re-export serially.
 pub const CURATED_ROOT_FEATURE_RUNS: &[&str] = &[
     "http",
-    "runtime,money",
+    "runtime,money,aead",
     "toml,dotenv",
     "telemetry,rustls-ring",
     "s3-presign,object-store",
@@ -45,6 +45,7 @@ pub const CURATED_ROOT_FEATURE_RUNS: &[&str] = &[
     "iam,postgres",
     "ledger,payment,workflow,sqlite",
     "ledger,payment,workflow,postgres",
+    "wechat,wechat-miniapp,wechat-pay-v3",
 ];
 
 /// Zero-Tokio kernel crates verified together under `--no-default-features`.
@@ -82,6 +83,7 @@ pub const HOST_NO_DEFAULT_CRATES: &[&str] = &["svrkit-testing", "svrkit-server"]
 /// Isolated sub-crate feature runs covering every `#[cfg(all(...))]` sub-mechanism x adapter
 /// branch without workspace `--all-features` unification.
 pub const SUBCRATE_ISOLATED_FEATURES: &[(&str, &str)] = &[
+    ("svrkit-core", "aead"),
     ("svrkit-core", "money"),
     ("svrkit-core", "outbox"),
     ("svrkit-runtime", "outbox"),
@@ -120,6 +122,8 @@ pub const SUBCRATE_ISOLATED_FEATURES: &[(&str, &str)] = &[
     ("svrkit-payment", "postgres,testing"),
     ("svrkit-workflow", "sqlite,testing"),
     ("svrkit-workflow", "postgres,testing"),
+    ("svrkit-wechat", "miniapp"),
+    ("svrkit-wechat", "pay-v3"),
 ];
 
 // ---------- Shared forbidden normal-dependency groups ----------
@@ -177,6 +181,7 @@ pub const NO_DEFAULT_ROOT_FORBIDDEN: &[&str] = &[
     "svrkit-ledger",
     "svrkit-notify",
     "svrkit-payment",
+    "svrkit-wechat",
     "svrkit-workflow",
 ];
 
@@ -263,6 +268,7 @@ pub const DEFAULT_FACADE_FORBIDDEN: &[&str] = &[
     "svrkit-ledger",
     "svrkit-notify",
     "svrkit-payment",
+    "svrkit-wechat",
     "svrkit-workflow",
     "rustls",
     "webpki-roots",
@@ -629,6 +635,8 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
     TreeCheck::no_default("svrkit-runtime", NO_TOKIO_OR_IO),
     TreeCheck::no_default("svrkit-object-store", NO_TOKIO_OR_IO),
     TreeCheck::no_default("svrkit-openapi", NO_TOKIO_OR_IO),
+    TreeCheck::no_default("svrkit-wechat", NO_TOKIO_OR_IO),
+    TreeCheck::single_feature("svrkit", "wechat", NO_TOKIO_OR_IO),
     TreeCheck::single_feature("svrkit", "http", PURE_HTTP_SUBSET_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "toml,dotenv", SYNC_TOOL_SUBSET_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "s3-presign", SYNC_TOOL_SUBSET_FORBIDDEN),
@@ -1491,6 +1499,7 @@ mod tests {
                     "name": "svrkit",
                     "features": {
                         "default": ["server"],
+                        "aead": [],
                         "runtime": [],
                         "money": [],
                         "outbox": [],
@@ -1522,6 +1531,9 @@ mod tests {
                         "notify": [],
                         "notify-http": [],
                         "payment": [],
+                        "wechat": [],
+                        "wechat-miniapp": [],
+                        "wechat-pay-v3": [],
                         "workflow": [],
                         "dotenv": [],
                         "toml": [],
@@ -1541,7 +1553,7 @@ mod tests {
         assert_eq!(labels.get(1).map(String::as_str), Some("svrkit (default)"));
         for expected in [
             "svrkit --no-default-features --features http",
-            "svrkit --no-default-features --features runtime,money",
+            "svrkit --no-default-features --features runtime,money,aead",
             "svrkit --no-default-features --features toml,dotenv",
             "svrkit --no-default-features --features telemetry,rustls-ring",
             "svrkit --no-default-features --features s3-presign,object-store",
@@ -1561,6 +1573,7 @@ mod tests {
             "svrkit --no-default-features --features iam,postgres",
             "svrkit --no-default-features --features ledger,payment,workflow,sqlite",
             "svrkit --no-default-features --features ledger,payment,workflow,postgres",
+            "svrkit --no-default-features --features wechat,wechat-miniapp,wechat-pay-v3",
         ] {
             assert!(
                 labels.contains(&expected.to_owned()),
@@ -1578,7 +1591,7 @@ mod tests {
                     "name": "svrkit",
                     "features": {
                         "default": ["server"],
-                        "runtime": [], "money": [], "outbox": [], "http": [],
+                        "aead": [], "runtime": [], "money": [], "outbox": [], "http": [],
                         "iam-access": [], "iam-identity": [], "iam": [], "iam-password": [],
                         "axum": [], "server": [], "telemetry": [], "rustls-ring": [],
                         "s3-presign": [], "object-store": [],
@@ -1587,7 +1600,7 @@ mod tests {
                         "openapi-utoipa": [], "openapi-schemars": [], "openapi-scalar": [],
                         "sqlite": [], "postgres": [], "mcp-gateway": [],
                         "ledger": [], "notify": [], "notify-http": [],
-                        "payment": [], "workflow": [], "dotenv": [], "toml": [],
+                        "payment": [], "wechat": [], "wechat-miniapp": [], "wechat-pay-v3": [], "workflow": [], "dotenv": [], "toml": [],
                         "testing": [],
                         "untracked-feature": []
                     }
