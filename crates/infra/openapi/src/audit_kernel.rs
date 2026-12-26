@@ -278,6 +278,65 @@ fn audit_paths(
                     });
                 }
             }
+
+            if policy.forbid_untyped_object_schemas {
+                check_operation_untyped_object_schemas(op_obj, path, method, issues);
+            }
+        }
+    }
+}
+
+fn is_bare_untyped_object_schema(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if obj.contains_key("$ref")
+        || obj.contains_key("properties")
+        || obj.contains_key("additionalProperties")
+        || obj.contains_key("oneOf")
+        || obj.contains_key("anyOf")
+        || obj.contains_key("allOf")
+    {
+        return false;
+    }
+    matches!(obj.get("type"), Some(Value::String(t)) if t == "object")
+}
+
+fn check_operation_untyped_object_schemas(
+    op_obj: &Map<String, Value>,
+    path: &str,
+    method: OpenApiHttpMethod,
+    issues: &mut Vec<OpenApiAuditIssue>,
+) {
+    if let Some(content) = op_obj
+        .get("requestBody")
+        .and_then(|rb| rb.get("content"))
+        .and_then(Value::as_object)
+    {
+        for (media_type, media_obj) in sorted_object_entries(content) {
+            if let Some(schema) = media_obj.get("schema")
+                && is_bare_untyped_object_schema(schema)
+            {
+                issues.push(OpenApiAuditIssue::UntypedObjectSchema {
+                    location: format!("{method} {path} requestBody[{media_type}]"),
+                });
+            }
+        }
+    }
+
+    if let Some(responses) = op_obj.get("responses").and_then(Value::as_object) {
+        for (status, resp_obj) in sorted_object_entries(responses) {
+            if let Some(content) = resp_obj.get("content").and_then(Value::as_object) {
+                for (media_type, media_obj) in sorted_object_entries(content) {
+                    if let Some(schema) = media_obj.get("schema")
+                        && is_bare_untyped_object_schema(schema)
+                    {
+                        issues.push(OpenApiAuditIssue::UntypedObjectSchema {
+                            location: format!("{method} {path} response[{status}][{media_type}]"),
+                        });
+                    }
+                }
+            }
         }
     }
 }

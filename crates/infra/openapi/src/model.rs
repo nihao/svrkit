@@ -249,6 +249,9 @@ pub struct OpenApiAuditPolicy {
     pub check_orphan_schemas: bool,
     /// When `false` (default), non-local `$ref` values (not starting with `#/`) are rejected.
     pub allow_external_refs: bool,
+    /// When `true`, bare untyped `{ "type": "object" }` schemas on operation request bodies or
+    /// responses are rejected.
+    pub forbid_untyped_object_schemas: bool,
 }
 
 impl Default for OpenApiAuditPolicy {
@@ -258,6 +261,7 @@ impl Default for OpenApiAuditPolicy {
             kebab_case_exempt_paths: BTreeSet::new(),
             check_orphan_schemas: true,
             allow_external_refs: false,
+            forbid_untyped_object_schemas: false,
         }
     }
 }
@@ -297,6 +301,14 @@ impl OpenApiAuditPolicy {
     #[must_use]
     pub fn with_allow_external_refs(mut self, allowed: bool) -> Self {
         self.allow_external_refs = allowed;
+        self
+    }
+
+    /// Enables or disables rejection of bare untyped `{ "type": "object" }` schemas on operation
+    /// request bodies and responses.
+    #[must_use]
+    pub fn with_forbid_untyped_object_schemas(mut self, forbid: bool) -> Self {
+        self.forbid_untyped_object_schemas = forbid;
         self
     }
 }
@@ -382,6 +394,8 @@ pub enum OpenApiAuditIssue {
     DanglingRef { pointer: String, reference: String },
     /// Schema declared in `components.schemas` is unreachable from `paths` and `webhooks`.
     OrphanSchema { name: String },
+    /// Operation request/response schema is a bare untyped `{ "type": "object" }`.
+    UntypedObjectSchema { location: String },
 }
 
 impl fmt::Display for OpenApiAuditIssue {
@@ -495,6 +509,9 @@ impl fmt::Display for OpenApiAuditIssue {
             }
             Self::OrphanSchema { name } => {
                 write!(f, "unreachable orphan schema `components.schemas.{name}`")
+            }
+            Self::UntypedObjectSchema { location } => {
+                write!(f, "bare untyped object schema at `{location}`")
             }
         }
     }

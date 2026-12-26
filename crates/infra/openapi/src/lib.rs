@@ -80,6 +80,7 @@ mod audit_kernel;
 mod canonical_json;
 mod model;
 mod security_closure;
+pub mod ts_codegen;
 
 #[cfg(feature = "axum")]
 mod axum_route;
@@ -150,6 +151,7 @@ pub use canonical::{
 pub use export::{
     OpenApiExportError, OpenApiExportMode, OpenApiSnapshotOutcome, verify_or_export_openapi,
 };
+pub use ts_codegen::{TsCodegenError, TsCodegenOutput, generate_typescript_from_openapi};
 
 #[cfg(feature = "axum")]
 pub use axum::{OpenApiRouteError, openapi_router, openapi_router_with_policy};
