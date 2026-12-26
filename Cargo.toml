@@ -6,6 +6,7 @@ members = [
     "crates/kernel/config",
     "crates/kernel/runtime",
     "crates/kernel/http",
+    "crates/infra/db",
     "crates/infra/sqlite",
     "crates/infra/postgres",
     "crates/infra/object-store",

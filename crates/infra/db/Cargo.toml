@@ -1,0 +1,41 @@
+[package]
+name = "svrkit-db"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Unified sqlx 0.8 SQLite and PostgreSQL connection pool, migrations, transactional idempotency, outbox, and retry helpers for svrkit"
+
+[package.metadata.svrkit]
+role = "infra"
+pure = false
+pure_modules = ["identifier", "sqlstate"]
+
+[features]
+default = []
+sqlite = ["dep:sqlx", "sqlx/sqlite"]
+postgres = [
+    "dep:sqlx",
+    "sqlx/postgres",
+    "sqlx/tls-rustls-ring",
+    "sqlx/uuid",
+    "sqlx/migrate",
+]
+outbox = ["svrkit-core/outbox", "svrkit-runtime/outbox"]
+money = ["svrkit-core/money"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "json"], optional = true }
+svrkit-config.workspace = true
+svrkit-core.workspace = true
+svrkit-runtime = { workspace = true, features = ["tokio"] }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
