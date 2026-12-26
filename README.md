@@ -4,7 +4,7 @@
 
 > **Breaking Release（`0.6.0`）**：`0.6.0` 面向业务调用侧一次性完成全仓 DX 收口：淘汰 `rusqlite` 将数据库驱动合包为统一 `sqlx 0.8` 的 `svrkit-db`（单 `&mut DbTx` 跨业务表与多机制原子提交），四大持久化机制合并为单份 `src/sql/`，补齐 `IntoApiResult` / `CursorQuery` / `NumberedQuery` / 路由级 `IdempotencyMismatchPolicy` / `RouterBuilder::with_health`、开箱即用 IAM 认证器与 `require_access`、统一枚举 `ObjectStore` 及核心/Problem 可选 `utoipa`/`schemars` Schema。升级映射见 [docs/migration/0.5-to-0.6.md](docs/migration/0.5-to-0.6.md)（历史见 [0.4 → 0.5](docs/migration/0.4-to-0.5.md)）。
 
-`svrkit` 采用 **四级角色分层（`kernel / infra / mech / host`）+ 机制内聚端口与参考适配器** 拓扑，工作区包含 **18 个库子包**（按 `crates/{kernel,infra,mech,host}/<pkg>` 分组，另根保留门面 `svrkit`、验证工具 `xtask` 与不发布下游契约包 `compat/`）：
+`svrkit` 采用 **四级角色分层（`kernel / infra / mech / host`）+ 机制内聚端口与参考适配器** 拓扑，工作区包含 **18 个库子包**（按 `crates/{kernel,infra,mech,host}/<pkg>` 分组，另于根目录保留门面 `svrkit` 与验证工具 `xtask`）：
 
 - **零 Tokio 内核边界（`R1`）**：`--no-default-features`（`core` + `config` + 同步 `runtime`）以及 `http`、`money`、`toml`/`dotenv`、`telemetry`/`rustls-ring`、`s3-presign`、`openapi`、`iam*`、`ledger`/`payment`/`workflow`/`notify` 纯核均零 Tokio、零网络 I/O；
 - **基础设施零领域耦合（`R2` / `R5`）**：`svrkit-axum`、`svrkit-db` 不认识任何领域机制，数据库驱动包仅保留基础设施表（`_schema_migrations`、`idempotency_receipts`、`outbox_jobs`）；

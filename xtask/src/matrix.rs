@@ -10,7 +10,6 @@ use crate::dag::CargoMetadata;
 pub const MIN_DOCTEST_COUNT: usize = 10;
 pub const MIN_PG_IGNORED_TESTS: usize = 5;
 
-const REQUIRED_COMPAT_SUITES: &[&str] = &["sport_contracts", "tproject_contracts"];
 const REQUIRED_IAM_CONTRACT_SUITES: &[&str] = &[
     "access_contracts",
     "identity_contracts",
@@ -1134,16 +1133,12 @@ pub fn verify_min_passed(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct CompatReport {
+pub struct ContractSuiteReport {
     pub summary: TestSummary,
     pub suite_counts: Vec<(&'static str, usize)>,
 }
 
-pub fn verify_compatibility_output(stdout: &str) -> Result<CompatReport, String> {
-    verify_contract_suites("compatibility", stdout, REQUIRED_COMPAT_SUITES)
-}
-
-pub fn verify_iam_contracts_output(stdout: &str) -> Result<CompatReport, String> {
+pub fn verify_iam_contracts_output(stdout: &str) -> Result<ContractSuiteReport, String> {
     verify_contract_suites("iam_contracts", stdout, REQUIRED_IAM_CONTRACT_SUITES)
 }
 
@@ -1151,7 +1146,7 @@ fn verify_contract_suites(
     label: &str,
     stdout: &str,
     required_suites: &[&'static str],
-) -> Result<CompatReport, String> {
+) -> Result<ContractSuiteReport, String> {
     let summary = verify_min_passed(label, stdout, required_suites.len())?;
     let mut suite_counts = Vec::with_capacity(required_suites.len());
     for &suite in required_suites {
@@ -1167,7 +1162,7 @@ fn verify_contract_suites(
         }
         suite_counts.push((suite, count));
     }
-    Ok(CompatReport {
+    Ok(ContractSuiteReport {
         summary,
         suite_counts,
     })
@@ -1645,7 +1640,7 @@ mod tests {
     }
 
     #[test]
-    fn doctest_and_compatibility_parsers_reject_silent_zero_and_missing_suites() {
+    fn doctest_and_contract_parsers_reject_silent_zero_and_missing_suites() {
         let doctest_ok = "\
 running 6 tests
 test crates/kernel/core/src/lib.rs - a (line 1) ... ok
@@ -1664,29 +1659,7 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             "test result: ok. 9 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out;\n";
         assert!(verify_min_passed("doctests", doctest_too_few, MIN_DOCTEST_COUNT).is_err());
 
-        let compat_ok = "\
-running 3 tests
-test sport_contracts::problem_shape ... ok
-test sport_contracts::auth_cookie ... ok
-test tproject_contracts::cursor_and_sse ... ok
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
-";
-        let compat = verify_compatibility_output(compat_ok).expect("both contract suites non-zero");
-        assert_eq!(compat.summary.passed, 3);
-        assert_eq!(
-            compat.suite_counts,
-            vec![("sport_contracts", 2), ("tproject_contracts", 1)]
-        );
-
-        let compat_missing_tproject = "\
-running 2 tests
-test sport_contracts::only_one ... ok
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
-";
-        assert!(verify_compatibility_output(compat_missing_tproject).is_err());
-
-        let compat_zero = "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored;\n";
-        assert!(verify_compatibility_output(compat_zero).is_err());
+        let zero_output = "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored;\n";
 
         let iam_ok = "\
 running 8 tests
@@ -1703,7 +1676,7 @@ test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         let iam = verify_iam_contracts_output(iam_ok).expect("all iam contract suites non-zero");
         assert_eq!(iam.summary.passed, 8);
         assert_eq!(iam.suite_counts.len(), 7);
-        assert!(verify_iam_contracts_output(compat_zero).is_err());
+        assert!(verify_iam_contracts_output(zero_output).is_err());
         let iam_missing_pw = "\
 test access_contracts::a ... ok
 test identity_contracts::b ... ok
@@ -1724,21 +1697,15 @@ test result: ok. 3 passed; 0 failed; 0 ignored;
     #[test]
     fn workspace_test_sections_pair_stderr_targets_with_stdout_summaries() {
         let stderr = "\
-   Compiling svrkit v0.4.0
+   Compiling svrkit v0.6.0
     Finished `test` profile
      Running unittests src/lib.rs (target/debug/deps/svrkit-111)
-     Running tests/compatibility/main.rs (target/debug/deps/compatibility-222)
      Running tests/iam_contracts.rs (target/debug/deps/iam_contracts-333)
      Running tests/integration.rs (target/debug/deps/integration-444)
 ";
         let stdout = "\
 running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;
-
-running 2 tests
-test sport_contracts::a ... ok
-test tproject_contracts::b ... ok
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;
 
 running 1 test
 test access_contracts::a ... ok
@@ -1750,12 +1717,12 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;
 ";
         let sections =
             parse_workspace_test_sections(stdout, stderr).expect("sections parse cleanly");
-        assert_eq!(sections.len(), 4);
+        assert_eq!(sections.len(), 3);
 
-        let compat_sec = extract_integration_target_section(&sections, "compatibility")
-            .expect("compatibility section");
-        let compat = verify_compatibility_output(compat_sec).expect("compat ok");
-        assert_eq!(compat.summary.passed, 2);
+        let iam_sec = extract_integration_target_section(&sections, "iam_contracts")
+            .expect("iam_contracts section");
+        let iam_sum = verify_min_passed("iam_contracts", iam_sec, 1).expect("iam ok");
+        assert_eq!(iam_sum.passed, 1);
 
         let int_sec = extract_integration_target_section(&sections, "integration")
             .expect("integration section");

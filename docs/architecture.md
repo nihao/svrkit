@@ -8,7 +8,7 @@
 
 ## 1. 四级角色拓扑与依赖规则（`R1–R5`）
 
-工作区包含 **18 个库子包**，按 `[package.metadata.svrkit].role` 显式声明角色并归入 `crates/{kernel,infra,mech,host}/<pkg>`（分组目录不设 `Cargo.toml`），另于根目录保留门面 `svrkit`（`role = "host"`）、验证器 `xtask` 与不发布下游契约包 `compat/`（`svrkit-compat`）。
+工作区包含 **18 个库子包**，按 `[package.metadata.svrkit].role` 显式声明角色并归入 `crates/{kernel,infra,mech,host}/<pkg>`（分组目录不设 `Cargo.toml`），另于根目录保留门面 `svrkit`（`role = "host"`）与验证器 `xtask`。
 
 | 规则 | 强约束定义（由 [xtask/src/roles.rs](../xtask/src/roles.rs) 机械门禁锁定） |
 | :--- | :--- |
@@ -111,7 +111,7 @@ crates/mech/iam/src/
 | **`SK-AR-04`** | **Parse, Don't Validate**：边界数据与领域聚合状态隐藏内部字段并在构造/水合期校验不变量（`EpochMs`/`EpochSecs`/`EpochMicros`、`TypedId`、`IdempotencyKey`、`HttpBaseUrl`、`WebOrigin`、`ObjectKey`、`QualifiedTable`、`AccessSessionRecord::try_new`、`Grant::try_new`、`LedgerAccount`/`LedgerHold`/`PostedJournal`/`PaymentIntent`/`RefundIntent::try_from_persisted`、`ParsedJson`）。 | 机械门禁 + 人工评审 | 边界单测 + API 评审 |
 | **`SK-AR-05`** | **薄命令式外壳**：Handler、中间件与 DB 适配器仅编排「加载事实 → 纯决策 → 落副作用」；严禁持 DB 连接或 SQLite 写锁跨 `.await`。 | 人工评审 + 集成测试 | 代码评审 + 并发/取消安全测试 |
 | **`SK-AR-06`** | **指针大小错误与 CorruptFact Fail-Closed**：`size_of::<ApplicationError>() == size_of::<usize>()`；携带 `DataIntegrityError` 的错误强制 `ErrorExposure::CorruptFact`、`RetryClass::Permanent`，对外锁 `500 corrupt_fact` 脱敏且不可降级。 | 机械门禁 | [crates/kernel/core/src/error.rs](../crates/kernel/core/src/error.rs) |
-| **`SK-AR-07`** | **库源码领域中立**：`src/**` 与 `crates/**/src/**` 生产源码禁止下游产品词；下游契约归入不发布的 `compat/`。 | 机械门禁 | [xtask/src/audit/mod.rs](../xtask/src/audit/mod.rs) |
+| **`SK-AR-07`** | **库源码领域中立**：`src/**` 与 `crates/**/src/**` 生产源码禁止下游产品词。 | 机械门禁 | [xtask/src/audit/mod.rs](../xtask/src/audit/mod.rs) |
 | **`SK-AR-08`** | **零 Unsafe 与严苛静态门禁**：MSRV Rust `1.101`、`#![forbid(unsafe_code)]`、Clippy `deny` `unwrap_used`/`expect_used`/`indexing_slicing`/`panic`/`async_fn_in_trait`/`await_holding_lock`/`allow_attributes`。 | 机械门禁 | `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` |
 | **`G1–G7` 认知结构门禁** | `G1` 禁 `pub mod pure`；`G2` 全部 `src/lib.rs` 与 `src/**/mod.rs` 纯薄门面（零实现、零内联 `mod tests`）并禁 `<topic>.rs` + `<topic>/` 并存；`G3` 禁跨包同名公开类型；`G4` 根 Features 与 README/`src/lib.rs` 同步；`G5` SQLite/PG Store 方法对称；`G6` 业务错误均实现 `From<E> for ApplicationError`；`G7` 禁 `pure`/`proto`/`protocol` 模块名。 | 机械门禁 | [xtask/src/ergonomics.rs](../xtask/src/ergonomics.rs) |
 | **文档完整性审计** | 校验 `README.md` 与 `docs/**/*.md` 相对链接、`crates/...` 路径与根 `--features` 引用零漂移。 | 机械门禁 | [xtask/src/audit/docs.rs](../xtask/src/audit/docs.rs) |

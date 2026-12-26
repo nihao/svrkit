@@ -399,20 +399,6 @@ pub fn verify_required_targets(metadata: &CargoMetadata) -> Result<(), String> {
         }
     }
 
-    let compat = metadata.workspace_package("svrkit-compat")?;
-    let compat_tests: BTreeSet<&str> = compat
-        .targets
-        .iter()
-        .filter(|t| t.has_kind("test"))
-        .map(|t| t.name.as_str())
-        .collect();
-    if !compat_tests.contains("compatibility") {
-        return Err(
-            "missing required Cargo integration test target `compatibility` on `svrkit-compat`"
-                .to_owned(),
-        );
-    }
-
     let examples: BTreeSet<String> = metadata
         .workspace_examples()
         .into_iter()
@@ -1493,7 +1479,7 @@ mod tests {
     fn required_targets_check_validates_examples_and_contract_suites() {
         let valid = parse_meta(
             r#"{
-                "workspace_members": ["id-root", "id-compat"],
+                "workspace_members": ["id-root"],
                 "packages": [{
                     "id": "id-root",
                     "name": "svrkit",
@@ -1504,12 +1490,6 @@ mod tests {
                         { "name": "modular-fcis-api", "kind": ["example"] },
                         { "name": "streaming-sse", "kind": ["example"] }
                     ]
-                }, {
-                    "id": "id-compat",
-                    "name": "svrkit-compat",
-                    "targets": [
-                        { "name": "compatibility", "kind": ["test"] }
-                    ]
                 }]
             }"#,
         );
@@ -1517,7 +1497,7 @@ mod tests {
 
         let missing_example = parse_meta(
             r#"{
-                "workspace_members": ["id-root", "id-compat"],
+                "workspace_members": ["id-root"],
                 "packages": [{
                     "id": "id-root",
                     "name": "svrkit",
@@ -1525,12 +1505,6 @@ mod tests {
                         { "name": "integration", "kind": ["test"] },
                         { "name": "iam_contracts", "kind": ["test"] },
                         { "name": "minimal", "kind": ["example"] }
-                    ]
-                }, {
-                    "id": "id-compat",
-                    "name": "svrkit-compat",
-                    "targets": [
-                        { "name": "compatibility", "kind": ["test"] }
                     ]
                 }]
             }"#,

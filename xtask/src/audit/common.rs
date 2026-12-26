@@ -101,7 +101,7 @@ pub fn collect_library_rs_files(
     let mut files = Vec::new();
     let mut audited_members = 0usize;
     for pkg in metadata.workspace_packages() {
-        if matches!(pkg.name.as_str(), "xtask" | "svrkit-compat") {
+        if pkg.name == "xtask" {
             continue;
         }
         let lib_targets: Vec<_> = pkg

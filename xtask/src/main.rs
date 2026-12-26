@@ -411,8 +411,6 @@ fn run_verify(skip_matrix: bool) -> Result<(), String> {
             "--workspace",
             "--exclude",
             "xtask",
-            "--exclude",
-            "svrkit-compat",
             "--lib",
             "--all-features",
         ][..],
@@ -439,21 +437,13 @@ fn run_verify(skip_matrix: bool) -> Result<(), String> {
         ws_summary.passed, ws_summary.ignored
     ));
 
-    log_stdout("==> [Contracts] Verifying integration & compatibility suites from workspace run");
+    log_stdout("==> [Contracts] Verifying integration & iam_contracts suites from workspace run");
     let ws_sections = matrix::parse_workspace_test_sections(&ws_out.stdout, &ws_out.stderr)?;
     let int_section = matrix::extract_integration_target_section(&ws_sections, "integration")?;
     let int_summary = matrix::verify_min_passed("integration", int_section, 1)?;
     log_stdout(&format!(
         "  ok: integration ({} passed)",
         int_summary.passed
-    ));
-
-    let compat_section = matrix::extract_integration_target_section(&ws_sections, "compatibility")?;
-    let compat = matrix::verify_compatibility_output(compat_section)?;
-    log_stdout(&format!(
-        "  ok: compatibility ({} passed: {})",
-        compat.summary.passed,
-        format_suite_counts(&compat.suite_counts)
     ));
 
     let iam_section = matrix::extract_integration_target_section(&ws_sections, "iam_contracts")?;

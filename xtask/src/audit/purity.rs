@@ -237,7 +237,7 @@ where
 {
     let mut crate_entries = Vec::new();
     for pkg in metadata.workspace_packages() {
-        if matches!(pkg.name.as_str(), "xtask" | "svrkit-compat") {
+        if pkg.name == "xtask" {
             continue;
         }
         let config = package_purity_config(pkg)?;
