@@ -340,6 +340,8 @@ fn run_verify() -> Result<(), String> {
             "--workspace",
             "--exclude",
             "xtask",
+            "--exclude",
+            "svrkit-compat",
             "--lib",
             "--all-features",
         ][..],

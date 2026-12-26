@@ -75,77 +75,77 @@ const G5_SYMMETRY_DEBT_ALLOWLIST: &[(&str, &str, &str)] = &[];
 /// (`(crate_dir, error_name, justification)`).
 const G6_NON_HANDLER_ERROR_EXEMPTIONS: &[(&str, &str, &str)] = &[
     (
-        "crates/storage/object-store",
+        "crates/infra/object-store",
         "S3ListXmlError",
         "low-level XML parser error wrapped by StorageError",
     ),
     (
-        "crates/storage/object-store",
+        "crates/infra/object-store",
         "PresignError",
         "pure SigV4 parameter/signing validation error",
     ),
     (
-        "crates/storage/object-store",
+        "crates/infra/object-store",
         "RangeError",
         "pure HTTP Range header parse error",
     ),
     (
-        "crates/storage/postgres",
+        "crates/infra/postgres",
         "PgSqlxError",
         "redacted sqlx::Error wrapper embedded in PgError",
     ),
     (
-        "crates/storage/postgres",
+        "crates/infra/postgres",
         "IdentifierError",
         "startup DDL identifier validation error",
     ),
     (
-        "crates/storage/postgres",
+        "crates/infra/postgres",
         "UnnestBoundsError",
         "low-level UNNEST bind-parameter invariant error",
     ),
     (
-        "crates/storage/postgres",
+        "crates/infra/postgres",
         "TxRetryError",
         "generic wrapper over caller error E",
     ),
     (
-        "crates/ai/mcp-gateway",
+        "crates/mech/mcp-gateway",
         "BearerAuthError",
         "MCP gateway internal bearer verification error projected to HTTP 401/403",
     ),
     (
-        "crates/ai/mcp-gateway",
+        "crates/mech/mcp-gateway",
         "McpConfigError",
         "startup MCP gateway builder configuration error",
     ),
     (
-        "crates/ai/mcp-gateway",
+        "crates/mech/mcp-gateway",
         "HostValidationError",
         "startup MCP host allowlist configuration error",
     ),
     (
-        "crates/ai/mcp-gateway",
+        "crates/mech/mcp-gateway",
         "HostCheckError",
         "MCP pure Host header guard rejection projected by gateway",
     ),
     (
-        "crates/ai/mcp-gateway",
+        "crates/mech/mcp-gateway",
         "MetadataValidationError",
         "startup OAuth protected resource metadata validation error",
     ),
     (
-        "crates/ai/mcp-gateway",
+        "crates/mech/mcp-gateway",
         "HeaderSafetyError",
         "MCP pure header safety rejection projected by gateway",
     ),
     (
-        "crates/web/http-client",
+        "crates/infra/http-client",
         "BoundedReadError",
         "low-level bounded response body reader error wrapped by TransportError",
     ),
     (
-        "crates/web/http-client",
+        "crates/infra/http-client",
         "HttpBaseUrlError",
         "startup base URL parse error",
     ),
@@ -766,10 +766,19 @@ fn workspace_crate_key(rel: &Path) -> String {
 }
 
 fn is_error_convergence_scoped_crate(crate_key: &str) -> bool {
-    crate_key.starts_with("crates/storage/")
-        || crate_key.starts_with("crates/ext/")
-        || crate_key.starts_with("crates/ai/")
-        || crate_key == "crates/web/http-client"
+    matches!(
+        crate_key,
+        "crates/infra/sqlite"
+            | "crates/infra/postgres"
+            | "crates/infra/object-store"
+            | "crates/infra/http-client"
+            | "crates/mech/ledger"
+            | "crates/mech/payment"
+            | "crates/mech/workflow"
+            | "crates/mech/notify"
+            | "crates/mech/llm"
+            | "crates/mech/mcp-gateway"
+    )
 }
 
 fn has_deprecated(attrs: &[Attribute]) -> bool {

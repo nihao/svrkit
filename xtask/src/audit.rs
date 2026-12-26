@@ -254,7 +254,7 @@ pub fn is_db_adapter_source_path(rel: &Path) -> bool {
     match split_crate_src_path(&parts) {
         Some(("sqlite" | "postgres", _)) => true,
         Some((_, ["sqlite.rs" | "postgres.rs"])) | Some((_, ["sqlite" | "postgres", ..]))
-            if parts.get(1) == Some(&"ext") =>
+            if parts.get(1) == Some(&"mech") =>
         {
             true
         }
@@ -504,7 +504,7 @@ pub fn collect_library_rs_files(
     let mut files = Vec::new();
     let mut audited_members = 0usize;
     for pkg in metadata.workspace_packages() {
-        if pkg.name == "xtask" {
+        if matches!(pkg.name.as_str(), "xtask" | "svrkit-compat") {
             continue;
         }
         let lib_targets: Vec<_> = pkg
@@ -1539,31 +1539,31 @@ mod tests {
             assert!(!is_core_crate_source_path(Path::new(non_core)));
         }
         assert!(is_db_adapter_source_path(Path::new(
-            "crates/storage/sqlite/src/idempotency.rs"
+            "crates/infra/sqlite/src/idempotency.rs"
         )));
         assert!(is_db_adapter_source_path(Path::new(
-            "crates/storage/postgres/src/pool.rs"
+            "crates/infra/postgres/src/pool.rs"
         )));
         assert!(is_db_adapter_source_path(Path::new(
-            "crates/ext/workflow/src/sqlite.rs"
+            "crates/mech/workflow/src/sqlite.rs"
         )));
         assert!(is_db_adapter_source_path(Path::new(
-            "crates/ext/workflow/src/postgres.rs"
+            "crates/mech/workflow/src/postgres.rs"
         )));
         assert!(is_db_adapter_source_path(Path::new(
-            "crates/ext/ledger/src/sqlite.rs"
+            "crates/mech/ledger/src/sqlite.rs"
         )));
         assert!(is_db_adapter_source_path(Path::new(
-            "crates/ext/payment/src/postgres.rs"
+            "crates/mech/payment/src/postgres.rs"
         )));
         assert!(!is_db_adapter_source_path(Path::new(
-            "crates/ext/payment/src/pure/intent.rs"
+            "crates/mech/payment/src/pure/intent.rs"
         )));
         assert!(!is_db_adapter_source_path(Path::new(
-            "crates/ext/workflow/src/pure/fsm.rs"
+            "crates/mech/workflow/src/pure/fsm.rs"
         )));
         assert!(!is_db_adapter_source_path(Path::new(
-            "crates/storage/postgres/tests/postgres.rs"
+            "crates/infra/postgres/tests/postgres.rs"
         )));
 
         // Real workspace cargo metadata discovery and clean aggregate gates.
@@ -1592,23 +1592,23 @@ mod tests {
             .collect();
         for expected in [
             "src/lib.rs",
-            "crates/base/core/src/error.rs",
-            "crates/web/http/src/problem.rs",
-            "crates/web/http-client/src/url.rs",
-            "crates/storage/sqlite/src/idempotency.rs",
-            "crates/storage/postgres/src/sqlstate.rs",
-            "crates/security/iam/src/password.rs",
-            "crates/ai/llm/src/protocol/openai.rs",
-            "crates/ai/llm/src/protocol/gemini.rs",
-            "crates/storage/object-store/src/pure/list.rs",
-            "crates/ai/mcp-gateway/src/gateway.rs",
-            "crates/ext/notify/src/pure/signing.rs",
-            "crates/ext/workflow/src/pure/fsm.rs",
-            "crates/ext/workflow/src/sqlite.rs",
-            "crates/ext/ledger/src/pure/model.rs",
-            "crates/ext/ledger/src/sqlite.rs",
-            "crates/ext/payment/src/pure/intent.rs",
-            "crates/ext/payment/src/postgres.rs",
+            "crates/kernel/core/src/error.rs",
+            "crates/kernel/http/src/problem.rs",
+            "crates/infra/http-client/src/url.rs",
+            "crates/infra/sqlite/src/idempotency.rs",
+            "crates/infra/postgres/src/sqlstate.rs",
+            "crates/mech/iam/src/password.rs",
+            "crates/mech/llm/src/protocol/openai.rs",
+            "crates/mech/llm/src/protocol/gemini.rs",
+            "crates/infra/object-store/src/pure/list.rs",
+            "crates/mech/mcp-gateway/src/gateway.rs",
+            "crates/mech/notify/src/pure/signing.rs",
+            "crates/mech/workflow/src/pure/fsm.rs",
+            "crates/mech/workflow/src/sqlite.rs",
+            "crates/mech/ledger/src/pure/model.rs",
+            "crates/mech/ledger/src/sqlite.rs",
+            "crates/mech/payment/src/pure/intent.rs",
+            "crates/mech/payment/src/postgres.rs",
         ] {
             assert!(rels.contains(Path::new(expected)), "missing `{expected}`");
         }
@@ -1644,61 +1644,61 @@ mod tests {
         assert_catches(
             is_pure_core_source_path,
             audit_pure_core_source,
-            "crates/web/http/src/problem.rs",
+            "crates/kernel/http/src/problem.rs",
             "pub fn bad() { let _ = tokio::spawn(async {}); }",
         );
         assert_catches(
             is_pure_core_source_path,
             audit_pure_core_source,
-            "crates/storage/postgres/src/sqlstate.rs",
+            "crates/infra/postgres/src/sqlstate.rs",
             "pub fn bad() { let _ = std::env::var(\"X\"); }",
         );
         assert_catches(
             is_pure_core_source_path,
             audit_pure_core_source,
-            "crates/security/iam/src/password.rs",
+            "crates/mech/iam/src/password.rs",
             "use getrandom::getrandom;",
         );
         assert_catches(
             is_core_crate_source_path,
             audit_core_protocol_purity_source,
-            "crates/base/core/src/error.rs",
+            "crates/kernel/core/src/error.rs",
             "pub struct ProblemDetails { pub status: u16 }",
         );
         assert_catches(
             is_db_adapter_source_path,
             audit_db_http_isolation_source,
-            "crates/storage/sqlite/src/idempotency.rs",
+            "crates/infra/sqlite/src/idempotency.rs",
             "use svrkit_http::IdempotencyMismatchPolicy;",
         );
         assert_catches(
             is_db_adapter_source_path,
             audit_db_http_isolation_source,
-            "crates/ext/workflow/src/sqlite.rs",
+            "crates/mech/workflow/src/sqlite.rs",
             "use svrkit_http::ProblemDetails;",
         );
         assert_catches(
             is_pure_core_source_path,
             audit_pure_core_source,
-            "crates/ext/workflow/src/pure/fsm.rs",
+            "crates/mech/workflow/src/pure/fsm.rs",
             "use tokio::sync::Mutex;",
         );
         assert_catches(
             is_pure_core_source_path,
             audit_pure_core_source,
-            "crates/ext/ledger/src/pure/model.rs",
+            "crates/mech/ledger/src/pure/model.rs",
             "pub fn bad() { let _ = std::time::SystemTime::now(); }",
         );
         assert_catches(
             is_db_adapter_source_path,
             audit_db_http_isolation_source,
-            "crates/ext/payment/src/postgres.rs",
+            "crates/mech/payment/src/postgres.rs",
             "use svrkit_http::ProblemDetails;",
         );
         assert_catches(
             |p| !is_test_source_path(p),
             audit_product_neutrality_source,
-            "crates/ai/mcp-gateway/src/gateway.rs",
+            "crates/mech/mcp-gateway/src/gateway.rs",
             "pub const LEAK: &str = \"urn:bytron:mcp\";",
         );
 

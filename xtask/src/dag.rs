@@ -105,16 +105,25 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
             "svrkit-workflow",
         ],
     ),
+    ("svrkit-compat", &[]),
     ("xtask", &[]),
 ];
 
 /// Pure L0/L1/L2 crates whose entire normal dependency set is audited under `SK-AR-02`.
 const PURE_CORE_CRATES: &[&str] = &["svrkit-core", "svrkit-auth", "svrkit-http", "svrkit-iam"];
 
-/// Explicitly permitted cross-group same-tier workspace edges under the directory-tier partial
-/// order `L0 base < L1 security < L2 {web, storage} < L3 {ai, ext}`.
-const ALLOWED_CROSS_GROUP_SAME_TIER_EDGES: &[(&str, &str)] =
-    &[("svrkit-object-store", "svrkit-http-client")];
+/// Explicitly permitted cross-group / transitional edges during the S3–S5 role-tier migration
+/// (`kernel < infra < mech < host`). Transitional `infra -> mech` edges are drained to empty in S5.
+const ALLOWED_CROSS_GROUP_SAME_TIER_EDGES: &[(&str, &str)] = &[
+    ("svrkit-object-store", "svrkit-http-client"),
+    ("svrkit-axum", "svrkit-auth"),
+    ("svrkit-axum", "svrkit-iam"),
+    ("svrkit-sqlite", "svrkit-auth"),
+    ("svrkit-sqlite", "svrkit-iam"),
+    ("svrkit-postgres", "svrkit-auth"),
+    ("svrkit-postgres", "svrkit-iam"),
+    ("svrkit-iam", "svrkit-auth"),
+];
 
 const FORBIDDEN_PURE_DEPS: &[&str] = &[
     "tokio",
@@ -310,7 +319,7 @@ const IAM_EXACT_FEATURES: &[(&str, &[&str])] = &[
 pub const REQUIRED_EXAMPLES: &[&str] = &["minimal", "modular-fcis-api", "streaming-sse"];
 
 /// Required integration test targets registered on the root `svrkit` package.
-const REQUIRED_ROOT_TESTS: &[&str] = &["integration", "compatibility", "iam_contracts"];
+const REQUIRED_ROOT_TESTS: &[&str] = &["integration", "iam_contracts"];
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CargoMetadata {
@@ -506,8 +515,8 @@ pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
     detect_cycles(&graph)
 }
 
-/// Maps `crates/<group>/<pkg>/Cargo.toml` to `(tier, group)` under the partial order:
-/// `L0 base < L1 security < L2 {web, storage} < L3 {ai, ext}`.
+/// Maps `crates/<role>/<pkg>/Cargo.toml` to `(tier, role)` under the role-tier partial order:
+/// `L0 kernel < L1 infra < L2 mech < L3 host`.
 pub fn crate_directory_tier(manifest_path: &Path) -> Result<Option<(u8, &'static str)>, String> {
     if manifest_path.as_os_str().is_empty() {
         return Ok(None);
@@ -529,14 +538,12 @@ pub fn crate_directory_tier(manifest_path: &Path) -> Result<Option<(u8, &'static
         ));
     };
     match group {
-        "base" => Ok(Some((0, "base"))),
-        "security" => Ok(Some((1, "security"))),
-        "web" => Ok(Some((2, "web"))),
-        "storage" => Ok(Some((2, "storage"))),
-        "ai" => Ok(Some((3, "ai"))),
-        "ext" => Ok(Some((3, "ext"))),
+        "kernel" => Ok(Some((0, "kernel"))),
+        "infra" => Ok(Some((1, "infra"))),
+        "mech" => Ok(Some((2, "mech"))),
+        "host" => Ok(Some((3, "host"))),
         other => Err(format!(
-            "SK-AR-01 violation: unrecognized crate directory group `{other}` in `{}` (expected base/security/web/storage/ai/ext)",
+            "SK-AR-01 violation: unrecognized crate directory group `{other}` in `{}` (expected kernel/infra/mech/host)",
             manifest_path.display()
         )),
     }
@@ -551,7 +558,7 @@ fn verify_directory_tier_edge(
     if to_tier < from_tier {
         return Ok(());
     }
-    if from_group == to_group && matches!(from_group, "base" | "security" | "web") {
+    if from_group == to_group && matches!(from_group, "kernel") {
         return Ok(());
     }
     if ALLOWED_CROSS_GROUP_SAME_TIER_EDGES.contains(&(from_pkg, to_pkg)) {
@@ -576,6 +583,20 @@ pub fn verify_required_targets(metadata: &CargoMetadata) -> Result<(), String> {
                 "missing required Cargo integration test target `{required}` on root package `svrkit`"
             ));
         }
+    }
+
+    let compat = metadata.workspace_package("svrkit-compat")?;
+    let compat_tests: BTreeSet<&str> = compat
+        .targets
+        .iter()
+        .filter(|t| t.has_kind("test"))
+        .map(|t| t.name.as_str())
+        .collect();
+    if !compat_tests.contains("compatibility") {
+        return Err(
+            "missing required Cargo integration test target `compatibility` on `svrkit-compat`"
+                .to_owned(),
+        );
     }
 
     let examples: BTreeSet<String> = metadata
@@ -1796,17 +1817,22 @@ mod tests {
     fn required_targets_check_validates_examples_and_contract_suites() {
         let valid = parse_meta(
             r#"{
-                "workspace_members": ["id-root"],
+                "workspace_members": ["id-root", "id-compat"],
                 "packages": [{
                     "id": "id-root",
                     "name": "svrkit",
                     "targets": [
                         { "name": "integration", "kind": ["test"] },
-                        { "name": "compatibility", "kind": ["test"] },
                         { "name": "iam_contracts", "kind": ["test"] },
                         { "name": "minimal", "kind": ["example"] },
                         { "name": "modular-fcis-api", "kind": ["example"] },
                         { "name": "streaming-sse", "kind": ["example"] }
+                    ]
+                }, {
+                    "id": "id-compat",
+                    "name": "svrkit-compat",
+                    "targets": [
+                        { "name": "compatibility", "kind": ["test"] }
                     ]
                 }]
             }"#,
@@ -1815,15 +1841,20 @@ mod tests {
 
         let missing_example = parse_meta(
             r#"{
-                "workspace_members": ["id-root"],
+                "workspace_members": ["id-root", "id-compat"],
                 "packages": [{
                     "id": "id-root",
                     "name": "svrkit",
                     "targets": [
                         { "name": "integration", "kind": ["test"] },
-                        { "name": "compatibility", "kind": ["test"] },
                         { "name": "iam_contracts", "kind": ["test"] },
                         { "name": "minimal", "kind": ["example"] }
+                    ]
+                }, {
+                    "id": "id-compat",
+                    "name": "svrkit-compat",
+                    "targets": [
+                        { "name": "compatibility", "kind": ["test"] }
                     ]
                 }]
             }"#,
@@ -1983,9 +2014,9 @@ mod tests {
                 .push("postgres".into());
         });
 
-        // Every crates/* package must map to a valid L0..L3 directory tier.
+        // Every crates/* package must map to a valid kernel/infra/mech/host directory tier.
         for pkg in base.workspace_packages() {
-            if pkg.name != "svrkit" && pkg.name != "xtask" {
+            if !matches!(pkg.name.as_str(), "svrkit" | "svrkit-compat" | "xtask") {
                 assert!(
                     crate_directory_tier(&pkg.manifest_path)
                         .expect("valid tier")
@@ -1997,49 +2028,54 @@ mod tests {
             }
         }
 
-        // Directory-tier partial-order enforcement (L0 base < L1 security < L2 {web, storage} < L3 {ai, ext}).
+        // Directory-tier partial-order enforcement (L0 kernel < L1 infra < L2 mech < L3 host).
         assert_eq!(
-            crate_directory_tier(Path::new("/ws/crates/ext/workflow/Cargo.toml")).unwrap(),
-            Some((3, "ext"))
+            crate_directory_tier(Path::new("/ws/crates/mech/workflow/Cargo.toml")).unwrap(),
+            Some((2, "mech"))
         );
         assert_eq!(
-            crate_directory_tier(Path::new("/ws/crates/ext/notify/Cargo.toml")).unwrap(),
-            Some((3, "ext"))
+            crate_directory_tier(Path::new("/ws/crates/mech/notify/Cargo.toml")).unwrap(),
+            Some((2, "mech"))
         );
         assert!(crate_directory_tier(Path::new("/ws/crates/engine/workflow/Cargo.toml")).is_err());
         assert!(
             verify_directory_tier_edge(
                 "svrkit-workflow",
-                (3, "ext"),
+                (2, "mech"),
                 "svrkit-sqlite",
-                (2, "storage")
+                (1, "infra")
             )
             .is_ok()
         );
         assert!(
             verify_directory_tier_edge(
                 "svrkit-object-store",
-                (2, "storage"),
+                (1, "infra"),
                 "svrkit-http-client",
-                (2, "web")
+                (1, "infra")
             )
             .is_ok()
         );
         assert!(
             verify_directory_tier_edge(
                 "svrkit-sqlite",
-                (2, "storage"),
+                (1, "infra"),
                 "svrkit-workflow",
-                (3, "ext")
+                (2, "mech")
             )
             .is_err()
         );
         assert!(
-            verify_directory_tier_edge("svrkit-notify", (3, "ext"), "svrkit-workflow", (3, "ext"))
-                .is_err()
+            verify_directory_tier_edge(
+                "svrkit-notify",
+                (2, "mech"),
+                "svrkit-workflow",
+                (2, "mech")
+            )
+            .is_err()
         );
         assert!(
-            verify_directory_tier_edge("svrkit-core", (0, "base"), "svrkit-auth", (1, "security"))
+            verify_directory_tier_edge("svrkit-core", (0, "kernel"), "svrkit-auth", (2, "mech"))
                 .is_err()
         );
 

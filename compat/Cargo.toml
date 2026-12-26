@@ -1,0 +1,45 @@
+[package]
+name = "svrkit-compat"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Downstream compatibility contract suite for svrkit (unpublished workspace gate)"
+
+[package.metadata.svrkit]
+role = "tooling"
+
+[features]
+default = [
+    "http",
+    "auth",
+    "testing",
+    "sqlite",
+    "postgres",
+    "openapi",
+    "mcp-gateway",
+    "llm",
+    "object-store",
+]
+http = ["svrkit/http"]
+auth = ["svrkit/auth"]
+testing = ["svrkit/testing"]
+sqlite = ["svrkit/sqlite"]
+postgres = ["svrkit/postgres"]
+openapi = ["svrkit/openapi"]
+mcp-gateway = ["svrkit/mcp-gateway"]
+llm = ["svrkit/llm"]
+object-store = ["svrkit/object-store"]
+
+[dev-dependencies]
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+svrkit = { path = "..", default-features = false }
+tempfile = "3"
+thiserror.workspace = true
+tokio.workspace = true
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true
