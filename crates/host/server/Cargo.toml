@@ -10,18 +10,13 @@ role = "host"
 
 [features]
 default = []
-telemetry = ["dep:tracing-subscriber", "dep:svrkit-config"]
-rustls-ring = ["dep:rustls"]
 
 [dependencies]
 axum.workspace = true
-rustls = { workspace = true, optional = true }
-svrkit-config = { workspace = true, optional = true }
 svrkit-runtime = { workspace = true, features = ["tokio"] }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "json"], optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

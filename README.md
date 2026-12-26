@@ -61,13 +61,13 @@
 | `iam-identity` | 否 | `svrkit-iam/identity`（`(issuer, application, environment)` 三元组 `IdentityBinding`、账户生命周期与外部身份关联状态机 `account`、复用 `svrkit-auth` 会话与撤销水位；组合启用 `axum`/`sqlite`/`postgres` 时对称联动 `svrkit-axum?/iam-identity`、`svrkit-sqlite?/iam-identity` 与 `svrkit-postgres?/iam-identity`，**单独启用不含 `argon2`/`oauth2`**） | 单独是 | 身份绑定、账户生命周期与会话决策 |
 | `iam` | 否 | 组合 `iam-access` + `iam-identity`（**不含 `iam-password` 与 `iam-oidc`**） | 单独是 | 标准零 Tokio 纯 IAM 决策套件 |
 | `iam-password` | 否 | `svrkit-iam/password`（同步 Argon2id `v=19` PHC 哈希与有界验证、`SecretString`，禁隐式 RNG，**不含 `svrkit-auth`**） | 是 | 显式安全盐密码哈希（异步须卸载至阻塞舱壁） |
-| `iam-oidc` | 否 | `iam-identity` + `http-client` + `svrkit-http-client/oidc`（`svrkit::http_client::oidc::OidcHttpClient` 实现 `oauth2` 5 `AsyncHttpClient`，**不含 `server`/`axum`/`db`/`llm`/`iam-password`**） | 否 | 为上游 `openidconnect` / `oauth2` 提供有界出站传输（**绝非 IdP**） |
 | `toml` | 否 | `svrkit-config/toml`（`TomlConfigLoader`、AST `${ENV}` 插值） | 是 | Config-first TOML 配置加载 |
 | `dotenv` | 否 | `svrkit-config/dotenv`（`load_dotenv`） | 是 | 本地开发加载密钥专用 `.env` |
 | `s3-presign` | 否 | `svrkit-object-store`（导出模块名 `svrkit::object_store`）纯同步 SigV4（`GET`/`PUT`/`HEAD`/`DELETE`）、`ObjectKey`/`Sha256Digest`/`ByteRange` | 是 | 仅生成 S3/R2 预签名或请求头签名 |
 | `object-store` | 否 | `s3-presign` + `svrkit-object-store/backend`（`ObjectStorage`、Rust 2024 `AsyncObjectStorage`、`LocalFsStorage`、`S3Storage`） | 否 | 本地或 S3 异步对象存储与 Range 读 |
 | `http-client` | 否 | `svrkit-http-client`（`HttpBaseUrl`、`JsonTransport`、原生 `OutboundUrlPolicy`、三级超时、`classify_http_status`，**不拉入 `llm`**） | 否 | 出站 S2S 有界 HTTP/JSON 与流式调用 |
 | `http-client-router` | 否 | `http-client` + `svrkit-http-client/router`（`JsonTransport::from_router` 驱动真实 `axum::Router`） | 否 | 零端口内存 Axum 路由契约测试 |
+| `http-client-oidc` | 否 | `http-client` + `svrkit-http-client/oidc`（`svrkit::http_client::oidc::OidcHttpClient` 实现 `oauth2` 5 `AsyncHttpClient`，**不含 `iam`/`auth`/`server`/`axum`**） | 否 | 为上游 `openidconnect` / `oauth2` 提供有界出站传输（**绝非 IdP**） |
 | `llm` | 否 | `http-client` + `svrkit-llm`（`LlmClient`、`LlmProvider`、`LlmError`、OpenAI/Gemini 纯编解码与复用 `svrkit-http::sse` 流，零 Axum） | 否 | 多协议流式大模型调用 |
 | `openapi` | 否 | `svrkit-openapi` JSON-AST OpenAPI 3.1 审计、安全闭合校验与 Canonical JSON | 是 | OpenAPI 契约治理与防漂移校验 |
 | `openapi-export` | 否 | `openapi` + `svrkit-openapi/fs`（`verify_or_export_openapi` 快照文件导出/漂移检查） | 是 | CI / 本地 OpenAPI 快照落盘与比对 |

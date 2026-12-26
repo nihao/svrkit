@@ -77,6 +77,8 @@ pub const SUBCRATE_ISOLATED_FEATURES: &[(&str, &str)] = &[
     ("svrkit-core", "money"),
     ("svrkit-core", "outbox"),
     ("svrkit-runtime", "outbox"),
+    ("svrkit-runtime", "telemetry"),
+    ("svrkit-runtime", "rustls-ring"),
     ("svrkit-sqlite", "outbox"),
     ("svrkit-postgres", "outbox"),
     ("svrkit-iam", "access"),
@@ -90,8 +92,6 @@ pub const SUBCRATE_ISOLATED_FEATURES: &[(&str, &str)] = &[
     ("svrkit-axum", "iam-access"),
     ("svrkit-axum", "iam-identity"),
     ("svrkit-axum", "iam"),
-    ("svrkit-server", "telemetry"),
-    ("svrkit-server", "rustls-ring"),
     ("svrkit-sqlite", "iam-identity"),
     ("svrkit-sqlite", "iam-access"),
     ("svrkit-sqlite", "iam"),
@@ -294,6 +294,11 @@ pub const TESTING_FORBIDDEN: &[&str] = &[
 pub const TESTING_AUTH_FORBIDDEN: &[&str] = TESTING_FORBIDDEN.split_at(1).1;
 
 pub const TELEMETRY_FORBIDDEN: &[&str] = &[
+    "tokio",
+    "axum",
+    "svrkit-axum",
+    "svrkit-server",
+    "svrkit-config",
     "rustls",
     "webpki-roots",
     "ring",
@@ -310,6 +315,11 @@ pub const TELEMETRY_FORBIDDEN: &[&str] = &[
 ];
 
 pub const RUSTLS_RING_FORBIDDEN: &[&str] = &[
+    "tokio",
+    "axum",
+    "svrkit-axum",
+    "svrkit-server",
+    "svrkit-config",
     "tracing-subscriber",
     "svrkit-auth",
     "svrkit-testing",
@@ -362,8 +372,10 @@ pub const NOTIFY_HTTP_FORBIDDEN: &[&str] = &[
     "argon2",
 ];
 
-/// Isolation boundary for `iam-oidc` (allows `svrkit-http-client`, `svrkit-iam`, `svrkit-auth`, `oauth2`).
-pub const IAM_OIDC_FORBIDDEN: &[&str] = &[
+/// Isolation boundary for `http-client-oidc` (allows `svrkit-http-client`, `oauth2`, forbids `svrkit-iam`/`svrkit-auth`/`axum`/`server`).
+pub const HTTP_CLIENT_OIDC_FORBIDDEN: &[&str] = &[
+    "svrkit-iam",
+    "svrkit-auth",
     "svrkit-llm",
     "axum",
     "svrkit-axum",
@@ -642,24 +654,21 @@ pub const TREE_CHECKS: &[TreeCheck] = &[
     TreeCheck::no_default("svrkit-testing", TESTING_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "testing", TESTING_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "testing,auth", TESTING_AUTH_FORBIDDEN),
-    // Telemetry (tracing-only) and rustls-ring stay mutually independent
-    TreeCheck::single_feature("svrkit-server", "telemetry", TELEMETRY_FORBIDDEN),
+    // Telemetry (tracing-only) and rustls-ring stay in svrkit-runtime (zero server/axum/tokio) and mutually independent
+    TreeCheck::single_feature("svrkit-runtime", "telemetry", TELEMETRY_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "telemetry", TELEMETRY_FORBIDDEN),
-    TreeCheck::single_feature("svrkit-server", "rustls-ring", RUSTLS_RING_FORBIDDEN),
+    TreeCheck::single_feature("svrkit-runtime", "rustls-ring", RUSTLS_RING_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "rustls-ring", RUSTLS_RING_FORBIDDEN),
-    // Outbound HTTP client (must not pull LLM/oauth2), OIDC/IAM-OIDC (HTTP client + oauth2, zero server/axum/db/llm/argon2) & LLM client
+    TreeCheck::single_feature("svrkit", "llm,telemetry", LLM_FORBIDDEN)
+        .with_required(&["svrkit-llm", "tracing-subscriber"]),
+    // Outbound HTTP client (must not pull LLM/oauth2), OIDC (HTTP client + oauth2, zero iam/auth/server/axum/db/llm/argon2) & LLM client
     TreeCheck::no_default("svrkit-http-client", HTTP_CLIENT_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "http-client", HTTP_CLIENT_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "http-client-router", HTTP_CLIENT_ROUTER_FORBIDDEN),
-    TreeCheck::single_feature("svrkit-http-client", "oidc", IAM_OIDC_FORBIDDEN)
-        .with_extra_forbidden(&["svrkit-auth", "svrkit-iam"])
+    TreeCheck::single_feature("svrkit-http-client", "oidc", HTTP_CLIENT_OIDC_FORBIDDEN)
         .with_required(&["oauth2", "reqwest"]),
-    TreeCheck::single_feature("svrkit", "iam-oidc", IAM_OIDC_FORBIDDEN).with_required(&[
-        "svrkit-http-client",
-        "svrkit-iam",
-        "svrkit-auth",
-        "oauth2",
-    ]),
+    TreeCheck::single_feature("svrkit", "http-client-oidc", HTTP_CLIENT_OIDC_FORBIDDEN)
+        .with_required(&["svrkit-http-client", "oauth2"]),
     TreeCheck::default_of("svrkit-llm", LLM_FORBIDDEN),
     TreeCheck::single_feature("svrkit", "llm", LLM_FORBIDDEN),
     // OpenAPI Axum adapter: zero server/svrkit-axum/db/mcp/utoipa/schemars
@@ -1236,12 +1245,14 @@ mod tests {
             "svrkit-testing --no-default-features",
             "svrkit --no-default-features --features testing",
             "svrkit --no-default-features --features testing,auth",
-            "svrkit-server --no-default-features --features telemetry",
+            "svrkit-runtime --no-default-features --features telemetry",
             "svrkit --no-default-features --features telemetry",
-            "svrkit-server --no-default-features --features rustls-ring",
+            "svrkit-runtime --no-default-features --features rustls-ring",
             "svrkit --no-default-features --features rustls-ring",
+            "svrkit --no-default-features --features llm,telemetry",
             "svrkit --no-default-features --features http-client",
             "svrkit --no-default-features --features http-client-router",
+            "svrkit --no-default-features --features http-client-oidc",
             "svrkit-llm (default)",
             "svrkit --no-default-features --features llm",
             "svrkit-openapi --no-default-features --features axum",
@@ -1393,8 +1404,8 @@ mod tests {
         };
         assert!(
             run_tree(
-                "svrkit --no-default-features --features iam-oidc",
-                "svrkit svrkit-http-client svrkit-iam svrkit-auth oauth2",
+                "svrkit --no-default-features --features http-client-oidc",
+                "svrkit svrkit-http-client oauth2",
             )
             .is_ok()
         );
@@ -1422,12 +1433,16 @@ mod tests {
                 "svrkit-iam argon2 secrecy getrandom",
             ),
             (
-                "svrkit --no-default-features --features iam-oidc",
-                "svrkit svrkit-iam svrkit-auth oauth2",
+                "svrkit --no-default-features --features http-client-oidc",
+                "svrkit svrkit-http-client svrkit-iam oauth2",
             ),
             (
-                "svrkit --no-default-features --features iam-oidc",
-                "svrkit svrkit-http-client svrkit-iam svrkit-auth oauth2 argon2",
+                "svrkit --no-default-features --features http-client-oidc",
+                "svrkit svrkit-http-client oauth2 argon2",
+            ),
+            (
+                "svrkit --no-default-features --features llm,telemetry",
+                "svrkit svrkit-llm tracing-subscriber svrkit-server",
             ),
             (
                 "svrkit --no-default-features --features http-client",
@@ -1462,7 +1477,6 @@ mod tests {
                         "iam-identity": [],
                         "iam": [],
                         "iam-password": [],
-                        "iam-oidc": [],
                         "axum": [],
                         "server": [],
                         "telemetry": [],
@@ -1471,6 +1485,7 @@ mod tests {
                         "object-store": [],
                         "http-client": [],
                         "http-client-router": [],
+                        "http-client-oidc": [],
                         "llm": [],
                         "openapi": [],
                         "openapi-axum": [],
@@ -1521,7 +1536,7 @@ mod tests {
             "svrkit --no-default-features --features iam-identity",
             "svrkit --no-default-features --features iam",
             "svrkit --no-default-features --features iam-password",
-            "svrkit --no-default-features --features iam-oidc",
+            "svrkit --no-default-features --features http-client-oidc",
             "svrkit --no-default-features --features iam,iam-password",
             "svrkit --no-default-features --features notify",
             "svrkit --no-default-features --features notify-http",
@@ -1578,8 +1593,8 @@ mod tests {
             "svrkit-openapi --no-default-features --features axum",
             "svrkit-http-client --no-default-features --features router",
             "svrkit-http-client --no-default-features --features oidc",
-            "svrkit-server --no-default-features --features telemetry",
-            "svrkit-server --no-default-features --features rustls-ring",
+            "svrkit-runtime --no-default-features --features telemetry",
+            "svrkit-runtime --no-default-features --features rustls-ring",
         ] {
             assert!(
                 subcrate_labels.contains(&expected.to_owned()),

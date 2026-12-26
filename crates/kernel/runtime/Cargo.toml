@@ -12,13 +12,17 @@ role = "kernel"
 default = []
 tokio = ["dep:tokio", "dep:tokio-util", "dep:tracing"]
 outbox = ["tokio", "svrkit-core/outbox"]
+telemetry = ["dep:tracing", "dep:tracing-subscriber"]
+rustls-ring = ["dep:rustls"]
 
 [dependencies]
+rustls = { workspace = true, optional = true }
 svrkit-core.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 tokio-util = { version = "0.7", default-features = false, optional = true }
 tracing = { workspace = true, optional = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "json"], optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

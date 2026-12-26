@@ -1,6 +1,6 @@
 #![cfg(feature = "rustls-ring")]
 
-use svrkit_server::tls::{
+use svrkit_runtime::tls::{
     RustlsProviderStatus, ensure_rustls_ring_provider, is_rustls_ring_provider_installed,
 };
 

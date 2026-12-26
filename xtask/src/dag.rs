@@ -29,7 +29,7 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
         "svrkit-axum",
         &["svrkit-core", "svrkit-http", "svrkit-runtime", "svrkit-iam"],
     ),
-    ("svrkit-server", &["svrkit-runtime", "svrkit-config"]),
+    ("svrkit-server", &["svrkit-runtime"]),
     (
         "svrkit-testing",
         &["svrkit-axum", "svrkit-http", "svrkit-runtime"],
@@ -206,9 +206,9 @@ const FORBIDDEN_DEFAULT_FACADE_TARGETS: &[&str] = &[
     "dep:svrkit-mcp-gateway",
     "svrkit-mcp-gateway",
     "telemetry",
-    "svrkit-server/telemetry",
+    "svrkit-runtime/telemetry",
     "rustls-ring",
-    "svrkit-server/rustls-ring",
+    "svrkit-runtime/rustls-ring",
     "dotenv",
     "toml",
     "svrkit-config/dotenv",
@@ -217,7 +217,7 @@ const FORBIDDEN_DEFAULT_FACADE_TARGETS: &[&str] = &[
     "iam-access",
     "iam-identity",
     "iam-password",
-    "iam-oidc",
+    "http-client-oidc",
     "dep:svrkit-iam",
     "svrkit-iam",
     "svrkit-iam/access",
@@ -305,8 +305,8 @@ const ROOT_IAM_EXACT_FEATURES: &[(&str, &[&str])] = &[
     ("iam", &["iam-access", "iam-identity"]),
     ("iam-password", &["dep:svrkit-iam", "svrkit-iam/password"]),
     (
-        "iam-oidc",
-        &["iam-identity", "http-client", "svrkit-http-client/oidc"],
+        "http-client-oidc",
+        &["http-client", "svrkit-http-client/oidc"],
     ),
 ];
 
@@ -660,20 +660,40 @@ fn verify_root_facade_features(pkg: &Package) -> Result<(), String> {
     if feature_enables_any(
         &pkg.features,
         "telemetry",
-        &["rustls-ring", "svrkit-server/rustls-ring"],
+        &[
+            "rustls-ring",
+            "svrkit-runtime/rustls-ring",
+            "server",
+            "dep:svrkit-server",
+            "svrkit-server",
+            "axum",
+            "dep:svrkit-axum",
+            "svrkit-axum",
+        ],
     ) {
         return Err(
-            "root feature `telemetry` must remain independent from `rustls-ring`".to_owned(),
+            "root feature `telemetry` must remain independent from `rustls-ring`, `server`, and `axum`"
+                .to_owned(),
         );
     }
 
     if feature_enables_any(
         &pkg.features,
         "rustls-ring",
-        &["telemetry", "svrkit-server/telemetry"],
+        &[
+            "telemetry",
+            "svrkit-runtime/telemetry",
+            "server",
+            "dep:svrkit-server",
+            "svrkit-server",
+            "axum",
+            "dep:svrkit-axum",
+            "svrkit-axum",
+        ],
     ) {
         return Err(
-            "root feature `rustls-ring` must remain independent from `telemetry`".to_owned(),
+            "root feature `rustls-ring` must remain independent from `telemetry`, `server`, and `axum`"
+                .to_owned(),
         );
     }
 
@@ -694,7 +714,7 @@ fn verify_root_facade_features(pkg: &Package) -> Result<(), String> {
             &pkg.features,
             non_oidc_feat,
             &[
-                "iam-oidc",
+                "http-client-oidc",
                 "svrkit-http-client/oidc",
                 "oidc",
                 "dep:oauth2",
@@ -1536,15 +1556,10 @@ mod tests {
                         "id": "id-server",
                         "name": "svrkit-server",
                         "features": {
-                            "default": [],
-                            "telemetry": ["dep:tracing-subscriber", "dep:svrkit-config"],
-                            "rustls-ring": ["dep:rustls"]
+                            "default": []
                         },
                         "dependencies": [
-                            { "name": "svrkit-runtime" },
-                            { "name": "svrkit-config", "optional": true },
-                            { "name": "tracing-subscriber", "optional": true },
-                            { "name": "rustls", "optional": true }
+                            { "name": "svrkit-runtime" }
                         ]
                     },
                     {
@@ -1559,15 +1574,15 @@ mod tests {
                             "iam-identity": ["dep:svrkit-iam", "svrkit-iam/identity", "svrkit-axum?/iam-identity", "svrkit-postgres?/iam-identity", "svrkit-sqlite?/iam-identity"],
                             "iam": ["iam-access", "iam-identity"],
                             "iam-password": ["dep:svrkit-iam", "svrkit-iam/password"],
-                            "iam-oidc": ["iam-identity", "http-client", "svrkit-http-client/oidc"],
                             "axum": ["http", "runtime", "dep:svrkit-axum"],
                             "server": ["axum", "dep:svrkit-server"],
-                            "telemetry": ["server", "svrkit-server/telemetry"],
-                            "rustls-ring": ["server", "svrkit-server/rustls-ring"],
+                            "telemetry": ["svrkit-runtime/telemetry"],
+                            "rustls-ring": ["svrkit-runtime/rustls-ring"],
                             "s3-presign": ["dep:svrkit-object-store"],
                             "object-store": ["s3-presign", "svrkit-object-store/backend"],
                             "http-client": ["dep:svrkit-http-client"],
                             "http-client-router": ["http-client", "svrkit-http-client/router"],
+                            "http-client-oidc": ["http-client", "svrkit-http-client/oidc"],
                             "llm": ["http-client", "dep:svrkit-llm"],
                             "openapi": ["dep:svrkit-openapi"],
                             "openapi-export": ["openapi", "svrkit-openapi/fs"],
@@ -1898,11 +1913,11 @@ mod tests {
                 .push("iam-password".into());
         });
         assert_dag_err("svrkit", |p| {
-            p.features.remove("iam-oidc");
+            p.features.remove("http-client-oidc");
         });
         assert_dag_err("svrkit", |p| {
             p.features
-                .get_mut("iam-oidc")
+                .get_mut("http-client-oidc")
                 .expect("oidc")
                 .push("server".into());
         });

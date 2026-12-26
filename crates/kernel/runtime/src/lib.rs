@@ -16,6 +16,10 @@ pub mod lifecycle;
 pub mod outbox;
 #[cfg(feature = "tokio")]
 pub mod supervisor;
+#[cfg(feature = "telemetry")]
+pub mod telemetry;
+#[cfg(feature = "rustls-ring")]
+pub mod tls;
 
 pub use cancel::{CancelOnDrop, CancellationToken, CancelledError};
 pub use clock::EpochClock;

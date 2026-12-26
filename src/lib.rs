@@ -24,9 +24,10 @@
 //!   - `testing`: drive routers in-process with `svrkit::testing::{TestContext, TestClient}`
 //!     sharing one controllable clock, readiness registry, and metrics collector.
 //! - **Optional adapters**: `auth`, `iam` (composes `iam-access` + `iam-identity`; opt-in
-//!   `iam-password` for Argon2id and `iam-oidc` for bounded `oauth2` v5 `AsyncHttpClient` transport
-//!   at `http_client::oidc`), `http-client` (exposes `http_client` with `OutboundUrlPolicy`; add
-//!   `http-client-router` for zero-port in-memory `axum::Router` transport), `notify` (zero-Tokio
+//!   `iam-password` for Argon2id), `http-client` (exposes `http_client` with `OutboundUrlPolicy`;
+//!   add `http-client-router` for zero-port in-memory `axum::Router` transport and
+//!   `http-client-oidc` for bounded `oauth2` v5 `AsyncHttpClient` transport at
+//!   `http_client::oidc`), `notify` (zero-Tokio
 //!   multi-channel core; enable `notify-http` for Webhook/IM/HTTP-Email providers), `workflow`
 //!   (zero-Tokio FSM & approval engine; automatically enables `svrkit::workflow::{sqlite,postgres}`
 //!   when combined with `sqlite`/`postgres`), `ledger` (zero-Tokio double-entry ledger & holds with

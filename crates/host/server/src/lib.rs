@@ -1,17 +1,13 @@
 #![forbid(unsafe_code)]
-//! Graceful Axum HTTP server, bootstrap context, and explicit telemetry / TLS helpers.
+//! Graceful Axum HTTP server host and bootstrap context.
 //!
-//! Runtime primitives (`Lifecycle`, `ShutdownSignal`, `ReadinessRegistry`, `TaskSupervisor`)
-//! live in `svrkit-runtime`, and standard `/health/live` & `/health/ready` routes live in
-//! `svrkit-axum::health`.
+//! Runtime primitives (`Lifecycle`, `ShutdownSignal`, `ReadinessRegistry`, `TaskSupervisor`,
+//! `telemetry`, `tls`) live in `svrkit-runtime`, and standard `/health/live` & `/health/ready`
+//! routes live in `svrkit-axum::health`.
 
 pub mod server;
 pub mod shutdown;
 pub mod startup;
-#[cfg(feature = "telemetry")]
-pub mod telemetry;
-#[cfg(feature = "rustls-ring")]
-pub mod tls;
 
 #[cfg(test)]
 mod tests;
