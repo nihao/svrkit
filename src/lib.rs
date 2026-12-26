@@ -27,7 +27,8 @@
 //!   `notify-http` for Webhook/IM/HTTP-Email providers), `workflow` (zero-Tokio FSM & approval
 //!   engine; automatically enables `svrkit::workflow::{sqlite,postgres}` when combined with
 //!   `sqlite`/`postgres`), `ledger` (zero-Tokio double-entry ledger & holds with weak-dep
-//!   `sqlite`/`postgres`), `llm`, `object_store` (available from
+//!   `sqlite`/`postgres`), `payment` (zero-Tokio channel-neutral payment/refund FSM, gateway port
+//!   & reconciliation with weak-dep `sqlite`/`postgres`), `llm`, `object_store` (available from
 //!   `s3-presign`; add `object-store` for async storage backends), `openapi`, `sqlite`, `postgres`,
 //!   and `mcp_gateway`.
 //! - **Selective prelude**: import [`prelude`] for the 15 highest-frequency names matching active
@@ -69,6 +70,8 @@ pub use svrkit_notify as notify;
 pub use svrkit_object_store as object_store;
 #[cfg(feature = "openapi")]
 pub use svrkit_openapi as openapi;
+#[cfg(feature = "payment")]
+pub use svrkit_payment as payment;
 #[cfg(feature = "postgres")]
 pub use svrkit_postgres as postgres;
 #[cfg(feature = "server")]

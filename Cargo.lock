@@ -2163,6 +2163,7 @@ dependencies = [
  "svrkit-notify",
  "svrkit-object-store",
  "svrkit-openapi",
+ "svrkit-payment",
  "svrkit-postgres",
  "svrkit-runtime",
  "svrkit-server",
@@ -2375,6 +2376,20 @@ dependencies = [
  "tokio",
  "tower",
  "utoipa",
+]
+
+[[package]]
+name = "svrkit-payment"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "svrkit-core",
+ "svrkit-postgres",
+ "svrkit-sqlite",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
 ]
 
 [[package]]

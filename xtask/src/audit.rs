@@ -1484,6 +1484,9 @@ mod tests {
             "crates/ext/ledger/src/pure/mod.rs",
             "crates/ext/ledger/src/pure/model.rs",
             "crates/ext/ledger/src/pure/hold.rs",
+            "crates/ext/payment/src/pure/mod.rs",
+            "crates/ext/payment/src/pure/intent.rs",
+            "crates/ext/payment/src/pure/reconcile.rs",
         ] {
             assert!(
                 is_pure_core_source_path(Path::new(included)),
@@ -1508,6 +1511,8 @@ mod tests {
             "crates/ext/workflow/src/postgres.rs",
             "crates/ext/ledger/src/sqlite.rs",
             "crates/ext/ledger/src/postgres.rs",
+            "crates/ext/payment/src/sqlite.rs",
+            "crates/ext/payment/src/postgres.rs",
             "crates/ext/notify/src/providers/webhook.rs",
         ] {
             assert!(
@@ -1544,6 +1549,12 @@ mod tests {
         )));
         assert!(is_db_adapter_source_path(Path::new(
             "crates/ext/ledger/src/sqlite.rs"
+        )));
+        assert!(is_db_adapter_source_path(Path::new(
+            "crates/ext/payment/src/postgres.rs"
+        )));
+        assert!(!is_db_adapter_source_path(Path::new(
+            "crates/ext/payment/src/pure/intent.rs"
         )));
         assert!(!is_db_adapter_source_path(Path::new(
             "crates/ext/workflow/src/pure/fsm.rs"
@@ -1593,6 +1604,8 @@ mod tests {
             "crates/ext/workflow/src/sqlite.rs",
             "crates/ext/ledger/src/pure/model.rs",
             "crates/ext/ledger/src/sqlite.rs",
+            "crates/ext/payment/src/pure/intent.rs",
+            "crates/ext/payment/src/postgres.rs",
         ] {
             assert!(rels.contains(Path::new(expected)), "missing `{expected}`");
         }
@@ -1672,6 +1685,12 @@ mod tests {
             audit_pure_core_source,
             "crates/ext/ledger/src/pure/model.rs",
             "pub fn bad() { let _ = std::time::SystemTime::now(); }",
+        );
+        assert_catches(
+            is_db_adapter_source_path,
+            audit_db_http_isolation_source,
+            "crates/ext/payment/src/postgres.rs",
+            "use svrkit_http::ProblemDetails;",
         );
         assert_catches(
             |p| !is_test_source_path(p),

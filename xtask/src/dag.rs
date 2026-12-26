@@ -17,6 +17,10 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
         &["svrkit-core", "svrkit-sqlite", "svrkit-postgres"],
     ),
     (
+        "svrkit-payment",
+        &["svrkit-core", "svrkit-sqlite", "svrkit-postgres"],
+    ),
+    (
         "svrkit-workflow",
         &["svrkit-core", "svrkit-sqlite", "svrkit-postgres"],
     ),
@@ -94,6 +98,7 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &[&str])] = &[
             "svrkit-mcp-gateway",
             "svrkit-ledger",
             "svrkit-notify",
+            "svrkit-payment",
             "svrkit-workflow",
         ],
     ),
@@ -242,6 +247,13 @@ const FORBIDDEN_DEFAULT_FACADE_TARGETS: &[&str] = &[
     "svrkit-ledger?/sqlite",
     "svrkit-ledger/postgres",
     "svrkit-ledger?/postgres",
+    "payment",
+    "dep:svrkit-payment",
+    "svrkit-payment",
+    "svrkit-payment/sqlite",
+    "svrkit-payment?/sqlite",
+    "svrkit-payment/postgres",
+    "svrkit-payment?/postgres",
     "workflow",
     "dep:svrkit-workflow",
     "svrkit-workflow",
@@ -477,7 +489,7 @@ pub fn verify_workspace_dag(metadata: &CargoMetadata) -> Result<(), String> {
             "svrkit-openapi" => verify_openapi_features(pkg)?,
             "svrkit-http-client" => verify_http_client_features(pkg)?,
             "svrkit-notify" => verify_notify_features(pkg)?,
-            "svrkit-ledger" | "svrkit-workflow" => verify_ext_sql_features(pkg)?,
+            "svrkit-ledger" | "svrkit-payment" | "svrkit-workflow" => verify_ext_sql_features(pkg)?,
             "svrkit-iam" => verify_iam_features(pkg)?,
             "svrkit-object-store" => verify_object_store_features(pkg)?,
             "svrkit-sqlite" => verify_sqlite_features(pkg)?,
@@ -709,6 +721,7 @@ fn verify_root_facade_features(pkg: &Package) -> Result<(), String> {
     for (ext_feat, crate_name) in [
         ("workflow", "svrkit-workflow"),
         ("ledger", "svrkit-ledger"),
+        ("payment", "svrkit-payment"),
     ] {
         let sqlite_target = format!("{crate_name}/sqlite");
         let postgres_target = format!("{crate_name}/postgres");
@@ -1952,11 +1965,22 @@ mod tests {
         assert_dag_err("svrkit-sqlite", |p| add_dep(p, "svrkit-workflow"));
         assert_dag_err("svrkit-postgres", |p| add_dep(p, "svrkit-workflow"));
         assert_dag_err("svrkit-sqlite", |p| add_dep(p, "svrkit-ledger"));
+        assert_dag_err("svrkit-postgres", |p| add_dep(p, "svrkit-payment"));
         assert_dag_err("svrkit-notify", |p| add_dep(p, "svrkit-workflow"));
+        assert_dag_err("svrkit-ledger", |p| add_dep(p, "svrkit-payment"));
+        assert_dag_err("svrkit-payment", |p| add_dep(p, "svrkit-ledger"));
+        assert_dag_err("svrkit-payment", |p| add_dep(p, "svrkit-http"));
         assert_dag_err("svrkit-ledger", |p| {
             dep_mut(p, "svrkit-sqlite").optional = false;
         });
+        assert_dag_err("svrkit-payment", |p| {
+            p.features
+                .get_mut("default")
+                .expect("default")
+                .push("postgres".into());
+        });
 
+        // Every crates/* package must map to a valid L0..L3 directory tier.
         for pkg in base.workspace_packages() {
             if pkg.name != "svrkit" && pkg.name != "xtask" {
                 assert!(
@@ -1969,6 +1993,8 @@ mod tests {
                 );
             }
         }
+
+        // Directory-tier partial-order enforcement (L0 base < L1 security < L2 {web, storage} < L3 {ai, ext}).
         assert_eq!(
             crate_directory_tier(Path::new("/ws/crates/ext/workflow/Cargo.toml")).unwrap(),
             Some((3, "ext"))

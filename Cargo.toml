@@ -19,6 +19,7 @@ members = [
     "crates/ai/mcp-gateway",
     "crates/ext/ledger",
     "crates/ext/notify",
+    "crates/ext/payment",
     "crates/ext/workflow",
     "xtask",
 ]
@@ -60,6 +61,7 @@ svrkit-mcp-gateway = { path = "crates/ai/mcp-gateway", version = "0.3.0" }
 svrkit-notify = { path = "crates/ext/notify", version = "0.3.0", default-features = false }
 svrkit-object-store = { path = "crates/storage/object-store", version = "0.3.0" }
 svrkit-openapi = { path = "crates/web/openapi", version = "0.3.0" }
+svrkit-payment = { path = "crates/ext/payment", version = "0.3.0", default-features = false }
 svrkit-postgres = { path = "crates/storage/postgres", version = "0.3.0" }
 svrkit-runtime = { path = "crates/base/runtime", version = "0.3.0", default-features = false }
 svrkit-server = { path = "crates/web/server", version = "0.3.0" }
@@ -111,12 +113,13 @@ openapi-axum = ["openapi", "svrkit-openapi/axum"]
 openapi-utoipa = ["openapi", "svrkit-openapi/utoipa"]
 openapi-schemars = ["openapi", "svrkit-openapi/schemars"]
 openapi-scalar = ["openapi-axum", "svrkit-openapi/scalar"]
-sqlite = ["dep:svrkit-sqlite", "svrkit-workflow?/sqlite", "svrkit-ledger?/sqlite"]
-postgres = ["dep:svrkit-postgres", "svrkit-workflow?/postgres", "svrkit-ledger?/postgres"]
+sqlite = ["dep:svrkit-sqlite", "svrkit-workflow?/sqlite", "svrkit-ledger?/sqlite", "svrkit-payment?/sqlite"]
+postgres = ["dep:svrkit-postgres", "svrkit-workflow?/postgres", "svrkit-ledger?/postgres", "svrkit-payment?/postgres"]
 mcp-gateway = ["axum", "dep:svrkit-mcp-gateway"]
 ledger = ["dep:svrkit-ledger"]
 notify = ["dep:svrkit-notify"]
 notify-http = ["notify", "http-client", "svrkit-notify/http"]
+payment = ["dep:svrkit-payment"]
 workflow = ["dep:svrkit-workflow"]
 dotenv = ["svrkit-config/dotenv"]
 toml = ["svrkit-config/toml"]
@@ -138,6 +141,7 @@ svrkit-mcp-gateway = { workspace = true, optional = true }
 svrkit-notify = { workspace = true, optional = true }
 svrkit-object-store = { workspace = true, optional = true }
 svrkit-openapi = { workspace = true, optional = true }
+svrkit-payment = { workspace = true, optional = true }
 svrkit-postgres = { workspace = true, optional = true }
 svrkit-server = { workspace = true, optional = true }
 svrkit-sqlite = { workspace = true, optional = true }
