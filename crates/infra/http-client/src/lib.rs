@@ -36,11 +36,13 @@
 #[cfg(feature = "oidc")]
 pub mod oidc;
 pub mod retry;
+pub mod token_cache;
 pub mod transport;
 
 pub use retry::{classify_http_status, is_transient_http_status};
 pub use svrkit_http::url::{self, HttpBaseUrl, HttpBaseUrlError};
 pub use svrkit_http::{OutboundUrlError, OutboundUrlPolicy};
+pub use token_cache::{FetchedToken, SingleflightTokenCache};
 pub use transport::{
     BoundedReadError, DEFAULT_CHUNK_IDLE_TIMEOUT, DEFAULT_FIRST_BYTE_TIMEOUT,
     DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TOTAL_WALL_TIMEOUT, HardenedClientConfig, HttpMethod,
