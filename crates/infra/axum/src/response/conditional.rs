@@ -37,6 +37,144 @@ pub const DEFAULT_IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, imm
 /// Default `Cache-Control` for Cookie- or Authorization-personalized conditional representations.
 pub const DEFAULT_COOKIE_CACHE_CONTROL: &str = "private, no-cache";
 
+/// Structured JSON response supporting status codes, optional `ETag`, optional `Location`,
+/// optional `Idempotency-Replayed: true`, and `Cache-Control` (defaults to `no-store`).
+#[derive(Debug, Clone)]
+pub struct Reply<T> {
+    status: StatusCode,
+    body: T,
+    etag: Option<String>,
+    location: Option<String>,
+    idempotency_replayed: bool,
+    cache_control: Option<String>,
+}
+
+impl<T> Reply<T> {
+    /// Creates a JSON response with explicit `status` and `body`.
+    #[must_use]
+    pub fn new(status: StatusCode, body: T) -> Self {
+        Self {
+            status,
+            body,
+            etag: None,
+            location: None,
+            idempotency_replayed: false,
+            cache_control: Some("no-store".to_owned()),
+        }
+    }
+
+    /// Creates a `200 OK` JSON response.
+    #[must_use]
+    pub fn ok(body: T) -> Self {
+        Self::new(StatusCode::OK, body)
+    }
+
+    /// Creates a `201 Created` JSON response.
+    #[must_use]
+    pub fn created(body: T) -> Self {
+        Self::new(StatusCode::CREATED, body)
+    }
+
+    /// Attaches a raw `ETag` header value.
+    #[must_use]
+    pub fn with_etag(mut self, etag: impl Into<String>) -> Self {
+        self.etag = Some(etag.into());
+        self
+    }
+
+    /// Attaches a strong versioned `ETag` (`"v{version}"`).
+    #[must_use]
+    pub fn with_etag_version(mut self, version: u64) -> Self {
+        self.etag = Some(format!("\"v{version}\""));
+        self
+    }
+
+    /// Attaches a `Location` header (typically on `201 Created` responses).
+    #[must_use]
+    pub fn with_location(mut self, location: impl Into<String>) -> Self {
+        self.location = Some(location.into());
+        self
+    }
+
+    /// Marks whether this response was replayed from an idempotency store, attaching
+    /// `Idempotency-Replayed: true` when `replayed` is `true`.
+    #[must_use]
+    pub const fn with_idempotency_replayed(mut self, replayed: bool) -> Self {
+        self.idempotency_replayed = replayed;
+        self
+    }
+
+    /// Enables or clears the default `Cache-Control: no-store` header.
+    #[must_use]
+    pub fn with_no_store(mut self, no_store: bool) -> Self {
+        self.cache_control = no_store.then(|| "no-store".to_owned());
+        self
+    }
+
+    /// Overrides the `Cache-Control` header value.
+    #[must_use]
+    pub fn with_cache_control(mut self, cache_control: impl Into<String>) -> Self {
+        self.cache_control = Some(cache_control.into());
+        self
+    }
+
+    /// Projects an [`IdempotentExecution`] outcome through `mismatch_policy` and constructs a
+    /// [`Reply`] with `Idempotency-Replayed: true` attached automatically on replay.
+    pub fn from_idempotent<R>(
+        execution: IdempotentExecution<R>,
+        mismatch_policy: IdempotencyMismatchPolicy,
+        build: impl FnOnce(R) -> Self,
+    ) -> Result<Self, ApiError> {
+        let (receipt, replayed) = project_idempotent_execution(execution, mismatch_policy)?;
+        Ok(build(receipt).with_idempotency_replayed(replayed))
+    }
+}
+
+impl<T: Serialize> IntoResponse for Reply<T> {
+    fn into_response(self) -> Response {
+        let bytes = match serde_json::to_vec(&self.body) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return ApiError::new(ApplicationError::internal_with_source(err))
+                    .with_no_store()
+                    .into_response();
+            }
+        };
+
+        let mut response = Response::new(Body::from(bytes));
+        *response.status_mut() = self.status;
+
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        if let Some(etag) = &self.etag
+            && let Ok(val) = HeaderValue::from_str(etag)
+        {
+            headers.insert(header::ETAG, val);
+        }
+        if let Some(loc) = &self.location
+            && let Ok(val) = HeaderValue::from_str(loc)
+        {
+            headers.insert(header::LOCATION, val);
+        }
+        if self.idempotency_replayed {
+            headers.insert(
+                HeaderName::from_static(HEADER_IDEMPOTENCY_REPLAYED),
+                HeaderValue::from_static("true"),
+            );
+        }
+        if let Some(cc) = &self.cache_control
+            && let Ok(val) = HeaderValue::from_str(cc)
+        {
+            headers.insert(header::CACHE_CONTROL, val);
+        }
+
+        response
+    }
+}
+
 /// Structured JSON response with `ETag`, optional `Location`, optional `Idempotency-Replayed`,
 /// and `Cache-Control` (defaults to `no-store`).
 #[derive(Debug, Clone)]

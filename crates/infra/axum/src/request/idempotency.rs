@@ -1,17 +1,24 @@
 //! Policy-driven `Idempotency-Key` Axum extractors reusing [`svrkit_core::IdempotencyPolicy`]
 //! via request extensions (zero `tokio::task_local!`).
 
+use std::ops::{Deref, DerefMut};
 use std::task::{Context, Poll};
 
-use axum::extract::FromRequestParts;
-use axum::http::HeaderMap;
+use axum::body::Bytes;
+use axum::extract::{FromRequest, FromRequestParts, MatchedPath, Request};
 use axum::http::request::Parts;
-use svrkit_core::{ApplicationError, IdempotencyKey, IdempotencyKeyError, IdempotencyPolicy};
+use axum::http::{HeaderMap, StatusCode, header};
+use serde::de::DeserializeOwned;
+use svrkit_core::crypto::sha256_hex;
+use svrkit_core::{
+    ApplicationError, IdempotencyKey, IdempotencyKeyError, IdempotencyPolicy, IdempotentExecution,
+};
 use svrkit_http::IdempotencyMismatchPolicy;
 use tower::{Layer, Service};
 
 use crate::headers::{HEADER_IDEMPOTENCY_KEY, SingleHeaderError, single_header};
-use crate::response::ApiError;
+use crate::middleware::admission::is_length_limit_error;
+use crate::response::{ApiError, Reply, project_idempotent_execution};
 
 fn missing_idempotency_key_error() -> ApiError {
     ApiError::new(ApplicationError::bad_request(
@@ -266,5 +273,171 @@ where
     fn call(&mut self, mut req: axum::http::Request<ReqBody>) -> Self::Future {
         req.extensions_mut().insert(self.policy);
         self.inner.call(req)
+    }
+}
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(ct) = headers.get(header::CONTENT_TYPE) else {
+        return false;
+    };
+    let Ok(raw) = ct.to_str() else {
+        return false;
+    };
+    let mime = raw.split(';').next().unwrap_or("").trim();
+    mime.eq_ignore_ascii_case("application/json")
+        || (mime.len() > 5
+            && mime.to_ascii_lowercase().starts_with("application/")
+            && mime.to_ascii_lowercase().ends_with("+json"))
+}
+
+/// All-in-one HTTP idempotency & JSON body extractor binding `(Method, MatchedPath,
+/// Idempotency-Key, IdempotencyMismatchPolicy, raw body SHA-256)` alongside the deserialized
+/// JSON body `T`.
+///
+/// Respects the route's layered [`IdempotencyPolicy`] (defaulting to
+/// [`IdempotencyPolicy::OPTIONAL_128_PRINTABLE`]) and [`IdempotencyMismatchPolicy`] (defaulting
+/// to [`IdempotencyMismatchPolicy::Conflict409`]), enforces `Content-Type: application/json`
+/// (`415`), honors request body limits (`413`), and maps malformed JSON to sanitized
+/// `400 INVALID_JSON`.
+#[derive(Debug, Clone)]
+pub struct Idempotent<T> {
+    operation: String,
+    key: Option<IdempotencyKey>,
+    mismatch_policy: IdempotencyMismatchPolicy,
+    body_sha256: String,
+    body: T,
+}
+
+impl<T> Idempotent<T> {
+    /// Returns the canonical HTTP operation scope (`"<METHOD> <matched_route>"`).
+    #[must_use]
+    pub fn operation(&self) -> &str {
+        &self.operation
+    }
+
+    /// Returns the validated `Idempotency-Key`, if present.
+    #[must_use]
+    pub const fn key(&self) -> Option<&IdempotencyKey> {
+        self.key.as_ref()
+    }
+
+    /// Returns the effective [`IdempotencyMismatchPolicy`] for this route.
+    #[must_use]
+    pub const fn mismatch_policy(&self) -> IdempotencyMismatchPolicy {
+        self.mismatch_policy
+    }
+
+    /// Returns the lowercase hex SHA-256 digest of the raw HTTP request body bytes.
+    #[must_use]
+    pub fn body_sha256(&self) -> &str {
+        &self.body_sha256
+    }
+
+    /// Borrows the deserialized JSON body `T`.
+    #[must_use]
+    pub const fn body(&self) -> &T {
+        &self.body
+    }
+
+    /// Unwraps the deserialized JSON body `T`.
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        self.body
+    }
+
+    /// Projects a database [`IdempotentExecution`] outcome using this route's extracted
+    /// [`IdempotencyMismatchPolicy`], returning `(receipt, replayed)` or a `409`/`422` [`ApiError`].
+    pub fn project<R>(&self, execution: IdempotentExecution<R>) -> Result<(R, bool), ApiError> {
+        project_idempotent_execution(execution, self.mismatch_policy)
+    }
+
+    /// Projects a database [`IdempotentExecution`] outcome directly into a [`Reply<B>`] with
+    /// `Idempotency-Replayed: true` attached automatically on replay.
+    pub fn reply<R, B>(
+        &self,
+        execution: IdempotentExecution<R>,
+        build: impl FnOnce(R) -> Reply<B>,
+    ) -> Result<Reply<B>, ApiError> {
+        Reply::from_idempotent(execution, self.mismatch_policy, build)
+    }
+}
+
+impl<T> Deref for Idempotent<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.body
+    }
+}
+
+impl<T> DerefMut for Idempotent<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.body
+    }
+}
+
+impl<S, T> FromRequest<S> for Idempotent<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let (mut parts, body) = req.into_parts();
+        if !is_json_content_type(&parts.headers) {
+            return Err(ApiError::new(
+                ApplicationError::unsupported_media_type(
+                    "UNSUPPORTED_MEDIA_TYPE",
+                    "Unsupported Media Type",
+                )
+                .with_detail("Expected Content-Type: application/json"),
+            ));
+        }
+
+        let policy = parts
+            .extensions
+            .get::<IdempotencyPolicy>()
+            .copied()
+            .unwrap_or(IdempotencyPolicy::OPTIONAL_128_PRINTABLE);
+        let key = extract_idempotency_key(&parts.headers, policy)?;
+        let mismatch_policy = parts
+            .extensions
+            .get::<IdempotencyMismatchPolicy>()
+            .copied()
+            .unwrap_or_default();
+
+        let route = MatchedPath::from_request_parts(&mut parts, state)
+            .await
+            .map_or_else(|_| parts.uri.path().to_owned(), |mp| mp.as_str().to_owned());
+        let operation = format!("{} {route}", parts.method.as_str());
+
+        let req = Request::from_parts(parts, body);
+        let raw = Bytes::from_request(req, state).await.map_err(|rej| {
+            if rej.status() == StatusCode::PAYLOAD_TOO_LARGE || is_length_limit_error(&rej) {
+                ApiError::payload_too_large("PAYLOAD_TOO_LARGE", "Payload Too Large")
+                    .with_detail("Request body exceeds configured byte limit")
+            } else {
+                ApiError::bad_request("INVALID_JSON", "Invalid JSON request body")
+                    .with_detail("Failed to read request body")
+            }
+        })?;
+
+        let body_sha256 = sha256_hex(&raw);
+        let parsed: T = serde_json::from_slice(&raw).map_err(|err| {
+            ApiError::new(
+                ApplicationError::bad_request("INVALID_JSON", "Invalid JSON request body")
+                    .with_detail("Request body is not valid JSON or does not match expected schema")
+                    .with_source(err),
+            )
+        })?;
+
+        Ok(Self {
+            operation,
+            key,
+            mismatch_policy,
+            body_sha256,
+            body: parsed,
+        })
     }
 }

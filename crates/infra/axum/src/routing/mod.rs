@@ -18,8 +18,12 @@ use axum::http::StatusCode;
 use svrkit_core::{DiagnosticRedactor, IdempotencyPolicy};
 use svrkit_http::{IdempotencyMismatchPolicy, ProblemPolicy};
 use svrkit_runtime::ReadinessRegistry;
-use svrkit_tower::{CorsLayer, RequestContextConfig, SecurityHeadersConfig, SecurityHeadersLayer};
+use svrkit_tower::{
+    CorsLayer, RequestContextConfig, SecurityHeadersConfig, SecurityHeadersLayer,
+    TrustedProxyPolicy,
+};
 
+use crate::auth::{AuthLayer, Authenticator};
 use crate::health::health_router;
 use crate::middleware::admission::{
     ConcurrencyBudget, RequestConcurrencyBudget, StreamSubscriptionBudget,
@@ -31,7 +35,9 @@ use crate::middleware::{
     apply_timeout_layer, with_problem_fallbacks,
 };
 use crate::observation::with_request_context;
-use crate::request::{IdempotencyMismatchPolicyLayer, IdempotencyPolicyLayer};
+use crate::request::{
+    IdempotencyMismatchPolicyLayer, IdempotencyPolicyLayer, TrustedProxyPolicyLayer,
+};
 
 /// Default maximum request body size (`1 MiB`).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -59,6 +65,7 @@ pub struct HttpPolicyConfig {
     rate_limiter: Option<RateLimiter>,
     idempotency_policy: Option<IdempotencyPolicy>,
     idempotency_mismatch_policy: Option<IdempotencyMismatchPolicy>,
+    trusted_proxies: TrustedProxyPolicy,
     problem_fallbacks: bool,
     request_context: Option<RequestContextConfig>,
 }
@@ -75,6 +82,7 @@ impl Default for HttpPolicyConfig {
             rate_limiter: None,
             idempotency_policy: None,
             idempotency_mismatch_policy: None,
+            trusted_proxies: TrustedProxyPolicy::direct(),
             problem_fallbacks: true,
             request_context: Some(RequestContextConfig::default()),
         }
@@ -101,6 +109,7 @@ impl HttpPolicyConfig {
             rate_limiter: None,
             idempotency_policy: None,
             idempotency_mismatch_policy: None,
+            trusted_proxies: TrustedProxyPolicy::direct(),
             problem_fallbacks: false,
             request_context: None,
         }
@@ -183,6 +192,15 @@ impl HttpPolicyConfig {
         self
     }
 
+    /// Configures the [`TrustedProxyPolicy`] injected for [`crate::ClientIp`] extraction
+    /// (defaults fail-closed to [`TrustedProxyPolicy::direct`]; use
+    /// [`TrustedProxyPolicy::loopback`] for co-located reverse proxies like Caddy/Nginx).
+    #[must_use]
+    pub fn with_trusted_proxies(mut self, policy: TrustedProxyPolicy) -> Self {
+        self.trusted_proxies = policy;
+        self
+    }
+
     /// Enables or disables unified RFC 9457 `404`/`405` fallbacks.
     #[must_use]
     pub const fn with_problem_fallbacks(mut self, enabled: bool) -> Self {
@@ -245,6 +263,11 @@ impl HttpPolicyConfig {
     #[must_use]
     pub const fn problem_fallbacks(&self) -> bool {
         self.problem_fallbacks
+    }
+
+    #[must_use]
+    pub const fn trusted_proxies(&self) -> &TrustedProxyPolicy {
+        &self.trusted_proxies
     }
 }
 
@@ -318,6 +341,16 @@ where
         version: impl Into<String>,
         readiness: &ReadinessRegistry,
     ) -> Self;
+
+    /// Guards all routes on this router with a required [`Authenticator`], rejecting
+    /// unauthenticated requests fail-closed with `401` + `Cache-Control: no-store`.
+    #[must_use]
+    fn with_auth<A: Authenticator>(self, authenticator: A) -> Self;
+
+    /// Attaches an optional [`Authenticator`] allowing anonymous requests when no `Authorization`
+    /// header is present while still rejecting invalid credentials fail-closed with `401`.
+    #[must_use]
+    fn with_optional_auth<A: Authenticator>(self, authenticator: A) -> Self;
 }
 
 impl<S> RouterPolicyExt<S> for Router<S>
@@ -335,6 +368,9 @@ where
         }
         if let Some(mismatch_policy) = policy.idempotency_mismatch_policy {
             router = router.layer(IdempotencyMismatchPolicyLayer::new(mismatch_policy));
+        }
+        if policy.trusted_proxies.trusted_hops() > 0 {
+            router = router.layer(TrustedProxyPolicyLayer::new(policy.trusted_proxies));
         }
         if policy.problem_fallbacks {
             router = with_problem_fallbacks(router);
@@ -411,6 +447,14 @@ where
     ) -> Self {
         let health = health_router(service_name, version, readiness.clone()).with_state(());
         self.merge(health)
+    }
+
+    fn with_auth<A: Authenticator>(self, authenticator: A) -> Self {
+        self.layer(AuthLayer::new(authenticator))
+    }
+
+    fn with_optional_auth<A: Authenticator>(self, authenticator: A) -> Self {
+        self.layer(AuthLayer::optional(authenticator))
     }
 }
 

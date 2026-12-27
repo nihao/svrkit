@@ -6,10 +6,13 @@ pub mod idempotency;
 pub mod pagination;
 pub mod preconditions;
 
-pub use extractors::{Json, ParsedJson, Path, Query};
+pub use extractors::{
+    ClientIp, Json, OptionalClientIp, ParsedJson, Path, Query, TrustedProxyPolicyLayer,
+    TrustedProxyPolicyService,
+};
 pub use idempotency::{
     ExtractedIdempotencyKey, ExtractedIdempotencyMismatchPolicy, IdempotencyMismatchPolicyLayer,
-    IdempotencyPolicyLayer, OptionalIdempotencyKey, RequiredIdempotencyKey,
+    IdempotencyPolicyLayer, Idempotent, OptionalIdempotencyKey, RequiredIdempotencyKey,
     extract_idempotency_key,
 };
 pub use pagination::{CursorQuery, CursorRequest, NumberedQuery, NumberedRequest};

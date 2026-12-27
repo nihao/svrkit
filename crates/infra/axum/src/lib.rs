@@ -30,6 +30,7 @@
 //!     .with_http_policy(HttpPolicyConfig::default().with_trace(false));
 //! ```
 
+pub mod auth;
 pub mod headers;
 pub mod health;
 pub mod middleware;
@@ -41,23 +42,30 @@ pub mod routing;
 pub mod security;
 pub mod webhook;
 
+pub use auth::{AuthClaims, AuthLayer, AuthService, Authenticator, BearerAuth, OptionalAuthClaims};
+pub use axum::Router;
+pub use axum::extract::State;
+pub use axum::http::StatusCode;
+pub use axum::routing::{delete, get, patch, post, put};
 pub use health::{HealthReadyResponse, health_router, liveness_router, readiness_router};
 pub use observation::{
     ObservationConfig, ObservationHook, RequestContext, RequestContextConfig, RequestContextHook,
     RequestContextLayer,
 };
 pub use request::{
-    CursorQuery, CursorRequest, ExtractedIdempotencyMismatchPolicy, NumberedQuery, NumberedRequest,
-    OptionalIdempotencyKey, ParsedJson, Path, Query, RequiredIdempotencyKey,
+    ClientIp, CursorQuery, CursorRequest, ExtractedIdempotencyMismatchPolicy, Idempotent, Json,
+    NumberedQuery, NumberedRequest, OptionalClientIp, OptionalIdempotencyKey, ParsedJson, Path,
+    Query, RequiredIdempotencyKey, TrustedProxyPolicyLayer, TrustedProxyPolicyService,
 };
 pub use response::{
     ApiError, DiagnosticErrorExtension, IntoApiResult, ProblemObservation, ProblemPolicyLayer,
-    ReplyWithEtag, project_idempotent_execution,
+    Reply, ReplyWithEtag, project_idempotent_execution,
 };
 pub use routing::{
     DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_STREAM_SUBSCRIPTIONS,
     DEFAULT_REQUEST_TIMEOUT, DEFAULT_TIMEOUT_STATUS, HttpPolicyConfig, RouterPolicyExt,
 };
+pub use svrkit_tower::TrustedProxyPolicy;
 pub use webhook::{
     DEFAULT_MAX_WEBHOOK_BODY_BYTES, VerifiedWebhook, WebhookVerifyConfig, WebhookVerifyLayer,
     WebhookVerifyService,

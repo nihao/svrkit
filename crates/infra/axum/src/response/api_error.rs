@@ -14,8 +14,7 @@ use std::sync::Arc;
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use svrkit_core::{
-    ApplicationError, Clock as _, DataIntegrityError, DiagnosticRedactor, IdFormatError,
-    IdempotencyKeyError, SafeDiagnosticError, ValidationErrors, format_safe_diagnostic,
+    ApplicationError, Clock as _, DiagnosticRedactor, SafeDiagnosticError, format_safe_diagnostic,
 };
 use svrkit_http::{
     ProblemPolicy, ProblemRenderOptions, TraceIds, render_problem_with_options, resolve_status_code,
@@ -90,6 +89,96 @@ impl ApiError {
             no_store: false,
             extra_headers: Vec::new(),
         }))
+    }
+
+    /// Creates a `400 Bad Request` Problem Details error.
+    #[must_use]
+    pub fn bad_request(
+        code: impl Into<Cow<'static, str>>,
+        title: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self::new(ApplicationError::bad_request(code, title))
+    }
+
+    /// Creates a `401 Unauthorized` Problem Details error with `Cache-Control: no-store`.
+    #[must_use]
+    pub fn unauthenticated(
+        code: impl Into<Cow<'static, str>>,
+        title: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self::new(ApplicationError::unauthenticated(code, title)).with_no_store()
+    }
+
+    /// Creates a `403 Forbidden` Problem Details error with `Cache-Control: no-store`.
+    #[must_use]
+    pub fn forbidden(
+        code: impl Into<Cow<'static, str>>,
+        title: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self::new(ApplicationError::forbidden(code, title)).with_no_store()
+    }
+
+    /// Creates a `404 Not Found` Problem Details error.
+    #[must_use]
+    pub fn not_found(
+        code: impl Into<Cow<'static, str>>,
+        title: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self::new(ApplicationError::not_found(code, title))
+    }
+
+    /// Creates a `409 Conflict` Problem Details error.
+    #[must_use]
+    pub fn conflict(
+        code: impl Into<Cow<'static, str>>,
+        title: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self::new(ApplicationError::conflict(code, title))
+    }
+
+    /// Creates a `412 Precondition Failed` Problem Details error.
+    #[must_use]
+    pub fn precondition_failed(
+        code: impl Into<Cow<'static, str>>,
+        title: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self::new(ApplicationError::precondition_failed(code, title))
+    }
+
+    /// Creates a `413 Payload Too Large` Problem Details error.
+    #[must_use]
+    pub fn payload_too_large(
+        code: impl Into<Cow<'static, str>>,
+        title: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self::new(ApplicationError::payload_too_large(code, title))
+    }
+
+    /// Creates a `422 Unprocessable Entity` validation Problem Details error.
+    #[must_use]
+    pub fn unprocessable(
+        code: impl Into<Cow<'static, str>>,
+        title: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self::new(ApplicationError::validation(code, title))
+    }
+
+    /// Creates a fail-closed `500 Internal Server Error` (never exposes `title`/`detail` externally).
+    #[must_use]
+    pub fn internal(
+        code: impl Into<Cow<'static, str>>,
+        title: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self::new(ApplicationError::internal(code, title))
+    }
+
+    /// Attaches a human-readable RFC 9457 `detail` string (automatically stripped on `5xx`).
+    #[must_use]
+    pub fn with_detail(mut self, detail: impl Into<Cow<'static, str>>) -> Self {
+        let placeholder = ApplicationError::internal("PLACEHOLDER", "");
+        let err = std::mem::replace(&mut self.0.error, placeholder);
+        self.0.error = err.with_detail(detail);
+        self
     }
 
     /// Overrides the [`ProblemPolicy`] used when rendering this error.
@@ -314,33 +403,12 @@ impl IntoResponse for ApiError {
     }
 }
 
-impl From<ApplicationError> for ApiError {
-    fn from(error: ApplicationError) -> Self {
-        Self::new(error)
-    }
-}
-
-impl From<ValidationErrors> for ApiError {
-    fn from(errors: ValidationErrors) -> Self {
-        Self::new(ApplicationError::from(errors))
-    }
-}
-
-impl From<DataIntegrityError> for ApiError {
-    fn from(fact: DataIntegrityError) -> Self {
-        Self::new(ApplicationError::from(fact))
-    }
-}
-
-impl From<IdempotencyKeyError> for ApiError {
-    fn from(err: IdempotencyKeyError) -> Self {
-        Self::new(ApplicationError::from(err))
-    }
-}
-
-impl From<IdFormatError> for ApiError {
-    fn from(err: IdFormatError) -> Self {
-        Self::new(ApplicationError::from(err))
+impl<E> From<E> for ApiError
+where
+    E: Into<ApplicationError>,
+{
+    fn from(error: E) -> Self {
+        Self::new(error.into())
     }
 }
 

@@ -258,6 +258,25 @@ impl TrustedProxyPolicy {
         }
     }
 
+    /// Opt-in preset trusting a single local reverse proxy on loopback (`127.0.0.0/8`, `::1/128`,
+    /// `trusted_hops = 1`), suitable for co-located Caddy / Nginx TLS termination.
+    #[must_use]
+    pub fn loopback() -> Self {
+        Self {
+            trusted_proxies: vec![
+                CidrRange::V4 {
+                    network: u32::from(Ipv4Addr::new(127, 0, 0, 0)),
+                    mask: 0xff00_0000,
+                },
+                CidrRange::V6 {
+                    network: u128::from(Ipv6Addr::LOCALHOST),
+                    mask: u128::MAX,
+                },
+            ],
+            trusted_hops: 1,
+        }
+    }
+
     /// Creates a policy trusting up to `trusted_hops` reverse proxy hops matching `trusted_proxies`.
     ///
     /// - `trusted_hops == 0` or empty `trusted_proxies` behaves identically to [`Self::direct`].
@@ -277,6 +296,12 @@ impl TrustedProxyPolicy {
     #[must_use]
     pub fn is_trusted(&self, ip: IpAddr) -> bool {
         self.trusted_proxies.iter().any(|cidr| cidr.contains(ip))
+    }
+
+    /// Returns the configured trusted proxy CIDR allowlist.
+    #[must_use]
+    pub fn trusted_proxies(&self) -> &[CidrRange] {
+        &self.trusted_proxies
     }
 
     /// Returns the configured maximum trusted proxy hops.

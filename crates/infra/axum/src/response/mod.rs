@@ -10,7 +10,7 @@ pub use api_error::{
     trace_ids_from_request_context,
 };
 pub use conditional::{
-    DEFAULT_COOKIE_CACHE_CONTROL, DEFAULT_IMMUTABLE_CACHE_CONTROL, ReplyWithEtag,
+    DEFAULT_COOKIE_CACHE_CONTROL, DEFAULT_IMMUTABLE_CACHE_CONTROL, Reply, ReplyWithEtag,
     attachment_bytes_response, attachment_response, conditional_cookie_response,
     conditional_immutable_response, project_idempotent_execution,
 };
