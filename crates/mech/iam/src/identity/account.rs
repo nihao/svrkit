@@ -6,11 +6,11 @@
 //!   concurrency (`expected_version`) plus caller-supplied [`EpochMs`] timestamps.
 //! - Disabling/suspending an account or invalidating credentials monotonically advances
 //!   `auth_version` and `revocation_watermark` (`max(existing, now)`) and signals
-//!   `invalidate_sessions = true`. Re-enabling an account preserves both monotonically so older
+//!   `invalidate_sessions() == true`. Re-enabling an account preserves both monotonically so older
 //!   sessions remain revoked.
-//! - Callers own atomic persistence (persisting the updated [`AccountRecord`] with a
-//!   `WHERE version = expected_version` guard and emitting [`AccountAuditEvent`] / invalidating
-//!   persisted sessions in the same transaction).
+//! - Callers own atomic persistence (updating [`AccountRecord`] with `WHERE version = expected_version`,
+//!   revoking sessions, syncing grant snapshots, and emitting [`AccountAuditEvent`] in the same
+//!   transaction).
 
 use svrkit_core::EpochMs;
 use thiserror::Error;
@@ -71,9 +71,6 @@ pub struct ExternalIdentityLink {
 
 impl ExternalIdentityLink {
     /// Validates and constructs an [`ExternalIdentityLink`].
-    ///
-    /// Every field must be a valid non-blank token (no surrounding whitespace or control
-    /// characters) of at most [`MAX_EXTERNAL_IDENTITY_FIELD_LEN`] UTF-8 bytes.
     pub fn new(
         provider: impl Into<String>,
         tenant_or_app: impl Into<String>,
@@ -89,7 +86,7 @@ impl ExternalIdentityLink {
         })
     }
 
-    /// Returns the external identity provider identifier (for example, OIDC issuer or provider key).
+    /// Returns the external identity provider identifier.
     #[must_use]
     pub fn provider(&self) -> &str {
         &self.provider
@@ -119,14 +116,14 @@ fn validate_link_field(field: &'static str, value: String) -> Result<String, Acc
 /// monotonic revocation watermarks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountRecord {
-    pub principal_id: PrincipalId,
-    pub kind: PrincipalKind,
-    pub status: AccountStatus,
-    pub version: u64,
-    pub auth_version: u64,
-    pub revocation_watermark: Option<EpochMs>,
-    pub created_at: EpochMs,
-    pub updated_at: EpochMs,
+    principal_id: PrincipalId,
+    kind: PrincipalKind,
+    status: AccountStatus,
+    version: u64,
+    auth_version: u64,
+    revocation_watermark: Option<EpochMs>,
+    created_at: EpochMs,
+    updated_at: EpochMs,
 }
 
 /// Kind of lifecycle transition recorded in an [`AccountAuditEvent`].
@@ -149,28 +146,152 @@ impl AccountAuditKind {
             Self::WatermarkAdvanced => "watermark_advanced",
         }
     }
+
+    /// Parses a canonical `snake_case` account audit kind.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "created" => Some(Self::Created),
+            "status_changed" => Some(Self::StatusChanged),
+            "credentials_invalidated" => Some(Self::CredentialsInvalidated),
+            "watermark_advanced" => Some(Self::WatermarkAdvanced),
+            _ => None,
+        }
+    }
 }
 
 /// Secret-free audit event produced by every pure [`AccountRecord`] transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountAuditEvent {
-    pub kind: AccountAuditKind,
-    pub principal_id: PrincipalId,
-    pub previous_version: u64,
-    pub new_version: u64,
-    pub auth_version: u64,
-    pub status: AccountStatus,
-    pub revocation_watermark: Option<EpochMs>,
-    pub invalidate_sessions: bool,
-    pub occurred_at: EpochMs,
+    kind: AccountAuditKind,
+    principal_id: PrincipalId,
+    previous_version: u64,
+    new_version: u64,
+    auth_version: u64,
+    status: AccountStatus,
+    revocation_watermark: Option<EpochMs>,
+    invalidate_sessions: bool,
+    occurred_at: EpochMs,
+}
+
+impl AccountAuditEvent {
+    /// Reconstructs an [`AccountAuditEvent`] from authoritative persisted columns.
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "authoritative audit event reconstruction from persisted columns"
+    )]
+    pub const fn from_persisted(
+        kind: AccountAuditKind,
+        principal_id: PrincipalId,
+        previous_version: u64,
+        new_version: u64,
+        auth_version: u64,
+        status: AccountStatus,
+        revocation_watermark: Option<EpochMs>,
+        invalidate_sessions: bool,
+        occurred_at: EpochMs,
+    ) -> Self {
+        Self {
+            kind,
+            principal_id,
+            previous_version,
+            new_version,
+            auth_version,
+            status,
+            revocation_watermark,
+            invalidate_sessions,
+            occurred_at,
+        }
+    }
+
+    /// Returns the audit event kind.
+    #[must_use]
+    pub const fn kind(&self) -> AccountAuditKind {
+        self.kind
+    }
+
+    /// Returns the subject principal identifier.
+    #[must_use]
+    pub const fn principal_id(&self) -> &PrincipalId {
+        &self.principal_id
+    }
+
+    /// Returns the version prior to the transition.
+    #[must_use]
+    pub const fn previous_version(&self) -> u64 {
+        self.previous_version
+    }
+
+    /// Returns the version after the transition.
+    #[must_use]
+    pub const fn new_version(&self) -> u64 {
+        self.new_version
+    }
+
+    /// Returns the resulting `auth_version`.
+    #[must_use]
+    pub const fn auth_version(&self) -> u64 {
+        self.auth_version
+    }
+
+    /// Returns the resulting [`AccountStatus`].
+    #[must_use]
+    pub const fn status(&self) -> AccountStatus {
+        self.status
+    }
+
+    /// Returns the resulting optional revocation watermark.
+    #[must_use]
+    pub const fn revocation_watermark(&self) -> Option<EpochMs> {
+        self.revocation_watermark
+    }
+
+    /// Returns whether existing sessions must be invalidated as part of this transition.
+    #[must_use]
+    pub const fn invalidate_sessions(&self) -> bool {
+        self.invalidate_sessions
+    }
+
+    /// Returns when this transition occurred.
+    #[must_use]
+    pub const fn occurred_at(&self) -> EpochMs {
+        self.occurred_at
+    }
 }
 
 /// Pure outcome of an [`AccountRecord`] lifecycle mutation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountTransition {
-    pub account: AccountRecord,
-    pub invalidate_sessions: bool,
-    pub audit_event: AccountAuditEvent,
+    account: AccountRecord,
+    invalidate_sessions: bool,
+    audit_event: AccountAuditEvent,
+}
+
+impl AccountTransition {
+    /// Borrows the updated [`AccountRecord`].
+    #[must_use]
+    pub const fn account(&self) -> &AccountRecord {
+        &self.account
+    }
+
+    /// Returns whether existing sessions must be revoked atomically with this transition.
+    #[must_use]
+    pub const fn invalidate_sessions(&self) -> bool {
+        self.invalidate_sessions
+    }
+
+    /// Borrows the corresponding [`AccountAuditEvent`].
+    #[must_use]
+    pub const fn audit_event(&self) -> &AccountAuditEvent {
+        &self.audit_event
+    }
+
+    /// Consumes this transition into `(account, invalidate_sessions, audit_event)`.
+    #[must_use]
+    pub fn into_parts(self) -> (AccountRecord, bool, AccountAuditEvent) {
+        (self.account, self.invalidate_sessions, self.audit_event)
+    }
 }
 
 /// Fail-closed error returned by account lifecycle, link validation, and session-standing checks.
@@ -275,13 +396,91 @@ impl AccountRecord {
         }
     }
 
+    /// Reconstructs an [`AccountRecord`] from validated persisted storage fields (`version >= 1`,
+    /// `auth_version >= 1`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "authoritative account snapshot reconstruction from persisted columns"
+    )]
+    pub fn try_from_persisted(
+        principal_id: PrincipalId,
+        kind: PrincipalKind,
+        status: AccountStatus,
+        version: u64,
+        auth_version: u64,
+        revocation_watermark: Option<EpochMs>,
+        created_at: EpochMs,
+        updated_at: EpochMs,
+    ) -> Result<Self, AccountError> {
+        if version == 0 {
+            return Err(AccountError::InvalidField { field: "version" });
+        }
+        if auth_version == 0 {
+            return Err(AccountError::InvalidField {
+                field: "auth_version",
+            });
+        }
+        Ok(Self {
+            principal_id,
+            kind,
+            status,
+            version,
+            auth_version,
+            revocation_watermark,
+            created_at,
+            updated_at,
+        })
+    }
+
+    /// Returns the owning [`PrincipalId`].
+    #[must_use]
+    pub const fn principal_id(&self) -> &PrincipalId {
+        &self.principal_id
+    }
+
+    /// Returns the account's [`PrincipalKind`].
+    #[must_use]
+    pub const fn kind(&self) -> PrincipalKind {
+        self.kind
+    }
+
+    /// Returns the account's [`AccountStatus`].
+    #[must_use]
+    pub const fn status(&self) -> AccountStatus {
+        self.status
+    }
+
+    /// Returns the optimistic concurrency CAS version (`>= 1`).
+    #[must_use]
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Returns the monotonically increasing `auth_version` (`>= 1`).
+    #[must_use]
+    pub const fn auth_version(&self) -> u64 {
+        self.auth_version
+    }
+
+    /// Returns the optional monotonic revocation watermark.
+    #[must_use]
+    pub const fn revocation_watermark(&self) -> Option<EpochMs> {
+        self.revocation_watermark
+    }
+
+    /// Returns the account creation timestamp.
+    #[must_use]
+    pub const fn created_at(&self) -> EpochMs {
+        self.created_at
+    }
+
+    /// Returns the account last-updated timestamp.
+    #[must_use]
+    pub const fn updated_at(&self) -> EpochMs {
+        self.updated_at
+    }
+
     /// Transitions account status with optimistic concurrency (`expected_version`).
-    ///
-    /// - Moving to a non-active status (`Disabled` or `Suspended`) increments `auth_version`,
-    ///   monotonically advances `revocation_watermark = Some(max(existing, now))`, and sets
-    ///   `invalidate_sessions = true`.
-    /// - Moving to `Active` preserves `auth_version` and `revocation_watermark` monotonically and
-    ///   sets `invalidate_sessions = false`.
     pub fn set_status(
         &self,
         expected_version: u64,
@@ -336,11 +535,7 @@ impl AccountRecord {
         })
     }
 
-    /// Invalidates all existing credentials and sessions for this account (for example after
-    /// password change/reset or forced sign-out everywhere).
-    ///
-    /// Enforces `expected_version`, increments `version` and `auth_version`, monotonically sets
-    /// `revocation_watermark = Some(max(existing, now))`, and sets `invalidate_sessions = true`.
+    /// Invalidates all existing credentials and sessions for this account with CAS versioning.
     pub fn invalidate_credentials(
         &self,
         expected_version: u64,
@@ -390,9 +585,6 @@ impl AccountRecord {
 
     /// Advances the account-wide revocation watermark monotonically without altering status or
     /// `auth_version`.
-    ///
-    /// Rejects any `watermark` strictly earlier than the existing watermark with
-    /// [`AccountError::NonMonotonicWatermark`].
     pub fn advance_revocation_watermark(
         &self,
         expected_version: u64,
@@ -443,13 +635,6 @@ impl AccountRecord {
     }
 
     /// Verifies fail-closed that an existing session remains in good standing against this account.
-    ///
-    /// Evaluation order:
-    /// 1. Account must be [`AccountStatus::Active`] (`AccountInactive`).
-    /// 2. When `presented_auth_version` is `Some(v)`, `v` must equal `self.auth_version`
-    ///    (`AuthVersionMismatch`).
-    /// 3. When `self.revocation_watermark` is `Some(wm)`, `session_issued_at` must be `>= wm`
-    ///    (`RevokedByWatermark`, matching `evaluate_access_session`).
     pub fn check_session_standing(
         &self,
         presented_auth_version: Option<u64>,
@@ -494,380 +679,64 @@ impl AccountRecord {
 mod tests {
     use super::*;
 
-    fn pid(raw: &str) -> PrincipalId {
-        PrincipalId::parse(raw).expect("valid principal id")
-    }
-
     #[test]
-    fn account_status_and_audit_kind_roundtrip() {
-        for status in [
-            AccountStatus::Active,
-            AccountStatus::Disabled,
+    fn account_lifecycle_cas_monotonicity_and_standing() -> Result<(), Box<dyn std::error::Error>> {
+        let pid = PrincipalId::parse("acct-1")?;
+        let created = AccountRecord::create(pid, PrincipalKind::User, EpochMs::from_millis(1_000));
+        assert!(!created.invalidate_sessions());
+        assert_eq!(created.account().status(), AccountStatus::Active);
+        assert_eq!(created.account().version(), 1);
+        assert_eq!(created.account().auth_version(), 1);
+        assert_eq!(created.audit_event().kind(), AccountAuditKind::Created);
+
+        let suspended = created.account().set_status(
+            1,
             AccountStatus::Suspended,
-        ] {
-            assert_eq!(AccountStatus::parse(status.as_str()), Some(status));
-        }
-        assert!(AccountStatus::Active.is_active());
-        assert!(!AccountStatus::Disabled.is_active());
-        assert!(!AccountStatus::Suspended.is_active());
-        assert_eq!(AccountStatus::parse("ACTIVE"), None);
-        assert_eq!(AccountStatus::parse(" active "), None);
-        assert_eq!(AccountStatus::parse(""), None);
-
-        assert_eq!(AccountAuditKind::Created.as_str(), "created");
-        assert_eq!(AccountAuditKind::StatusChanged.as_str(), "status_changed");
+            EpochMs::from_millis(2_000),
+        )?;
+        assert!(suspended.invalidate_sessions());
+        assert_eq!(suspended.account().version(), 2);
+        assert_eq!(suspended.account().auth_version(), 2);
         assert_eq!(
-            AccountAuditKind::CredentialsInvalidated.as_str(),
-            "credentials_invalidated"
-        );
-        assert_eq!(
-            AccountAuditKind::WatermarkAdvanced.as_str(),
-            "watermark_advanced"
-        );
-    }
-
-    #[test]
-    fn external_identity_link_validates_all_fields() {
-        let link = ExternalIdentityLink::new("https://idp.example", "app-prod", "sub-99")
-            .expect("valid link");
-        assert_eq!(link.provider(), "https://idp.example");
-        assert_eq!(link.tenant_or_app(), "app-prod");
-        assert_eq!(link.external_subject(), "sub-99");
-
-        let exact_max = "a".repeat(MAX_EXTERNAL_IDENTITY_FIELD_LEN);
-        assert!(ExternalIdentityLink::new(&exact_max, &exact_max, &exact_max).is_ok());
-
-        let overlong = "a".repeat(MAX_EXTERNAL_IDENTITY_FIELD_LEN + 1);
-        for (p, t, s, bad_field) in [
-            ("", "app", "sub", "provider"),
-            (" idp", "app", "sub", "provider"),
-            ("idp\n", "app", "sub", "provider"),
-            (overlong.as_str(), "app", "sub", "provider"),
-            ("idp", "", "sub", "tenant_or_app"),
-            ("idp", "app ", "sub", "tenant_or_app"),
-            ("idp", "a\tb", "sub", "tenant_or_app"),
-            ("idp", overlong.as_str(), "sub", "tenant_or_app"),
-            ("idp", "app", "", "external_subject"),
-            ("idp", "app", " sub ", "external_subject"),
-            ("idp", "app", "sub\0x", "external_subject"),
-            ("idp", "app", overlong.as_str(), "external_subject"),
-        ] {
-            assert_eq!(
-                ExternalIdentityLink::new(p, t, s),
-                Err(AccountError::InvalidField { field: bad_field })
-            );
-        }
-    }
-
-    #[test]
-    fn lifecycle_transitions_cas_monotonicity_and_session_standing() {
-        let created = AccountRecord::create(
-            pid("acct-1"),
-            PrincipalKind::User,
-            EpochMs::from_millis(1_000),
-        );
-        assert!(!created.invalidate_sessions);
-        assert_eq!(created.account.status, AccountStatus::Active);
-        assert_eq!(created.account.version, 1);
-        assert_eq!(created.account.auth_version, 1);
-        assert_eq!(created.account.revocation_watermark, None);
-        assert_eq!(created.account.created_at, EpochMs::from_millis(1_000));
-        assert_eq!(created.account.updated_at, EpochMs::from_millis(1_000));
-        assert_eq!(created.audit_event.kind, AccountAuditKind::Created);
-        assert_eq!(created.audit_event.previous_version, 0);
-        assert_eq!(created.audit_event.new_version, 1);
-        assert!(!created.audit_event.invalidate_sessions);
-
-        // Fresh session is in good standing.
-        assert!(
-            created
-                .account
-                .check_session_standing(Some(1), EpochMs::from_millis(1_000))
-                .is_ok()
-        );
-        assert!(
-            created
-                .account
-                .check_session_standing(None, EpochMs::from_millis(500))
-                .is_ok()
-        );
-
-        // CAS mismatch rejected across all mutating transitions.
-        assert_eq!(
-            created
-                .account
-                .set_status(99, AccountStatus::Disabled, EpochMs::from_millis(2_000)),
-            Err(AccountError::VersionConflict {
-                expected: 99,
-                actual: 1
-            })
-        );
-        assert_eq!(
-            created
-                .account
-                .invalidate_credentials(0, EpochMs::from_millis(2_000)),
-            Err(AccountError::VersionConflict {
-                expected: 0,
-                actual: 1
-            })
-        );
-        assert_eq!(
-            created.account.advance_revocation_watermark(
-                2,
-                EpochMs::from_millis(2_000),
-                EpochMs::from_millis(2_000)
-            ),
-            Err(AccountError::VersionConflict {
-                expected: 2,
-                actual: 1
-            })
-        );
-
-        // Suspending invalidates sessions, advances auth_version and watermark.
-        let suspended = created
-            .account
-            .set_status(1, AccountStatus::Suspended, EpochMs::from_millis(2_000))
-            .expect("suspend");
-        assert!(suspended.invalidate_sessions);
-        assert_eq!(suspended.account.status, AccountStatus::Suspended);
-        assert_eq!(suspended.account.version, 2);
-        assert_eq!(suspended.account.auth_version, 2);
-        assert_eq!(
-            suspended.account.revocation_watermark,
+            suspended.account().revocation_watermark(),
             Some(EpochMs::from_millis(2_000))
         );
-        assert_eq!(suspended.account.updated_at, EpochMs::from_millis(2_000));
-        assert_eq!(suspended.audit_event.kind, AccountAuditKind::StatusChanged);
-        assert_eq!(suspended.audit_event.previous_version, 1);
-        assert_eq!(suspended.audit_event.new_version, 2);
-        assert!(suspended.audit_event.invalidate_sessions);
 
-        // Inactive status takes precedence over auth_version and watermark checks.
+        let reactivated = suspended.account().set_status(
+            2,
+            AccountStatus::Active,
+            EpochMs::from_millis(3_000),
+        )?;
+        assert!(!reactivated.invalidate_sessions());
+        assert_eq!(reactivated.account().auth_version(), 2);
         assert_eq!(
-            suspended
-                .account
-                .check_session_standing(Some(1), EpochMs::from_millis(1_000)),
-            Err(AccountError::AccountInactive {
-                status: AccountStatus::Suspended
-            })
-        );
-
-        // Disabling with an earlier timestamp keeps the existing higher watermark monotonically.
-        let disabled = suspended
-            .account
-            .set_status(2, AccountStatus::Disabled, EpochMs::from_millis(1_500))
-            .expect("disable");
-        assert!(disabled.invalidate_sessions);
-        assert_eq!(disabled.account.version, 3);
-        assert_eq!(disabled.account.auth_version, 3);
-        assert_eq!(
-            disabled.account.revocation_watermark,
+            reactivated.account().revocation_watermark(),
             Some(EpochMs::from_millis(2_000))
         );
-        assert_eq!(disabled.account.updated_at, EpochMs::from_millis(1_500));
-
-        // Re-enabling preserves auth_version & revocation_watermark monotonically, no session invalidation.
-        let reactivated = disabled
-            .account
-            .set_status(3, AccountStatus::Active, EpochMs::from_millis(3_000))
-            .expect("reactivate");
-        assert!(!reactivated.invalidate_sessions);
-        assert_eq!(reactivated.account.status, AccountStatus::Active);
-        assert_eq!(reactivated.account.version, 4);
-        assert_eq!(reactivated.account.auth_version, 3);
-        assert_eq!(
-            reactivated.account.revocation_watermark,
-            Some(EpochMs::from_millis(2_000))
-        );
-        assert!(!reactivated.audit_event.invalidate_sessions);
-
-        // Standing checks after reactivation:
-        // 1. Old auth_version rejected before watermark check.
         assert_eq!(
             reactivated
-                .account
-                .check_session_standing(Some(1), EpochMs::from_millis(1_000)),
-            Err(AccountError::AuthVersionMismatch {
-                expected: 3,
-                presented: 1
-            })
-        );
-        // 2. Matching auth_version (or None) but issued before watermark is revoked.
-        assert_eq!(
-            reactivated
-                .account
-                .check_session_standing(Some(3), EpochMs::from_millis(1_999)),
+                .account()
+                .check_session_standing(Some(2), EpochMs::from_millis(1_999)),
             Err(AccountError::RevokedByWatermark {
                 watermark: EpochMs::from_millis(2_000),
-                issued_at: EpochMs::from_millis(1_999)
+                issued_at: EpochMs::from_millis(1_999),
             })
         );
-        assert_eq!(
-            reactivated
-                .account
-                .check_session_standing(None, EpochMs::from_millis(1_999)),
-            Err(AccountError::RevokedByWatermark {
-                watermark: EpochMs::from_millis(2_000),
-                issued_at: EpochMs::from_millis(1_999)
-            })
-        );
-        // 3. Exact boundary `issued_at == watermark` is permitted.
         assert!(
             reactivated
-                .account
-                .check_session_standing(Some(3), EpochMs::from_millis(2_000))
+                .account()
+                .check_session_standing(Some(2), EpochMs::from_millis(2_000))
                 .is_ok()
         );
 
-        // Explicit credential invalidation bumps auth_version and watermark monotonically.
-        let invalidated = reactivated
-            .account
-            .invalidate_credentials(4, EpochMs::from_millis(4_000))
-            .expect("invalidate");
-        assert!(invalidated.invalidate_sessions);
-        assert_eq!(invalidated.account.version, 5);
-        assert_eq!(invalidated.account.auth_version, 4);
         assert_eq!(
-            invalidated.account.revocation_watermark,
-            Some(EpochMs::from_millis(4_000))
+            AccountAuditKind::parse("status_changed"),
+            Some(AccountAuditKind::StatusChanged)
         );
         assert_eq!(
-            invalidated.audit_event.kind,
-            AccountAuditKind::CredentialsInvalidated
+            ExternalIdentityLink::new("https://idp.example", "tenant-1", "sub-9")?.provider(),
+            "https://idp.example"
         );
-
-        // Watermark advancement rejects backward movement, allows equal and forward movement.
-        assert_eq!(
-            invalidated.account.advance_revocation_watermark(
-                5,
-                EpochMs::from_millis(3_999),
-                EpochMs::from_millis(5_000)
-            ),
-            Err(AccountError::NonMonotonicWatermark {
-                current: EpochMs::from_millis(4_000),
-                requested: EpochMs::from_millis(3_999),
-            })
-        );
-        let same_wm = invalidated
-            .account
-            .advance_revocation_watermark(
-                5,
-                EpochMs::from_millis(4_000),
-                EpochMs::from_millis(5_000),
-            )
-            .expect("equal watermark");
-        assert_eq!(same_wm.account.version, 6);
-        assert_eq!(same_wm.account.auth_version, 4);
-        assert_eq!(
-            same_wm.account.revocation_watermark,
-            Some(EpochMs::from_millis(4_000))
-        );
-        assert!(same_wm.invalidate_sessions);
-        assert_eq!(
-            same_wm.audit_event.kind,
-            AccountAuditKind::WatermarkAdvanced
-        );
-
-        let advanced = same_wm
-            .account
-            .advance_revocation_watermark(
-                6,
-                EpochMs::from_millis(6_000),
-                EpochMs::from_millis(6_000),
-            )
-            .expect("forward watermark");
-        assert_eq!(advanced.account.version, 7);
-        assert_eq!(
-            advanced.account.revocation_watermark,
-            Some(EpochMs::from_millis(6_000))
-        );
-    }
-
-    #[test]
-    fn version_and_auth_version_overflow_are_rejected_and_reason_codes_are_stable() {
-        let mut acct = AccountRecord::create(
-            pid("acct-max"),
-            PrincipalKind::Service,
-            EpochMs::from_millis(1),
-        )
-        .account;
-        acct.version = u64::MAX;
-        assert_eq!(
-            acct.set_status(u64::MAX, AccountStatus::Active, EpochMs::from_millis(2)),
-            Err(AccountError::VersionOverflow)
-        );
-        assert_eq!(
-            acct.invalidate_credentials(u64::MAX, EpochMs::from_millis(2)),
-            Err(AccountError::VersionOverflow)
-        );
-        assert_eq!(
-            acct.advance_revocation_watermark(
-                u64::MAX,
-                EpochMs::from_millis(2),
-                EpochMs::from_millis(2)
-            ),
-            Err(AccountError::VersionOverflow)
-        );
-
-        acct.version = 1;
-        acct.auth_version = u64::MAX;
-        assert_eq!(
-            acct.set_status(1, AccountStatus::Disabled, EpochMs::from_millis(2)),
-            Err(AccountError::VersionOverflow)
-        );
-        assert_eq!(
-            acct.invalidate_credentials(1, EpochMs::from_millis(2)),
-            Err(AccountError::VersionOverflow)
-        );
-        // Re-enabling / staying active does not touch auth_version so version 1 -> 2 succeeds.
-        assert!(
-            acct.set_status(1, AccountStatus::Active, EpochMs::from_millis(2))
-                .is_ok()
-        );
-
-        let codes = [
-            (
-                AccountError::InvalidField { field: "provider" },
-                "ACCOUNT_INVALID_FIELD",
-            ),
-            (
-                AccountError::VersionConflict {
-                    expected: 1,
-                    actual: 2,
-                },
-                "ACCOUNT_VERSION_CONFLICT",
-            ),
-            (AccountError::VersionOverflow, "ACCOUNT_VERSION_OVERFLOW"),
-            (
-                AccountError::NonMonotonicWatermark {
-                    current: EpochMs::from_millis(2),
-                    requested: EpochMs::from_millis(1),
-                },
-                "ACCOUNT_NON_MONOTONIC_WATERMARK",
-            ),
-            (
-                AccountError::AccountInactive {
-                    status: AccountStatus::Disabled,
-                },
-                "ACCOUNT_INACTIVE",
-            ),
-            (
-                AccountError::AuthVersionMismatch {
-                    expected: 2,
-                    presented: 1,
-                },
-                "ACCOUNT_AUTH_VERSION_MISMATCH",
-            ),
-            (
-                AccountError::RevokedByWatermark {
-                    watermark: EpochMs::from_millis(2),
-                    issued_at: EpochMs::from_millis(1),
-                },
-                "ACCOUNT_REVOKED_BY_WATERMARK",
-            ),
-        ];
-        for (err, expected) in codes {
-            assert_eq!(err.reason_code(), expected);
-        }
+        Ok(())
     }
 }

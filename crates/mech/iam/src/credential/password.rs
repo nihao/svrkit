@@ -6,18 +6,11 @@
 //! - [`verify_password`] validates PHC syntax, algorithm, version, decoded salt length
 //!   (`16..=48` bytes), output tag length (`16..=64` bytes), and [`VerifyBounds`] *before*
 //!   running Argon2id, preventing excessive-cost parameter-inflation DoS attacks.
+//! - **No password-length timing side-channel**: when `password` is empty or exceeds
+//!   [`MAX_PASSWORD_BYTES`], [`verify_password`] still executes Argon2id against a fixed dummy
+//!   input using the validated PHC parameters before unconditionally returning `Ok(false)`.
 //! - Constant-time tag comparison is delegated to `argon2` (`subtle`), and both plaintext inputs
 //!   and PHC outputs use [`SecretString`] (redacted `Debug`, zeroized on drop).
-//!
-//! # Caller Responsibilities
-//!
-//! - **Blocking execution**: Argon2id is intentionally CPU- and memory-intensive. In async
-//!   services, always invoke [`hash_password`] and [`verify_password`] on a dedicated blocking
-//!   thread pool (such as `spawn_blocking`).
-//! - **CSPRNG salts**: generate fresh per-password cryptographic random bytes (`16..=48` bytes)
-//!   upstream and encode them via [`salt_from_bytes`].
-//! - **Policy and abuse controls**: rehash-on-upgrade decisions, account lockout, rate limiting,
-//!   and dummy-hash timing equalization for unknown accounts remain outside this pure module.
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Version};
@@ -38,15 +31,17 @@ pub const MAX_OUTPUT_BYTES: usize = 64;
 /// Maximum accepted plaintext password byte length.
 pub const MAX_PASSWORD_BYTES: usize = 1024;
 
-/// Resource bounds enforced on stored PHC parameters before running Argon2id verification.
+const DUMMY_VERIFY_INPUT: &[u8] = b"svrkit-iam-constant-time-dummy-password-input";
+
+/// Validated resource bounds enforced on stored PHC parameters before running Argon2id verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifyBounds {
-    pub min_memory_kib: u32,
-    pub max_memory_kib: u32,
-    pub min_iterations: u32,
-    pub max_iterations: u32,
-    pub min_parallelism: u32,
-    pub max_parallelism: u32,
+    min_memory_kib: u32,
+    max_memory_kib: u32,
+    min_iterations: u32,
+    max_iterations: u32,
+    min_parallelism: u32,
+    max_parallelism: u32,
 }
 
 impl Default for VerifyBounds {
@@ -63,6 +58,65 @@ impl Default for VerifyBounds {
 }
 
 impl VerifyBounds {
+    /// Validates and constructs [`VerifyBounds`].
+    pub const fn new(
+        min_memory_kib: u32,
+        max_memory_kib: u32,
+        min_iterations: u32,
+        max_iterations: u32,
+        min_parallelism: u32,
+        max_parallelism: u32,
+    ) -> Result<Self, PasswordError> {
+        let candidate = Self {
+            min_memory_kib,
+            max_memory_kib,
+            min_iterations,
+            max_iterations,
+            min_parallelism,
+            max_parallelism,
+        };
+        if !candidate.is_valid() {
+            return Err(PasswordError::ParamsOutOfBounds);
+        }
+        Ok(candidate)
+    }
+
+    /// Returns minimum accepted memory cost in KiB.
+    #[must_use]
+    pub const fn min_memory_kib(self) -> u32 {
+        self.min_memory_kib
+    }
+
+    /// Returns maximum accepted memory cost in KiB.
+    #[must_use]
+    pub const fn max_memory_kib(self) -> u32 {
+        self.max_memory_kib
+    }
+
+    /// Returns minimum accepted iteration count (`t_cost`).
+    #[must_use]
+    pub const fn min_iterations(self) -> u32 {
+        self.min_iterations
+    }
+
+    /// Returns maximum accepted iteration count (`t_cost`).
+    #[must_use]
+    pub const fn max_iterations(self) -> u32 {
+        self.max_iterations
+    }
+
+    /// Returns minimum accepted parallelism lanes (`p_cost`).
+    #[must_use]
+    pub const fn min_parallelism(self) -> u32 {
+        self.min_parallelism
+    }
+
+    /// Returns maximum accepted parallelism lanes (`p_cost`).
+    #[must_use]
+    pub const fn max_parallelism(self) -> u32 {
+        self.max_parallelism
+    }
+
     const fn is_valid(self) -> bool {
         self.min_memory_kib >= Params::MIN_M_COST
             && self.min_memory_kib <= self.max_memory_kib
@@ -162,6 +216,10 @@ pub fn hash_password(
 
 /// Validates PHC metadata (Argon2id `v=19`, salt/output lengths, and `bounds`) before delegating
 /// digest verification to `argon2` (which compares tags in constant time via `subtle`).
+///
+/// For empty or oversized passwords (`raw.is_empty() || raw.len() > MAX_PASSWORD_BYTES`), still
+/// executes Argon2id against a fixed dummy input using the parsed PHC parameters and then
+/// unconditionally returns `Ok(false)` so timing is indistinguishable from a wrong password.
 pub fn verify_password(
     password: &SecretString,
     stored_phc: &SecretString,
@@ -189,11 +247,17 @@ pub fn verify_password(
     }
 
     let raw = password.expose_secret().as_bytes();
-    if raw.is_empty() || raw.len() > MAX_PASSWORD_BYTES {
-        return Ok(false);
-    }
-    match Argon2::new(Algorithm::Argon2id, Version::V0x13, params).verify_password(raw, &parsed) {
-        Ok(()) => Ok(true),
+    let out_of_range = raw.is_empty() || raw.len() > MAX_PASSWORD_BYTES;
+    let verify_input = if out_of_range {
+        DUMMY_VERIFY_INPUT
+    } else {
+        raw
+    };
+
+    match Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .verify_password(verify_input, &parsed)
+    {
+        Ok(()) => Ok(!out_of_range),
         Err(argon2::password_hash::Error::Password) => Ok(false),
         Err(_) => Err(PasswordError::InvalidHash),
     }
@@ -215,38 +279,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hash_verify_bounds_salt_limits_and_redaction() {
-        let params = Params::new(64, 1, 1, Some(32)).expect("params");
-        let bounds = VerifyBounds {
-            min_memory_kib: 64,
-            max_memory_kib: 256,
-            min_iterations: 1,
-            max_iterations: 4,
-            min_parallelism: 1,
-            max_parallelism: 2,
-        };
-        let salt = salt_from_bytes(&[0x5Au8; 16]).expect("16-byte salt");
+    fn hash_verify_bounds_dummy_fallback_and_redaction() -> Result<(), Box<dyn std::error::Error>> {
+        let params = Params::new(64, 1, 1, Some(32))
+            .map_err(|_| std::io::Error::other("valid test argon2 params"))?;
+        let bounds = VerifyBounds::new(64, 256, 1, 4, 1, 2)?;
+        assert_eq!(bounds.min_memory_kib(), 64);
+        assert_eq!(bounds.max_memory_kib(), 256);
         assert_eq!(
-            salt_from_bytes(&[0x5Au8; MAX_RAW_SALT_BYTES])
-                .expect("48B")
+            VerifyBounds::new(256, 64, 1, 4, 1, 2),
+            Err(PasswordError::ParamsOutOfBounds)
+        );
+
+        let salt = salt_from_bytes(&[0x5Au8; 16])?;
+        assert_eq!(
+            salt_from_bytes(&[0x5Au8; MAX_RAW_SALT_BYTES])?
                 .as_str()
                 .len(),
             64
         );
         assert_eq!(
-            salt_from_bytes(&[0u8; 15]).unwrap_err(),
-            PasswordError::InvalidSalt
+            salt_from_bytes(&[0u8; 15]).err(),
+            Some(PasswordError::InvalidSalt)
         );
         assert_eq!(
-            salt_from_bytes(&[0u8; 49]).unwrap_err(),
-            PasswordError::InvalidSalt
+            salt_from_bytes(&[0u8; 49]).err(),
+            Some(PasswordError::InvalidSalt)
         );
 
         let pw = SecretString::from("correct-horse-battery-staple");
-        let phc = hash_password(&pw, &salt, &params).expect("hash");
-        assert!(verify_password(&pw, &phc, &bounds).expect("ok"));
-        assert!(!verify_password(&SecretString::from("wrong"), &phc, &bounds).expect("mismatch"));
-        assert!(!verify_password(&SecretString::from(""), &phc, &bounds).expect("empty"));
+        let phc = hash_password(&pw, &salt, &params)?;
+        assert!(verify_password(&pw, &phc, &bounds)?);
+        assert!(!verify_password(
+            &SecretString::from("wrong"),
+            &phc,
+            &bounds
+        )?);
+        assert!(!verify_password(&SecretString::from(""), &phc, &bounds)?);
+        assert!(!verify_password(
+            &SecretString::from("x".repeat(MAX_PASSWORD_BYTES + 1)),
+            &phc,
+            &bounds
+        )?);
+
+        // Even if the stored PHC happens to match `DUMMY_VERIFY_INPUT`, empty/oversized inputs
+        // must STILL unconditionally return `Ok(false)`.
+        let dummy_pw = SecretString::from(
+            std::str::from_utf8(DUMMY_VERIFY_INPUT)
+                .map_err(|_| std::io::Error::other("utf8 dummy"))?,
+        );
+        let dummy_phc = hash_password(&dummy_pw, &salt, &params)?;
+        assert!(!verify_password(
+            &SecretString::from(""),
+            &dummy_phc,
+            &bounds
+        )?);
+        assert!(!verify_password(
+            &SecretString::from("x".repeat(MAX_PASSWORD_BYTES + 1)),
+            &dummy_phc,
+            &bounds
+        )?);
+
         assert!(
             !format!("{pw:?}").contains("correct-horse")
                 && !format!("{phc:?}").contains("$argon2id$")
@@ -283,5 +375,6 @@ mod tests {
             verify_password(&pw, &phc, &VerifyBounds::default()),
             Err(PasswordError::ParamsOutOfBounds)
         );
+        Ok(())
     }
 }

@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(feature = "access", feature = "identity"))]
 pub(crate) use svrkit_core::is_valid_visible_token as is_valid_token;
 pub use svrkit_core::principal::{
     MAX_PRINCIPAL_ID_LEN, PrincipalId, PrincipalIdError, PrincipalKind,
@@ -58,9 +59,9 @@ impl PrincipalSource {
 /// session/account state — never directly from untrusted client input.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Principal {
-    pub id: PrincipalId,
-    pub kind: PrincipalKind,
-    pub source: PrincipalSource,
+    id: PrincipalId,
+    kind: PrincipalKind,
+    source: PrincipalSource,
 }
 
 impl Principal {
@@ -69,6 +70,30 @@ impl Principal {
     pub const fn new(id: PrincipalId, kind: PrincipalKind, source: PrincipalSource) -> Self {
         Self { id, kind, source }
     }
+
+    /// Borrows the strongly typed [`PrincipalId`].
+    #[must_use]
+    pub const fn id(&self) -> &PrincipalId {
+        &self.id
+    }
+
+    /// Returns the [`PrincipalKind`].
+    #[must_use]
+    pub const fn kind(&self) -> PrincipalKind {
+        self.kind
+    }
+
+    /// Returns the upstream [`PrincipalSource`].
+    #[must_use]
+    pub const fn source(&self) -> PrincipalSource {
+        self.source
+    }
+
+    /// Consumes this [`Principal`] and returns its [`PrincipalId`].
+    #[must_use]
+    pub fn into_id(self) -> PrincipalId {
+        self.id
+    }
 }
 
 #[cfg(test)]
@@ -76,14 +101,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn principal_id_and_source_roundtrip() {
-        let id = PrincipalId::parse("acct-100").expect("valid");
+    fn principal_id_and_source_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+        let id = PrincipalId::parse("acct-100")?;
         let p = Principal::new(
             id.clone(),
             PrincipalKind::User,
             PrincipalSource::OpaqueSession,
         );
-        assert_eq!(p.id, id);
+        assert_eq!(p.id(), &id);
+        assert_eq!(p.kind(), PrincipalKind::User);
+        assert_eq!(p.source(), PrincipalSource::OpaqueSession);
 
         for source in [
             PrincipalSource::OpaqueSession,
@@ -93,13 +120,11 @@ mod tests {
             PrincipalSource::ServiceAssertion,
         ] {
             assert_eq!(PrincipalSource::parse(source.as_str()), Some(source));
-            let json = serde_json::to_string(&source).expect("serialize source");
+            let json = serde_json::to_string(&source)?;
             assert_eq!(json, format!("\"{}\"", source.as_str()));
-            assert_eq!(
-                serde_json::from_str::<PrincipalSource>(&json).expect("deserialize source"),
-                source
-            );
+            assert_eq!(serde_json::from_str::<PrincipalSource>(&json)?, source);
         }
         assert_eq!(PrincipalSource::parse("OpaqueSession"), None);
+        Ok(())
     }
 }

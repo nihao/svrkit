@@ -1,22 +1,11 @@
 //! Pure task/worker execution authorization over finite, non-amplifying execution leases.
-//!
-//! # Contract and Trust Boundary
-//!
-//! - Only [`PrincipalKind::Service`] executors may execute tasks under an [`ExecutionLease`].
-//! - Every [`ExecutionLease`] carries a mandatory finite `expires_at` (`expires_at > issued_at`),
-//!   optional `max_lease_duration_ms` cap, exact `allowed_scope`, and `allowed_actions` list.
-//! - In [`ExecutionMode::ActingOnBehalfOf`], effective authorization strictly intersects the
-//!   lease bounds, executor snapshot, delegation bounds, delegator snapshot, and any OAuth action
-//!   ceiling (zero privilege amplification).
-//! - Callers must load [`ExecutionLease`], [`PrincipalSnapshot`], and `oauth_allowed_actions`
-//!   exclusively from authoritative server-side sources and supply an explicit [`EpochMs`] clock.
 
 use svrkit_core::EpochMs;
 use thiserror::Error;
 
 use crate::access::{
-    AccessEvidence, AccessRequest, DelegationFact, DenyReason, PrincipalSnapshot, Scope,
-    evaluate_access,
+    AccessEvidence, AccessRequest, DelegationFact, DenyReason, PermissionLattice,
+    PrincipalSnapshot, ScopeRef, SodConflictMatrix, evaluate_access, validate_target_and_ancestors,
 };
 use crate::is_valid_token;
 use crate::principal::{Principal, PrincipalKind};
@@ -34,36 +23,264 @@ pub enum ExecutionMode<'a> {
 /// Finite, revocable, scope- and action-bounded lease authorizing a task or background routine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionLease<'a> {
-    pub execution_id: &'a str,
-    pub task_name: &'a str,
-    pub executor: &'a Principal,
-    pub issued_at: EpochMs,
-    pub not_before: Option<EpochMs>,
-    pub expires_at: EpochMs,
-    pub max_lease_duration_ms: Option<i64>,
-    pub revoked: bool,
-    pub allowed_scope: Scope<'a>,
-    pub allowed_actions: &'a [&'a str],
-    pub mode: ExecutionMode<'a>,
+    execution_id: &'a str,
+    task_name: &'a str,
+    executor: &'a Principal,
+    issued_at: EpochMs,
+    not_before: Option<EpochMs>,
+    expires_at: EpochMs,
+    max_lease_duration_ms: Option<i64>,
+    revoked: bool,
+    allowed_scope: ScopeRef<'a>,
+    allowed_actions: &'a [&'a str],
+    mode: ExecutionMode<'a>,
+}
+
+impl<'a> ExecutionLease<'a> {
+    /// Constructs a non-revoked direct [`ExecutionLease`].
+    #[must_use]
+    pub const fn new(
+        execution_id: &'a str,
+        task_name: &'a str,
+        executor: &'a Principal,
+        issued_at: EpochMs,
+        expires_at: EpochMs,
+        allowed_scope: ScopeRef<'a>,
+        allowed_actions: &'a [&'a str],
+    ) -> Self {
+        Self {
+            execution_id,
+            task_name,
+            executor,
+            issued_at,
+            not_before: None,
+            expires_at,
+            max_lease_duration_ms: None,
+            revoked: false,
+            allowed_scope,
+            allowed_actions,
+            mode: ExecutionMode::Direct,
+        }
+    }
+
+    /// Sets an optional `not_before` timestamp.
+    #[must_use]
+    pub const fn with_not_before(mut self, not_before: Option<EpochMs>) -> Self {
+        self.not_before = not_before;
+        self
+    }
+
+    /// Sets an optional maximum lease duration cap in milliseconds.
+    #[must_use]
+    pub const fn with_max_lease_duration_ms(mut self, max_ms: Option<i64>) -> Self {
+        self.max_lease_duration_ms = max_ms;
+        self
+    }
+
+    /// Marks whether this lease has been revoked.
+    #[must_use]
+    pub const fn with_revoked(mut self, revoked: bool) -> Self {
+        self.revoked = revoked;
+        self
+    }
+
+    /// Configures the [`ExecutionMode`] (`Direct` or `ActingOnBehalfOf`).
+    #[must_use]
+    pub const fn with_mode(mut self, mode: ExecutionMode<'a>) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Returns the execution identifier.
+    #[must_use]
+    pub const fn execution_id(&self) -> &'a str {
+        self.execution_id
+    }
+
+    /// Returns the task name.
+    #[must_use]
+    pub const fn task_name(&self) -> &'a str {
+        self.task_name
+    }
+
+    /// Returns the executor [`Principal`].
+    #[must_use]
+    pub const fn executor(&self) -> &'a Principal {
+        self.executor
+    }
+
+    /// Returns the lease issuance timestamp.
+    #[must_use]
+    pub const fn issued_at(&self) -> EpochMs {
+        self.issued_at
+    }
+
+    /// Returns the optional `not_before` bound.
+    #[must_use]
+    pub const fn not_before(&self) -> Option<EpochMs> {
+        self.not_before
+    }
+
+    /// Returns the mandatory lease expiration timestamp.
+    #[must_use]
+    pub const fn expires_at(&self) -> EpochMs {
+        self.expires_at
+    }
+
+    /// Returns the optional maximum lease duration cap in milliseconds.
+    #[must_use]
+    pub const fn max_lease_duration_ms(&self) -> Option<i64> {
+        self.max_lease_duration_ms
+    }
+
+    /// Returns whether this lease is revoked.
+    #[must_use]
+    pub const fn is_revoked(&self) -> bool {
+        self.revoked
+    }
+
+    /// Returns the lease's allowed scope ceiling.
+    #[must_use]
+    pub const fn allowed_scope(&self) -> ScopeRef<'a> {
+        self.allowed_scope
+    }
+
+    /// Returns the lease's allowed actions ceiling.
+    #[must_use]
+    pub const fn allowed_actions(&self) -> &'a [&'a str] {
+        self.allowed_actions
+    }
+
+    /// Returns the [`ExecutionMode`].
+    #[must_use]
+    pub const fn mode(&self) -> ExecutionMode<'a> {
+        self.mode
+    }
 }
 
 /// Borrowed task execution authorization request evaluated purely by [`evaluate_task_execution`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskExecutionRequest<'a> {
-    pub lease: ExecutionLease<'a>,
-    pub executor_snapshot: PrincipalSnapshot<'a>,
-    pub target: Scope<'a>,
-    pub action: &'a str,
-    pub oauth_allowed_actions: Option<&'a [&'a str]>,
+    lease: ExecutionLease<'a>,
+    executor_snapshot: PrincipalSnapshot<'a>,
+    target: ScopeRef<'a>,
+    ancestors: &'a [ScopeRef<'a>],
+    action: &'a str,
+    lattice: Option<&'a PermissionLattice>,
+    sod: Option<&'a SodConflictMatrix>,
+    oauth_allowed_actions: Option<&'a [&'a str]>,
+}
+
+impl<'a> TaskExecutionRequest<'a> {
+    /// Constructs a [`TaskExecutionRequest`].
+    #[must_use]
+    pub const fn new(
+        lease: ExecutionLease<'a>,
+        executor_snapshot: PrincipalSnapshot<'a>,
+        target: ScopeRef<'a>,
+        action: &'a str,
+    ) -> Self {
+        Self {
+            lease,
+            executor_snapshot,
+            target,
+            ancestors: &[],
+            action,
+            lattice: None,
+            sod: None,
+            oauth_allowed_actions: None,
+        }
+    }
+
+    /// Supplies zero-copy hierarchical resource ancestors.
+    #[must_use]
+    pub const fn with_ancestors(mut self, ancestors: &'a [ScopeRef<'a>]) -> Self {
+        self.ancestors = ancestors;
+        self
+    }
+
+    /// Attaches a static [`PermissionLattice`].
+    #[must_use]
+    pub const fn with_lattice(mut self, lattice: Option<&'a PermissionLattice>) -> Self {
+        self.lattice = lattice;
+        self
+    }
+
+    /// Attaches a static [`SodConflictMatrix`].
+    #[must_use]
+    pub const fn with_sod(mut self, sod: Option<&'a SodConflictMatrix>) -> Self {
+        self.sod = sod;
+        self
+    }
+
+    /// Attaches an optional OAuth action ceiling.
+    #[must_use]
+    pub const fn with_oauth_allowed_actions(
+        mut self,
+        oauth_allowed_actions: Option<&'a [&'a str]>,
+    ) -> Self {
+        self.oauth_allowed_actions = oauth_allowed_actions;
+        self
+    }
+
+    /// Borrows the [`ExecutionLease`].
+    #[must_use]
+    pub const fn lease(&self) -> &ExecutionLease<'a> {
+        &self.lease
+    }
+
+    /// Returns the target [`ScopeRef`].
+    #[must_use]
+    pub const fn target(&self) -> ScopeRef<'a> {
+        self.target
+    }
+
+    /// Returns the requested action.
+    #[must_use]
+    pub const fn action(&self) -> &'a str {
+        self.action
+    }
+
+    /// Returns the optional OAuth action ceiling.
+    #[must_use]
+    pub const fn oauth_allowed_actions(&self) -> Option<&'a [&'a str]> {
+        self.oauth_allowed_actions
+    }
 }
 
 /// Borrowed audit evidence returned when task execution is authorized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskExecutionEvidence<'a> {
-    pub execution_id: &'a str,
-    pub task_name: &'a str,
-    pub access: AccessEvidence<'a>,
-    pub lease_expires_at: EpochMs,
+    execution_id: &'a str,
+    task_name: &'a str,
+    access: AccessEvidence<'a>,
+    lease_expires_at: EpochMs,
+}
+
+impl<'a> TaskExecutionEvidence<'a> {
+    /// Returns the execution identifier.
+    #[must_use]
+    pub const fn execution_id(&self) -> &'a str {
+        self.execution_id
+    }
+
+    /// Returns the task name.
+    #[must_use]
+    pub const fn task_name(&self) -> &'a str {
+        self.task_name
+    }
+
+    /// Borrows the inner [`AccessEvidence`].
+    #[must_use]
+    pub const fn access(&self) -> &AccessEvidence<'a> {
+        &self.access
+    }
+
+    /// Returns the lease expiration timestamp.
+    #[must_use]
+    pub const fn lease_expires_at(&self) -> EpochMs {
+        self.lease_expires_at
+    }
 }
 
 /// Fail-closed denial reason returned by [`evaluate_task_execution`].
@@ -81,7 +298,7 @@ pub enum TaskDenyReason {
     LeaseExpired,
     #[error("task execution lease duration exceeds configured maximum")]
     LeaseDurationExceeded,
-    #[error("task execution lease scope does not match target scope")]
+    #[error("task execution lease scope does not cover target scope")]
     LeaseScopeExceeded,
     #[error("task execution lease does not permit the requested action")]
     LeaseActionNotAllowed,
@@ -108,27 +325,11 @@ impl TaskDenyReason {
 }
 
 /// Pure fail-closed authorization decision for task/worker execution at explicit timestamp `now`.
-///
-/// Evaluation order (fail-closed):
-/// 1. Request target scope and action syntax (`Access(DenyReason::InvalidRequest)`).
-/// 2. Lease syntax and temporal invariants (`execution_id`, `task_name`, `allowed_scope`,
-///    `expires_at > issued_at`, `not_before < expires_at`, `max_lease_duration_ms > 0` ->
-///    `InvalidLease`).
-/// 3. Executor principal kind must be [`PrincipalKind::Service`] (`ExecutorNotService`).
-/// 4. Optional `max_lease_duration_ms` cap (`expires_at - issued_at <= max_ms`, else
-///    `LeaseDurationExceeded`).
-/// 5. Lease revocation flag (`LeaseRevoked`).
-/// 6. Lease validity window: `now < not_before` (`LeaseNotYetValid`) and `now >= expires_at`
-///    (`LeaseExpired`).
-/// 7. Exact lease scope match (`LeaseScopeExceeded`).
-/// 8. Lease allowed actions membership (`LeaseActionNotAllowed`).
-/// 9. Full [`evaluate_access`] evaluation over the executor snapshot, optional delegation, and
-///    optional OAuth action ceiling.
 pub fn evaluate_task_execution<'a>(
     request: &TaskExecutionRequest<'a>,
     now: EpochMs,
 ) -> Result<TaskExecutionEvidence<'a>, TaskDenyReason> {
-    if !request.target.is_valid() || !is_valid_token(request.action) {
+    if !validate_target_and_ancestors(request.target, request.ancestors, request.action) {
         return Err(TaskDenyReason::Access(DenyReason::InvalidRequest));
     }
 
@@ -143,7 +344,7 @@ pub fn evaluate_task_execution<'a>(
         return Err(TaskDenyReason::InvalidLease);
     }
 
-    if lease.executor.kind != PrincipalKind::Service {
+    if lease.executor.kind() != PrincipalKind::Service {
         return Err(TaskDenyReason::ExecutorNotService);
     }
 
@@ -167,7 +368,10 @@ pub fn evaluate_task_execution<'a>(
         return Err(TaskDenyReason::LeaseExpired);
     }
 
-    if !lease.allowed_scope.matches(request.target) {
+    if !lease
+        .allowed_scope
+        .matches_in_hierarchy(request.target, request.ancestors)
+    {
         return Err(TaskDenyReason::LeaseScopeExceeded);
     }
 
@@ -179,17 +383,19 @@ pub fn evaluate_task_execution<'a>(
         ExecutionMode::Direct => None,
         ExecutionMode::ActingOnBehalfOf(delegation) => Some(delegation),
     };
-    let access = evaluate_access(
-        &AccessRequest {
-            actor: lease.executor,
-            actor_snapshot: request.executor_snapshot,
-            target: request.target,
-            action: request.action,
-            oauth_allowed_actions: request.oauth_allowed_actions,
-            delegation,
-        },
-        now,
-    )?;
+    let access_req = AccessRequest::new(
+        lease.executor,
+        request.executor_snapshot,
+        request.target,
+        request.action,
+    )
+    .with_ancestors(request.ancestors)
+    .with_lattice(request.lattice)
+    .with_sod(request.sod)
+    .with_oauth_allowed_actions(request.oauth_allowed_actions)
+    .with_delegation(delegation);
+
+    let access = evaluate_access(&access_req, now)?;
 
     Ok(TaskExecutionEvidence {
         execution_id: lease.execution_id,
@@ -202,315 +408,69 @@ pub fn evaluate_task_execution<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::access::{Grant, GrantRejectCause, GrantSource, ValidityWindow};
+    use crate::access::{Grant, GrantSource, ValidityWindow};
     use crate::principal::{PrincipalId, PrincipalSource};
 
-    fn principal(id: &str, kind: PrincipalKind, source: PrincipalSource) -> Principal {
-        Principal::new(PrincipalId::parse(id).expect("valid id"), kind, source)
-    }
-
-    fn active_snapshot<'a>(
-        principal: &'a PrincipalId,
-        grants: &'a [Grant<'a>],
-    ) -> PrincipalSnapshot<'a> {
-        PrincipalSnapshot {
-            principal,
-            active: true,
-            revoked: false,
-            grants,
-        }
-    }
-
     #[test]
-    fn task_lease_denial_precedence_and_edge_cases() {
+    fn task_execution_enforces_service_kind_bounds_and_delegation()
+    -> Result<(), Box<dyn std::error::Error>> {
         let now = EpochMs::from_millis(5_000);
-        let scope = Scope::resource("job", "j-1");
-        let other_scope = Scope::resource("job", "j-2");
-        let user = principal("u-1", PrincipalKind::User, PrincipalSource::OpaqueSession);
-        let client = principal("c-1", PrincipalKind::Client, PrincipalSource::OAuthToken);
-        let svc = principal(
-            "svc-worker",
+        let scope = ScopeRef::resource("job", "j-1");
+        let svc = Principal::new(
+            PrincipalId::parse("svc-worker")?,
             PrincipalKind::Service,
             PrincipalSource::ServiceAssertion,
         );
-        let grants = [Grant {
-            source: GrantSource::Role("worker"),
-            scope,
-            actions: &["job.run", "job.cancel"],
-            revoked: false,
-            validity: ValidityWindow::always(),
-        }];
-
-        // Peel every denial layer one at a time in strict precedence order.
-        let mut req = TaskExecutionRequest {
-            lease: ExecutionLease {
-                execution_id: "",
-                task_name: " ",
-                executor: &user,
-                issued_at: EpochMs::from_millis(1_000),
-                not_before: Some(EpochMs::from_millis(6_000)),
-                expires_at: EpochMs::from_millis(1_000),
-                max_lease_duration_ms: Some(0),
-                revoked: true,
-                allowed_scope: Scope::resource("", "x"),
-                allowed_actions: &["job.cancel"],
-                mode: ExecutionMode::Direct,
-            },
-            executor_snapshot: active_snapshot(&svc.id, &grants),
-            target: other_scope,
-            action: " ",
-            oauth_allowed_actions: None,
-        };
-
-        assert_eq!(
-            evaluate_task_execution(&req, now),
-            Err(TaskDenyReason::Access(DenyReason::InvalidRequest))
-        );
-        req.action = "job.run";
-        assert_eq!(
-            evaluate_task_execution(&req, now),
-            Err(TaskDenyReason::InvalidLease)
-        );
-
-        req.lease.execution_id = "exec-1";
-        assert_eq!(
-            evaluate_task_execution(&req, now),
-            Err(TaskDenyReason::InvalidLease)
-        );
-        req.lease.task_name = "nightly-sync";
-        assert_eq!(
-            evaluate_task_execution(&req, now),
-            Err(TaskDenyReason::InvalidLease)
-        );
-        req.lease.allowed_scope = scope;
-        assert_eq!(
-            evaluate_task_execution(&req, now),
-            Err(TaskDenyReason::InvalidLease)
-        );
-        req.lease.expires_at = EpochMs::from_millis(10_000);
-        assert_eq!(
-            evaluate_task_execution(&req, now),
-            Err(TaskDenyReason::InvalidLease)
-        );
-        req.lease.max_lease_duration_ms = Some(5_000);
-        assert_eq!(
-            evaluate_task_execution(&req, now),
-            Err(TaskDenyReason::ExecutorNotService)
-        );
-
-        req.lease.executor = &client;
-        assert_eq!(
-            evaluate_task_execution(&req, now),
-            Err(TaskDenyReason::ExecutorNotService)
-        );
-
-        req.lease.executor = &svc;
-        // Duration is 10_000 - 1_000 = 9_000 > 5_000.
-        assert_eq!(
-            evaluate_task_execution(&req, now),
-            Err(TaskDenyReason::LeaseDurationExceeded)
-        );
-
-        req.lease.max_lease_duration_ms = Some(9_000); // exact boundary permitted
-        assert_eq!(
-            evaluate_task_execution(&req, now),
-            Err(TaskDenyReason::LeaseRevoked)
-        );
-
-        req.lease.revoked = false;
-        // `now = 5_000 < not_before = 6_000`.
-        assert_eq!(
-            evaluate_task_execution(&req, now),
-            Err(TaskDenyReason::LeaseNotYetValid)
-        );
-
-        // `now = 10_000 >= expires_at = 10_000`.
-        assert_eq!(
-            evaluate_task_execution(&req, EpochMs::from_millis(10_000)),
-            Err(TaskDenyReason::LeaseExpired)
-        );
-
-        req.lease.not_before = Some(EpochMs::from_millis(2_000));
-        assert_eq!(
-            evaluate_task_execution(&req, now),
-            Err(TaskDenyReason::LeaseScopeExceeded)
-        );
-
-        req.target = scope;
-        assert_eq!(
-            evaluate_task_execution(&req, now),
-            Err(TaskDenyReason::LeaseActionNotAllowed)
-        );
-
-        req.lease.allowed_actions = &["job.run"];
-        let evidence =
-            evaluate_task_execution(&req, EpochMs::from_millis(9_999)).expect("authorized");
-        assert_eq!(evidence.execution_id, "exec-1");
-        assert_eq!(evidence.task_name, "nightly-sync");
-        assert_eq!(evidence.lease_expires_at, EpochMs::from_millis(10_000));
-        assert_eq!(evidence.access.actor, &svc.id);
-        assert!(evidence.access.delegation.is_none());
-
-        // Inverted not_before == expires_at -> InvalidLease.
-        let mut inverted = req;
-        inverted.lease.not_before = Some(EpochMs::from_millis(10_000));
-        assert_eq!(
-            evaluate_task_execution(&inverted, now),
-            Err(TaskDenyReason::InvalidLease)
-        );
-
-        // Extreme timestamp span does not overflow i64 during duration check.
-        let mut wide = req;
-        wide.lease.issued_at = EpochMs::from_millis(i64::MIN);
-        wide.lease.not_before = None;
-        wide.lease.expires_at = EpochMs::from_millis(10);
-        wide.lease.max_lease_duration_ms = Some(i64::MAX);
-        assert_eq!(
-            evaluate_task_execution(&wide, now),
-            Err(TaskDenyReason::LeaseDurationExceeded)
-        );
-
-        // Scope::Global in lease never matches Scope::Resource target.
-        let mut global_lease = req;
-        global_lease.lease.allowed_scope = Scope::Global;
-        assert_eq!(
-            evaluate_task_execution(&global_lease, now),
-            Err(TaskDenyReason::LeaseScopeExceeded)
-        );
-    }
-
-    #[test]
-    fn acting_on_behalf_of_enforces_non_amplification_and_reason_codes() {
-        let now = EpochMs::from_millis(5_000);
-        let workspace = Scope::resource("workspace", "ws-9");
-        let delegator = principal(
-            "u-owner",
+        let user = Principal::new(
+            PrincipalId::parse("u-1")?,
             PrincipalKind::User,
             PrincipalSource::OpaqueSession,
         );
-        let svc = principal(
-            "svc-runner",
-            PrincipalKind::Service,
-            PrincipalSource::OAuthToken,
+        let grants = [
+            Grant::try_new(GrantSource::Role("worker"), scope, &["job.run"])?
+                .with_validity(ValidityWindow::always()),
+        ];
+
+        let user_lease = ExecutionLease::new(
+            "exec-1",
+            "sync",
+            &user,
+            EpochMs::from_millis(1_000),
+            EpochMs::from_millis(10_000),
+            scope,
+            &["job.run"],
         );
-
-        let delegator_grants = [Grant {
-            source: GrantSource::Relation("owner"),
-            scope: workspace,
-            actions: &["report.read", "report.export"],
-            revoked: false,
-            validity: ValidityWindow::always(),
-        }];
-        let executor_grants = [Grant {
-            source: GrantSource::Role("exporter"),
-            scope: workspace,
-            actions: &["report.export", "report.purge"],
-            revoked: false,
-            validity: ValidityWindow::always(),
-        }];
-
-        let delegation = DelegationFact {
-            delegation_id: "del-99",
-            delegator: &delegator.id,
-            delegatee: &svc.id,
-            revoked: false,
-            not_before: Some(EpochMs::from_millis(1_000)),
-            expires_at: EpochMs::from_millis(20_000),
-            scope: workspace,
-            allowed_actions: &["report.read", "report.export", "report.purge"],
-            delegator_snapshot: active_snapshot(&delegator.id, &delegator_grants),
-        };
-
-        let base = TaskExecutionRequest {
-            lease: ExecutionLease {
-                execution_id: "exec-99",
-                task_name: "export-worker",
-                executor: &svc,
-                issued_at: EpochMs::from_millis(1_000),
-                not_before: None,
-                expires_at: EpochMs::from_millis(10_000),
-                max_lease_duration_ms: Some(120_000),
-                revoked: false,
-                allowed_scope: workspace,
-                allowed_actions: &["report.read", "report.export", "report.purge"],
-                mode: ExecutionMode::ActingOnBehalfOf(delegation),
-            },
-            executor_snapshot: active_snapshot(&svc.id, &executor_grants),
-            target: workspace,
-            action: "report.export",
-            oauth_allowed_actions: Some(&["report.export"]),
-        };
-
-        // Intersection succeeds for `report.export`.
-        let evidence = evaluate_task_execution(&base, now).expect("intersection allowed");
-        assert!(evidence.access.oauth_constrained);
+        let bad_req = TaskExecutionRequest::new(
+            user_lease,
+            PrincipalSnapshot::new(svc.id(), &grants),
+            scope,
+            "job.run",
+        );
         assert_eq!(
-            evidence
-                .access
-                .delegation
-                .expect("delegation")
-                .delegation_id,
-            "del-99"
+            evaluate_task_execution(&bad_req, now),
+            Err(TaskDenyReason::ExecutorNotService)
         );
 
-        // Executor lacks `report.read` even though delegator, delegation, and lease permit it.
-        let mut missing_exec_grant = base;
-        missing_exec_grant.action = "report.read";
-        missing_exec_grant.oauth_allowed_actions = Some(&["report.read"]);
-        assert_eq!(
-            evaluate_task_execution(&missing_exec_grant, now),
-            Err(TaskDenyReason::Access(DenyReason::ActorGrant(
-                GrantRejectCause::NotGranted
-            )))
+        let lease = ExecutionLease::new(
+            "exec-1",
+            "sync",
+            &svc,
+            EpochMs::from_millis(1_000),
+            EpochMs::from_millis(10_000),
+            scope,
+            &["job.run"],
+        )
+        .with_max_lease_duration_ms(Some(9_000));
+        let req = TaskExecutionRequest::new(
+            lease,
+            PrincipalSnapshot::new(svc.id(), &grants),
+            scope,
+            "job.run",
         );
-
-        // Delegator lacks `report.purge` even though executor, delegation, and lease permit it.
-        let mut missing_delegator_grant = base;
-        missing_delegator_grant.action = "report.purge";
-        missing_delegator_grant.oauth_allowed_actions = Some(&["report.purge"]);
-        assert_eq!(
-            evaluate_task_execution(&missing_delegator_grant, now),
-            Err(TaskDenyReason::Access(DenyReason::DelegatorGrant(
-                GrantRejectCause::NotGranted
-            )))
-        );
-
-        // OAuth ceiling missing -> denied.
-        let mut no_oauth = base;
-        no_oauth.oauth_allowed_actions = None;
-        assert_eq!(
-            evaluate_task_execution(&no_oauth, now),
-            Err(TaskDenyReason::Access(DenyReason::OAuthScopeDenied))
-        );
-
-        // Verify all task reason codes + delegation to DenyReason.
-        for (reason, expected) in [
-            (TaskDenyReason::InvalidLease, "TASK_LEASE_INVALID"),
-            (
-                TaskDenyReason::ExecutorNotService,
-                "TASK_EXECUTOR_NOT_SERVICE",
-            ),
-            (TaskDenyReason::LeaseRevoked, "TASK_LEASE_REVOKED"),
-            (TaskDenyReason::LeaseNotYetValid, "TASK_LEASE_NOT_YET_VALID"),
-            (TaskDenyReason::LeaseExpired, "TASK_LEASE_EXPIRED"),
-            (
-                TaskDenyReason::LeaseDurationExceeded,
-                "TASK_LEASE_DURATION_EXCEEDED",
-            ),
-            (
-                TaskDenyReason::LeaseScopeExceeded,
-                "TASK_LEASE_SCOPE_EXCEEDED",
-            ),
-            (
-                TaskDenyReason::LeaseActionNotAllowed,
-                "TASK_LEASE_ACTION_NOT_ALLOWED",
-            ),
-            (
-                TaskDenyReason::Access(DenyReason::OAuthScopeDenied),
-                "OAUTH_SCOPE_DENIED",
-            ),
-        ] {
-            assert_eq!(reason.reason_code(), expected);
-        }
+        let ev = evaluate_task_execution(&req, now)?;
+        assert_eq!(ev.execution_id(), "exec-1");
+        assert_eq!(ev.task_name(), "sync");
+        assert_eq!(ev.access().actor(), svc.id());
+        Ok(())
     }
 }

@@ -1,88 +1,47 @@
 //! Axum HTTP integration for `svrkit-iam`: fail-closed error mapping ([`IamErrorPolicy`]),
-//! authenticated identity/principal extractors, and pluggable Tower authentication middleware.
+//! authenticated identity/principal extractors, unified [`AuthenticateLayer`] wiring (zero
+//! duplicate middleware), and deterministic UUIDv7 access audit helpers.
 //!
 //! # Security Invariants
 //!
 //! - [`IamErrorPolicy::default`] defaults to [`IamErrorPolicy::concealed`], collapsing `401`
 //!   identity/session sub-reasons to `"UNAUTHENTICATED"` and `403` authorization sub-reasons to
 //!   `"FORBIDDEN"` so untrusted callers cannot enumerate account, session, or grant state.
-//! - Server invariant violations (`SnapshotPrincipalMismatch`, `VersionOverflow`,
-//!   `AuthLookupOutcome::Internal`) fail closed as sanitized `500 INTERNAL_ERROR` responses without
-//!   leaking internal details.
+//! - [`IamErrorPolicy::detailed`] preserves exact `reason_code()` on `401`/`403` responses while
+//!   still failing closed as sanitized `500 INTERNAL_ERROR` on server invariant violations.
 //! - All IAM/auth failure responses rendered as [`ApiError`] carry `Cache-Control: no-store`.
 
-use svrkit_core::ApplicationError;
-
-use svrkit_axum::response::ApiError;
-
-#[cfg(feature = "access")]
-use std::sync::atomic::{AtomicU64, Ordering};
-
-#[cfg(feature = "access")]
-use crate::access::{DenyReason, Scope};
-#[cfg(feature = "access")]
-use crate::audit::AuthzAuditRecord;
-#[cfg(feature = "access")]
-use crate::engine::{AccessEngine, AccessRequireError};
-#[cfg(feature = "access")]
-use crate::execution::TaskDenyReason;
-#[cfg(feature = "access")]
-use crate::port::{AuditSink, GrantStore};
-#[cfg(any(feature = "access", feature = "identity"))]
-use crate::principal::Principal;
-#[cfg(any(feature = "access", feature = "identity"))]
-use svrkit_core::Clock;
-
-#[cfg(feature = "identity")]
-use std::fmt;
-#[cfg(feature = "identity")]
-use std::future::Future;
-#[cfg(feature = "identity")]
 use std::ops::Deref;
-#[cfg(feature = "identity")]
-use std::pin::Pin;
-#[cfg(feature = "identity")]
 use std::sync::Arc;
-#[cfg(feature = "identity")]
-use std::task::{Context, Poll};
 
-#[cfg(feature = "identity")]
-use crate::account::AccountError;
-#[cfg(feature = "identity")]
-use crate::identity::{IdentityRejectReason, VerifiedIdentity, evaluate_identity};
-#[cfg(feature = "identity")]
-pub use crate::tower::{
-    AuthLookupOutcome, AuthRejection, AuthenticateLayer, AuthenticateService,
-    DynIdentityAuthenticator, ErasedAuthenticator, IdentityAuthenticator,
-    OpaqueSessionAuthenticator, OwnedIdentityBinding, OwnedIdentityFact, SignedTokenAuthenticator,
-    SignedTokenClaims, TokenExtractionStrategy,
-};
-#[cfg(feature = "identity")]
 use ::axum::Router;
-#[cfg(feature = "identity")]
 use ::axum::extract::FromRequestParts;
-#[cfg(feature = "identity")]
+use ::axum::http::Extensions;
 use ::axum::http::request::Parts;
-#[cfg(feature = "identity")]
 use ::axum::response::Response;
-#[cfg(feature = "identity")]
+use svrkit_axum::response::ApiError;
+use svrkit_core::{ApplicationError, Clock, IdGenerator};
 use svrkit_http::ProblemPolicy;
-#[cfg(feature = "identity")]
 use svrkit_runtime::clock::EpochClock;
-#[cfg(feature = "identity")]
-use tower::{Layer, Service};
+
+use crate::access::{AccessEvidence, AccessRequest, DenyReason, evaluate_access};
+use crate::account::AccountError;
+use crate::audit::{AuthzAuditEvent, AuthzAuditRecord};
+use crate::execution::TaskDenyReason;
+use crate::identity::{IdentityRejectReason, OwnedIdentityBinding, VerifiedIdentity};
+use crate::principal::Principal;
+pub use crate::tower::{
+    AuthLookupError, AuthLookupOutcome, AuthRejection, AuthRejectionResponder, AuthenticateLayer,
+    AuthenticateService, DynIdentityAuthenticator, ErasedAuthenticator, IdentityAuthenticator,
+    OpaqueSessionAuthenticator, OpaqueSessionLoader, OwnedIdentityFact, SignedTokenAuthenticator,
+    SignedTokenClaims, TokenExtractionStrategy, correlation_id_from_extensions,
+};
 
 /// Controls whether IAM authentication (`401`) and authorization (`403`) failure responses
 /// conceal granular sub-reasons behind generic error codes.
-///
-/// Defaults to [`Self::concealed`] (fail-closed) to prevent external callers from enumerating
-/// account existence, session state, or authorization grant state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IamErrorPolicy {
-    /// When `true` (default), collapses `401` reasons to `"UNAUTHENTICATED"` and `403` reasons to
-    /// `"FORBIDDEN"`. When `false`, emits each `svrkit-iam` error enum's machine-readable
-    /// `reason_code()`.
-    pub conceal_auth_details: bool,
+    conceal_auth_details: bool,
 }
 
 impl Default for IamErrorPolicy {
@@ -109,24 +68,23 @@ impl IamErrorPolicy {
         }
     }
 
-    /// Configures [`Self::conceal_auth_details`].
+    /// Configures whether `401`/`403` sub-reasons are concealed.
     #[must_use]
     pub const fn with_conceal_auth_details(mut self, conceal: bool) -> Self {
         self.conceal_auth_details = conceal;
         self
     }
+
+    /// Returns `true` when `401`/`403` sub-reasons are concealed behind generic codes.
+    #[must_use]
+    pub const fn conceals_auth_details(self) -> bool {
+        self.conceal_auth_details
+    }
 }
 
-// ---------- Access Error Mapping (`iam-access`) ----------
+// ---------- Access Error Mapping & Audited Request Evaluation ----------
 
 /// Maps a `svrkit-iam` [`DenyReason`] into an [`ApplicationError`] under `policy`.
-///
-/// - [`DenyReason::InvalidRequest`] -> `400` (`INVALID_REQUEST`)
-/// - [`DenyReason::SnapshotPrincipalMismatch`] -> `500` fail-closed internal error
-/// - [`DenyReason::ActorDisabled`] | [`DenyReason::ActorRevoked`] -> `401` (`UNAUTHENTICATED` when
-///   concealed, else `reason.reason_code()`)
-/// - All other variants -> `403` (`FORBIDDEN` when concealed, else `reason.reason_code()`)
-#[cfg(feature = "access")]
 #[must_use]
 pub fn deny_reason_to_error(reason: DenyReason, policy: IamErrorPolicy) -> ApplicationError {
     match reason {
@@ -154,18 +112,12 @@ pub fn deny_reason_to_error(reason: DenyReason, policy: IamErrorPolicy) -> Appli
 }
 
 /// Maps a `svrkit-iam` [`DenyReason`] into an HTTP [`ApiError`] carrying `Cache-Control: no-store`.
-#[cfg(feature = "access")]
 #[must_use]
 pub fn deny_reason_to_api_error(reason: DenyReason, policy: IamErrorPolicy) -> ApiError {
     ApiError::new(deny_reason_to_error(reason, policy)).with_no_store()
 }
 
 /// Maps a `svrkit-iam` [`TaskDenyReason`] into an [`ApplicationError`] under `policy`.
-///
-/// - [`TaskDenyReason::InvalidLease`] -> `400` (`TASK_LEASE_INVALID`)
-/// - [`TaskDenyReason::Access`] -> delegates to [`deny_reason_to_error`]
-/// - All other variants -> `403` (`FORBIDDEN` when concealed, else `reason.reason_code()`)
-#[cfg(feature = "access")]
 #[must_use]
 pub fn task_deny_reason_to_error(
     reason: TaskDenyReason,
@@ -188,63 +140,74 @@ pub fn task_deny_reason_to_error(
 
 /// Maps a `svrkit-iam` [`TaskDenyReason`] into an HTTP [`ApiError`] carrying
 /// `Cache-Control: no-store`.
-#[cfg(feature = "access")]
 #[must_use]
 pub fn task_deny_reason_to_api_error(reason: TaskDenyReason, policy: IamErrorPolicy) -> ApiError {
     ApiError::new(task_deny_reason_to_error(reason, policy)).with_no_store()
 }
 
-/// Evaluates authorization via [`AccessEngine::require_access`], generating a monotonic audit
-/// event identifier using the explicit `correlation_id` (for example from
-/// `Extension<RequestContext>`), persisting the audit record, and mapping denials into a
-/// `Cache-Control: no-store` [`ApiError`] governed by `policy`.
-#[cfg(feature = "access")]
-pub async fn require_access_for_request<G, Au, C>(
-    engine: &AccessEngine<G, Au, C>,
-    actor: &Principal,
-    target: Scope<'_>,
-    action: &str,
-    oauth_allowed_actions: Option<&[&str]>,
-    correlation_id: Option<&str>,
-    policy: IamErrorPolicy,
-) -> Result<AuthzAuditRecord, ApiError>
-where
-    G: GrantStore,
-    Au: AuditSink,
-    C: Clock,
-{
-    static EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let event_id = match correlation_id {
-        Some(c) => format!("authz-{c}-{seq}"),
-        None => format!("authz-{seq}"),
-    };
-    match engine
-        .require_access(
-            &event_id,
-            actor,
-            target,
-            action,
-            oauth_allowed_actions,
-            correlation_id,
-        )
-        .await
-    {
-        Ok(record) => Ok(record),
-        Err(AccessRequireError::Denied { reason, .. }) => {
-            Err(deny_reason_to_api_error(reason, policy))
-        }
-        Err(AccessRequireError::Store(err)) => Err(ApiError::new(err.into()).with_no_store()),
+/// Result of [`evaluate_access_for_request`], always pairing the authorization decision with its
+/// collision-free UUIDv7 [`AuthzAuditEvent`] for persistence in the caller's transaction.
+#[derive(Debug)]
+pub struct EvaluatedRequestAccess<'a> {
+    decision: Result<AccessEvidence<'a>, ApiError>,
+    audit_event: AuthzAuditEvent,
+}
+
+impl<'a> EvaluatedRequestAccess<'a> {
+    /// Borrows the generated UUIDv7 [`AuthzAuditEvent`] (present on both allow and deny).
+    #[must_use]
+    pub const fn audit_event(&self) -> &AuthzAuditEvent {
+        &self.audit_event
+    }
+
+    /// Returns `true` when access was allowed.
+    #[must_use]
+    pub const fn is_allowed(&self) -> bool {
+        self.decision.is_ok()
+    }
+
+    /// Consumes this outcome into `(decision, audit_event)` so callers can persist `audit_event`
+    /// unconditionally on both allow and deny before propagating `decision?`.
+    pub fn into_parts(self) -> (Result<AccessEvidence<'a>, ApiError>, AuthzAuditEvent) {
+        (self.decision, self.audit_event)
     }
 }
 
-// ---------- Identity Error Mapping, Extractors & Auth Middleware (`iam-identity`) ----------
+/// Evaluates `request` at `clock.now_ms()`, generates a deterministic multi-pod-safe UUIDv7
+/// [`AuthzAuditEvent`] via `id_gen` (zero process-local sequence counters), and maps denials to a
+/// `Cache-Control: no-store` [`ApiError`] governed by `policy`.
+#[must_use]
+pub fn evaluate_access_for_request<'a>(
+    request: &AccessRequest<'a>,
+    id_gen: &dyn IdGenerator,
+    clock: &dyn Clock,
+    correlation_id: Option<&str>,
+    policy: IamErrorPolicy,
+) -> EvaluatedRequestAccess<'a> {
+    let now = clock.now_ms();
+    match evaluate_access(request, now) {
+        Ok(evidence) => {
+            let record = AuthzAuditRecord::from_access_allow(&evidence, now, correlation_id);
+            let audit_event = AuthzAuditEvent::generate(id_gen, record);
+            EvaluatedRequestAccess {
+                decision: Ok(evidence),
+                audit_event,
+            }
+        }
+        Err(reason) => {
+            let record = AuthzAuditRecord::from_access_deny(request, reason, now, correlation_id);
+            let audit_event = AuthzAuditEvent::generate(id_gen, record);
+            EvaluatedRequestAccess {
+                decision: Err(deny_reason_to_api_error(reason, policy)),
+                audit_event,
+            }
+        }
+    }
+}
+
+// ---------- Identity Error Mapping, Extractors & Unified AuthenticateLayer Wiring ----------
 
 /// Maps a `svrkit-iam` [`IdentityRejectReason`] into a `401` [`ApplicationError`] under `policy`.
-///
-/// Emits `"UNAUTHENTICATED"` when `policy.conceal_auth_details` is `true`, otherwise emits
-/// `reason.reason_code()`.
-#[cfg(feature = "identity")]
 #[must_use]
 pub fn identity_reject_to_error(
     reason: IdentityRejectReason,
@@ -259,7 +222,6 @@ pub fn identity_reject_to_error(
 
 /// Maps a `svrkit-iam` [`IdentityRejectReason`] into a `401` [`ApiError`] carrying
 /// `Cache-Control: no-store`.
-#[cfg(feature = "identity")]
 #[must_use]
 pub fn identity_reject_to_api_error(
     reason: IdentityRejectReason,
@@ -269,14 +231,6 @@ pub fn identity_reject_to_api_error(
 }
 
 /// Maps a `svrkit-iam` [`AccountError`] into an [`ApplicationError`] under `policy`.
-///
-/// - [`AccountError::InvalidField`] | [`AccountError::NonMonotonicWatermark`] -> `400`
-/// - [`AccountError::VersionConflict`] -> `409` (`ACCOUNT_VERSION_CONFLICT`)
-/// - [`AccountError::VersionOverflow`] -> `500` fail-closed internal error
-/// - [`AccountError::AccountInactive`] | [`AccountError::AuthVersionMismatch`] |
-///   [`AccountError::RevokedByWatermark`] -> `401` (`UNAUTHENTICATED` when concealed, else
-///   `err.reason_code()`)
-#[cfg(feature = "identity")]
 #[must_use]
 pub fn account_error_to_error(err: AccountError, policy: IamErrorPolicy) -> ApplicationError {
     match err {
@@ -318,13 +272,11 @@ pub fn account_error_to_error(err: AccountError, policy: IamErrorPolicy) -> Appl
 
 /// Maps a `svrkit-iam` [`AccountError`] into an HTTP [`ApiError`] carrying
 /// `Cache-Control: no-store`.
-#[cfg(feature = "identity")]
 #[must_use]
 pub fn account_error_to_api_error(err: AccountError, policy: IamErrorPolicy) -> ApiError {
     ApiError::new(account_error_to_error(err, policy)).with_no_store()
 }
 
-#[cfg(feature = "identity")]
 fn missing_authentication_api_error(parts: &Parts) -> ApiError {
     let mut err = ApiError::new(ApplicationError::unauthenticated(
         "UNAUTHENTICATED",
@@ -340,12 +292,10 @@ fn missing_authentication_api_error(parts: &Parts) -> ApiError {
 /// Axum request extractor retrieving a verified [`VerifiedIdentity`] from request extensions.
 ///
 /// Fails closed with `401 UNAUTHENTICATED` (`Cache-Control: no-store`) when no upstream
-/// authentication middleware (such as [`IdentityAuthLayer`]) inserted a [`VerifiedIdentity`].
-#[cfg(feature = "identity")]
+/// [`AuthenticateLayer`] inserted a [`VerifiedIdentity`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedIdentity(pub VerifiedIdentity);
 
-#[cfg(feature = "identity")]
 impl AuthenticatedIdentity {
     /// Unwraps the inner [`VerifiedIdentity`].
     #[must_use]
@@ -354,7 +304,6 @@ impl AuthenticatedIdentity {
     }
 }
 
-#[cfg(feature = "identity")]
 impl Deref for AuthenticatedIdentity {
     type Target = VerifiedIdentity;
 
@@ -363,7 +312,6 @@ impl Deref for AuthenticatedIdentity {
     }
 }
 
-#[cfg(feature = "identity")]
 impl<S> FromRequestParts<S> for AuthenticatedIdentity
 where
     S: Send + Sync,
@@ -383,13 +331,10 @@ where
 /// Axum request extractor retrieving an authenticated [`Principal`] from request extensions.
 ///
 /// Checks `extensions.get::<Principal>()` first and falls back to
-/// `extensions.get::<VerifiedIdentity>().map(|v| v.principal().clone())`. Fails closed with
-/// `401 UNAUTHENTICATED` (`Cache-Control: no-store`) if neither is present.
-#[cfg(feature = "identity")]
+/// `extensions.get::<VerifiedIdentity>().map(|v| v.principal().clone())`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedPrincipal(pub Principal);
 
-#[cfg(feature = "identity")]
 impl AuthenticatedPrincipal {
     /// Unwraps the inner [`Principal`].
     #[must_use]
@@ -398,7 +343,6 @@ impl AuthenticatedPrincipal {
     }
 }
 
-#[cfg(feature = "identity")]
 impl Deref for AuthenticatedPrincipal {
     type Target = Principal;
 
@@ -407,7 +351,6 @@ impl Deref for AuthenticatedPrincipal {
     }
 }
 
-#[cfg(feature = "identity")]
 impl<S> FromRequestParts<S> for AuthenticatedPrincipal
 where
     S: Send + Sync,
@@ -430,8 +373,7 @@ where
     }
 }
 
-/// Configuration for [`IdentityAuthLayer`] and [`IdentityAuthService`].
-#[cfg(feature = "identity")]
+/// Configuration for Axum [`AuthenticateLayer`] wiring.
 #[derive(Debug, Clone)]
 pub struct IdentityAuthConfig {
     expected_binding: OwnedIdentityBinding,
@@ -441,10 +383,9 @@ pub struct IdentityAuthConfig {
     explicit_problem_policy: bool,
 }
 
-#[cfg(feature = "identity")]
 impl IdentityAuthConfig {
-    /// Creates an [`IdentityAuthConfig`] expecting `expected_binding` with [`EpochClock::system`],
-    /// [`IamErrorPolicy::concealed`], and [`ProblemPolicy::default`].
+    /// Creates an [`IdentityAuthConfig`] expecting `expected_binding` `(issuer, audience)` with
+    /// [`EpochClock::system`], [`IamErrorPolicy::concealed`], and [`ProblemPolicy::default`].
     #[must_use]
     pub fn new(expected_binding: OwnedIdentityBinding) -> Self {
         Self {
@@ -470,8 +411,7 @@ impl IdentityAuthConfig {
         self
     }
 
-    /// Configures an explicit [`ProblemPolicy`] for RFC 9457 rejection responses produced by
-    /// [`IdentityAuthLayer`].
+    /// Configures an explicit [`ProblemPolicy`] for RFC 9457 rejection responses.
     #[must_use]
     pub fn with_problem_policy(mut self, problem_policy: ProblemPolicy) -> Self {
         self.problem_policy = problem_policy;
@@ -479,7 +419,7 @@ impl IdentityAuthConfig {
         self
     }
 
-    /// Returns the expected deployment identity binding.
+    /// Returns the expected `(issuer, audience)` binding.
     #[must_use]
     pub const fn expected_binding(&self) -> &OwnedIdentityBinding {
         &self.expected_binding
@@ -504,183 +444,61 @@ impl IdentityAuthConfig {
     }
 }
 
-/// Tower [`Layer`] authenticating requests via an [`IdentityAuthenticator`] and
-/// [`crate::identity::evaluate_identity`], inserting [`VerifiedIdentity`] into request
-/// extensions on success and rendering fail-closed RFC 9457 `no-store` rejections on failure.
-#[cfg(feature = "identity")]
-#[derive(Clone)]
-pub struct IdentityAuthLayer {
-    authenticator: Arc<dyn DynIdentityAuthenticator>,
+/// Axum RFC 9457 rejection responder plugged into [`AuthenticateLayer`].
+#[derive(Debug, Clone)]
+pub struct AxumAuthRejector {
     config: Arc<IdentityAuthConfig>,
 }
 
-#[cfg(feature = "identity")]
-impl fmt::Debug for IdentityAuthLayer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IdentityAuthLayer")
-            .field("config", &self.config)
-            .finish_non_exhaustive()
-    }
-}
-
-#[cfg(feature = "identity")]
-impl IdentityAuthLayer {
-    /// Creates a new [`IdentityAuthLayer`] from `authenticator` and `config`.
-    #[must_use]
-    pub fn new(
-        authenticator: Arc<dyn DynIdentityAuthenticator>,
-        config: IdentityAuthConfig,
-    ) -> Self {
-        Self {
-            authenticator,
-            config: Arc::new(config),
-        }
-    }
-
-    /// Creates a new [`IdentityAuthLayer`] from any concrete [`IdentityAuthenticator`] (such as
-    /// [`OpaqueSessionAuthenticator`] or [`SignedTokenAuthenticator`]).
-    #[must_use]
-    pub fn from_authenticator<A: IdentityAuthenticator + 'static>(
-        authenticator: A,
-        config: IdentityAuthConfig,
-    ) -> Self {
-        Self::new(Arc::new(authenticator), config)
-    }
-}
-
-#[cfg(feature = "identity")]
-impl<S> Layer<S> for IdentityAuthLayer {
-    type Service = IdentityAuthService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        IdentityAuthService {
-            inner,
-            authenticator: Arc::clone(&self.authenticator),
-            config: Arc::clone(&self.config),
-        }
-    }
-}
-
-/// Tower [`Service`] produced by [`IdentityAuthLayer`].
-#[cfg(feature = "identity")]
-#[derive(Clone)]
-pub struct IdentityAuthService<S> {
-    inner: S,
-    authenticator: Arc<dyn DynIdentityAuthenticator>,
-    config: Arc<IdentityAuthConfig>,
-}
-
-#[cfg(feature = "identity")]
-impl<S: fmt::Debug> fmt::Debug for IdentityAuthService<S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IdentityAuthService")
-            .field("inner", &self.inner)
-            .field("config", &self.config)
-            .finish_non_exhaustive()
-    }
-}
-
-#[cfg(feature = "identity")]
-fn render_auth_rejection(
-    mut err: ApiError,
-    config: &IdentityAuthConfig,
-    extensions: &::axum::http::Extensions,
-) -> Response {
-    if config.explicit_problem_policy {
-        err = err.with_policy(config.problem_policy.clone());
-    }
-    err.into_response_for_extensions(extensions)
-}
-
-#[cfg(feature = "identity")]
-impl<S, ReqBody> Service<::axum::http::Request<ReqBody>> for IdentityAuthService<S>
-where
-    S: Service<::axum::http::Request<ReqBody>, Response = Response> + Clone + Send + 'static,
-    S::Future: Send + 'static,
-    ReqBody: Send + 'static,
-{
-    type Response = Response;
-    type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, mut req: ::axum::http::Request<ReqBody>) -> Self::Future {
-        let authenticator = Arc::clone(&self.authenticator);
-        let config = Arc::clone(&self.config);
-        let mut inner = self.inner.clone();
-        std::mem::swap(&mut self.inner, &mut inner);
-
-        Box::pin(async move {
-            match authenticator.authenticate(req.headers()).await {
-                AuthLookupOutcome::Verified(fact) => {
-                    let now = config.clock.now_ms();
-                    match evaluate_identity(
-                        &fact.as_fact(),
-                        config.expected_binding.as_binding(),
-                        now,
-                    ) {
-                        Ok(verified) => {
-                            req.extensions_mut().insert(verified);
-                            inner.call(req).await
-                        }
-                        Err(reason) => {
-                            let extensions = req.into_parts().0.extensions;
-                            let err = identity_reject_to_api_error(reason, config.error_policy);
-                            Ok(render_auth_rejection(err, &config, &extensions))
-                        }
-                    }
-                }
-                AuthLookupOutcome::Unauthenticated => {
-                    let extensions = req.into_parts().0.extensions;
-                    let err = ApiError::new(ApplicationError::unauthenticated(
-                        "UNAUTHENTICATED",
-                        "Authentication required",
-                    ))
-                    .with_no_store();
-                    Ok(render_auth_rejection(err, &config, &extensions))
-                }
-                AuthLookupOutcome::ServiceUnavailable => {
-                    let extensions = req.into_parts().0.extensions;
-                    let err = ApiError::new(ApplicationError::service_not_ready(
-                        "Authentication service unavailable",
-                    ))
-                    .with_no_store();
-                    Ok(render_auth_rejection(err, &config, &extensions))
-                }
-                AuthLookupOutcome::Internal => {
-                    let extensions = req.into_parts().0.extensions;
-                    let err = ApiError::new(ApplicationError::internal(
-                        "INTERNAL_ERROR",
-                        "Internal Server Error",
-                    ))
-                    .with_no_store();
-                    Ok(render_auth_rejection(err, &config, &extensions))
-                }
+impl AuthRejectionResponder<Response> for AxumAuthRejector {
+    fn respond(&self, rejection: AuthRejection, extensions: &Extensions) -> Response {
+        let mut err = match rejection {
+            AuthRejection::IdentityRejected(reason) => {
+                identity_reject_to_api_error(reason, self.config.error_policy)
             }
-        })
+            AuthRejection::Unauthenticated => ApiError::new(ApplicationError::unauthenticated(
+                "UNAUTHENTICATED",
+                "Authentication required",
+            ))
+            .with_no_store(),
+            AuthRejection::ServiceUnavailable => ApiError::new(
+                ApplicationError::service_not_ready("Authentication service unavailable"),
+            )
+            .with_no_store(),
+            AuthRejection::Internal => ApiError::new(ApplicationError::internal(
+                "INTERNAL_ERROR",
+                "Internal Server Error",
+            ))
+            .with_no_store(),
+        };
+        if self.config.explicit_problem_policy {
+            err = err.with_policy(self.config.problem_policy.clone());
+        }
+        err.into_response_for_extensions(extensions)
     }
 }
 
-/// Wraps `router` with [`IdentityAuthLayer`] (type-erased authenticator).
-#[cfg(feature = "identity")]
-pub fn with_identity_auth<S>(
-    router: Router<S>,
-    authenticator: Arc<dyn DynIdentityAuthenticator>,
+/// Constructs a unified static-generic [`AuthenticateLayer`] configured for Axum RFC 9457
+/// `Cache-Control: no-store` rejection responses.
+#[must_use]
+pub fn authenticate_layer<A>(
+    authenticator: A,
     config: IdentityAuthConfig,
-) -> Router<S>
+) -> AuthenticateLayer<A, AxumAuthRejector>
 where
-    S: Clone + Send + Sync + 'static,
+    A: IdentityAuthenticator + Clone,
 {
-    router.layer(IdentityAuthLayer::new(authenticator, config))
+    let binding = config.expected_binding.clone();
+    let clock = config.clock.clone();
+    let rejector = AxumAuthRejector {
+        config: Arc::new(config),
+    };
+    AuthenticateLayer::new(authenticator, binding, clock, rejector)
 }
 
-/// Wraps `router` with static-generic [`AuthenticateLayer`] backed by `A: IdentityAuthenticator`
-/// without per-request vtable dispatch on the authenticator.
-#[cfg(feature = "identity")]
-pub fn with_static_identity_auth<S, A>(
+/// Wraps `router` with the unified static-generic [`AuthenticateLayer`] (zero vtable dispatch on
+/// the authenticator).
+pub fn with_identity_auth<S, A>(
     router: Router<S>,
     authenticator: A,
     config: IdentityAuthConfig,
@@ -689,34 +507,18 @@ where
     S: Clone + Send + Sync + 'static,
     A: IdentityAuthenticator + Clone,
 {
-    let binding = config.expected_binding.clone();
-    let clock = config.clock.clone();
-    let cfg = Arc::new(config);
-    router.layer(AuthenticateLayer::new(
-        authenticator,
-        binding,
-        clock,
-        move |rejection: AuthRejection, extensions: &::axum::http::Extensions| {
-            let err = match rejection {
-                AuthRejection::IdentityRejected(reason) => {
-                    identity_reject_to_api_error(reason, cfg.error_policy)
-                }
-                AuthRejection::Unauthenticated => ApiError::new(ApplicationError::unauthenticated(
-                    "UNAUTHENTICATED",
-                    "Authentication required",
-                ))
-                .with_no_store(),
-                AuthRejection::ServiceUnavailable => ApiError::new(
-                    ApplicationError::service_not_ready("Authentication service unavailable"),
-                )
-                .with_no_store(),
-                AuthRejection::Internal => ApiError::new(ApplicationError::internal(
-                    "INTERNAL_ERROR",
-                    "Internal Server Error",
-                ))
-                .with_no_store(),
-            };
-            render_auth_rejection(err, &cfg, extensions)
-        },
-    ))
+    router.layer(authenticate_layer(authenticator, config))
+}
+
+/// Wraps `router` with the unified [`AuthenticateLayer`] using a type-erased
+/// [`DynIdentityAuthenticator`].
+pub fn with_erased_identity_auth<S>(
+    router: Router<S>,
+    authenticator: Arc<dyn DynIdentityAuthenticator>,
+    config: IdentityAuthConfig,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    with_identity_auth(router, ErasedAuthenticator::new(authenticator), config)
 }
