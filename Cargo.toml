@@ -7,6 +7,7 @@ members = [
     "crates/kernel/http",
     "crates/infra/db",
     "crates/infra/pg",
+    "crates/infra/sqlite",
     "crates/infra/object-store",
     "crates/infra/tower",
     "crates/infra/axum",
@@ -125,6 +126,7 @@ svrkit-payment = { path = "crates/mech/payment", version = "0.7.0", default-feat
 svrkit-pg = { path = "crates/infra/pg", version = "0.7.0" }
 svrkit-runtime = { path = "crates/kernel/runtime", version = "0.7.0", default-features = false }
 svrkit-server = { path = "crates/host/server", version = "0.7.0" }
+svrkit-sqlite = { path = "crates/infra/sqlite", version = "0.7.0" }
 svrkit-testing = { path = "crates/host/testing", version = "0.7.0" }
 svrkit-tower = { path = "crates/infra/tower", version = "0.7.0" }
 svrkit-wechat = { path = "crates/providers/wechat", version = "0.7.0", default-features = false }

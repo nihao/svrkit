@@ -1,0 +1,148 @@
+//! Fail-closed SQLite error taxonomy ([`SqliteError`]) and phase-aware [`classify_sqlite_error`].
+
+use svrkit_core::{
+    ApplicationError, CommitPhase, DataIntegrityError, MigrationVerificationError, RetryClass,
+    SafeDiagnosticError, UnknownOutcomeError, classify_error_chain_in_phase,
+    classify_io_error_in_phase, contains_corrupt_fact,
+};
+
+use crate::code::{classify_sqlite_code_in_phase, is_retryable_sqlite_lock_code};
+use crate::uri::SqliteUriError;
+
+/// Classifies a [`sqlx::Error`] from SQLite accounting for [`CommitPhase`].
+///
+/// - Any [`DataIntegrityError`] in the source chain short-circuits to [`RetryClass::Permanent`].
+/// - `SQLITE_BUSY` (`5`), `SQLITE_LOCKED` (`6`), and `SQLITE_PROTOCOL` (`15`) map to
+///   [`RetryClass::Transient`].
+/// - I/O errors, `SQLITE_IOERR` (`10`), pool timeouts, or protocol failures during
+///   [`CommitPhase::DuringCommit`] map to [`RetryClass::UnknownOutcome`] and MUST NEVER be
+///   blindly retried.
+#[must_use]
+pub fn classify_sqlite_error(err: &sqlx::Error, phase: CommitPhase) -> RetryClass {
+    if contains_corrupt_fact(err) {
+        return RetryClass::Permanent;
+    }
+    match err {
+        sqlx::Error::Database(db_err) => db_err.code().map_or(RetryClass::Permanent, |code| {
+            classify_sqlite_code_in_phase(code.as_ref(), phase)
+        }),
+        sqlx::Error::Io(io_err) => classify_io_error_in_phase(io_err, phase),
+        sqlx::Error::PoolTimedOut => match phase {
+            CommitPhase::BeforeCommit => RetryClass::Transient,
+            CommitPhase::DuringCommit => RetryClass::UnknownOutcome,
+        },
+        sqlx::Error::Protocol(_) => match phase {
+            CommitPhase::BeforeCommit => RetryClass::Permanent,
+            CommitPhase::DuringCommit => RetryClass::UnknownOutcome,
+        },
+        other => classify_error_chain_in_phase(other, phase),
+    }
+}
+
+/// Errors produced by `svrkit-sqlite` pool construction, migrations, transactions, and idempotency.
+#[derive(Debug, thiserror::Error)]
+pub enum SqliteError {
+    #[error("invalid SQLite configuration: {0}")]
+    InvalidConfig(String),
+    #[error("invalid SQLite URI: {0}")]
+    InvalidUri(#[from] SqliteUriError),
+    #[error("SQLite WAL journal mode unavailable (got `{actual}`)")]
+    WalModeUnavailable { actual: String },
+    #[error("schema migration verification failed: {0}")]
+    MigrationVerification(#[from] MigrationVerificationError),
+    #[error("persisted data integrity violation: {0}")]
+    DataIntegrity(#[from] DataIntegrityError),
+    #[error("failed to serialize or deserialize idempotency receipt payload: {0}")]
+    ReceiptSerialization(#[source] serde_json::Error),
+    #[error("commit outcome unknown (do not blind-retry): {0}")]
+    UnknownCommitOutcome(#[source] UnknownOutcomeError),
+    #[error("SQLite database error: {0}")]
+    Database(#[from] sqlx::Error),
+}
+
+impl SqliteError {
+    /// Converts a commit-phase [`sqlx::Error`] into [`SqliteError::UnknownCommitOutcome`]
+    /// whenever commit durability is ambiguous (`RetryClass::UnknownOutcome`).
+    #[must_use]
+    pub fn from_commit_error(err: sqlx::Error) -> Self {
+        if classify_sqlite_error(&err, CommitPhase::DuringCommit).is_unknown_outcome() {
+            Self::UnknownCommitOutcome(UnknownOutcomeError::with_source(
+                "SQLite commit terminated with ambiguous outcome",
+                err,
+            ))
+        } else {
+            Self::Database(err)
+        }
+    }
+
+    /// Returns `true` when this error is a retryable SQLite lock contention error
+    /// (`SQLITE_BUSY`, `SQLITE_LOCKED`, or `SQLITE_PROTOCOL`).
+    #[must_use]
+    pub fn is_retryable_lock_conflict(&self) -> bool {
+        match self {
+            Self::Database(sqlx::Error::Database(db_err)) => db_err
+                .code()
+                .is_some_and(|code| is_retryable_sqlite_lock_code(code.as_ref())),
+            _ => false,
+        }
+    }
+}
+
+impl SafeDiagnosticError for SqliteError {
+    fn retry_class(&self, phase: CommitPhase) -> RetryClass {
+        match self {
+            Self::DataIntegrity(_) => RetryClass::Permanent,
+            Self::UnknownCommitOutcome(_) => RetryClass::UnknownOutcome,
+            Self::Database(err) => classify_sqlite_error(err, phase),
+            Self::InvalidConfig(_)
+            | Self::InvalidUri(_)
+            | Self::WalModeUnavailable { .. }
+            | Self::MigrationVerification(_)
+            | Self::ReceiptSerialization(_) => RetryClass::Permanent,
+        }
+    }
+}
+
+impl From<SqliteError> for ApplicationError {
+    fn from(err: SqliteError) -> Self {
+        match err {
+            SqliteError::DataIntegrity(fact) => Self::corrupt_fact(fact),
+            other => Self::internal_with_source(other),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+
+    #[test]
+    fn classify_sqlite_error_escalates_commit_io_to_unknown_outcome() {
+        let io_err = sqlx::Error::Io(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "disk I/O interrupted during COMMIT",
+        ));
+        assert_eq!(
+            classify_sqlite_error(&io_err, CommitPhase::BeforeCommit),
+            RetryClass::Transient
+        );
+        assert_eq!(
+            classify_sqlite_error(&io_err, CommitPhase::DuringCommit),
+            RetryClass::UnknownOutcome
+        );
+
+        let wrapped = SqliteError::from_commit_error(io_err);
+        assert!(matches!(wrapped, SqliteError::UnknownCommitOutcome(_)));
+        assert_eq!(
+            wrapped.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::UnknownOutcome
+        );
+        assert!(
+            !wrapped
+                .retry_class(CommitPhase::DuringCommit)
+                .may_retry_safely()
+        );
+    }
+}

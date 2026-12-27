@@ -463,7 +463,14 @@ fn check_sql_hygiene(
                 {
                     toks.get(i + 2).copied()
                 }
-                "UPDATE" => toks.get(i + 1).copied(),
+                "UPDATE"
+                    if i == 0
+                        || !toks.get(i - 1).is_some_and(|t| {
+                            t.eq_ignore_ascii_case("FOR") || t.eq_ignore_ascii_case("ON")
+                        }) =>
+                {
+                    toks.get(i + 1).copied()
+                }
                 _ => None,
             };
             if let Some(raw) = target {
