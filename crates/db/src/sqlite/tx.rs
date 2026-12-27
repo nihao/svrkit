@@ -9,9 +9,9 @@ use svrkit_core::{Clock, IdGenerator, PrincipalId};
 
 use crate::sqlite::error::SqliteError;
 
-/// Capability-inverted transaction environment implemented by [`SqliteTx`] and host transaction
-/// wrappers, extended by infrastructure and mechanism crates via blanket traits
-/// (such as `svrkit_outbox::SqliteOutboxTxExt`).
+/// Capability-inverted transaction environment implemented by [`SqliteTx`] and extended by
+/// infrastructure and external mechanism crates via blanket traits
+/// (such as [`crate::sqlite::SqliteOutboxTxExt`]).
 pub trait SqliteTxEnv: Send {
     /// Borrows the active SQLite transaction connection.
     fn conn(&mut self) -> &mut SqliteConnection;

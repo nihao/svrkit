@@ -2,7 +2,7 @@
 
 安全、轻量、按内聚能力组合的 Rust HTTP 服务端基础底座（Edition 2024，MSRV `1.101`，`#![forbid(unsafe_code)]`）。
 
-> **Breaking Release（`0.8.0`）**：`0.8.0` 将领域机制与厂商适配器（`crates/mech/*`、`crates/providers/*`）整体抽离至独立生态仓 `svrkit-mech`，工作区收敛为 **8 个内聚核心/边缘库包**（扁平目录 `crates/<name>`，核心 6 包 + 边缘 2 包）、**2 个基准示例**（[examples/pg-service](examples/pg-service/src/main.rs)、[examples/sqlite-service](examples/sqlite-service/src/main.rs)）与机械守门人 `xtask`。核心升级：
+> **Breaking Release（`0.8.0`）**：`0.8.0` 将领域机制与厂商适配器（`crates/mech/*`、`crates/providers/*`）整体抽离至独立生态仓 `bizkit`，工作区收敛为 **8 个内聚核心/边缘库包**（扁平目录 `crates/<name>`，核心 6 包 + 边缘 2 包）、**2 个基准示例**（[examples/pg-service](examples/pg-service/src/main.rs)、[examples/sqlite-service](examples/sqlite-service/src/main.rs)）与机械守门人 `xtask`。核心升级：
 > - **标准服务仅需 4 个依赖**：`svrkit-core` + `svrkit-web` + `svrkit-db` + `svrkit-authn`；
 > - **`ApplicationError` 重试链穿透**：`From<PgError>` / `From<SqliteError>` 经重试快照保留 `40001` / `SQLITE_BUSY` / `UnknownOutcome` 分类，业务写事务与 Handler 全程 `?` 到底，零手写聚合 `*TxError` 枚举；
 > - **One Canonical Way**：统一 `Server::from_config(&cfg)?.init_tracing()?.run(|rt| ...)`、`rt.manage(...)`、原生 `&mut PgTx`/`&mut SqliteTx`、零 `Box::pin` 的 `svrkit_web::Authenticator` 与 Canonical JSON 幂等链路；

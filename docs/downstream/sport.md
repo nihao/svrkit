@@ -17,7 +17,7 @@
 | 签名令牌与会话纯核（`platform/auth.rs`, `identity`） | `svrkit-authn`（`web`） | 4 段多密钥 `kid` `SignedTokenCodec`（`<prefix>.<kid>.<payload>.<mac>`）、RFC 9700 刷新轮换与零 `Box::pin` `SignedTokenAuthenticator` |
 | 出站 HTTP 与 S3 预签名（`s3_presign.rs`, `llm_client.rs`） | `svrkit-http-client` + `svrkit-object-store`（边缘） | 显式 `OutboundUrlPolicy` 防 DNS-Rebinding；`svrkit-object-store` 默认零 Tokio 提供 SigV4 预签名 |
 | OpenAPI 3.1 + `schemars` 0.8（`contracts/openapi.rs`） | `svrkit-openapi`（`schemars`）+ `svrkit-core/schemars` + `svrkit-web/schemars` | `normalize_schema_for` + `audit_openapi_31_with_policy` + `audit_security_closure` |
-| 微信与 LLM 厂商协议（外部生态） | `svrkit-mech` 独立仓（`svrkit-wechat`、`svrkit-llm`） | `0.8.0` 已将厂商协议包抽离至 `svrkit-mech`；过渡期可先锁定 `v0.7.0` 再分步升级 |
+| 微信与 LLM 厂商协议（外部生态） | `bizkit` 独立仓（`bizkit-wechat`、`bizkit-llm`） | `0.8.0` 已将厂商协议包抽离至 `bizkit`；过渡期可先锁定 `v0.7.0` 再分步升级 |
 | 零端口集成与取消安全测试 | `svrkit-testing`（`sqlite`，仅 `[dev-dependencies]`） | `TestContext`、`TestClient`、`run_cancel_matrix` |
 
 ---

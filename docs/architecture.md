@@ -2,7 +2,7 @@
 
 本文档定义 `svrkit` `0.8.0` 纯虚拟工作区的 **8 库包扁平拓扑**（`crates/<name>`）、三层角色 DAG（`core` → `capability` → `testing`）、包内模块单向依赖门禁、One Canonical Way、双分类 `*Config` 规则、原生 PostgreSQL/SQLite 存储不变量，以及机械守门人 `xtask` 的验证边界。
 
-> **Version Migration（`0.7.0 → 0.8.0`）**：`0.8.0` 将领域机制与厂商适配器（`crates/mech/*`、`crates/providers/*`）整体抽离至独立仓 `svrkit-mech`，并将核心底座从 25 个碎包收敛为 **8 个内聚库包**（核心 6 包 + 边缘 2 包）。完整升级映射与前后对照见 [docs/migration/0.7-to-0.8.md](migration/0.7-to-0.8.md)，外部机制组合契约见 [docs/extending.md](extending.md)。
+> **Version Migration（`0.7.0 → 0.8.0`）**：`0.8.0` 将领域机制与厂商适配器（`crates/mech/*`、`crates/providers/*`）整体抽离至独立仓 `bizkit`，并将核心底座从 25 个碎包收敛为 **8 个内聚库包**（核心 6 包 + 边缘 2 包）。完整升级映射与前后对照见 [docs/migration/0.7-to-0.8.md](migration/0.7-to-0.8.md)，外部机制组合契约见 [docs/extending.md](extending.md)。
 
 ---
 

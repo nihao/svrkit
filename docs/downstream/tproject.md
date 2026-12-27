@@ -1,6 +1,6 @@
 # `tproject` 服务端边缘适配与迁移指南（`svrkit` `0.8.0`）
 
-本文档面向 `tproject` 仓库，给出对齐至 `svrkit` `0.8.0`（8 包纯粹服务端底座）的依赖映射与核心边缘适配模式。领域机制与 MCP/LLM 适配包已抽离至独立生态仓 `svrkit-mech`，其组合接缝见 [外部机制与下游扩展指南](../extending.md)，完整 `0.7 → 0.8` 变更见 [0.7 → 0.8 迁移指南](../migration/0.7-to-0.8.md)。
+本文档面向 `tproject` 仓库，给出对齐至 `svrkit` `0.8.0`（8 包纯粹服务端底座）的依赖映射与核心边缘适配模式。领域机制与 MCP/LLM 适配包已抽离至独立生态仓 `bizkit`，其组合接缝见 [外部机制与下游扩展指南](../extending.md)，完整 `0.7 → 0.8` 变更见 [0.7 → 0.8 迁移指南](../migration/0.7-to-0.8.md)。
 
 > **核心原则：零领域层耦合。**
 > `crates/foundation/{primitives,document,spreadsheet}`、`crates/erp/*`、`crates/epm/*`、`crates/datahub/*` 及业务域 crate **全部保持零 `svrkit` 依赖**；仅在 `crates/platform/*`、`crates/foundation/security` 适配点与 `apps/server` 组合根直连所需核心/边缘包。
@@ -17,7 +17,7 @@
 | 令牌认证与会话纯核（`security/identity`） | `svrkit-authn`（`password`, `web`）+ `svrkit-http-client`（`oidc`） | 标准 RFC 7519/8707 `(issuer, audience)` 绑定 + `evaluate_identity_with_claims` 自定义谓词；`SignedTokenAuthenticator` 一等接入 `Router::with_auth` |
 | 出站 HTTP 与对象存储（`storage/object`, `s2s`） | `svrkit-http-client` + `svrkit-object-store`（边缘，`local-fs`/`s3`） | 显式 `OutboundUrlPolicy` 防 DNS-Rebinding + 逐跳重定向守卫，默认 `no_proxy = true` |
 | OpenAPI 3.1 与离线 Scalar（`transport/openapi`） | `svrkit-openapi`（边缘，`axum`, `scalar`, `utoipa`）+ `svrkit-core/utoipa` + `svrkit-web/utoipa` | `OpenApiAuditPolicy::strict` + `audit_security_closure` + 离线 CSP 安全 Scalar |
-| 权限格/SoD、复式记账、审批流、通知、LLM、MCP 网关 | `svrkit-mech` 独立仓 | `0.8.0` 已整体移出底座；可先将 `svrkit-mech` 锁定于 `v0.7.0`，待底座升级完成后按 [docs/extending.md](../extending.md) 分步迁移 |
+| 权限格/SoD、复式记账、审批流、通知、LLM、MCP 网关 | `bizkit` 独立仓 | `0.8.0` 已整体移出底座；可先锁定 `svrkit` `v0.7.0`，待底座升级完成后按 [docs/extending.md](../extending.md) 与 `bizkit` 迁移指南分步迁移 |
 | 零端口集成与取消安全测试 | `svrkit-testing`（仅 `[dev-dependencies]`） | `TestContext`、`TestClient`、`http_client_from_router`、`run_cancel_matrix` |
 
 ---

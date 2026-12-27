@@ -39,9 +39,8 @@ impl PgTxIsolation {
     }
 }
 
-/// Capability-inverted transaction environment implemented by host transaction contexts
-/// (`PgTx`, `svrkit_kit_pg::PgTxContext`) and extended by mechanism crates via blanket traits
-/// (`pub trait PgWorkflowTxExt: PgTxEnv`).
+/// Capability-inverted transaction environment implemented by [`PgTx`] and extended by
+/// external mechanism crates via blanket traits (`pub trait PgWorkflowTxExt: PgTxEnv`).
 pub trait PgTxEnv: Send {
     /// Borrows the active PostgreSQL transaction connection.
     fn conn(&mut self) -> &mut PgConnection;

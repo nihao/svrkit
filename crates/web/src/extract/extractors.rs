@@ -585,7 +585,7 @@ mod tests {
             Some(64)
         );
 
-        // Self-contained svrkit_axum::Json works as BOTH extractor and responder
+        // Self-contained svrkit_web::Json works as BOTH extractor and responder
         let echo = app
             .oneshot(
                 Request::builder()
