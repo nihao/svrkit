@@ -215,7 +215,8 @@ pub fn idempotency_receipts_ddl(schema: &PgSchema) -> Result<String, PgError> {
 /// Returns the infrastructure [`PgMigration`] creating `"{schema}".idempotency_receipts`.
 pub fn idempotency_migration(schema: &PgSchema, version: i64) -> Result<PgMigration, PgError> {
     let ddl = idempotency_receipts_ddl(schema)?;
-    Ok(PgMigration::new(
+    Ok(PgMigration::namespaced(
+        "svrkit_pg_idempotency",
         version,
         "svrkit_pg_idempotency_receipts",
         ddl,

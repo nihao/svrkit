@@ -22,8 +22,9 @@ svrkit-kit-pg.workspace = true
 svrkit-ledger = { workspace = true, features = ["postgres"] }
 svrkit-notify = { workspace = true, features = ["postgres"] }
 svrkit-openapi = { workspace = true, features = ["axum", "scalar", "utoipa"] }
+svrkit-outbox = { workspace = true, features = ["postgres"] }
 svrkit-pg.workspace = true
-svrkit-runtime = { workspace = true, features = ["tokio", "outbox", "telemetry"] }
+svrkit-runtime = { workspace = true, features = ["tokio", "telemetry"] }
 svrkit-tower.workspace = true
 svrkit-workflow = { workspace = true, features = ["postgres"] }
 tokio.workspace = true

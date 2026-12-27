@@ -97,6 +97,49 @@ impl PgError {
             _ => false,
         }
     }
+
+    /// Returns `true` when this error is a PostgreSQL `23505` unique constraint violation.
+    #[must_use]
+    pub fn is_unique_violation(&self) -> bool {
+        match self {
+            Self::Database(err) => extract_sqlstate(err) == Some(PgSqlState::UniqueViolation),
+            _ => false,
+        }
+    }
+
+    /// Maps a PostgreSQL `23505` unique constraint violation into a domain [`ApplicationError`]
+    /// (for example `409 Conflict`), passing all other errors through `Into<ApplicationError>`.
+    #[must_use]
+    pub fn on_unique_violation<F>(self, map: F) -> ApplicationError
+    where
+        F: FnOnce() -> ApplicationError,
+    {
+        if self.is_unique_violation() {
+            map()
+        } else {
+            self.into()
+        }
+    }
+}
+
+/// Checked column decoder converting a persisted signed integer into `T`, failing closed with
+/// [`PgError::DataIntegrity`] (`500 DATA_INTEGRITY_VIOLATION`) if negative or out of range.
+pub fn decode_checked_int<Src, Dst>(
+    table: &'static str,
+    column: &'static str,
+    value: Src,
+) -> Result<Dst, PgError>
+where
+    Src: Copy + std::fmt::Display,
+    Dst: TryFrom<Src>,
+{
+    Dst::try_from(value).map_err(|_| {
+        PgError::DataIntegrity(DataIntegrityError::new(
+            table,
+            column,
+            format!("persisted integer `{value}` out of range for target type"),
+        ))
+    })
 }
 
 impl SafeDiagnosticError for PgError {

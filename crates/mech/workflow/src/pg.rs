@@ -123,7 +123,12 @@ pub fn workflow_schema_ddl(schema: &PgSchema) -> Result<String, PgError> {
 /// Returns the schema-qualified [`PgMigration`] creating normalized `svrkit-workflow` tables.
 pub fn workflow_migration(schema: &PgSchema, version: i64) -> Result<PgMigration, PgError> {
     let ddl = workflow_schema_ddl(schema)?;
-    Ok(PgMigration::new(version, "svrkit_workflow_v1", ddl))
+    Ok(PgMigration::namespaced(
+        "svrkit_workflow",
+        version,
+        "svrkit_workflow_v1",
+        ddl,
+    ))
 }
 
 /// Blanket PostgreSQL extension trait adding `tx.workflow()` to every [`PgTxEnv`] implementation.

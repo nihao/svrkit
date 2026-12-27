@@ -1,5 +1,8 @@
 //! Schema-qualified native PostgreSQL migration runner (`"{schema}"._schema_migrations`)
-//! verified with [`svrkit_core::migration::verify_applied_migrations`].
+//! supporting orthogonal `(namespace, version)` migration tracks verified with
+//! [`svrkit_core::migration::verify_applied_migrations`].
+
+use std::collections::HashMap;
 
 use sqlx::{Executor as _, PgConnection};
 use svrkit_core::{
@@ -16,9 +19,13 @@ use crate::tx::PgTxEnv as _;
 /// Canonical migration history table name (always schema-qualified in SQL).
 pub const SCHEMA_MIGRATIONS_TABLE: &str = "_schema_migrations";
 
-/// Declarative PostgreSQL schema migration.
+/// Default migration namespace assigned by [`PgMigration::new`].
+pub const DEFAULT_MIGRATION_NAMESPACE: &str = "app";
+
+/// Declarative PostgreSQL schema migration scoped to a `(namespace, version)` track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgMigration {
+    namespace: String,
     version: i64,
     description: String,
     sql: String,
@@ -26,17 +33,43 @@ pub struct PgMigration {
 }
 
 impl PgMigration {
-    /// Creates a [`PgMigration`] and computes its normalized SHA-256 checksum.
+    /// Creates a [`PgMigration`] in the default `"app"` namespace and computes its normalized
+    /// SHA-256 checksum.
     #[must_use]
     pub fn new(version: i64, description: impl Into<String>, sql: impl Into<String>) -> Self {
+        Self::namespaced(DEFAULT_MIGRATION_NAMESPACE, version, description, sql)
+    }
+
+    /// Creates a [`PgMigration`] in an explicit `namespace` (for example `"svrkit_pg"`,
+    /// `"svrkit_outbox"`, or `"svrkit_iam"`) so framework/mechanism version tracks never collide
+    /// with application migrations.
+    #[must_use]
+    pub fn namespaced(
+        namespace: impl Into<String>,
+        version: i64,
+        description: impl Into<String>,
+        sql: impl Into<String>,
+    ) -> Self {
+        let ns = namespace.into();
+        let effective_ns = if ns.trim().is_empty() {
+            DEFAULT_MIGRATION_NAMESPACE.to_owned()
+        } else {
+            ns
+        };
         let sql_str = sql.into();
         let checksum_sha256 = migration_checksum_sha256(&sql_str);
         Self {
+            namespace: effective_ns,
             version,
             description: description.into(),
             sql: sql_str,
             checksum_sha256,
         }
+    }
+
+    #[must_use]
+    pub fn namespace(&self) -> &str {
+        &self.namespace
     }
 
     #[must_use]
@@ -71,6 +104,7 @@ impl PgMigration {
 /// Persisted migration history row loaded from `"{schema}"._schema_migrations`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedPgMigration {
+    pub namespace: String,
     pub version: i64,
     pub description: String,
     pub checksum_sha256: String,
@@ -94,7 +128,8 @@ fn migration_lock_key(schema: &PgSchema) -> i64 {
     i64::from_be_bytes(buf)
 }
 
-/// Ensures `"{schema}"._schema_migrations` exists in `schema`.
+/// Ensures `"{schema}"._schema_migrations` exists in `schema` with `(namespace, version)` primary
+/// key, transparently upgrading legacy single-column `(version)` tables in place.
 pub async fn ensure_migrations_table(
     conn: &mut PgConnection,
     schema: &PgSchema,
@@ -102,33 +137,79 @@ pub async fn ensure_migrations_table(
     let qualified = schema.qualify_table(SCHEMA_MIGRATIONS_TABLE)?;
     let ddl = format!(
         "CREATE TABLE IF NOT EXISTS {qualified} (\
-            version BIGINT PRIMARY KEY, \
+            namespace TEXT NOT NULL DEFAULT 'app', \
+            version BIGINT NOT NULL, \
             description TEXT NOT NULL, \
             checksum_sha256 TEXT NOT NULL, \
-            applied_at TIMESTAMPTZ NOT NULL\
+            applied_at TIMESTAMPTZ NOT NULL, \
+            PRIMARY KEY (namespace, version)\
         )"
     );
     conn.execute(ddl.as_str()).await?;
+
+    let has_namespace: bool = sqlx::query_scalar(
+        "SELECT EXISTS(\
+             SELECT 1 \
+             FROM pg_catalog.pg_attribute a \
+             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2 AND a.attname = 'namespace' \
+               AND NOT a.attisdropped\
+         )",
+    )
+    .bind(schema.as_str())
+    .bind(SCHEMA_MIGRATIONS_TABLE)
+    .fetch_one(&mut *conn)
+    .await?;
+
+    if !has_namespace {
+        let add_col =
+            format!("ALTER TABLE {qualified} ADD COLUMN namespace TEXT NOT NULL DEFAULT 'app'");
+        conn.execute(add_col.as_str()).await?;
+
+        let old_pk: Option<String> = sqlx::query_scalar(
+            "SELECT con.conname \
+             FROM pg_catalog.pg_constraint con \
+             JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2 AND con.contype = 'p'",
+        )
+        .bind(schema.as_str())
+        .bind(SCHEMA_MIGRATIONS_TABLE)
+        .fetch_optional(&mut *conn)
+        .await?;
+
+        if let Some(pk_name) = old_pk {
+            let escaped_pk = pk_name.replace('"', "\"\"");
+            let drop_pk = format!("ALTER TABLE {qualified} DROP CONSTRAINT \"{escaped_pk}\"");
+            conn.execute(drop_pk.as_str()).await?;
+        }
+        let add_pk = format!("ALTER TABLE {qualified} ADD PRIMARY KEY (namespace, version)");
+        conn.execute(add_pk.as_str()).await?;
+    }
+
     Ok(())
 }
 
-/// Loads all applied migrations from `"{schema}"._schema_migrations` ordered by `version ASC`.
+/// Loads all applied migrations from `"{schema}"._schema_migrations` ordered by
+/// `(namespace ASC, version ASC)`.
 pub async fn load_applied_migrations(
     conn: &mut PgConnection,
     schema: &PgSchema,
 ) -> Result<Vec<AppliedPgMigration>, PgError> {
     let qualified = schema.qualify_table(SCHEMA_MIGRATIONS_TABLE)?;
     let query = format!(
-        "SELECT version, description, checksum_sha256, applied_at \
+        "SELECT namespace, version, description, checksum_sha256, applied_at \
          FROM {qualified} \
-         ORDER BY version ASC"
+         ORDER BY namespace ASC, version ASC"
     );
-    let rows: Vec<(i64, String, String, PgTimestamptz)> =
+    let rows: Vec<(String, i64, String, String, PgTimestamptz)> =
         sqlx::query_as(&query).fetch_all(conn).await?;
     Ok(rows
         .into_iter()
         .map(
-            |(version, description, checksum_sha256, applied_at)| AppliedPgMigration {
+            |(namespace, version, description, checksum_sha256, applied_at)| AppliedPgMigration {
+                namespace,
                 version,
                 description,
                 checksum_sha256,
@@ -138,8 +219,8 @@ pub async fn load_applied_migrations(
         .collect())
 }
 
-/// Applies strictly ordered, SHA-256-verified migrations atomically inside a single transaction
-/// serialized by a schema-scoped PostgreSQL advisory lock.
+/// Applies strictly ordered, SHA-256-verified migrations per namespace atomically inside a single
+/// transaction serialized by a schema-scoped PostgreSQL advisory lock.
 pub async fn apply_migrations(
     pool: &PgPoolHandle,
     schema: &PgSchema,
@@ -168,32 +249,60 @@ pub async fn apply_migrations_in_conn(
     ensure_migrations_table(&mut *conn, schema).await?;
     let applied_rows = load_applied_migrations(&mut *conn, schema).await?;
 
-    let expected_records: Vec<MigrationRecord> =
-        migrations.iter().map(PgMigration::to_core_record).collect();
-    let applied_records: Vec<AppliedMigrationRecord> = applied_rows
-        .iter()
-        .map(|row| AppliedMigrationRecord {
-            version: row.version,
-            name: row.description.clone(),
-            checksum_sha256: row.checksum_sha256.clone(),
-        })
-        .collect();
+    let mut namespace_order: Vec<&str> = Vec::new();
+    let mut expected_by_ns: HashMap<&str, Vec<&PgMigration>> = HashMap::new();
+    for mig in migrations {
+        let ns = mig.namespace();
+        if !expected_by_ns.contains_key(ns) {
+            namespace_order.push(ns);
+        }
+        expected_by_ns.entry(ns).or_default().push(mig);
+    }
 
-    let pending_records = verify_applied_migrations(&expected_records, &applied_records)?;
+    let mut applied_by_ns: HashMap<&str, Vec<&AppliedPgMigration>> = HashMap::new();
+    for row in &applied_rows {
+        let ns = row.namespace.as_str();
+        if !expected_by_ns.contains_key(ns) && !applied_by_ns.contains_key(ns) {
+            namespace_order.push(ns);
+        }
+        applied_by_ns.entry(ns).or_default().push(row);
+    }
+
     let qualified = schema.qualify_table(SCHEMA_MIGRATIONS_TABLE)?;
     let insert_sql = format!(
-        "INSERT INTO {qualified} (version, description, checksum_sha256, applied_at) \
-         VALUES ($1, $2, $3, $4)"
+        "INSERT INTO {qualified} (namespace, version, description, checksum_sha256, applied_at) \
+         VALUES ($1, $2, $3, $4, $5)"
     );
     let applied_at = PgTimestamptz::from_epoch_ms(now);
 
-    let mut newly_applied = Vec::with_capacity(pending_records.len());
-    for pending in &pending_records {
-        let Some(mig) = migrations.iter().find(|m| m.version == pending.version) else {
-            continue;
-        };
+    let mut pending_to_run: Vec<&PgMigration> = Vec::new();
+    for ns in namespace_order {
+        let expected_list = expected_by_ns.get(ns).map(Vec::as_slice).unwrap_or(&[]);
+        let applied_list = applied_by_ns.get(ns).map(Vec::as_slice).unwrap_or(&[]);
+        let expected_records: Vec<MigrationRecord> =
+            expected_list.iter().map(|m| m.to_core_record()).collect();
+        let applied_records: Vec<AppliedMigrationRecord> = applied_list
+            .iter()
+            .map(|row| AppliedMigrationRecord {
+                version: row.version,
+                name: row.description.clone(),
+                checksum_sha256: row.checksum_sha256.clone(),
+            })
+            .collect();
+
+        let pending_records = verify_applied_migrations(&expected_records, &applied_records)?;
+        for pending in &pending_records {
+            if let Some(&mig) = expected_list.iter().find(|m| m.version == pending.version) {
+                pending_to_run.push(mig);
+            }
+        }
+    }
+
+    let mut newly_applied = Vec::with_capacity(pending_to_run.len());
+    for mig in pending_to_run {
         sqlx::raw_sql(mig.sql()).execute(&mut *conn).await?;
         sqlx::query(&insert_sql)
+            .bind(mig.namespace())
             .bind(mig.version())
             .bind(mig.description())
             .bind(mig.checksum_sha256())

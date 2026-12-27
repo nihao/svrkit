@@ -85,7 +85,12 @@ pub fn ledger_schema_ddl(schema: &PgSchema) -> Result<String, PgError> {
 /// Returns the schema-qualified [`PgMigration`] creating native PostgreSQL `svrkit-ledger` tables.
 pub fn ledger_migration(schema: &PgSchema, version: i64) -> Result<PgMigration, PgError> {
     let ddl = ledger_schema_ddl(schema)?;
-    Ok(PgMigration::new(version, "svrkit_ledger_v1", ddl))
+    Ok(PgMigration::namespaced(
+        "svrkit_ledger",
+        version,
+        "svrkit_ledger_v1",
+        ddl,
+    ))
 }
 
 #[cfg(test)]

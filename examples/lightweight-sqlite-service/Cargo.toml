@@ -20,7 +20,9 @@ svrkit-core.workspace = true
 svrkit-http.workspace = true
 svrkit-iam = { workspace = true, features = ["identity", "tower", "axum"] }
 svrkit-kit-sqlite.workspace = true
-svrkit-runtime = { workspace = true, features = ["tokio", "outbox", "telemetry"] }
+svrkit-outbox = { workspace = true, features = ["sqlite"] }
+svrkit-runtime = { workspace = true, features = ["tokio", "telemetry"] }
+svrkit-server.workspace = true
 svrkit-sqlite.workspace = true
 svrkit-tower.workspace = true
 tokio.workspace = true

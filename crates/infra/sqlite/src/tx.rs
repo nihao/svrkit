@@ -11,7 +11,7 @@ use crate::error::SqliteError;
 
 /// Capability-inverted transaction environment implemented by [`SqliteTx`] and host transaction
 /// wrappers, extended by infrastructure and mechanism crates via blanket traits
-/// (such as [`crate::SqliteOutboxTxExt`]).
+/// (such as `svrkit_outbox::SqliteOutboxTxExt`).
 pub trait SqliteTxEnv: Send {
     /// Borrows the active SQLite transaction connection.
     fn conn(&mut self) -> &mut SqliteConnection;

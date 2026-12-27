@@ -8,15 +8,30 @@ use std::time::Duration;
 use axum::Router;
 use svrkit_axum::{HttpPolicyConfig, RouterPolicyExt as _};
 use svrkit_runtime::{Lifecycle, ReadinessRegistrationError, ReadinessRegistry};
-use svrkit_server::{Server, ServerError, ServerParts};
+use svrkit_server::{Server, ServerConfig, ServerError, ServerParts, StartupContext};
 use svrkit_sqlite::{
     MigrationReport, SqliteError, SqliteMigration, SqlitePoolHandle, apply_migrations,
-    idempotency_migration, outbox_migration,
+    idempotency_migration,
 };
 use svrkit_tower::RequestContextConfig;
 
 /// Default timeout for the lightweight SQLite readiness probe (`2s`).
 pub const DEFAULT_SQLITE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Registers a [`SqlitePoolHandle`]'s readiness probe and Stage 4 LIFO `pool.close().await` hook
+/// onto `ctx` in a single call.
+pub fn manage_sqlite_pool(
+    ctx: &StartupContext,
+    pool: SqlitePoolHandle,
+    probe_timeout: Duration,
+) -> Result<SqlitePoolHandle, ReadinessRegistrationError> {
+    pool.register_readiness_probe(&ctx.readiness, "sqlite", probe_timeout)?;
+    let close_pool = pool.clone();
+    ctx.on_close(move || async move {
+        close_pool.close().await;
+    });
+    Ok(pool)
+}
 
 /// Errors returned while assembling or starting a [`SqliteServiceApp`].
 #[derive(Debug)]
@@ -83,7 +98,6 @@ where
     version: String,
     pool: SqlitePoolHandle,
     include_idempotency_migration: bool,
-    include_outbox_migration: bool,
     http_policy: HttpPolicyConfig,
     db_probe_timeout: Duration,
     modules: Vec<Box<dyn SqliteAppModule<S>>>,
@@ -95,7 +109,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     /// Creates a new [`SqliteServiceApp`] with production HTTP defaults and the built-in
-    /// `svrkit-sqlite` idempotency (version `1`) and outbox (version `2`) migrations enabled.
+    /// `svrkit-sqlite` idempotency (version `1`) migration enabled.
     #[must_use]
     pub fn new(
         service_name: impl Into<String>,
@@ -107,7 +121,6 @@ where
             version: version.into(),
             pool,
             include_idempotency_migration: true,
-            include_outbox_migration: true,
             http_policy: HttpPolicyConfig::default(),
             db_probe_timeout: DEFAULT_SQLITE_PROBE_TIMEOUT,
             modules: Vec::new(),
@@ -119,13 +132,6 @@ where
     #[must_use]
     pub const fn with_idempotency_migration(mut self, enabled: bool) -> Self {
         self.include_idempotency_migration = enabled;
-        self
-    }
-
-    /// Enables or disables registering the built-in `outbox_jobs` migration (version `2`).
-    #[must_use]
-    pub const fn with_outbox_migration(mut self, enabled: bool) -> Self {
-        self.include_outbox_migration = enabled;
         self
     }
 
@@ -170,16 +176,13 @@ where
         self
     }
 
-    /// Collects all migrations (built-in idempotency/outbox + registered modules + extra
-    /// migrations) sorted by ascending version.
+    /// Collects all migrations (built-in idempotency + registered modules + extra migrations)
+    /// sorted by ascending version.
     #[must_use]
     pub fn collect_migrations(&self) -> Vec<SqliteMigration> {
         let mut all = Vec::new();
         if self.include_idempotency_migration {
             all.push(idempotency_migration(1));
-        }
-        if self.include_outbox_migration {
-            all.push(outbox_migration(2));
         }
         for module in &self.modules {
             all.extend(module.migrations());
@@ -226,11 +229,32 @@ where
         Ok((router, readiness, lifecycle))
     }
 
-    /// Runs migrations, wires [`ReadinessRegistry`] + graceful pool close on shutdown, and serves
+    /// Runs migrations, wires [`ReadinessRegistry`] + Stage 4 pool close on shutdown, and serves
     /// via [`svrkit_server::Server`].
     pub async fn serve(
         self,
         bind: SocketAddr,
+        state: S,
+    ) -> Result<(), ServerError<SqliteKitError>> {
+        self.serve_with_server(Server::new(bind), state).await
+    }
+
+    /// Runs migrations, initializes the server from `config`, wires [`ReadinessRegistry`] +
+    /// Stage 4 pool close on shutdown, and serves via [`svrkit_server::Server`].
+    pub async fn serve_with_config(
+        self,
+        config: &ServerConfig,
+        state: S,
+    ) -> Result<(), ServerError<SqliteKitError>> {
+        let server = Server::from_config(config).map_err(|err| {
+            ServerError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, err))
+        })?;
+        self.serve_with_server(server, state).await
+    }
+
+    async fn serve_with_server(
+        self,
+        server: Server,
         state: S,
     ) -> Result<(), ServerError<SqliteKitError>> {
         self.run_migrations()
@@ -238,10 +262,10 @@ where
             .map_err(|err| ServerError::Build(err.into()))?;
         let pool_for_shutdown = self.pool.clone();
 
-        Server::new(bind)
+        server
             .run(move |ctx| async move {
                 let router = self.build_router_with_readiness(state, &ctx.readiness)?;
-                let parts = ServerParts::from_router(router, ctx.lifecycle).with_after_drain(
+                let parts = ServerParts::from_router(router, ctx.lifecycle).with_on_close(
                     move || async move {
                         pool_for_shutdown.close().await;
                     },

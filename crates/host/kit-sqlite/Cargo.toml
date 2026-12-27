@@ -17,7 +17,7 @@ svrkit-config.workspace = true
 svrkit-core.workspace = true
 svrkit-http.workspace = true
 svrkit-openapi.workspace = true
-svrkit-runtime = { workspace = true, features = ["tokio", "telemetry", "outbox"] }
+svrkit-runtime = { workspace = true, features = ["tokio", "telemetry"] }
 svrkit-server.workspace = true
 svrkit-sqlite.workspace = true
 svrkit-tower.workspace = true
@@ -26,6 +26,7 @@ tokio.workspace = true
 [dev-dependencies]
 serde.workspace = true
 serde_json.workspace = true
+svrkit-outbox = { workspace = true, features = ["sqlite"] }
 tower = { workspace = true, features = ["util"] }
 uuid = { workspace = true, features = ["v7"] }
 

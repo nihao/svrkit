@@ -49,12 +49,12 @@ use svrkit_openapi::{
     OpenApiAuditPolicy, PublicOpenApiPath, ScalarConfig, audit_openapi_31_with_policy,
     audit_security_closure, scalar_docs_router_with_policy,
 };
+use svrkit_outbox::{OutboxTopic, PgOutboxError, pg_outbox_migration};
 use svrkit_pg::{
     AuditEntryDraft, IdempotencyPrincipal, IdempotentTxConfig, IdempotentTxRequest, PgAuditError,
-    PgAuditTxExt as _, PgOutboxError, PgTx, audit_migration, idempotent_write_tx, outbox_migration,
+    PgAuditTxExt as _, PgTx, audit_migration, idempotent_write_tx,
 };
 use svrkit_runtime::EpochClock;
-use svrkit_runtime::outbox::OutboxTopic;
 use svrkit_tower::{
     RateLimitConfig, RateLimitKeyExtractor, ShardedGcraRateLimitLayer, ShardedGcraRateLimiter,
 };
@@ -282,25 +282,16 @@ async fn create_order(
         .get(HEADER_IDEMPOTENCY_KEY)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| {
-            ApiError::new(ApplicationError::bad_request(
+            ApiError::bad_request(
                 "IDEMPOTENCY_KEY_REQUIRED",
                 "Idempotency-Key header is required",
-            ))
+            )
         })?;
-    let idem_key = IdempotencyPolicy::REQUIRED_160_SAFE
-        .parse_key(raw_key)
-        .map_err(|_| {
-            ApiError::new(ApplicationError::bad_request(
-                "INVALID_IDEMPOTENCY_KEY",
-                "Idempotency-Key header is invalid",
-            ))
-        })?;
+    let idem_key = IdempotencyPolicy::REQUIRED_160_SAFE.parse_key(raw_key)?;
 
     let pool = state.pool.as_ref().ok_or_else(|| {
-        ApiError::new(
-            ApplicationError::internal("PG_POOL_UNAVAILABLE", "Database connection unavailable")
-                .with_detail("internal_pg_dsn=postgres://secret:pw@10.0.0.1/enterprise"),
-        )
+        ApiError::internal("PG_POOL_UNAVAILABLE", "Database connection unavailable")
+            .with_detail("internal_pg_dsn=postgres://secret:pw@10.0.0.1/enterprise")
     })?;
 
     let actor_id = principal.id().clone();
@@ -323,17 +314,16 @@ async fn create_order(
         let receipt = execute_order_in_env(tx, &actor_str, &cmd_clone).await?;
         Ok::<_, OrderTxError>(IdempotencyReceipt::with_code(201, receipt))
     })
-    .await
-    .map_err(|err| ApiError::new(ApplicationError::from(err)))?;
+    .await?;
 
     let (receipt, replayed) = match exec {
         IdempotentExecution::Executed(receipt) => (receipt, false),
         IdempotentExecution::Replayed(receipt) => (receipt, true),
         IdempotentExecution::Mismatch => {
-            return Err(ApiError::new(ApplicationError::validation(
+            return Err(ApiError::unprocessable(
                 "IDEMPOTENCY_CONFLICT",
                 "Idempotency-Key was previously used with a different request payload",
-            )));
+            ));
         }
     };
     let status = StatusCode::from_u16(receipt.code).unwrap_or(StatusCode::CREATED);
@@ -461,7 +451,7 @@ impl PgAppModule<EnterpriseState> for OrdersModule {
 
     fn migrations(&self, schema: &PgSchema) -> Result<Vec<PgMigration>, PgError> {
         Ok(vec![
-            outbox_migration(schema, 2)?,
+            pg_outbox_migration(schema, 2)?,
             audit_migration(schema, 3)?,
             workflow_migration(schema, 4)?,
             ledger_migration(schema, 5)?,

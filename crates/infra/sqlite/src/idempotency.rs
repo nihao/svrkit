@@ -48,7 +48,8 @@ CREATE INDEX IF NOT EXISTS idx_idempotency_receipts_expires_at \
 /// Returns the infrastructure [`SqliteMigration`] creating `idempotency_receipts`.
 #[must_use]
 pub fn idempotency_migration(version: i64) -> SqliteMigration {
-    SqliteMigration::new(
+    SqliteMigration::namespaced(
+        "svrkit_sqlite_idempotency",
         version,
         "svrkit_sqlite_idempotency_receipts",
         IDEMPOTENCY_RECEIPTS_DDL,

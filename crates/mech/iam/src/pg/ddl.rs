@@ -144,7 +144,12 @@ pub fn iam_schema_ddl(schema: &PgSchema) -> Result<String, PgError> {
 /// Returns the schema-qualified [`PgMigration`] creating all normalized `svrkit-iam` tables.
 pub fn iam_migration(schema: &PgSchema, version: i64) -> Result<PgMigration, PgError> {
     let ddl = iam_schema_ddl(schema)?;
-    Ok(PgMigration::new(version, "svrkit_iam_v1", ddl))
+    Ok(PgMigration::namespaced(
+        "svrkit_iam",
+        version,
+        "svrkit_iam_v1",
+        ddl,
+    ))
 }
 
 #[cfg(test)]

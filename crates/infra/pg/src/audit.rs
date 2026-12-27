@@ -371,7 +371,8 @@ pub fn audit_log_entries_ddl(schema: &PgSchema) -> Result<String, PgError> {
 /// Returns the infrastructure [`PgMigration`] creating `"{schema}".audit_log_entries`.
 pub fn audit_migration(schema: &PgSchema, version: i64) -> Result<PgMigration, PgError> {
     let ddl = audit_log_entries_ddl(schema)?;
-    Ok(PgMigration::new(
+    Ok(PgMigration::namespaced(
+        "svrkit_pg_audit",
         version,
         "svrkit_pg_audit_log_entries",
         ddl,

@@ -30,14 +30,14 @@ use svrkit_core::{
 };
 use svrkit_http::ProblemPolicy;
 use svrkit_kit_sqlite::prelude::*;
-use svrkit_runtime::EpochClock;
-use svrkit_runtime::outbox::{
+use svrkit_outbox::{
     OutboxDispatchOutcome, OutboxJob, OutboxJobSpec, OutboxStatus, OutboxTopic, OutboxWorker,
-    OutboxWorkerConfig,
+    OutboxWorkerConfig, SqliteOutboxError, SqliteOutboxStore, SqliteOutboxTxExt as _,
+    sqlite_outbox_migration,
 };
+use svrkit_runtime::EpochClock;
 use svrkit_sqlite::{
-    IdempotencyPrincipal, IdempotentTxConfig, IdempotentTxRequest, SqliteOutboxError,
-    SqliteOutboxStore, idempotent_write_tx,
+    IdempotencyPrincipal, IdempotentTxConfig, IdempotentTxRequest, idempotent_write_tx,
 };
 use tower::ServiceExt as _;
 
@@ -270,6 +270,7 @@ async fn sqlite_kit_vertical_slice_http_idempotency_outbox_and_health()
         .with_id_generator(Arc::clone(&id_gen) as Arc<dyn svrkit_core::IdGenerator>);
 
     let app = SqliteServiceApp::new("notes-sqlite", "0.7.0", pool.clone())
+        .with_extra_migrations([sqlite_outbox_migration(2)])
         .with_module(NotesModule)
         .with_http_policy(
             HttpPolicyConfig::default().with_request_context(Some(
@@ -418,7 +419,7 @@ async fn sqlite_tx_context_direct_deref_and_outbox_extension()
     let clock = EpochClock::fixed(EpochMs::from_millis(1_760_000_000_000));
     let pool =
         SqlitePoolHandle::connect(SqlitePoolConfig::in_memory().with_clock(clock.clone())).await?;
-    svrkit_sqlite::apply_migrations(&pool, &[svrkit_sqlite::outbox_migration(1)]).await?;
+    svrkit_sqlite::apply_migrations(&pool, &[sqlite_outbox_migration(1)]).await?;
 
     let mut tx = SqliteTxContext::begin(&pool).await?;
     let one: i64 = sqlx::query_scalar("SELECT 1").fetch_one(&mut *tx).await?;

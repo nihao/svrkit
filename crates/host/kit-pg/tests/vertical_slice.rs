@@ -612,9 +612,9 @@ async fn execute_multi_mechanism_acid_tx(
         AccountBalancePolicy, JournalDraft, NormalBalance, PgLedgerTxExt as _, PostingLine,
     };
     use svrkit_notify::{NotificationMessage, PgNotifyOutboxExt as _};
+    use svrkit_outbox::{OutboxJobSpec, OutboxTopic, PgOutboxTxExt as _};
     use svrkit_payment::PgPaymentTxExt as _;
-    use svrkit_pg::{AuditEntryDraft, PgAuditTxExt as _, PgOutboxTxExt as _, PgTxEnv as _};
-    use svrkit_runtime::outbox::{OutboxJobSpec, OutboxTopic};
+    use svrkit_pg::{AuditEntryDraft, PgAuditTxExt as _, PgTxEnv as _};
 
     // 1. IAM: create actor account inside the shared transaction.
     let _acct = tx
@@ -724,8 +724,9 @@ async fn real_pg_multi_mechanism_single_tx_acid_composition()
 -> Result<(), Box<dyn std::error::Error>> {
     use svrkit_iam::iam_migration;
     use svrkit_ledger::ledger_migration;
+    use svrkit_outbox::pg_outbox_migration;
     use svrkit_payment::payment_migration;
-    use svrkit_pg::{audit_migration, outbox_migration};
+    use svrkit_pg::audit_migration;
 
     let url = std::env::var("SVRKIT_TEST_PG_URL")?;
     let suffix = uuid::Uuid::now_v7().simple().to_string();
@@ -750,7 +751,7 @@ async fn real_pg_multi_mechanism_single_tx_acid_composition()
 
         let migrations = vec![
             idempotency_migration(&schema, 1)?,
-            outbox_migration(&schema, 2)?,
+            pg_outbox_migration(&schema, 2)?,
             audit_migration(&schema, 3)?,
             iam_migration(&schema, 4)?,
             workflow_migration(&schema, 5)?,

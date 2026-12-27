@@ -10,19 +10,17 @@
 
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Extension, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::IntoResponse as _;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use svrkit_axum::Reply;
 use svrkit_axum::headers::HEADER_IDEMPOTENCY_KEY;
 use svrkit_axum::observation::{RequestContext, RequestContextConfig};
-use svrkit_axum::response::conditional::HEADER_IDEMPOTENCY_REPLAYED;
 use svrkit_core::{
     ApplicationError, CommitPhase, IdempotencyPolicy, IdempotencyReceipt, IdempotentExecution,
     RetryClass, SafeDiagnosticError,
@@ -34,14 +32,17 @@ use svrkit_iam::axum::{
     with_identity_auth,
 };
 use svrkit_iam::identity::OwnedIdentityBinding;
+use svrkit_kit_sqlite::manage_sqlite_pool;
 use svrkit_kit_sqlite::prelude::*;
-use svrkit_runtime::EpochClock;
-use svrkit_runtime::outbox::{
-    OutboxDispatchOutcome, OutboxJob, OutboxJobSpec, OutboxTopic, OutboxWorker, OutboxWorkerConfig,
+use svrkit_outbox::{
+    OutboxDispatchOutcome, OutboxJob, OutboxJobSpec, OutboxTopic, OutboxWakeup, OutboxWorker,
+    OutboxWorkerConfig, SqliteOutboxError, SqliteOutboxStore, SqliteOutboxTxExt as _,
+    sqlite_outbox_migration,
 };
+use svrkit_runtime::EpochClock;
+use svrkit_server::{BoxError, RuntimeScope, Server, ServerConfig, ServerParts};
 use svrkit_sqlite::{
-    IdempotencyPrincipal, IdempotentTxConfig, IdempotentTxRequest, SqliteOutboxError,
-    SqliteOutboxStore, idempotent_write_tx,
+    IdempotencyPrincipal, IdempotentTxConfig, IdempotentTxRequest, idempotent_write_tx,
 };
 
 const TOKEN_ISSUER: &str = "https://auth.edge.local";
@@ -51,6 +52,7 @@ const PROBLEM_BASE_URI: &str = "urn:lightweight-sqlite:problem:";
 #[derive(Clone)]
 struct TaskState {
     pool: SqlitePoolHandle,
+    wakeup: OutboxWakeup,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -170,30 +172,23 @@ async fn create_task(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     headers: HeaderMap,
     Json(cmd): Json<CreateTaskRequest>,
-) -> Result<axum::response::Response, ApiError> {
+) -> Result<Reply<CreateTaskResponse>, ApiError> {
     if cmd.title.trim().is_empty() {
-        return Err(ApiError::new(ApplicationError::bad_request(
+        return Err(ApiError::bad_request(
             "EMPTY_TITLE",
             "Task title must not be empty",
-        )));
+        ));
     }
     let raw_key = headers
         .get(HEADER_IDEMPOTENCY_KEY)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| {
-            ApiError::new(ApplicationError::bad_request(
+            ApiError::bad_request(
                 "IDEMPOTENCY_KEY_REQUIRED",
                 "Idempotency-Key header is required",
-            ))
+            )
         })?;
-    let idem_key = IdempotencyPolicy::REQUIRED_160_SAFE
-        .parse_key(raw_key)
-        .map_err(|_| {
-            ApiError::new(ApplicationError::bad_request(
-                "INVALID_IDEMPOTENCY_KEY",
-                "Idempotency-Key header is invalid",
-            ))
-        })?;
+    let idem_key = IdempotencyPolicy::REQUIRED_160_SAFE.parse_key(raw_key)?;
 
     let actor_id = principal.id().clone();
     let req = IdempotentTxRequest::new(
@@ -250,42 +245,35 @@ async fn create_task(
             },
         ))
     })
-    .await
-    .map_err(|err| ApiError::new(ApplicationError::from(err)))?;
+    .await?;
 
     let (receipt, replayed) = match exec {
-        IdempotentExecution::Executed(receipt) => (receipt, false),
+        IdempotentExecution::Executed(receipt) => {
+            state.wakeup.notify();
+            (receipt, false)
+        }
         IdempotentExecution::Replayed(receipt) => (receipt, true),
         IdempotentExecution::Mismatch => {
-            return Err(ApiError::new(ApplicationError::validation(
+            return Err(ApiError::unprocessable(
                 "IDEMPOTENCY_CONFLICT",
                 "Idempotency-Key was previously used with a different request payload",
-            )));
+            ));
         }
     };
     let status = StatusCode::from_u16(receipt.code).unwrap_or(StatusCode::CREATED);
-    let mut resp = (status, Json(receipt.payload)).into_response();
-    if replayed {
-        resp.headers_mut().insert(
-            HEADER_IDEMPOTENCY_REPLAYED,
-            HeaderValue::from_static("true"),
-        );
-    }
-    Ok(resp)
+    Ok(Reply::new(status, receipt.payload).with_idempotency_replayed(replayed))
 }
 
 async fn task_stats(
     State(state): State<TaskState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
 ) -> Result<Json<Value>, ApiError> {
-    let mut tx = SqliteTxContext::begin_read(&state.pool)
-        .await
-        .map_err(|e| ApiError::new(ApplicationError::from(e)))?;
+    let mut tx = SqliteTxContext::begin_read(&state.pool).await?;
     let owned_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE owner_id = ?1")
         .bind(principal.id().as_str())
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| ApiError::new(ApplicationError::from(SqliteError::Database(e))))?;
+        .map_err(SqliteError::Database)?;
     Ok(Json(json!({
         "owner_id": principal.id().as_str(),
         "owned_tasks": owned_count,
@@ -293,9 +281,7 @@ async fn task_stats(
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _ = tracing_subscriber::fmt().json().try_init();
-
+async fn main() -> Result<(), BoxError> {
     let db_uri = std::env::var("SQLITE_URI").unwrap_or_else(|_| ":memory:".to_owned());
     let bind: SocketAddr = std::env::var("BIND_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8081".to_owned())
@@ -304,48 +290,63 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "dev-only-32-byte-sqlite-secret!!".to_owned());
 
     let clock = EpochClock::system();
-    let pool =
-        SqlitePoolHandle::connect(SqlitePoolConfig::new(db_uri).with_clock(clock.clone())).await?;
-    let codec = SignedTokenCodec::new("SQL1", secret.into_bytes())?;
-
-    let app = SqliteServiceApp::new("lightweight-sqlite-service", "0.7.0", pool.clone())
-        .with_module(TasksModule {
-            codec,
-            clock: clock.clone(),
-        })
-        .with_request_context(
-            RequestContextConfig::new()
-                .with_clock(clock.clone())
-                .with_problem_policy(ProblemPolicy::new(PROBLEM_BASE_URI)),
-        );
-    app.run_migrations().await?;
-
-    // Background OutboxWorker pumping due outbox jobs until shutdown.
-    let worker_store = SqliteOutboxStore::new(pool.clone());
-    let worker_cfg = OutboxWorkerConfig::new("sqlite-edge-worker")?.with_batch_size(16);
-    let worker = Arc::new(OutboxWorker::new(
-        worker_store,
-        |job: OutboxJob| async move {
-            tracing::info!(job_id = %job.id, topic = %job.topic.as_str(), "processed outbox task");
-            OutboxDispatchOutcome::Ack
-        },
-        clock,
-        worker_cfg,
-    ));
-    let worker_handle = tokio::spawn({
-        let worker = Arc::clone(&worker);
-        async move {
-            loop {
-                let _ = worker.run_once().await;
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-        }
-    });
+    let server_cfg = ServerConfig::new(bind.to_string());
+    let server = Server::from_config(&server_cfg)?.init_tracing()?;
 
     tracing::info!(%bind, "starting lightweight-sqlite-service");
-    let serve_res = app.serve(bind, TaskState { pool }).await;
-    worker_handle.abort();
-    serve_res?;
+    server
+        .run(move |rt: RuntimeScope| async move {
+            let pool = manage_sqlite_pool(
+                &rt,
+                SqlitePoolHandle::connect(SqlitePoolConfig::new(db_uri).with_clock(clock.clone()))
+                    .await?,
+                Duration::from_secs(2),
+            )?;
+            let codec = SignedTokenCodec::new("SQL1", secret.into_bytes())?;
+            let wakeup = OutboxWakeup::new();
+
+            let app = SqliteServiceApp::new("lightweight-sqlite-service", "0.7.0", pool.clone())
+                .with_extra_migrations([sqlite_outbox_migration(2)])
+                .with_module(TasksModule {
+                    codec,
+                    clock: clock.clone(),
+                })
+                .with_request_context(
+                    RequestContextConfig::new()
+                        .with_clock(clock.clone())
+                        .with_problem_policy(ProblemPolicy::new(PROBLEM_BASE_URI)),
+                );
+            app.run_migrations().await?;
+
+            let worker = OutboxWorker::new(
+                SqliteOutboxStore::new(pool.clone()),
+                |job: OutboxJob| async move {
+                    tracing::info!(
+                        job_id = %job.id,
+                        topic = %job.topic.as_str(),
+                        "processed outbox task"
+                    );
+                    OutboxDispatchOutcome::Ack
+                },
+                clock,
+                OutboxWorkerConfig::new("sqlite-edge-worker")?.with_batch_size(16),
+            )
+            .with_wakeup(wakeup.clone());
+
+            let mut supervisor = rt.supervisor::<BoxError>();
+            rt.spawn_worker(
+                &mut supervisor,
+                "outbox-worker",
+                move |shutdown| async move {
+                    worker.run_until_shutdown(shutdown).await;
+                },
+            );
+
+            let router =
+                app.build_router_with_readiness(TaskState { pool, wakeup }, &rt.readiness)?;
+            Ok(ServerParts::new(router, supervisor))
+        })
+        .await?;
     Ok(())
 }
 
@@ -358,7 +359,7 @@ mod tests {
     use svrkit_core::{DeterministicIdGenerator, EpochMs, EpochSecs};
     use svrkit_iam::PrincipalKind;
     use svrkit_iam::axum::SignedTokenClaims;
-    use svrkit_runtime::outbox::OutboxStatus;
+    use svrkit_outbox::OutboxStatus;
     use svrkit_testing::TestClient;
 
     use super::*;
@@ -393,6 +394,7 @@ mod tests {
         let codec = SignedTokenCodec::new("SQL1", b"sqlite-example-signing-key-32b!!".to_vec())?;
 
         let app = SqliteServiceApp::new("lightweight-sqlite-service", "0.7.0", pool.clone())
+            .with_extra_migrations([sqlite_outbox_migration(2)])
             .with_module(TasksModule {
                 codec: codec.clone(),
                 clock: clock.clone(),
@@ -407,7 +409,10 @@ mod tests {
         let mig_report = app.run_migrations().await?;
         assert_eq!(mig_report.newly_applied, vec![1, 2, 10]);
 
-        let (router, readiness, lifecycle) = app.build_router(TaskState { pool: pool.clone() })?;
+        let (router, readiness, lifecycle) = app.build_router(TaskState {
+            pool: pool.clone(),
+            wakeup: OutboxWakeup::new(),
+        })?;
         let ready_report = readiness.refresh_all().await;
         assert!(ready_report.public.ready);
 

@@ -9,7 +9,7 @@ use svrkit_sqlite::{SqliteError, SqlitePoolHandle, SqliteTx, SqliteTxEnv};
 use svrkit_tower::RequestContext;
 
 /// Host-level SQLite transaction context implementing [`SqliteTxEnv`] so any blanket extension
-/// (such as [`svrkit_sqlite::SqliteOutboxTxExt`]) composes atomically inside a single SQLite
+/// (such as `svrkit_outbox::SqliteOutboxTxExt`) composes atomically inside a single SQLite
 /// transaction alongside application SQL queries.
 pub struct SqliteTxContext<'tx> {
     inner: SqliteTx<'tx>,

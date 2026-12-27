@@ -12,11 +12,26 @@ use svrkit_pg::{
     idempotency_migration,
 };
 use svrkit_runtime::{Lifecycle, ReadinessRegistrationError, ReadinessRegistry};
-use svrkit_server::{Server, ServerError, ServerParts};
+use svrkit_server::{Server, ServerConfig, ServerError, ServerParts, StartupContext};
 use svrkit_tower::RequestContextConfig;
 
 /// Default timeout for the lightweight PostgreSQL readiness probe (`2s`).
 pub const DEFAULT_PG_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Registers a [`PgPoolHandle`]'s readiness probe and Stage 4 LIFO `pool.close().await` hook onto
+/// `ctx` in a single call.
+pub fn manage_pg_pool(
+    ctx: &StartupContext,
+    pool: PgPoolHandle,
+    probe_timeout: Duration,
+) -> Result<PgPoolHandle, ReadinessRegistrationError> {
+    pool.register_readiness_probe(&ctx.readiness, "postgres", probe_timeout)?;
+    let close_pool = pool.clone();
+    ctx.on_close(move || async move {
+        close_pool.close().await;
+    });
+    Ok(pool)
+}
 
 /// Errors returned while assembling or starting a [`PgServiceApp`].
 #[derive(Debug)]
@@ -223,18 +238,39 @@ where
         Ok((router, readiness, lifecycle))
     }
 
-    /// Runs migrations, wires [`ReadinessRegistry`] + graceful pool close on shutdown, and serves
+    /// Runs migrations, wires [`ReadinessRegistry`] + Stage 4 pool close on shutdown, and serves
     /// via [`svrkit_server::Server`].
     pub async fn serve(self, bind: SocketAddr, state: S) -> Result<(), ServerError<PgKitError>> {
+        self.serve_with_server(Server::new(bind), state).await
+    }
+
+    /// Runs migrations, initializes the server from `config`, wires [`ReadinessRegistry`] +
+    /// Stage 4 pool close on shutdown, and serves via [`svrkit_server::Server`].
+    pub async fn serve_with_config(
+        self,
+        config: &ServerConfig,
+        state: S,
+    ) -> Result<(), ServerError<PgKitError>> {
+        let server = Server::from_config(config).map_err(|err| {
+            ServerError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, err))
+        })?;
+        self.serve_with_server(server, state).await
+    }
+
+    async fn serve_with_server(
+        self,
+        server: Server,
+        state: S,
+    ) -> Result<(), ServerError<PgKitError>> {
         self.run_migrations()
             .await
             .map_err(|err| ServerError::Build(err.into()))?;
         let pool_for_shutdown = self.pool.clone();
 
-        Server::new(bind)
+        server
             .run(move |ctx| async move {
                 let router = self.build_router_with_readiness(state, &ctx.readiness)?;
-                let parts = ServerParts::from_router(router, ctx.lifecycle).with_after_drain(
+                let parts = ServerParts::from_router(router, ctx.lifecycle).with_on_close(
                     move || async move {
                         pool_for_shutdown.close().await;
                     },

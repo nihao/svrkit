@@ -9,19 +9,15 @@ use svrkit_core::{
     ApplicationError, CommitPhase, DataIntegrityError, EpochMs, RetryClass, SafeDiagnosticError,
     contains_corrupt_fact,
 };
-use svrkit_runtime::outbox::{
-    OutboxEnqueueOutcome, OutboxFailureAction, OutboxJob, OutboxJobSpec, OutboxRetryPolicy,
-    OutboxStatus, OutboxStore, OutboxTopic, OutboxValidationError, decide_outbox_failure,
-    sanitize_outbox_error, validate_outbox_dedup_key, validate_outbox_owner,
-};
+use svrkit_pg::{PgError, PgMigration, PgPoolHandle, PgSchema, PgTimestamptz, PgTxEnv};
 use uuid::Uuid;
 
-use crate::error::PgError;
-use crate::migrations::PgMigration;
-use crate::pool::PgPoolHandle;
-use crate::schema::PgSchema;
-use crate::timestamp::PgTimestamptz;
-use crate::tx::PgTxEnv;
+use crate::model::{
+    OutboxEnqueueOutcome, OutboxFailureAction, OutboxJob, OutboxJobSpec, OutboxRetryPolicy,
+    OutboxStatus, OutboxTopic, OutboxValidationError, decide_outbox_failure, sanitize_outbox_error,
+    validate_outbox_dedup_key, validate_outbox_owner,
+};
+use crate::worker::OutboxStore;
 
 /// Canonical infrastructure table name for transactional outbox jobs (always schema-qualified).
 pub const OUTBOX_JOBS_TABLE: &str = "outbox_jobs";
@@ -132,7 +128,12 @@ pub fn outbox_jobs_ddl(schema: &PgSchema) -> Result<String, PgError> {
 /// Returns the infrastructure [`PgMigration`] creating `"{schema}".outbox_jobs`.
 pub fn outbox_migration(schema: &PgSchema, version: i64) -> Result<PgMigration, PgError> {
     let ddl = outbox_jobs_ddl(schema)?;
-    Ok(PgMigration::new(version, "svrkit_pg_outbox_jobs", ddl))
+    Ok(PgMigration::namespaced(
+        "svrkit_outbox",
+        version,
+        "svrkit_pg_outbox_jobs",
+        ddl,
+    ))
 }
 
 /// Blanket PostgreSQL extension trait adding `tx.outbox()` to every [`PgTxEnv`] implementation
@@ -406,7 +407,7 @@ fn decode_outbox_row(row: OutboxRow) -> Result<OutboxJob, PgOutboxError> {
 }
 
 /// Pool-backed PostgreSQL outbox store implementing [`OutboxStore`] for
-/// [`svrkit_runtime::outbox::OutboxWorker`].
+/// [`crate::worker::OutboxWorker`].
 #[derive(Debug, Clone)]
 pub struct PgOutboxStore {
     pool: PgPoolHandle,

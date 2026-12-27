@@ -8,18 +8,15 @@ use svrkit_core::{
     ApplicationError, CommitPhase, DataIntegrityError, EpochMs, RetryClass, SafeDiagnosticError,
     contains_corrupt_fact,
 };
-use svrkit_runtime::outbox::{
-    OutboxEnqueueOutcome, OutboxFailureAction, OutboxJob, OutboxJobSpec, OutboxRetryPolicy,
-    OutboxStatus, OutboxStore, OutboxTopic, OutboxValidationError, decide_outbox_failure,
-    sanitize_outbox_error, validate_outbox_dedup_key, validate_outbox_job_id,
-    validate_outbox_owner,
-};
+use svrkit_sqlite::{SqliteError, SqliteMigration, SqlitePoolHandle, SqliteTxEnv};
 use uuid::Uuid;
 
-use crate::error::SqliteError;
-use crate::migrations::SqliteMigration;
-use crate::pool::SqlitePoolHandle;
-use crate::tx::SqliteTxEnv;
+use crate::model::{
+    OutboxEnqueueOutcome, OutboxFailureAction, OutboxJob, OutboxJobSpec, OutboxRetryPolicy,
+    OutboxStatus, OutboxTopic, OutboxValidationError, decide_outbox_failure, sanitize_outbox_error,
+    validate_outbox_dedup_key, validate_outbox_job_id, validate_outbox_owner,
+};
+use crate::worker::OutboxStore;
 
 /// Canonical infrastructure table name for SQLite transactional outbox jobs.
 pub const OUTBOX_JOBS_TABLE: &str = "outbox_jobs";
@@ -60,7 +57,12 @@ CREATE INDEX IF NOT EXISTS idx_outbox_jobs_leased \
 /// Returns the infrastructure [`SqliteMigration`] creating `outbox_jobs`.
 #[must_use]
 pub fn outbox_migration(version: i64) -> SqliteMigration {
-    SqliteMigration::new(version, "svrkit_sqlite_outbox_jobs", OUTBOX_JOBS_DDL)
+    SqliteMigration::namespaced(
+        "svrkit_outbox",
+        version,
+        "svrkit_sqlite_outbox_jobs",
+        OUTBOX_JOBS_DDL,
+    )
 }
 
 /// Errors produced by SQLite transactional outbox operations.
@@ -371,7 +373,7 @@ fn decode_outbox_row(row: OutboxRow) -> Result<OutboxJob, SqliteOutboxError> {
 }
 
 /// Pool-backed SQLite outbox store implementing [`OutboxStore`] for
-/// [`svrkit_runtime::outbox::OutboxWorker`].
+/// [`crate::worker::OutboxWorker`].
 #[derive(Debug, Clone)]
 pub struct SqliteOutboxStore {
     pool: SqlitePoolHandle,
@@ -403,6 +405,25 @@ impl SqliteOutboxStore {
 
 impl OutboxStore for SqliteOutboxStore {
     type Error = SqliteOutboxError;
+
+    /// Probes for due or lease-expired jobs via the concurrent read-only reader pool so idle poll
+    /// ticks never contend on SQLite's `BEGIN IMMEDIATE` writer lock.
+    async fn has_due_jobs(&self, now: EpochMs) -> Result<bool, Self::Error> {
+        let now_ms = now.as_millis();
+        let mut tx = self.pool.begin_read().await?;
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(\
+                 SELECT 1 FROM outbox_jobs \
+                 WHERE (status = 'pending' AND available_at_ms <= ?1) \
+                    OR (status = 'leased' AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?1)\
+             )",
+        )
+        .bind(now_ms)
+        .fetch_one(tx.conn())
+        .await
+        .map_err(SqliteError::Database)?;
+        Ok(exists != 0)
+    }
 
     async fn claim_batch(
         &self,

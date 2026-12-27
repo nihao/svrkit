@@ -1,30 +1,29 @@
 //! Transactional outbox enqueue bridges (`postgres` and `sqlite` optional features) over
-//! [`svrkit_pg::PgOutboxTxExt`] and [`svrkit_sqlite::SqliteOutboxTxExt`].
+//! [`svrkit_outbox::PgOutboxTxExt`] and [`svrkit_outbox::SqliteOutboxTxExt`].
 
 #[cfg(any(feature = "postgres", feature = "sqlite"))]
 use std::future::Future;
 
 use svrkit_core::EpochMs;
-use svrkit_runtime::outbox::{OutboxJobSpec, OutboxTopic};
+use svrkit_outbox::{OutboxJobSpec, OutboxTopic};
 
 use crate::message::{NotificationError, NotificationMessage};
 
 #[cfg(feature = "postgres")]
 use svrkit_core::DataIntegrityError;
 #[cfg(feature = "postgres")]
-use svrkit_pg::{OUTBOX_JOBS_TABLE as PG_OUTBOX_JOBS_TABLE, PgOutboxError, PgOutboxTxExt};
-#[cfg(feature = "postgres")]
-use svrkit_runtime::outbox::OutboxEnqueueOutcome as PgEnqueueOutcome;
+use svrkit_outbox::{
+    OutboxEnqueueOutcome as PgEnqueueOutcome, PG_OUTBOX_JOBS_TABLE, PgOutboxError, PgOutboxTxExt,
+};
 #[cfg(feature = "postgres")]
 use uuid::Uuid;
 
 #[cfg(feature = "sqlite")]
 use svrkit_core::DataIntegrityError as SqliteIntegrityError;
 #[cfg(feature = "sqlite")]
-use svrkit_runtime::outbox::OutboxEnqueueOutcome as SqliteEnqueueOutcome;
-#[cfg(feature = "sqlite")]
-use svrkit_sqlite::{
-    OUTBOX_JOBS_TABLE as SQLITE_OUTBOX_JOBS_TABLE, SqliteOutboxError, SqliteOutboxTxExt,
+use svrkit_outbox::{
+    OutboxEnqueueOutcome as SqliteEnqueueOutcome, SQLITE_OUTBOX_JOBS_TABLE, SqliteOutboxError,
+    SqliteOutboxTxExt,
 };
 
 /// Serializes `message` into a validated [`OutboxJobSpec`] carrying `topic`, `available_at`, and
@@ -135,10 +134,11 @@ mod tests {
     use std::time::Duration;
 
     use svrkit_core::EpochMs;
-    use svrkit_runtime::outbox::{OutboxEnqueueOutcome, OutboxStore as _, OutboxTopic};
-    use svrkit_sqlite::{
-        SqliteOutboxStore, SqlitePoolConfig, SqlitePoolHandle, apply_migrations, outbox_migration,
+    use svrkit_outbox::{
+        OutboxEnqueueOutcome, OutboxStore as _, OutboxTopic, SqliteOutboxStore,
+        sqlite_outbox_migration,
     };
+    use svrkit_sqlite::{SqlitePoolConfig, SqlitePoolHandle, apply_migrations};
 
     use super::*;
 
@@ -146,7 +146,7 @@ mod tests {
     async fn sqlite_outbox_bridge_enqueues_deduplicates_and_roundtrips_dual_body()
     -> Result<(), Box<dyn std::error::Error>> {
         let pool = SqlitePoolHandle::connect(SqlitePoolConfig::new(":memory:")).await?;
-        let migrations = [outbox_migration(1)];
+        let migrations = [sqlite_outbox_migration(1)];
         apply_migrations(&pool, &migrations).await?;
 
         let now = EpochMs::from_millis(1_700_000_000_000);

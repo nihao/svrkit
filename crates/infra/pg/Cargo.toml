@@ -3,7 +3,7 @@ name = "svrkit-pg"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Hardened PostgreSQL pool, PgTxEnv capability inversion, native PgTimestamptz, schema-qualified migrations, idempotency, heartbeat outbox, and sealed hash-chain audit ledger for svrkit"
+description = "Hardened PostgreSQL pool, PgTxEnv capability inversion, native PgTimestamptz, schema-qualified migrations, idempotency, and sealed hash-chain audit ledger for svrkit"
 
 [package.metadata.svrkit]
 role = "infra"
@@ -17,7 +17,7 @@ serde_json.workspace = true
 sqlx = { workspace = true, features = ["postgres", "tls-rustls-ring", "uuid", "json", "rust_decimal"] }
 svrkit-config.workspace = true
 svrkit-core.workspace = true
-svrkit-runtime = { workspace = true, features = ["tokio", "outbox"] }
+svrkit-runtime = { workspace = true, features = ["tokio"] }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

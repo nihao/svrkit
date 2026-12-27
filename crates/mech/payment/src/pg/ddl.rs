@@ -72,7 +72,12 @@ pub fn payment_schema_ddl(schema: &PgSchema) -> Result<String, PgError> {
 /// Returns the schema-qualified [`PgMigration`] creating native PostgreSQL `svrkit-payment` tables.
 pub fn payment_migration(schema: &PgSchema, version: i64) -> Result<PgMigration, PgError> {
     let ddl = payment_schema_ddl(schema)?;
-    Ok(PgMigration::new(version, "svrkit_payment_v1", ddl))
+    Ok(PgMigration::namespaced(
+        "svrkit_payment",
+        version,
+        "svrkit_payment_v1",
+        ddl,
+    ))
 }
 
 #[cfg(test)]

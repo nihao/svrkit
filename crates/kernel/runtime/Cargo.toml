@@ -3,25 +3,21 @@ name = "svrkit-runtime"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Clock, cooperative cancellation, lifecycle, readiness, outbox worker, and task supervision for svrkit"
+description = "Clock, cooperative cancellation, lifecycle, readiness, telemetry, and task supervision for svrkit"
 
 [package.metadata.svrkit]
 role = "kernel"
 pure = false
-pure_modules = ["readiness/state", "outbox/model"]
+pure_modules = ["readiness/state"]
 
 [features]
 default = []
 tokio = ["dep:ring", "dep:tokio", "dep:tokio-util", "dep:tracing"]
-outbox = ["tokio", "dep:serde_json"]
 telemetry = ["dep:tracing", "dep:tracing-subscriber"]
-rustls-ring = ["dep:rustls"]
 
 [dependencies]
 ring = { workspace = true, optional = true }
-rustls = { workspace = true, optional = true }
 serde.workspace = true
-serde_json = { workspace = true, optional = true }
 svrkit-core.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }

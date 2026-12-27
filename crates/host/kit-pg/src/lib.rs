@@ -12,7 +12,7 @@ pub mod app;
 pub mod prelude;
 pub mod tx_context;
 
-pub use app::{DEFAULT_PG_PROBE_TIMEOUT, PgAppModule, PgKitError, PgServiceApp};
+pub use app::{DEFAULT_PG_PROBE_TIMEOUT, PgAppModule, PgKitError, PgServiceApp, manage_pg_pool};
 pub use tx_context::PgTxContext;
 
 pub use svrkit_axum as axum_http;

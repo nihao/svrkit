@@ -86,6 +86,55 @@ impl SqliteError {
             _ => false,
         }
     }
+
+    /// Returns `true` when this error is a SQLite `UNIQUE` or `PRIMARY KEY` constraint violation
+    /// (`SQLITE_CONSTRAINT_UNIQUE` `2067` or `SQLITE_CONSTRAINT_PRIMARYKEY` `1555`).
+    #[must_use]
+    pub fn is_unique_violation(&self) -> bool {
+        match self {
+            Self::Database(sqlx::Error::Database(db_err)) => {
+                db_err.is_unique_violation()
+                    || db_err
+                        .code()
+                        .is_some_and(|c| matches!(c.as_ref(), "2067" | "1555"))
+            }
+            _ => false,
+        }
+    }
+
+    /// Maps a SQLite unique constraint violation into a domain [`ApplicationError`] (for example
+    /// `409 Conflict`), passing all other errors through `Into<ApplicationError>`.
+    #[must_use]
+    pub fn on_unique_violation<F>(self, map: F) -> ApplicationError
+    where
+        F: FnOnce() -> ApplicationError,
+    {
+        if self.is_unique_violation() {
+            map()
+        } else {
+            self.into()
+        }
+    }
+}
+
+/// Checked column decoder converting a persisted SQLite `INTEGER` (`i64`) into `Dst` (`i16`,
+/// `u16`, `u32`, `u64`, etc.), failing closed with [`SqliteError::DataIntegrity`]
+/// (`500 DATA_INTEGRITY_VIOLATION`) if negative or out of range.
+pub fn decode_checked_int<Dst>(
+    table: &'static str,
+    column: &'static str,
+    value: i64,
+) -> Result<Dst, SqliteError>
+where
+    Dst: TryFrom<i64>,
+{
+    Dst::try_from(value).map_err(|_| {
+        SqliteError::DataIntegrity(DataIntegrityError::new(
+            table,
+            column,
+            format!("persisted integer `{value}` out of range for target type"),
+        ))
+    })
 }
 
 impl SafeDiagnosticError for SqliteError {

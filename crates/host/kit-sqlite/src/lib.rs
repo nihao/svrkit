@@ -6,13 +6,16 @@
 //! # Non-Goals
 //! - Zero normal dependencies on `crates/mech/*` or `crates/providers/*` (`R7` Lean Kit Rule).
 //! - Extensions compose orthogonally at the application boundary via `svrkit_sqlite::SqliteTxEnv`
-//!   blanket traits (such as [`svrkit_sqlite::SqliteOutboxTxExt`]).
+//!   blanket traits (such as `svrkit_outbox::SqliteOutboxTxExt`).
 
 pub mod app;
 pub mod prelude;
 pub mod tx_context;
 
-pub use app::{DEFAULT_SQLITE_PROBE_TIMEOUT, SqliteAppModule, SqliteKitError, SqliteServiceApp};
+pub use app::{
+    DEFAULT_SQLITE_PROBE_TIMEOUT, SqliteAppModule, SqliteKitError, SqliteServiceApp,
+    manage_sqlite_pool,
+};
 pub use tx_context::SqliteTxContext;
 
 pub use svrkit_axum as axum_http;

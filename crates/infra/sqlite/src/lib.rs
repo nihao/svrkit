@@ -10,20 +10,16 @@
 //! - [`migrations`]: `_schema_migrations` verified via `svrkit-core`.
 //! - [`idempotency`]: principal-scoped `idempotency_receipts` with `expires_at_ms` TTL index,
 //!   purging, and Rust 2024 `AsyncFnMut` [`idempotent_write_tx`].
-//! - [`outbox`]: lightweight `outbox_jobs` implementing [`svrkit_runtime::outbox::OutboxStore`]
-//!   with `renew_lease` heartbeats and [`SqliteOutboxTxExt`].
 //!
 //! # Non-Goals
 //! - Zero HTTP/Axum dependencies (`R2`).
-//! - Owns ONLY infrastructure tables (`_schema_migrations`, `idempotency_receipts`,
-//!   `outbox_jobs`) (`R5`).
+//! - Owns ONLY infrastructure tables (`_schema_migrations`, `idempotency_receipts`) (`R5`).
 
 pub mod code;
 pub mod config;
 pub mod error;
 pub mod idempotency;
 pub mod migrations;
-pub mod outbox;
 pub mod pool;
 pub mod tx;
 pub mod uri;
@@ -36,19 +32,16 @@ pub use config::{
     DEFAULT_ACQUIRE_TIMEOUT, DEFAULT_BUSY_TIMEOUT, DEFAULT_MAX_READ_CONNECTIONS,
     DEFAULT_WAL_AUTOCHECKPOINT, SqlitePoolConfig, SqliteSynchronous,
 };
-pub use error::{SqliteError, classify_sqlite_error};
+pub use error::{SqliteError, classify_sqlite_error, decode_checked_int};
 pub use idempotency::{
     DEFAULT_IDEMPOTENCY_TTL, DEFAULT_IDEMPOTENT_TX_MAX_ATTEMPTS, IDEMPOTENCY_RECEIPTS_DDL,
     IDEMPOTENCY_RECEIPTS_TABLE, IdempotencyPrincipal, IdempotentTxConfig, IdempotentTxRequest,
     idempotency_migration, idempotent_write_tx, purge_expired_idempotency_receipts,
 };
 pub use migrations::{
-    AppliedSqliteMigration, MigrationReport, SCHEMA_MIGRATIONS_TABLE, SqliteMigration,
-    apply_migrations, apply_migrations_in_conn, ensure_migrations_table, load_applied_migrations,
-};
-pub use outbox::{
-    OUTBOX_JOBS_DDL, OUTBOX_JOBS_TABLE, SqliteOutboxError, SqliteOutboxRepo, SqliteOutboxStore,
-    SqliteOutboxTxExt, outbox_migration,
+    AppliedSqliteMigration, DEFAULT_MIGRATION_NAMESPACE, MigrationReport, SCHEMA_MIGRATIONS_TABLE,
+    SqliteMigration, apply_migrations, apply_migrations_in_conn, ensure_migrations_table,
+    load_applied_migrations,
 };
 pub use pool::{ResolvedSqliteOptions, SqlitePoolHandle, resolve_connect_options};
 pub use tx::{SqliteTx, SqliteTxEnv};

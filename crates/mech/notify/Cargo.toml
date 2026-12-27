@@ -13,15 +13,13 @@ io_modules = ["outbox"]
 [features]
 default = []
 postgres = [
-    "dep:svrkit-pg",
-    "dep:svrkit-runtime",
-    "svrkit-runtime/outbox",
+    "dep:svrkit-outbox",
+    "svrkit-outbox/postgres",
     "dep:uuid",
 ]
 sqlite = [
-    "dep:svrkit-sqlite",
-    "dep:svrkit-runtime",
-    "svrkit-runtime/outbox",
+    "dep:svrkit-outbox",
+    "svrkit-outbox/sqlite",
 ]
 
 [dependencies]
@@ -31,12 +29,11 @@ svrkit-core.workspace = true
 svrkit-http.workspace = true
 thiserror.workspace = true
 
-svrkit-pg = { workspace = true, optional = true }
-svrkit-runtime = { workspace = true, optional = true }
-svrkit-sqlite = { workspace = true, optional = true }
+svrkit-outbox = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
+svrkit-sqlite.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]
