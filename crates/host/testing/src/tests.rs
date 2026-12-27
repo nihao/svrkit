@@ -1200,3 +1200,20 @@ async fn assert_problem_panics_with_helpful_message_on_code_mismatch() {
     let resp = client.get("/err").send().await;
     let _ = resp.assert_problem(StatusCode::NOT_FOUND, "WRONG_CODE");
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn open_in_memory_db_uses_svrkit_sqlite_and_shares_context_clock()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ctx = TestContext::new(1_760_000_000_000);
+    let db = ctx.open_in_memory_db().await?;
+    assert!(db.is_in_memory());
+    assert_eq!(db.clock().now_ms().as_millis(), 1_760_000_000_000);
+
+    ctx.advance_clock(Duration::from_secs(45));
+    assert_eq!(db.clock().now_ms().as_millis(), 1_760_000_045_000);
+
+    db.check_ready().await?;
+    db.close().await;
+    Ok(())
+}

@@ -46,7 +46,6 @@ const INFRA_TABLES: &[&str] = &[
     "idempotency_receipts",
     "outbox_jobs",
     "audit_log_entries",
-    "db_sequences",
 ];
 const NEUTRALITY_TERMS: &[&str] = &[
     "tproject",
@@ -74,11 +73,11 @@ pub fn audit_workspace_sources(root: &Path, metadata: &CargoMetadata) -> Result<
         let mut rs_files = Vec::new();
         collect_files_with_ext(&src_dir, "rs", &mut rs_files)?;
         let is_core = pkg.name == "svrkit-core";
-        let is_infra_db = matches!(
+        let is_infra_db = matches!(pkg.name.as_str(), "svrkit-pg" | "svrkit-sqlite");
+        let is_pg_hygiene = matches!(
             pkg.name.as_str(),
-            "svrkit-db" | "svrkit-pg" | "svrkit-sqlite"
+            "svrkit-pg" | "svrkit-iam" | "svrkit-ledger" | "svrkit-payment" | "svrkit-workflow"
         );
-        let is_pg_hygiene = matches!(pkg.name.as_str(), "svrkit-pg" | "svrkit-workflow");
 
         for file in rs_files {
             if file.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
@@ -217,7 +216,10 @@ impl<'ast> Visit<'ast> for FileAuditor<'_> {
     }
 
     fn visit_attribute(&mut self, attr: &'ast Attribute) {
-        check_doc_attr(attr, self.rel_path, self.errors);
+        if attr.path().is_ident("doc") {
+            check_doc_attr(attr, self.rel_path, self.errors);
+            return;
+        }
         visit::visit_attribute(self, attr);
     }
 
@@ -270,25 +272,47 @@ impl<'ast> Visit<'ast> for FileAuditor<'_> {
 
     fn visit_expr_lit(&mut self, expr_lit: &'ast ExprLit) {
         if let Lit::Str(lit) = &expr_lit.lit {
-            let val = lit.value();
-            let line = lit.span().start().line;
-            check_neutrality(&val, self.rel_path, line, "literal", self.errors);
-            if self.is_infra_db || self.is_pg_hygiene {
-                check_sql_hygiene(
-                    &val,
-                    self.rel_path,
-                    line,
-                    self.is_infra_db,
-                    self.is_pg_hygiene,
-                    self.errors,
-                );
-            }
+            self.audit_str_lit(&lit.value(), lit.span().start().line);
         }
         visit::visit_expr_lit(self, expr_lit);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.scan_macro_tokens(mac.tokens.clone());
+        visit::visit_macro(self, mac);
     }
 }
 
 impl FileAuditor<'_> {
+    fn audit_str_lit(&mut self, val: &str, line: usize) {
+        check_neutrality(val, self.rel_path, line, "literal", self.errors);
+        if self.is_infra_db || self.is_pg_hygiene {
+            check_sql_hygiene(
+                val,
+                self.rel_path,
+                line,
+                self.is_infra_db,
+                self.is_pg_hygiene,
+                self.errors,
+            );
+        }
+    }
+
+    fn scan_macro_tokens(&mut self, stream: TokenStream) {
+        for tt in stream {
+            match tt {
+                TokenTree::Group(g) => self.scan_macro_tokens(g.stream()),
+                TokenTree::Literal(lit) => {
+                    if let Ok(Lit::Str(str_lit)) =
+                        syn::parse2::<Lit>(TokenTree::Literal(lit).into())
+                    {
+                        self.audit_str_lit(&str_lit.value(), str_lit.span().start().line);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     fn check_path(&mut self, segs: &[String], line: usize) {
         let first = segs.first().map(String::as_str).unwrap_or("");
         let second = segs.get(1).map(String::as_str).unwrap_or("");
@@ -466,7 +490,9 @@ fn check_sql_hygiene(
                 "UPDATE"
                     if i == 0
                         || !toks.get(i - 1).is_some_and(|t| {
-                            t.eq_ignore_ascii_case("FOR") || t.eq_ignore_ascii_case("ON")
+                            t.eq_ignore_ascii_case("FOR")
+                                || t.eq_ignore_ascii_case("ON")
+                                || t.eq_ignore_ascii_case("DO")
                         }) =>
                 {
                     toks.get(i + 1).copied()

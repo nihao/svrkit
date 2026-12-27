@@ -11,7 +11,7 @@ pure = false
 
 [features]
 default = []
-sqlite = ["dep:svrkit-db", "svrkit-db/sqlite"]
+sqlite = ["dep:svrkit-sqlite"]
 
 [dependencies]
 axum.workspace = true
@@ -22,7 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 svrkit-axum.workspace = true
 svrkit-core.workspace = true
-svrkit-db = { workspace = true, optional = true }
+svrkit-sqlite = { workspace = true, optional = true }
 svrkit-http.workspace = true
 svrkit-http-client.workspace = true
 svrkit-runtime = { workspace = true, features = ["tokio"] }

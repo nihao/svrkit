@@ -375,10 +375,7 @@ pub fn verify_cargo_tree_isolation(root: &Path, metadata: &CargoMetadata) -> Res
     }
     const DB_HTTP_FORBIDDEN: &[&str] = &["axum", "svrkit-http", "svrkit-axum"];
     for pkg in workspace_packages(metadata) {
-        if matches!(
-            pkg.name.as_str(),
-            "svrkit-db" | "svrkit-pg" | "svrkit-sqlite"
-        ) {
+        if matches!(pkg.name.as_str(), "svrkit-pg" | "svrkit-sqlite") {
             check_tree_forbids(root, &pkg.name, &["--all-features"], DB_HTTP_FORBIDDEN)?;
         }
     }

@@ -336,7 +336,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --all-featur
 
 ### 条件 PostgreSQL 真实实例测试（一次性库纪律）
 
-[crates/infra/db/tests/postgres.rs](crates/infra/db/tests/postgres.rs) 及各持久化机制包的 `tests/postgres_contracts.rs`（`svrkit-iam`、`svrkit-ledger`、`svrkit-payment`、`svrkit-workflow`）均标记 `#[ignore = "requires SVRKIT_TEST_PG_URL"]`。测试会创建并清理临时 schema 与角色，**必须仅指向专门的一次性测试数据库，严禁指向共享或生产库**：
+[crates/infra/pg/tests/postgres.rs](crates/infra/pg/tests/postgres.rs)、[crates/host/kit-pg/tests/vertical_slice.rs](crates/host/kit-pg/tests/vertical_slice.rs) 及各持久化机制包的 `tests/postgres_contracts.rs`（`svrkit-iam`、`svrkit-ledger`、`svrkit-payment`、`svrkit-workflow`）均标记 `#[ignore = "requires SVRKIT_TEST_PG_URL"]`。测试会创建并清理临时 schema 与角色，**必须仅指向专门的一次性测试数据库，严禁指向共享或生产库**：
 
 ```bash
 SVRKIT_TEST_PG_URL="postgres://postgres:postgres@127.0.0.1:5432/svrkit_disposable_test" \

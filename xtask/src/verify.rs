@@ -6,21 +6,20 @@ use std::path::Path;
 use crate::{PG_URL_ENV, log_out, owned, run_cargo_output, run_check_arch};
 
 const PG_GATE_TARGETS: &[(&str, &[&str], &str)] = &[
-    ("svrkit-db", &["--all-features"], "postgres"),
-    ("svrkit-pg", &["--all-features"], "postgres"),
+    ("svrkit-pg", &[], "postgres"),
     (
         "svrkit-iam",
-        &["--features", "identity,access,postgres,testing"],
+        &["--features", "postgres"],
         "postgres_contracts",
     ),
     (
         "svrkit-ledger",
-        &["--features", "postgres,testing"],
+        &["--features", "postgres"],
         "postgres_contracts",
     ),
     (
         "svrkit-payment",
-        &["--features", "postgres,testing"],
+        &["--features", "postgres"],
         "postgres_contracts",
     ),
     (
@@ -28,7 +27,7 @@ const PG_GATE_TARGETS: &[(&str, &[&str], &str)] = &[
         &["--features", "postgres"],
         "postgres_contracts",
     ),
-    ("svrkit-kit-pg", &["--all-features"], "vertical_slice"),
+    ("svrkit-kit-pg", &[], "vertical_slice"),
 ];
 
 pub fn run_verify(skip_matrix: bool) -> Result<(), String> {

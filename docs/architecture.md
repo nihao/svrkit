@@ -218,9 +218,9 @@ crates/mech/iam/src/
 
 ### 6.3 持久化契约、所有权与 PG 一次性库纪律
 
-- **`svrkit-db`**（[crates/infra/db/src/lib.rs](../crates/infra/db/src/lib.rs)）：100% `sqlx 0.8` 统一数据库基座，支持正交开启 `sqlite` 与 `postgres`。SQLite 文件模式维护 `1` 专用 `IMMEDIATE` 写池 + `N` 只读 WAL 池（`PRAGMA query_only = ON`），`:memory:` 退化为单连接保活池；PostgreSQL 硬化池强制 `SET search_path = pg_catalog, "{app_schema}"`（或纯 `pg_catalog`）与超时钳制及 `after_release` 脏连接驱逐。仅保留 `_schema_migrations`、`idempotency_receipts` 与可选 `outbox_jobs` 三张基础设施表，共享同一个 `&mut DbTx` 支撑跨业务表与多机制单事务原子提交。
+- **`svrkit-pg` / `svrkit-sqlite`**（[crates/infra/pg/src/lib.rs](../crates/infra/pg/src/lib.rs) / [crates/infra/sqlite/src/lib.rs](../crates/infra/sqlite/src/lib.rs)）：面向 PostgreSQL 与 SQLite 的独立硬化基座。`svrkit-sqlite` 维护 `1` 专用 `IMMEDIATE` 写池 + `N` 只读 WAL 池（`PRAGMA query_only = ON`）与隔离共享内存池；`svrkit-pg` 提供硬化池、`PgTxEnv` 能力反转、原生 `PgTimestamptz`、Schema 限定迁移器、幂等收据、心跳 Outbox 与防篡改审计账本。基础设施表仅限 `_schema_migrations`、`idempotency_receipts`、`outbox_jobs` 与 `audit_log_entries`。
 - **三态重试分类**：`DataIntegrityError` 首行短路为 `RetryClass::Permanent`；提交期不确定失败归类 `RetryClass::UnknownOutcome`，严禁盲重试。
-- **PG 一次性测试库纪律**：`xtask verify` 在注入 `SVRKIT_TEST_PG_URL` 时通过表驱动 `PG_GATE_TARGETS` 覆盖全部 5 个 PG 契约目标：`svrkit-db --all-features`、`svrkit-iam --features identity,access,postgres,testing`、`svrkit-ledger --features postgres,testing`、`svrkit-payment --features postgres,testing`、`svrkit-workflow --features postgres,testing`。所有测试必须仅指向专用一次性测试数据库；未设变量时显式记为 `skipped (SVRKIT_TEST_PG_URL unset)`。
+- **PG 一次性测试库纪律**：`xtask verify` 在注入 `SVRKIT_TEST_PG_URL` 时通过表驱动 `PG_GATE_TARGETS` 覆盖全部 6 个 PG 契约目标：`svrkit-pg --test postgres`、`svrkit-iam --features postgres --test postgres_contracts`、`svrkit-ledger --features postgres --test postgres_contracts`、`svrkit-payment --features postgres --test postgres_contracts`、`svrkit-workflow --features postgres --test postgres_contracts`、`svrkit-kit-pg --test vertical_slice`。所有测试必须仅指向专用一次性测试数据库；未设变量时显式记为 `skipped (SVRKIT_TEST_PG_URL unset)`。
 
 ### 6.4 出站传输、OIDC、LLM、对象存储与 MCP 安全边界
 

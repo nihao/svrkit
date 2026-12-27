@@ -2469,22 +2469,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "svrkit-db"
-version = "0.7.0"
-dependencies = [
- "serde",
- "serde_json",
- "sqlx",
- "svrkit-config",
- "svrkit-core",
- "svrkit-runtime",
- "tempfile",
- "thiserror 2.0.24",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "svrkit-http"
 version = "0.7.0"
 dependencies = [
@@ -2789,11 +2773,11 @@ dependencies = [
  "serde_json",
  "svrkit-axum",
  "svrkit-core",
- "svrkit-db",
  "svrkit-http",
  "svrkit-http-client",
  "svrkit-iam",
  "svrkit-runtime",
+ "svrkit-sqlite",
  "thiserror 2.0.24",
  "tokio",
  "tower",

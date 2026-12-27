@@ -10,7 +10,7 @@
 //!
 //! # Non-Goals
 //! - Zero local `*Store` trait or `*PoolStore` / `MemoryWorkflowStore` boilerplate (`R3/R4`).
-//! - Zero dependency on `svrkit-db`, `sqlite`, or any other mechanism/provider crate.
+//! - Zero dependency on `svrkit-sqlite`, HTTP/Axum crates, or any other mechanism/provider crate.
 
 pub mod approval;
 pub mod fsm;
