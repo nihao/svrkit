@@ -94,10 +94,14 @@ impl fmt::Display for SigV4Method {
 }
 
 /// Bucket addressing mode for S3-compatible endpoints.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum S3AddressingStyle {
-    /// Auto-detects path-style for bare `s3.*` / `*.r2.cloudflarestorage.com` endpoints
-    /// and otherwise relies on the endpoint path or virtual-hosted hostname.
+    /// Uses virtual-hosted style ONLY when the endpoint host already carries `{bucket}.` on a
+    /// standard AWS S3 or Cloudflare R2 virtual-hostable domain (no custom port, IP literal,
+    /// `localhost`, or non-empty base path). Uses path-style `/{bucket}/{key}` for MinIO,
+    /// IP literals, `localhost`, custom ports, bare AWS/R2 endpoints, and custom S3-compatible
+    /// hosts so `/{bucket}` is never silently dropped.
     #[default]
     Auto,
     /// Always includes `/{bucket}` in the canonical request path.
@@ -1005,6 +1009,35 @@ pub fn redact_endpoint_for_debug(url: &str) -> String {
     }
 }
 
+fn is_auto_virtual_hosted_endpoint(host: &str, host_without_port: &str, bucket: &str) -> bool {
+    if bucket.is_empty() || host != host_without_port {
+        return false;
+    }
+    if host_without_port == "localhost"
+        || host_without_port.ends_with(".localhost")
+        || host_without_port.starts_with('[')
+        || host_without_port.parse::<core::net::IpAddr>().is_ok()
+    {
+        return false;
+    }
+
+    let bucket_lower = bucket.to_ascii_lowercase();
+    let Some(suffix) = host_without_port
+        .strip_prefix(&bucket_lower)
+        .and_then(|rest| rest.strip_prefix('.'))
+    else {
+        return false;
+    };
+
+    let is_aws_s3 = suffix == "s3.amazonaws.com"
+        || ((suffix.starts_with("s3.") || suffix.starts_with("s3-"))
+            && (suffix.ends_with(".amazonaws.com") || suffix.ends_with(".amazonaws.com.cn")));
+    let is_cloudflare_r2 = suffix.ends_with(".r2.cloudflarestorage.com")
+        && suffix.len() > ".r2.cloudflarestorage.com".len();
+
+    is_aws_s3 || is_cloudflare_r2
+}
+
 fn build_canonical_uri(
     host: &str,
     base_path: &str,
@@ -1023,11 +1056,8 @@ fn build_canonical_uri(
         S3AddressingStyle::VirtualHosted => false,
         S3AddressingStyle::Auto => {
             !bucket.is_empty()
-                && base_path.is_empty()
-                && !host_without_port.starts_with(&format!("{bucket}."))
-                && (host_without_port.ends_with(".r2.cloudflarestorage.com")
-                    || host_without_port.starts_with("s3.")
-                    || host_without_port == "s3.amazonaws.com")
+                && !(base_path.is_empty()
+                    && is_auto_virtual_hosted_endpoint(host, host_without_port, bucket))
         }
     };
 
@@ -1176,5 +1206,138 @@ mod tests {
                 .contains("/us-east-1/sts/aws4_request")
         );
         assert_ne!(s3.signature(), custom.signature());
+    }
+
+    #[test]
+    fn auto_addressing_style_preserves_bucket_for_minio_loopback_and_custom_endpoints() {
+        let sign_url = |endpoint: &str, bucket: &str, style: S3AddressingStyle| {
+            sign_headers_unix(&SignHeadersUnixParams {
+                method: SigV4Method::Get,
+                endpoint_base_url: endpoint,
+                bucket,
+                target: SigV4Target::Object("dir/file.bin"),
+                region: "us-east-1",
+                access_key_id: "AKIAIOSFODNN7EXAMPLE",
+                secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                session_token: None,
+                addressing_style: style,
+                query_params: &[],
+                extra_headers: &[],
+                payload: SigV4Payload::Empty,
+                now_unix_secs: EpochSecs::from_secs(1_700_000_000),
+            })
+            .expect("sign headers")
+            .url()
+            .to_owned()
+        };
+
+        // MinIO with custom port must NEVER drop /{bucket} (even if bucket == "minio").
+        assert_eq!(
+            sign_url(
+                "https://minio.internal:9000",
+                "artifacts",
+                S3AddressingStyle::Auto
+            ),
+            "https://minio.internal:9000/artifacts/dir/file.bin"
+        );
+        assert_eq!(
+            sign_url(
+                "https://minio.internal:9000",
+                "minio",
+                S3AddressingStyle::Auto
+            ),
+            "https://minio.internal:9000/minio/dir/file.bin"
+        );
+
+        // IPv4, IPv6, and localhost must ALWAYS use path-style.
+        assert_eq!(
+            sign_url("http://127.0.0.1:9000", "demo", S3AddressingStyle::Auto),
+            "http://127.0.0.1:9000/demo/dir/file.bin"
+        );
+        assert_eq!(
+            sign_url("http://[::1]:9000", "demo", S3AddressingStyle::Auto),
+            "http://[::1]:9000/demo/dir/file.bin"
+        );
+        assert_eq!(
+            sign_url("http://localhost:9000", "demo", S3AddressingStyle::Auto),
+            "http://localhost:9000/demo/dir/file.bin"
+        );
+
+        // Custom S3-compatible domain without virtual-hosted AWS/R2 host uses path-style in Auto,
+        // while explicit VirtualHosted still omits /{bucket}.
+        assert_eq!(
+            sign_url("https://oss.example.com", "media", S3AddressingStyle::Auto),
+            "https://oss.example.com/media/dir/file.bin"
+        );
+        assert_eq!(
+            sign_url(
+                "https://oss.example.com",
+                "media",
+                S3AddressingStyle::VirtualHosted
+            ),
+            "https://oss.example.com/dir/file.bin"
+        );
+
+        // AWS S3: bare endpoint uses path-style; bucket-prefixed virtual-hosted uses host bucket.
+        assert_eq!(
+            sign_url(
+                "https://s3.us-east-1.amazonaws.com",
+                "my-bucket",
+                S3AddressingStyle::Auto
+            ),
+            "https://s3.us-east-1.amazonaws.com/my-bucket/dir/file.bin"
+        );
+        assert_eq!(
+            sign_url(
+                "https://my-bucket.s3.amazonaws.com",
+                "my-bucket",
+                S3AddressingStyle::Auto
+            ),
+            "https://my-bucket.s3.amazonaws.com/dir/file.bin"
+        );
+        assert_eq!(
+            sign_url(
+                "https://my-bucket.s3.us-east-1.amazonaws.com",
+                "my-bucket",
+                S3AddressingStyle::Auto
+            ),
+            "https://my-bucket.s3.us-east-1.amazonaws.com/dir/file.bin"
+        );
+
+        // Cloudflare R2: bare endpoint and bucket-path endpoint use path-style; bucket subdomain
+        // uses virtual-hosted.
+        assert_eq!(
+            sign_url(
+                "https://acct123.r2.cloudflarestorage.com",
+                "media-bucket",
+                S3AddressingStyle::Auto
+            ),
+            "https://acct123.r2.cloudflarestorage.com/media-bucket/dir/file.bin"
+        );
+        assert_eq!(
+            sign_url(
+                "https://acct123.r2.cloudflarestorage.com/media-bucket",
+                "media-bucket",
+                S3AddressingStyle::Auto
+            ),
+            "https://acct123.r2.cloudflarestorage.com/media-bucket/dir/file.bin"
+        );
+        assert_eq!(
+            sign_url(
+                "https://media-bucket.acct123.r2.cloudflarestorage.com",
+                "media-bucket",
+                S3AddressingStyle::Auto
+            ),
+            "https://media-bucket.acct123.r2.cloudflarestorage.com/dir/file.bin"
+        );
+
+        // Serde round-trip for S3AddressingStyle.
+        let parsed: S3AddressingStyle =
+            serde_json::from_str("\"path_style\"").expect("deserialize");
+        assert_eq!(parsed, S3AddressingStyle::PathStyle);
+        assert_eq!(
+            serde_json::to_string(&S3AddressingStyle::VirtualHosted).expect("serialize"),
+            "\"virtual_hosted\""
+        );
     }
 }

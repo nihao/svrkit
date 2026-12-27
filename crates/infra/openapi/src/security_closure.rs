@@ -1,4 +1,4 @@
-//! Pure OpenAPI 3.1 security closure verifier (`SK-AR-02`).
+//! Pure OpenAPI 3.1 / 3.2 security closure verifier (`SK-AR-02`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,18 +9,25 @@ use crate::model::{
     SecurityAuditIssue, SecurityScope,
 };
 
-use crate::canonical_json::{resolve_local_ref_chain, sorted_object_entries};
+use crate::canonical_json::{
+    parse_local_json_pointer, resolve_json_pointer_tokens, resolve_local_ref_chain,
+    sorted_object_entries,
+};
 
 const VALID_API_KEY_LOCATIONS: [&str; 3] = ["query", "header", "cookie"];
 
-/// Audits OpenAPI 3.1 security closure against an explicit `public_paths` allowlist.
+/// Audits OpenAPI 3.1 / 3.2 security closure against an explicit `public_paths` allowlist.
 ///
-/// Enforces full OpenAPI 3.1 security semantics:
+/// Enforces full OpenAPI security semantics without bypasses:
+/// - Resolves Path Item `$ref` chains against `#/components/pathItems/...` (with cycle detection
+///   and sibling merging), failing closed on cyclic, dangling, external, or non-object targets
+/// - Audits all fixed OpenAPI 3.1 / 3.2 HTTP methods (including `"query"`) as well as OpenAPI 3.2
+///   `"additionalOperations"` maps
 /// - Top-level `security` inheritance and operation-level `security` override
 /// - Explicit anonymous `security: []` and optional-auth `{}` OR branches
 /// - Conjunction (AND) of multiple schemes inside a single Security Requirement Object and
 ///   disjunction (OR) across array elements
-/// - Every referenced security scheme must have a valid OpenAPI 3.1 declaration in
+/// - Every referenced security scheme must have a valid OpenAPI declaration in
 ///   `components.securitySchemes`
 /// - Rejects non-array or malformed `security` definitions
 /// - Rejects any operation allowing anonymous access that is absent from `public_paths`
@@ -64,25 +71,42 @@ pub fn audit_security_closure(
         }
     };
 
-    let allowlist: BTreeSet<(OpenApiHttpMethod, &str)> = public_paths
-        .iter()
-        .map(|entry| (entry.method(), entry.path()))
-        .collect();
-    let mut seen_operations: BTreeSet<(OpenApiHttpMethod, String)> = BTreeSet::new();
+    let mut standard_allowlist: BTreeSet<(OpenApiHttpMethod, &str)> = BTreeSet::new();
+    let mut additional_allowlist: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for entry in public_paths {
+        if let Some(m) = entry.method() {
+            standard_allowlist.insert((m, entry.path()));
+        } else if let Some(custom) = entry.additional_method() {
+            additional_allowlist.insert((custom, entry.path()));
+        }
+    }
+
+    let mut seen_standard: BTreeSet<(OpenApiHttpMethod, String)> = BTreeSet::new();
+    let mut seen_additional: BTreeSet<(String, String)> = BTreeSet::new();
 
     for (path, path_item_val) in sorted_object_entries(paths) {
-        let Some(path_item) = path_item_val.as_object() else {
-            issues.push(SecurityAuditIssue::PathItemNotObject {
-                path: path.to_owned(),
-            });
-            continue;
+        let path_item = match resolve_path_item_object(doc, path_item_val) {
+            Ok(map) => map,
+            Err(PathItemResolveError::NotObject) => {
+                issues.push(SecurityAuditIssue::PathItemNotObject {
+                    path: path.to_owned(),
+                });
+                continue;
+            }
+            Err(PathItemResolveError::InvalidRef(reason)) => {
+                issues.push(SecurityAuditIssue::InvalidPathItemRef {
+                    path: path.to_owned(),
+                    reason: reason.to_owned(),
+                });
+                continue;
+            }
         };
 
         for method in OpenApiHttpMethod::ALL {
             let Some(op_val) = path_item.get(method.as_oas_key()) else {
                 continue;
             };
-            seen_operations.insert((method, path.to_owned()));
+            seen_standard.insert((method, path.to_owned()));
 
             let Some(op_obj) = op_val.as_object() else {
                 issues.push(SecurityAuditIssue::OperationNotObject {
@@ -108,8 +132,7 @@ pub fn audit_security_closure(
                 None => top_level_security.as_ref().cloned(),
             };
 
-            let is_allowlisted = allowlist.contains(&(method, path));
-
+            let is_allowlisted = standard_allowlist.contains(&(method, path));
             match effective {
                 None => {
                     if !is_allowlisted {
@@ -141,20 +164,113 @@ pub fn audit_security_closure(
                 }
             }
         }
+
+        // OpenAPI 3.2 `additionalOperations`: map of custom HTTP method name -> Operation Object.
+        if let Some(additional_val) = path_item.get("additionalOperations") {
+            let Some(additional_map) = additional_val.as_object() else {
+                issues.push(SecurityAuditIssue::InvalidAdditionalOperations {
+                    path: path.to_owned(),
+                    reason: "`additionalOperations` must be a JSON object".to_owned(),
+                });
+                continue;
+            };
+
+            for (custom_method, op_val) in sorted_object_entries(additional_map) {
+                if custom_method.is_empty()
+                    || !custom_method.bytes().all(svrkit_core::is_rfc9110_tchar)
+                {
+                    issues.push(SecurityAuditIssue::InvalidAdditionalOperations {
+                        path: path.to_owned(),
+                        reason: format!(
+                            "invalid HTTP method token `{custom_method}` in `additionalOperations`"
+                        ),
+                    });
+                    continue;
+                }
+
+                seen_additional.insert((custom_method.to_owned(), path.to_owned()));
+
+                let Some(op_obj) = op_val.as_object() else {
+                    issues.push(SecurityAuditIssue::AdditionalOperationNotObject {
+                        path: path.to_owned(),
+                        method: custom_method.to_owned(),
+                    });
+                    continue;
+                };
+
+                let scope = SecurityScope::AdditionalOperation {
+                    path: path.to_owned(),
+                    method: custom_method.to_owned(),
+                };
+
+                let effective = match op_obj.get("security") {
+                    Some(op_sec_val) => Some(parse_and_validate_security_field(
+                        op_sec_val,
+                        &scope,
+                        &valid_schemes,
+                        &invalid_schemes,
+                        &mut issues,
+                    )),
+                    None => top_level_security.as_ref().cloned(),
+                };
+
+                let is_allowlisted = additional_allowlist.contains(&(custom_method, path));
+                match effective {
+                    None => {
+                        if !is_allowlisted {
+                            issues.push(SecurityAuditIssue::UnprotectedAdditionalOperation {
+                                path: path.to_owned(),
+                                method: custom_method.to_owned(),
+                                reason: AnonymousAccessReason::NoSecurityConfigured,
+                            });
+                        }
+                    }
+                    Some(ParsedSecurity::Malformed) => {}
+                    Some(ParsedSecurity::Valid(summary)) => {
+                        if let Some(reason) = summary.anonymous_reason {
+                            if !is_allowlisted {
+                                issues.push(SecurityAuditIssue::UnprotectedAdditionalOperation {
+                                    path: path.to_owned(),
+                                    method: custom_method.to_owned(),
+                                    reason,
+                                });
+                            }
+                        } else if is_allowlisted {
+                            issues.push(SecurityAuditIssue::PublicAdditionalPathIsProtected {
+                                path: path.to_owned(),
+                                method: custom_method.to_owned(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Check for redundant allowlist entries referencing operations absent from `paths`.
-    let mut checked_missing: BTreeSet<(OpenApiHttpMethod, &str)> = BTreeSet::new();
+    let mut checked_missing_std: BTreeSet<(OpenApiHttpMethod, &str)> = BTreeSet::new();
+    let mut checked_missing_add: BTreeSet<(&str, &str)> = BTreeSet::new();
     for entry in public_paths {
-        let key = (entry.method(), entry.path());
-        if !checked_missing.insert(key) {
-            continue;
-        }
-        if !seen_operations.contains(&(entry.method(), entry.path().to_owned())) {
-            issues.push(SecurityAuditIssue::PublicPathNotFound {
-                path: entry.path().to_owned(),
-                method: entry.method(),
-            });
+        if let Some(method) = entry.method() {
+            if !checked_missing_std.insert((method, entry.path())) {
+                continue;
+            }
+            if !seen_standard.contains(&(method, entry.path().to_owned())) {
+                issues.push(SecurityAuditIssue::PublicPathNotFound {
+                    path: entry.path().to_owned(),
+                    method,
+                });
+            }
+        } else if let Some(custom_method) = entry.additional_method() {
+            if !checked_missing_add.insert((custom_method, entry.path())) {
+                continue;
+            }
+            if !seen_additional.contains(&(custom_method.to_owned(), entry.path().to_owned())) {
+                issues.push(SecurityAuditIssue::PublicAdditionalPathNotFound {
+                    path: entry.path().to_owned(),
+                    method: custom_method.to_owned(),
+                });
+            }
         }
     }
 
@@ -163,6 +279,80 @@ pub fn audit_security_closure(
     } else {
         Err(SecurityAuditError::new(issues))
     }
+}
+
+enum PathItemResolveError {
+    NotObject,
+    InvalidRef(&'static str),
+}
+
+/// Resolves a Path Item's local `$ref` chain (e.g. `#/components/pathItems/...`) with cycle
+/// detection, merging OAS 3.1/3.2 sibling overrides cleanly from innermost to outermost.
+fn resolve_path_item_object(
+    doc: &Value,
+    path_item_val: &Value,
+) -> Result<Map<String, Value>, PathItemResolveError> {
+    let Some(first_obj) = path_item_val.as_object() else {
+        return Err(PathItemResolveError::NotObject);
+    };
+    if !first_obj.contains_key("$ref") {
+        return Ok(first_obj.clone());
+    }
+
+    let mut chain: Vec<&Map<String, Value>> = Vec::new();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut current_obj = first_obj;
+
+    loop {
+        chain.push(current_obj);
+        let Some(ref_val) = current_obj.get("$ref") else {
+            break;
+        };
+        let Some(ref_str) = ref_val.as_str() else {
+            return Err(PathItemResolveError::InvalidRef(
+                "path item `$ref` must be a JSON string",
+            ));
+        };
+        if !ref_str.starts_with('#') {
+            return Err(PathItemResolveError::InvalidRef(
+                "external path item `$ref` is disallowed (expected local `#/...` pointer)",
+            ));
+        }
+        if !visited.insert(ref_str.to_owned()) {
+            return Err(PathItemResolveError::InvalidRef(
+                "cyclic `$ref` chain while resolving path item",
+            ));
+        }
+        let tokens = parse_local_json_pointer(ref_str).map_err(PathItemResolveError::InvalidRef)?;
+        let target = resolve_json_pointer_tokens(doc, &tokens).ok_or(
+            PathItemResolveError::InvalidRef("dangling `$ref` while resolving path item"),
+        )?;
+        current_obj = target.as_object().ok_or(PathItemResolveError::InvalidRef(
+            "path item `$ref` target must be a JSON object",
+        ))?;
+    }
+
+    // Merge from innermost target to outermost referrer so sibling fields override target fields.
+    let mut merged = Map::new();
+    for layer in chain.into_iter().rev() {
+        for (k, v) in layer {
+            if k == "$ref" {
+                continue;
+            }
+            if k == "additionalOperations"
+                && let (Some(Value::Object(existing)), Value::Object(incoming)) =
+                    (merged.get_mut("additionalOperations"), v)
+            {
+                for (method, op) in incoming {
+                    existing.insert(method.clone(), op.clone());
+                }
+                continue;
+            }
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+
+    Ok(merged)
 }
 
 fn collect_security_schemes(

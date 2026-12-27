@@ -1,4 +1,7 @@
-#![expect(clippy::indexing_slicing, reason = "test suite assertions and helpers")]
+#![cfg_attr(
+    any(feature = "schemars", feature = "axum"),
+    expect(clippy::indexing_slicing, reason = "test suite assertions and helpers")
+)]
 #[cfg(feature = "utoipa")]
 mod utoipa_tests {
     use svrkit_openapi::{
@@ -328,6 +331,98 @@ mod schemars_tests {
             err,
             SchemarsNormalizeError::ConflictingSchema { name } if name == "ParentRecord"
         ));
+    }
+
+    #[test]
+    fn recursively_hoists_nested_subschema_defs_and_definitions_before_rewriting_refs() {
+        // Construct a RootSchema containing nested `$defs` inside a property sub-schema AND
+        // nested `definitions` inside a top-level definition.
+        let root_json = json!({
+            "title": "OuterEnvelope",
+            "type": "object",
+            "properties": {
+                "payload": {
+                    "type": "object",
+                    "$defs": {
+                        "NestedLeaf": {
+                            "type": "object",
+                            "properties": {
+                                "code": { "type": "string" }
+                            }
+                        }
+                    },
+                    "properties": {
+                        "leaf": { "$ref": "#/properties/payload/$defs/NestedLeaf" },
+                        "leafShort": { "$ref": "#/$defs/NestedLeaf" }
+                    }
+                },
+                "wrapper": { "$ref": "#/definitions/Wrapper" }
+            },
+            "definitions": {
+                "Wrapper": {
+                    "type": "object",
+                    "definitions": {
+                        "DeepItem": {
+                            "type": "integer"
+                        }
+                    },
+                    "properties": {
+                        "count": { "$ref": "#/definitions/Wrapper/definitions/DeepItem" }
+                    }
+                }
+            }
+        });
+
+        let root_schema: schemars::schema::RootSchema =
+            serde_json::from_value(root_json).expect("deserialize RootSchema");
+        let bundle = normalize_root_schema(&root_schema).expect("normalize nested defs");
+
+        // All nested definitions must be hoisted to bundle.definitions.
+        assert!(bundle.definitions.contains_key("Wrapper"));
+        assert!(bundle.definitions.contains_key("NestedLeaf"));
+        assert!(bundle.definitions.contains_key("DeepItem"));
+
+        // Zero remaining `$defs` or `definitions` inside root_schema or hoisted definitions.
+        let serialized_root = serde_json::to_string(&bundle.root_schema).expect("serialize root");
+        assert!(!serialized_root.contains("\"$defs\""));
+        assert!(!serialized_root.contains("\"definitions\""));
+        assert_eq!(
+            bundle.root_schema["properties"]["payload"]["properties"]["leaf"]["$ref"],
+            json!("#/components/schemas/NestedLeaf")
+        );
+        assert_eq!(
+            bundle.root_schema["properties"]["payload"]["properties"]["leafShort"]["$ref"],
+            json!("#/components/schemas/NestedLeaf")
+        );
+        assert_eq!(
+            bundle.definitions["Wrapper"]["properties"]["count"]["$ref"],
+            json!("#/components/schemas/DeepItem")
+        );
+
+        // Inserting into an OpenAPI 3.1 doc passes full structural audit.
+        let mut doc = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Nested Defs API", "version": "1.0.0" },
+            "paths": {
+                "/envelopes": {
+                    "get": {
+                        "operationId": "getEnvelope",
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "$ref": "#/components/schemas/OuterEnvelope" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        insert_normalized_schemas(&mut doc, &bundle, None).expect("insert nested bundle");
+        audit_openapi_31(&doc).expect("doc with hoisted nested defs must pass audit");
     }
 }
 
@@ -662,14 +757,48 @@ mod scalar_tests {
     use tower::ServiceExt as _;
 
     #[test]
-    fn scalar_config_validation_and_xss_escaping() {
-        assert!(matches!(
-            ScalarConfig::new("   "),
-            Err(ScalarConfigError::InvalidSetting {
-                field: "spec_url",
-                ..
-            })
-        ));
+    fn scalar_config_validation_csp_no_inline_script_and_xss_escaping() {
+        for bad_url in [
+            "",
+            "   ",
+            "relative/openapi.json",
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/javascript,alert(1)",
+            "vbscript:msgbox(1)",
+            "http://example.com/openapi.json",
+            "//evil.example.com/openapi.json",
+            "/\\evil.example.com/openapi.json",
+            "/openapi.json\" onload=\"alert(1)",
+            "/openapi.json'><script>",
+            "/openapi.json\r\nX-Injected: 1",
+            "https://",
+            "https://user:pass@example.com/openapi.json",
+        ] {
+            assert!(
+                matches!(
+                    ScalarConfig::new(bad_url),
+                    Err(ScalarConfigError::InvalidSetting {
+                        field: "spec_url",
+                        ..
+                    })
+                ),
+                "spec_url must reject `{bad_url}`"
+            );
+            assert!(
+                matches!(
+                    ScalarConfig::new("/openapi.json")
+                        .expect("valid")
+                        .with_script_url(bad_url),
+                    Err(ScalarConfigError::InvalidSetting {
+                        field: "script_url",
+                        ..
+                    })
+                ),
+                "script_url must reject `{bad_url}`"
+            );
+        }
+
         assert!(matches!(
             ScalarConfig::new("/openapi.json")
                 .expect("valid")
@@ -684,10 +813,27 @@ mod scalar_tests {
             .with_configuration(json!({ "customCss": "</script><img src=x>" }))
             .expect("valid config");
 
+        assert_eq!(config.script_url(), "/_openapi/scalar.js");
+        assert_eq!(config.theme(), Some("moon"));
+        assert!(config.configuration().is_some());
+
         let html = render_scalar_html(&config).expect("render");
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
-        assert!(!html.contains("</script><img"));
-        assert!(html.contains(r#"<\/script><img"#));
+        assert!(!html.contains("cdn.jsdelivr.net"));
+        assert!(!html.contains("document.getElementById"));
+        assert!(!html.contains("<script>"));
+        assert!(html.contains(r#"src="/_openapi/scalar.js""#));
+        assert!(html.contains("&lt;/script&gt;&lt;img src=x&gt;"));
+
+        // Explicit https:// URLs are accepted when explicitly configured.
+        let https_cfg = ScalarConfig::new("https://api.example.com/openapi.json")
+            .expect("valid https spec_url")
+            .with_script_url("https://assets.example.com/scalar.js")
+            .expect("valid https script_url");
+        assert_eq!(
+            https_cfg.script_url(),
+            "https://assets.example.com/scalar.js"
+        );
     }
 
     #[tokio::test]
@@ -748,6 +894,14 @@ mod scalar_tests {
                 .expect("nosniff"),
             "nosniff"
         );
+        let csp = docs_resp
+            .headers()
+            .get("content-security-policy")
+            .expect("csp header")
+            .to_str()
+            .expect("csp utf8");
+        assert!(csp.contains("script-src 'self'"));
+        assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
         let docs_body = docs_resp
             .into_body()
             .collect()
@@ -757,6 +911,9 @@ mod scalar_tests {
         let docs_str = String::from_utf8(docs_body.to_vec()).expect("utf8");
         assert!(docs_str.contains("Scalar Demo"));
         assert!(docs_str.contains("/openapi.json"));
+        assert!(docs_str.contains("/_openapi/scalar.js"));
+        assert!(!docs_str.contains("cdn.jsdelivr.net"));
+        assert!(!docs_str.contains("<script>"));
 
         let spec_resp = app
             .oneshot(

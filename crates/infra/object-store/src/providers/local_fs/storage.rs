@@ -1,6 +1,8 @@
 //! Local filesystem [`crate::ObjectStorage`] backend with atomic same-directory temporary writes,
-//! stale temporary file cleanup, symlink/path-escape defenses, SHA-256 verification, bounded
-//! byte-range reads, lexicographic prefix listing, and cancel-safe read/write concurrency bulkheads.
+//! single-pass incremental SHA-256 verification, persisted `content_type` sidecars, Unix
+//! `O_NOFOLLOW` symlink defenses, bounded streaming (`put_stream` / `get_stream`), lexicographic
+//! directory-pruning pagination, automatic empty shard pruning, read-only readiness probes, and
+//! cancel-safe read/write concurrency bulkheads.
 
 use std::fmt;
 use std::fs;
@@ -13,35 +15,34 @@ use bytes::Bytes;
 use svrkit_core::Clock as _;
 use svrkit_runtime::blocking::{BlockingContext, BlockingExecutor};
 use svrkit_runtime::clock::EpochClock;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::storage::{
-    DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, ObjectData, ObjectMeta, ObjectStorage,
-    PutOptions, RangeRead, StorageConcurrency, StorageError,
+    BoxByteStream, DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, ObjectByteStream, ObjectData,
+    ObjectMeta, ObjectStorage, PutOptions, RangeRead, StorageConcurrency, StorageError,
+    validate_content_type,
 };
 use crate::{ByteRange, ListObjectsOptions, ListObjectsPage, ObjectKey, Sha256Digest};
 
 #[cfg(test)]
 use super::ops::BlockingHook;
 use super::ops::{
-    PutBlockingInput, check_readiness_blocking, cleanup_stale_temp_files_blocking, delete_blocking,
-    get_blocking, get_range_blocking, head_blocking, list_prefix_blocking, put_blocking,
+    PutBlockingInput, PutStreamBlockingInput, PutStreamCmd, check_readiness_blocking,
+    cleanup_stale_temp_files_blocking, delete_blocking, get_blocking, get_range_blocking,
+    get_stream_blocking, head_blocking, list_prefix_blocking, put_blocking, put_stream_blocking,
 };
 
-/// Configuration for [`LocalFsStorage`].
+const STREAM_CHANNEL_CAPACITY: usize = 4;
+
+/// Encapsulated configuration for [`LocalFsStorage`].
 #[derive(Debug, Clone)]
 pub struct LocalFsConfig {
-    /// Root directory under which all objects are stored.
-    pub root_dir: PathBuf,
-    /// When `true`, creates `root_dir` if it does not already exist (refusing symlinks).
-    pub create_root_if_missing: bool,
-    /// Maximum full-object size accepted on `put` and `get`.
-    pub max_object_bytes: usize,
-    /// Maximum byte length allowed for a single `get_range` call.
-    pub max_range_bytes: usize,
-    /// Read/write concurrency semaphore limits.
-    pub concurrency: StorageConcurrency,
-    /// Explicit epoch clock used for temporary file timestamps and stale cleanup.
-    pub clock: EpochClock,
+    root_dir: PathBuf,
+    create_root_if_missing: bool,
+    max_object_bytes: usize,
+    max_range_bytes: usize,
+    concurrency: StorageConcurrency,
+    clock: EpochClock,
 }
 
 impl LocalFsConfig {
@@ -65,7 +66,7 @@ impl LocalFsConfig {
         self
     }
 
-    /// Sets maximum object size for `put` and `get`.
+    /// Sets maximum object size for `put`, `put_stream`, `get`, and `get_stream`.
     #[must_use]
     pub const fn with_max_object_bytes(mut self, max_bytes: usize) -> Self {
         self.max_object_bytes = max_bytes;
@@ -91,6 +92,42 @@ impl LocalFsConfig {
     pub fn with_clock(mut self, clock: EpochClock) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Returns the configured storage root directory.
+    #[must_use]
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    /// Returns whether missing `root_dir` is created automatically on startup.
+    #[must_use]
+    pub const fn create_root_if_missing(&self) -> bool {
+        self.create_root_if_missing
+    }
+
+    /// Returns the maximum allowed object size in bytes.
+    #[must_use]
+    pub const fn max_object_bytes(&self) -> usize {
+        self.max_object_bytes
+    }
+
+    /// Returns the maximum allowed `get_range` span in bytes.
+    #[must_use]
+    pub const fn max_range_bytes(&self) -> usize {
+        self.max_range_bytes
+    }
+
+    /// Returns the configured read/write concurrency bulkhead limits.
+    #[must_use]
+    pub const fn concurrency(&self) -> StorageConcurrency {
+        self.concurrency
+    }
+
+    /// Returns the configured [`EpochClock`].
+    #[must_use]
+    pub const fn clock(&self) -> &EpochClock {
+        &self.clock
     }
 }
 
@@ -129,7 +166,7 @@ impl fmt::Debug for LocalFsStorage {
 }
 
 impl LocalFsStorage {
-    /// Initializes a [`LocalFsStorage`] rooted at `config.root_dir`.
+    /// Initializes a [`LocalFsStorage`] rooted at `config.root_dir()`.
     pub fn new(config: LocalFsConfig) -> Result<Self, StorageError> {
         if config.max_object_bytes == 0 || config.max_range_bytes == 0 {
             return Err(StorageError::InvalidConfig(
@@ -173,8 +210,8 @@ impl LocalFsStorage {
             root_dir: Arc::new(canonical_root),
             max_object_bytes: config.max_object_bytes,
             max_range_bytes: config.max_range_bytes,
-            read_executor: BlockingExecutor::new(concurrency.max_concurrent_reads),
-            write_executor: BlockingExecutor::new(concurrency.max_concurrent_writes),
+            read_executor: BlockingExecutor::new(concurrency.max_concurrent_reads()),
+            write_executor: BlockingExecutor::new(concurrency.max_concurrent_writes()),
             readiness_executor: BlockingExecutor::new(1),
             clock: config.clock,
             #[cfg(test)]
@@ -244,12 +281,12 @@ impl ObjectStorage for LocalFsStorage {
                 max_bytes: self.max_object_bytes,
             });
         }
+        validate_content_type(options.content_type())?;
 
+        let (content_type, expected_sha256, precomputed_sha256) = options.into_parts();
         let root = Arc::clone(&self.root_dir);
         let key_owned = key.clone();
         let now_secs = self.clock.now_secs().as_secs();
-        let expected_sha256 = options.expected_sha256;
-        let content_type = options.content_type;
         #[cfg(test)]
         let write_hook = self.test_write_hook.clone();
 
@@ -259,6 +296,7 @@ impl ObjectStorage for LocalFsStorage {
                 key: &key_owned,
                 data: &data,
                 expected_sha256,
+                precomputed_sha256,
                 content_type,
                 now_secs,
                 cancel: ctx.cancel_token(),
@@ -267,6 +305,71 @@ impl ObjectStorage for LocalFsStorage {
             })
         })
         .await
+    }
+
+    async fn put_stream<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        mut stream: BoxByteStream<'a>,
+        options: PutOptions,
+    ) -> Result<ObjectMeta, StorageError> {
+        validate_content_type(options.content_type())?;
+
+        let (content_type, expected_sha256, _) = options.into_parts();
+        let root = Arc::clone(&self.root_dir);
+        let key_owned = key.clone();
+        let max_bytes = self.max_object_bytes;
+        let now_secs = self.clock.now_secs().as_secs();
+        let (tx, rx) = mpsc::channel::<PutStreamCmd>(STREAM_CHANNEL_CAPACITY);
+
+        let mut writer_fut = Box::pin(run_blocking_op(&self.write_executor, move |ctx| {
+            put_stream_blocking(PutStreamBlockingInput {
+                root: &root,
+                key: &key_owned,
+                rx,
+                max_bytes,
+                expected_sha256,
+                content_type,
+                now_secs,
+                cancel: ctx.cancel_token(),
+            })
+        }));
+
+        let producer = async move {
+            let mut total_bytes: usize = 0;
+            while let Some(chunk_res) =
+                std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
+            {
+                let chunk = chunk_res?;
+                if chunk.is_empty() {
+                    continue;
+                }
+                let next_total = total_bytes.checked_add(chunk.len());
+                if next_total.is_none_or(|t| t > max_bytes) {
+                    return Err(StorageError::ObjectTooLarge { max_bytes });
+                }
+                total_bytes = next_total.unwrap_or(max_bytes);
+                if tx.send(PutStreamCmd::Chunk(chunk)).await.is_err() {
+                    return Ok(());
+                }
+            }
+            let _ = tx.send(PutStreamCmd::Finish).await;
+            Ok(())
+        };
+
+        let prod_res = tokio::select! {
+            biased;
+            res = &mut writer_fut => return res,
+            res = producer => res,
+        };
+
+        match prod_res {
+            Ok(()) => writer_fut.await,
+            Err(err) => {
+                let _ = writer_fut.await;
+                Err(err)
+            }
+        }
     }
 
     async fn get(
@@ -288,6 +391,42 @@ impl ObjectStorage for LocalFsStorage {
             )
         })
         .await
+    }
+
+    async fn get_stream(&self, key: &ObjectKey) -> Result<ObjectByteStream, StorageError> {
+        let root = Arc::clone(&self.root_dir);
+        let key_owned = key.clone();
+        let max_bytes = self.max_object_bytes;
+        let executor = self.read_executor.clone();
+        let (meta_tx, meta_rx) = oneshot::channel();
+        let (chunk_tx, chunk_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+
+        let driver = tokio::spawn(async move {
+            let _ = executor
+                .run(move |ctx| {
+                    get_stream_blocking(
+                        &root,
+                        &key_owned,
+                        max_bytes,
+                        meta_tx,
+                        chunk_tx,
+                        ctx.cancel_token(),
+                    );
+                })
+                .await;
+        });
+
+        match meta_rx.await {
+            Ok(Ok(meta)) => Ok(ObjectByteStream::from_channel(meta, chunk_rx, driver)),
+            Ok(Err(err)) => {
+                driver.abort();
+                Err(err)
+            }
+            Err(_) => {
+                driver.abort();
+                Err(StorageError::Cancelled)
+            }
+        }
     }
 
     async fn get_range(
@@ -345,11 +484,10 @@ impl ObjectStorage for LocalFsStorage {
 
     async fn check_readiness(&self) -> Result<(), StorageError> {
         let root = Arc::clone(&self.root_dir);
-        let now_secs = self.clock.now_secs().as_secs();
 
-        // Isolated from `write_executor` so bursts of large uploads never starve `/health/ready`.
+        // Isolated from `write_executor` and read-only (zero disk writes).
         run_blocking_op(&self.readiness_executor, move |ctx| {
-            check_readiness_blocking(&root, now_secs, ctx.cancel_token())
+            check_readiness_blocking(&root, ctx.cancel_token())
         })
         .await
     }

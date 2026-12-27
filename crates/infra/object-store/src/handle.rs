@@ -1,105 +1,42 @@
-//! Unified zero-vtable [`ObjectStore`] handle (`LocalFs | S3`), deserializable
+//! Unified zero-vtable [`ObjectStore`] handle (`local-fs` / `s3`), encapsulated deserializable
 //! [`ObjectStoreConfig`], readiness registration, and unified [`EpochMs`] presigning.
 
 use std::fmt;
+#[cfg(feature = "local-fs")]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use serde::Deserialize;
-use svrkit_config::{
-    ConfigIssues, require_http_url_normalized, require_non_empty, require_positive_u64,
-};
-use svrkit_core::crypto::{hex_lower, hmac_sha256};
-use svrkit_core::{Clock as _, EpochMs, SecretString};
+use svrkit_config::{ConfigIssues, require_positive_u64};
+#[cfg(feature = "s3")]
+use svrkit_config::{require_http_url_normalized, require_non_empty};
+#[cfg(feature = "s3")]
+use svrkit_core::SecretString;
+use svrkit_core::{Clock as _, EpochMs};
 use svrkit_runtime::readiness::{ProbeSpec, ReadinessRegistrationError, ReadinessRegistry};
 
 use crate::key::{ObjectKey, Sha256Digest};
 use crate::list::{ListObjectsOptions, ListObjectsPage};
+#[cfg(feature = "local-fs")]
 use crate::providers::local_fs::{LocalFsConfig, LocalFsStorage};
+#[cfg(feature = "s3")]
 use crate::providers::s3::{
     DEFAULT_S3_CONNECT_TIMEOUT, DEFAULT_S3_REQUEST_TIMEOUT, S3Storage, S3StorageConfig,
 };
 use crate::range::ByteRange;
-use crate::sigv4::{
-    MAX_PRESIGN_EXPIRES_SECS, PresignError, PresignedUrl, S3AddressingStyle, SigV4Method,
-    uri_encode_component, uri_encode_path,
-};
+#[cfg(feature = "s3")]
+use crate::sigv4::S3AddressingStyle;
+use crate::sigv4::{PresignedUrl, SigV4Method};
 use crate::storage::{
-    DEFAULT_MAX_CONCURRENT_READS, DEFAULT_MAX_CONCURRENT_WRITES, DEFAULT_MAX_OBJECT_BYTES,
-    DEFAULT_MAX_RANGE_BYTES, ObjectData, ObjectMeta, ObjectStorage, PutOptions, RangeRead,
-    StorageConcurrency, StorageError, register_storage_readiness,
+    BoxByteStream, DEFAULT_MAX_CONCURRENT_READS, DEFAULT_MAX_CONCURRENT_WRITES,
+    DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, ObjectByteStream, ObjectData, ObjectMeta,
+    ObjectStorage, PutOptions, RangeRead, StorageConcurrency, StorageError,
+    register_storage_readiness,
 };
 
-/// Explicit signing parameters enabling HMAC-SHA256 local presigned URLs on [`ObjectStore::LocalFs`].
-///
-/// Without this configuration, [`ObjectStore::presign_url`] fails closed with
-/// [`StorageError::UnsupportedOperation`].
-#[derive(Clone, Deserialize)]
-pub struct LocalPresignConfig {
-    /// Base HTTP(S) URL serving local direct upload/download endpoints (e.g. `http://127.0.0.1:8080/objects`).
-    pub base_url: String,
-    /// Secret HMAC-SHA256 key used to sign local presigned URLs (redacted in `Debug`).
-    pub signing_secret: SecretString,
-}
-
-impl fmt::Debug for LocalPresignConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LocalPresignConfig")
-            .field("base_url", &self.base_url)
-            .field("signing_secret", &"[REDACTED]")
-            .finish()
-    }
-}
-
-impl LocalPresignConfig {
-    /// Creates a new [`LocalPresignConfig`].
-    #[must_use]
-    pub fn new(base_url: impl Into<String>, signing_secret: impl Into<SecretString>) -> Self {
-        Self {
-            base_url: base_url.into(),
-            signing_secret: signing_secret.into(),
-        }
-    }
-
-    /// Validates base URL format and non-empty signing secret.
-    pub fn validate(&self, issues: &mut ConfigIssues) {
-        let _ = issues.record(
-            "object_store.local_presign.base_url",
-            require_http_url_normalized("object_store.local_presign", "base_url", &self.base_url),
-        );
-        let _ = issues.record(
-            "object_store.local_presign.signing_secret",
-            require_non_empty(
-                "object_store.local_presign",
-                "signing_secret",
-                self.signing_secret.expose_secret(),
-            ),
-        );
-    }
-}
-
-/// Serde-compatible bucket addressing style for [`ObjectStoreConfig::S3`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum S3AddressingModeConfig {
-    #[default]
-    Auto,
-    PathStyle,
-    VirtualHosted,
-}
-
-impl From<S3AddressingModeConfig> for S3AddressingStyle {
-    fn from(value: S3AddressingModeConfig) -> Self {
-        match value {
-            S3AddressingModeConfig::Auto => Self::Auto,
-            S3AddressingModeConfig::PathStyle => Self::PathStyle,
-            S3AddressingModeConfig::VirtualHosted => Self::VirtualHosted,
-        }
-    }
-}
-
+#[cfg(feature = "local-fs")]
 const fn default_create_root() -> bool {
     true
 }
@@ -120,18 +57,25 @@ const fn default_max_concurrent_writes() -> usize {
     DEFAULT_MAX_CONCURRENT_WRITES
 }
 
+#[cfg(feature = "s3")]
 const fn default_s3_connect_timeout_ms() -> u64 {
     DEFAULT_S3_CONNECT_TIMEOUT.as_millis() as u64
 }
 
+#[cfg(feature = "s3")]
 const fn default_s3_request_timeout_ms() -> u64 {
     DEFAULT_S3_REQUEST_TIMEOUT.as_millis() as u64
 }
 
-/// Standard composable configuration slice for constructing an [`ObjectStore`] from TOML/JSON/env.
+#[cfg(feature = "s3")]
+const fn default_no_proxy() -> bool {
+    true
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(tag = "backend", rename_all = "snake_case")]
-pub enum ObjectStoreConfig {
+enum ObjectStoreConfigInner {
+    #[cfg(feature = "local-fs")]
     LocalFs {
         root_dir: PathBuf,
         #[serde(default = "default_create_root")]
@@ -144,9 +88,8 @@ pub enum ObjectStoreConfig {
         max_concurrent_reads: usize,
         #[serde(default = "default_max_concurrent_writes")]
         max_concurrent_writes: usize,
-        #[serde(default)]
-        local_presign: Option<LocalPresignConfig>,
     },
+    #[cfg(feature = "s3")]
     S3 {
         endpoint_base_url: String,
         bucket: String,
@@ -156,7 +99,7 @@ pub enum ObjectStoreConfig {
         #[serde(default)]
         session_token: Option<SecretString>,
         #[serde(default)]
-        addressing_style: S3AddressingModeConfig,
+        addressing_style: S3AddressingStyle,
         #[serde(default = "default_s3_connect_timeout_ms")]
         connect_timeout_ms: u64,
         #[serde(default = "default_s3_request_timeout_ms")]
@@ -169,22 +112,30 @@ pub enum ObjectStoreConfig {
         max_concurrent_reads: usize,
         #[serde(default = "default_max_concurrent_writes")]
         max_concurrent_writes: usize,
-        #[serde(default)]
+        #[serde(default = "default_no_proxy")]
         no_proxy: bool,
     },
 }
 
+/// Encapsulated composable configuration slice for constructing an [`ObjectStore`] from
+/// TOML/JSON/env or programmatic builders.
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct ObjectStoreConfig {
+    inner: ObjectStoreConfigInner,
+}
+
 impl fmt::Debug for ObjectStoreConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::LocalFs {
+        match &self.inner {
+            #[cfg(feature = "local-fs")]
+            ObjectStoreConfigInner::LocalFs {
                 root_dir,
                 create_root_if_missing,
                 max_object_bytes,
                 max_range_bytes,
                 max_concurrent_reads,
                 max_concurrent_writes,
-                local_presign,
             } => f
                 .debug_struct("ObjectStoreConfig::LocalFs")
                 .field("root_dir", root_dir)
@@ -193,9 +144,9 @@ impl fmt::Debug for ObjectStoreConfig {
                 .field("max_range_bytes", max_range_bytes)
                 .field("max_concurrent_reads", max_concurrent_reads)
                 .field("max_concurrent_writes", max_concurrent_writes)
-                .field("local_presign", local_presign)
                 .finish(),
-            Self::S3 {
+            #[cfg(feature = "s3")]
+            ObjectStoreConfigInner::S3 {
                 endpoint_base_url,
                 bucket,
                 region,
@@ -234,16 +185,63 @@ impl fmt::Debug for ObjectStoreConfig {
 }
 
 impl ObjectStoreConfig {
+    /// Constructs a local filesystem [`ObjectStoreConfig`] with hardened defaults.
+    #[cfg(feature = "local-fs")]
+    #[must_use]
+    pub fn local_fs(root_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            inner: ObjectStoreConfigInner::LocalFs {
+                root_dir: root_dir.into(),
+                create_root_if_missing: default_create_root(),
+                max_object_bytes: default_max_object_bytes(),
+                max_range_bytes: default_max_range_bytes(),
+                max_concurrent_reads: default_max_concurrent_reads(),
+                max_concurrent_writes: default_max_concurrent_writes(),
+            },
+        }
+    }
+
+    /// Constructs an S3-compatible [`ObjectStoreConfig`] with hardened defaults (`no_proxy = true`,
+    /// `addressing_style = S3AddressingStyle::Auto`).
+    #[cfg(feature = "s3")]
+    #[must_use]
+    pub fn s3(
+        endpoint_base_url: impl Into<String>,
+        bucket: impl Into<String>,
+        region: impl Into<String>,
+        access_key_id: impl Into<SecretString>,
+        secret_access_key: impl Into<SecretString>,
+    ) -> Self {
+        Self {
+            inner: ObjectStoreConfigInner::S3 {
+                endpoint_base_url: endpoint_base_url.into(),
+                bucket: bucket.into(),
+                region: region.into(),
+                access_key_id: access_key_id.into(),
+                secret_access_key: secret_access_key.into(),
+                session_token: None,
+                addressing_style: S3AddressingStyle::Auto,
+                connect_timeout_ms: default_s3_connect_timeout_ms(),
+                request_timeout_ms: default_s3_request_timeout_ms(),
+                max_object_bytes: default_max_object_bytes(),
+                max_range_bytes: default_max_range_bytes(),
+                max_concurrent_reads: default_max_concurrent_reads(),
+                max_concurrent_writes: default_max_concurrent_writes(),
+                no_proxy: default_no_proxy(),
+            },
+        }
+    }
+
     /// Validates all fields and records every issue into `issues`.
     pub fn validate(&self, issues: &mut ConfigIssues) {
-        match self {
-            Self::LocalFs {
+        match &self.inner {
+            #[cfg(feature = "local-fs")]
+            ObjectStoreConfigInner::LocalFs {
                 root_dir,
                 max_object_bytes,
                 max_range_bytes,
                 max_concurrent_reads,
                 max_concurrent_writes,
-                local_presign,
                 ..
             } => {
                 if root_dir.as_os_str().is_empty() {
@@ -281,11 +279,9 @@ impl ObjectStoreConfig {
                         *max_concurrent_writes as u64,
                     ),
                 );
-                if let Some(presign) = local_presign {
-                    presign.validate(issues);
-                }
             }
-            Self::S3 {
+            #[cfg(feature = "s3")]
+            ObjectStoreConfigInner::S3 {
                 endpoint_base_url,
                 bucket,
                 region,
@@ -376,48 +372,38 @@ impl ObjectStoreConfig {
     }
 }
 
-/// Unified zero-vtable object storage handle supporting seamless switching between
-/// [`LocalFsStorage`] and [`S3Storage`].
 #[derive(Debug, Clone)]
-pub enum ObjectStore {
-    LocalFs {
-        storage: Arc<LocalFsStorage>,
-        presign: Option<Arc<LocalPresignConfig>>,
-    },
+enum ObjectStoreInner {
+    #[cfg(feature = "local-fs")]
+    LocalFs(Arc<LocalFsStorage>),
+    #[cfg(feature = "s3")]
     S3(Arc<S3Storage>),
 }
 
+/// Encapsulated zero-vtable object storage handle supporting seamless switching between
+/// enabled providers (`local-fs` and `s3`).
+#[derive(Debug, Clone)]
+pub struct ObjectStore {
+    inner: ObjectStoreInner,
+}
+
 impl ObjectStore {
-    /// Wraps a [`LocalFsStorage`] without local presigning (calls to [`Self::presign_url`] fail
-    /// closed with [`StorageError::UnsupportedOperation`]).
+    /// Wraps a [`LocalFsStorage`] backend.
+    #[cfg(feature = "local-fs")]
     #[must_use]
     pub fn local_fs(storage: LocalFsStorage) -> Self {
-        Self::LocalFs {
-            storage: Arc::new(storage),
-            presign: None,
+        Self {
+            inner: ObjectStoreInner::LocalFs(Arc::new(storage)),
         }
     }
 
-    /// Wraps a [`LocalFsStorage`] with explicit local HMAC presigning support for dev/test flows.
-    pub fn local_fs_with_presign(
-        storage: LocalFsStorage,
-        presign: LocalPresignConfig,
-    ) -> Result<Self, StorageError> {
-        let mut issues = ConfigIssues::new();
-        presign.validate(&mut issues);
-        issues
-            .into_result()
-            .map_err(|err| StorageError::InvalidConfig(err.to_string()))?;
-        Ok(Self::LocalFs {
-            storage: Arc::new(storage),
-            presign: Some(Arc::new(presign)),
-        })
-    }
-
     /// Wraps an [`S3Storage`] backend.
+    #[cfg(feature = "s3")]
     #[must_use]
     pub fn s3(storage: S3Storage) -> Self {
-        Self::S3(Arc::new(storage))
+        Self {
+            inner: ObjectStoreInner::S3(Arc::new(storage)),
+        }
     }
 
     /// Builds an [`ObjectStore`] from a validated [`ObjectStoreConfig`].
@@ -428,15 +414,15 @@ impl ObjectStore {
             .into_result()
             .map_err(|err| StorageError::InvalidConfig(err.to_string()))?;
 
-        match config {
-            ObjectStoreConfig::LocalFs {
+        match &config.inner {
+            #[cfg(feature = "local-fs")]
+            ObjectStoreConfigInner::LocalFs {
                 root_dir,
                 create_root_if_missing,
                 max_object_bytes,
                 max_range_bytes,
                 max_concurrent_reads,
                 max_concurrent_writes,
-                local_presign,
             } => {
                 let fs_cfg = LocalFsConfig::new(root_dir)
                     .with_create_root_if_missing(*create_root_if_missing)
@@ -446,13 +432,10 @@ impl ObjectStore {
                         *max_concurrent_reads,
                         *max_concurrent_writes,
                     ));
-                let storage = LocalFsStorage::new(fs_cfg)?;
-                match local_presign {
-                    Some(presign) => Self::local_fs_with_presign(storage, presign.clone()),
-                    None => Ok(Self::local_fs(storage)),
-                }
+                Ok(Self::local_fs(LocalFsStorage::new(fs_cfg)?))
             }
-            ObjectStoreConfig::S3 {
+            #[cfg(feature = "s3")]
+            ObjectStoreConfigInner::S3 {
                 endpoint_base_url,
                 bucket,
                 region,
@@ -475,7 +458,7 @@ impl ObjectStore {
                     access_key_id.clone(),
                     secret_access_key.clone(),
                 )
-                .with_addressing_style((*addressing_style).into())
+                .with_addressing_style(*addressing_style)
                 .with_timeouts(
                     Duration::from_millis(*connect_timeout_ms),
                     Duration::from_millis(*request_timeout_ms),
@@ -497,10 +480,8 @@ impl ObjectStore {
 
     /// Generates a presigned URL using the backend's configured [`svrkit_runtime::EpochClock`].
     ///
-    /// - On [`Self::S3`]: issues a standard AWS SigV4 presigned URL.
-    /// - On [`Self::LocalFs`]: issues a deterministic HMAC-SHA256 signed local URL when
-    ///   [`LocalPresignConfig`] is configured; otherwise fails closed with
-    ///   [`StorageError::UnsupportedOperation`].
+    /// - On S3: issues a standard AWS SigV4 presigned URL.
+    /// - On LocalFs: always fails closed with [`StorageError::UnsupportedOperation`].
     pub fn presign_url(
         &self,
         method: SigV4Method,
@@ -508,14 +489,19 @@ impl ObjectStore {
         expires_in_secs: u64,
         content_type: Option<&str>,
     ) -> Result<PresignedUrl, StorageError> {
-        let now = match self {
-            Self::LocalFs { storage, .. } => storage.clock().now_ms(),
-            Self::S3(storage) => storage.clock().now_ms(),
+        let now = match &self.inner {
+            #[cfg(feature = "local-fs")]
+            ObjectStoreInner::LocalFs(storage) => storage.clock().now_ms(),
+            #[cfg(feature = "s3")]
+            ObjectStoreInner::S3(storage) => storage.clock().now_ms(),
         };
         self.presign_url_at(method, key, expires_in_secs, content_type, now)
     }
 
     /// Generates a presigned URL anchored at explicit [`EpochMs`].
+    ///
+    /// - On S3: issues a standard AWS SigV4 presigned URL.
+    /// - On LocalFs: always fails closed with [`StorageError::UnsupportedOperation`].
     pub fn presign_url_at(
         &self,
         method: SigV4Method,
@@ -524,16 +510,18 @@ impl ObjectStore {
         content_type: Option<&str>,
         now: EpochMs,
     ) -> Result<PresignedUrl, StorageError> {
-        match self {
-            Self::S3(storage) => storage
+        match &self.inner {
+            #[cfg(feature = "s3")]
+            ObjectStoreInner::S3(storage) => storage
                 .presign_url_at(method, key, expires_in_secs, content_type, now)
                 .map_err(StorageError::from),
-            Self::LocalFs { presign: None, .. } => Err(StorageError::UnsupportedOperation(
-                "local filesystem backend requires LocalPresignConfig to issue presigned URLs",
-            )),
-            Self::LocalFs {
-                presign: Some(cfg), ..
-            } => presign_local_url(cfg, method, key, expires_in_secs, content_type, now),
+            #[cfg(feature = "local-fs")]
+            ObjectStoreInner::LocalFs(_) => {
+                let _ = (method, key, expires_in_secs, content_type, now);
+                Err(StorageError::UnsupportedOperation(
+                    "local filesystem backend does not support presigned URLs",
+                ))
+            }
         }
     }
 
@@ -552,48 +540,6 @@ impl ObjectStore {
     }
 }
 
-fn presign_local_url(
-    cfg: &LocalPresignConfig,
-    method: SigV4Method,
-    key: &ObjectKey,
-    expires_in_secs: u64,
-    content_type: Option<&str>,
-    now: EpochMs,
-) -> Result<PresignedUrl, StorageError> {
-    if expires_in_secs == 0 || expires_in_secs > MAX_PRESIGN_EXPIRES_SECS {
-        return Err(PresignError::BadRequest(format!(
-            "expires_in_secs must be within 1..={MAX_PRESIGN_EXPIRES_SECS}"
-        ))
-        .into());
-    }
-    let base = cfg.base_url.trim().trim_end_matches('/');
-    let encoded_key = uri_encode_path(key.as_str());
-    let expires_at_ms = now
-        .saturating_add_duration(Duration::from_secs(expires_in_secs))
-        .as_millis();
-    let ct = content_type.unwrap_or("");
-    let canonical = format!(
-        "{}\n{}\n{}\n{}",
-        method.as_str(),
-        encoded_key,
-        expires_at_ms,
-        ct
-    );
-    let sig = hex_lower(&hmac_sha256(
-        cfg.signing_secret.expose_secret().as_bytes(),
-        canonical.as_bytes(),
-    ));
-    let mut url = format!(
-        "{base}/{encoded_key}?method={}&expires_ms={expires_at_ms}&sig={sig}",
-        method.as_str()
-    );
-    if let Some(ct_val) = content_type {
-        url.push_str("&content_type=");
-        url.push_str(&uri_encode_component(ct_val));
-    }
-    Ok(PresignedUrl::from_signed_url(url))
-}
-
 impl ObjectStorage for ObjectStore {
     async fn put<'a>(
         &'a self,
@@ -601,9 +547,25 @@ impl ObjectStorage for ObjectStore {
         data: Bytes,
         options: PutOptions,
     ) -> Result<ObjectMeta, StorageError> {
-        match self {
-            Self::LocalFs { storage, .. } => storage.put(key, data, options).await,
-            Self::S3(storage) => storage.put(key, data, options).await,
+        match &self.inner {
+            #[cfg(feature = "local-fs")]
+            ObjectStoreInner::LocalFs(storage) => storage.put(key, data, options).await,
+            #[cfg(feature = "s3")]
+            ObjectStoreInner::S3(storage) => storage.put(key, data, options).await,
+        }
+    }
+
+    async fn put_stream<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        stream: BoxByteStream<'a>,
+        options: PutOptions,
+    ) -> Result<ObjectMeta, StorageError> {
+        match &self.inner {
+            #[cfg(feature = "local-fs")]
+            ObjectStoreInner::LocalFs(storage) => storage.put_stream(key, stream, options).await,
+            #[cfg(feature = "s3")]
+            ObjectStoreInner::S3(storage) => storage.put_stream(key, stream, options).await,
         }
     }
 
@@ -612,9 +574,23 @@ impl ObjectStorage for ObjectStore {
         key: &'a ObjectKey,
         expected_sha256: Option<Sha256Digest>,
     ) -> Result<ObjectData, StorageError> {
-        match self {
-            Self::LocalFs { storage, .. } => storage.get(key, expected_sha256).await,
-            Self::S3(storage) => storage.get(key, expected_sha256).await,
+        match &self.inner {
+            #[cfg(feature = "local-fs")]
+            ObjectStoreInner::LocalFs(storage) => storage.get(key, expected_sha256).await,
+            #[cfg(feature = "s3")]
+            ObjectStoreInner::S3(storage) => storage.get(key, expected_sha256).await,
+        }
+    }
+
+    async fn get_stream<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+    ) -> Result<ObjectByteStream, StorageError> {
+        match &self.inner {
+            #[cfg(feature = "local-fs")]
+            ObjectStoreInner::LocalFs(storage) => storage.get_stream(key).await,
+            #[cfg(feature = "s3")]
+            ObjectStoreInner::S3(storage) => storage.get_stream(key).await,
         }
     }
 
@@ -623,23 +599,29 @@ impl ObjectStorage for ObjectStore {
         key: &'a ObjectKey,
         range: ByteRange,
     ) -> Result<RangeRead, StorageError> {
-        match self {
-            Self::LocalFs { storage, .. } => storage.get_range(key, range).await,
-            Self::S3(storage) => storage.get_range(key, range).await,
+        match &self.inner {
+            #[cfg(feature = "local-fs")]
+            ObjectStoreInner::LocalFs(storage) => storage.get_range(key, range).await,
+            #[cfg(feature = "s3")]
+            ObjectStoreInner::S3(storage) => storage.get_range(key, range).await,
         }
     }
 
     async fn head<'a>(&'a self, key: &'a ObjectKey) -> Result<ObjectMeta, StorageError> {
-        match self {
-            Self::LocalFs { storage, .. } => storage.head(key).await,
-            Self::S3(storage) => storage.head(key).await,
+        match &self.inner {
+            #[cfg(feature = "local-fs")]
+            ObjectStoreInner::LocalFs(storage) => storage.head(key).await,
+            #[cfg(feature = "s3")]
+            ObjectStoreInner::S3(storage) => storage.head(key).await,
         }
     }
 
     async fn delete<'a>(&'a self, key: &'a ObjectKey) -> Result<(), StorageError> {
-        match self {
-            Self::LocalFs { storage, .. } => storage.delete(key).await,
-            Self::S3(storage) => storage.delete(key).await,
+        match &self.inner {
+            #[cfg(feature = "local-fs")]
+            ObjectStoreInner::LocalFs(storage) => storage.delete(key).await,
+            #[cfg(feature = "s3")]
+            ObjectStoreInner::S3(storage) => storage.delete(key).await,
         }
     }
 
@@ -647,32 +629,41 @@ impl ObjectStorage for ObjectStore {
         &'a self,
         options: &'a ListObjectsOptions,
     ) -> Result<ListObjectsPage, StorageError> {
-        match self {
-            Self::LocalFs { storage, .. } => storage.list_prefix(options).await,
-            Self::S3(storage) => storage.list_prefix(options).await,
+        match &self.inner {
+            #[cfg(feature = "local-fs")]
+            ObjectStoreInner::LocalFs(storage) => storage.list_prefix(options).await,
+            #[cfg(feature = "s3")]
+            ObjectStoreInner::S3(storage) => storage.list_prefix(options).await,
         }
     }
 
     async fn check_readiness(&self) -> Result<(), StorageError> {
-        match self {
-            Self::LocalFs { storage, .. } => storage.check_readiness().await,
-            Self::S3(storage) => storage.check_readiness().await,
+        match &self.inner {
+            #[cfg(feature = "local-fs")]
+            ObjectStoreInner::LocalFs(storage) => storage.check_readiness().await,
+            #[cfg(feature = "s3")]
+            ObjectStoreInner::S3(storage) => storage.check_readiness().await,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "local-fs")]
     use std::fs;
+    #[cfg(feature = "local-fs")]
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use svrkit_core::{ApplicationError, ErrorKind};
+    #[cfg(feature = "local-fs")]
     use svrkit_runtime::Lifecycle;
 
-    use crate::RangeError;
+    use crate::{PresignError, RangeError};
 
+    #[cfg(feature = "local-fs")]
     use super::*;
 
+    #[cfg(feature = "local-fs")]
     fn unique_temp_dir(label: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -684,21 +675,27 @@ mod tests {
         dir
     }
 
+    #[cfg(feature = "local-fs")]
     #[tokio::test]
-    async fn object_store_local_fs_fail_closed_presign_and_signed_mode() {
+    async fn object_store_local_fs_always_fails_closed_on_presign_and_registers_readiness() {
         let dir = unique_temp_dir("handle");
-        let storage = LocalFsStorage::new(LocalFsConfig::new(&dir)).expect("local fs");
-        let store = ObjectStore::local_fs(storage);
+        let cfg = ObjectStoreConfig::local_fs(&dir);
+        let store = ObjectStore::from_config(&cfg).expect("build store from config");
         let key = ObjectKey::parse("uploads/demo.txt").expect("key");
 
         store
-            .put(&key, Bytes::from_static(b"hello"), PutOptions::new())
+            .put(
+                &key,
+                Bytes::from_static(b"hello"),
+                PutOptions::new().with_content_type("text/plain"),
+            )
             .await
             .expect("put");
         let data = store.get(&key, None).await.expect("get");
         assert_eq!(data.bytes.as_ref(), b"hello");
+        assert_eq!(data.meta.content_type.as_deref(), Some("text/plain"));
 
-        // Fail closed when local presign is not configured.
+        // LocalFs always fails closed on presign (no unverified local presign URLs).
         let err = store
             .presign_url_at(
                 SigV4Method::Put,
@@ -712,30 +709,10 @@ mod tests {
         let app_err = ApplicationError::from(err);
         assert_eq!(app_err.kind(), ErrorKind::UnsupportedOperation);
 
-        // Configured local presign produces deterministic redacted PresignedUrl.
-        let signed_store = ObjectStore::local_fs_with_presign(
-            LocalFsStorage::new(LocalFsConfig::new(&dir)).expect("local fs"),
-            LocalPresignConfig::new("http://127.0.0.1:8080/objects", "local-dev-secret"),
-        )
-        .expect("signed store");
-        let url = signed_store
-            .presign_url_at(
-                SigV4Method::Put,
-                &key,
-                300,
-                Some("text/plain"),
-                EpochMs::from_millis(1_700_000_000_000),
-            )
-            .expect("signed url");
-        assert!(url.expose_url().starts_with(
-            "http://127.0.0.1:8080/objects/uploads/demo.txt?method=PUT&expires_ms=1700000300000&sig="
-        ));
-        assert!(url.redacted_url().ends_with("?[REDACTED]"));
-
-        // Readiness probe registration works cleanly.
+        // Readiness probe registration works cleanly without creating files.
         let lifecycle = Lifecycle::new();
         let registry = ReadinessRegistry::new(lifecycle.signal());
-        signed_store
+        store
             .register_readiness_probe(&registry, "object-store", Duration::from_secs(2))
             .expect("register probe");
         let report = registry.refresh_all().await;

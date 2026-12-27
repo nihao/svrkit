@@ -1,14 +1,13 @@
 #![forbid(unsafe_code)]
 //! Synchronous AWS Signature Version 4 (`AWS4-HMAC-SHA256`) presigning and request header
 //! signing, validated [`ObjectKey`] / [`ObjectPrefix`] and content-addressed SHA-256 key
-//! primitives, bounded HTTP byte-range & S3 `ListObjectsV2` XML parsing, and optional (`backend`
-//! feature) pluggable async `ObjectStorage` providers (`providers::local_fs`, `providers::s3`) for
-//! `svrkit`.
+//! primitives, bounded HTTP byte-range & (`s3` feature) `quick-xml` S3 `ListObjectsV2` XML
+//! parsing, and orthogonal async `ObjectStorage` providers (`local-fs`, `s3`) for `svrkit`.
 //!
 //! By default (`default = []`), this crate has zero Tokio or I/O dependencies and exposes only
 //! deterministic, explicit-timestamp object-store and S3 SigV4 signing primitives. Enable the
-//! `backend` feature to pull in the async `ObjectStorage` trait, pluggable storage providers,
-//! and `svrkit-runtime` readiness integration.
+//! `local-fs` and/or `s3` features orthogonally to pull in the async `ObjectStorage` trait,
+//! bounded streaming, selected storage providers, and `svrkit-runtime` readiness integration.
 //!
 //! # Example (zero-Tokio SigV4 signing & content-addressed keys)
 //!
@@ -44,21 +43,21 @@
 //! assert!(presigned.redacted_url().ends_with("?[REDACTED]"));
 //! ```
 
-#[cfg(feature = "backend")]
+#[cfg(any(feature = "local-fs", feature = "s3"))]
 mod handle;
 mod key;
 mod list;
-#[cfg(feature = "backend")]
+#[cfg(any(feature = "local-fs", feature = "s3"))]
 pub mod providers;
 mod range;
 mod sigv4;
-#[cfg(feature = "backend")]
+#[cfg(any(feature = "local-fs", feature = "s3"))]
 mod storage;
 
 #[cfg(test)]
 mod tests;
 
-// Object keys, prefixes, SHA-256 digests, pagination & XML parsers, and HTTP byte-range primitives.
+// Object keys, prefixes, SHA-256 digests, pagination options, and HTTP byte-range primitives.
 pub use key::{
     MAX_OBJECT_KEY_LEN, MAX_OBJECT_KEY_SEGMENT_LEN, MAX_SAFE_SEGMENT_LEN, ObjectKey, ObjectPrefix,
     Sha256Digest, content_addressed_key, content_addressed_key_for_digest,
@@ -66,9 +65,10 @@ pub use key::{
 };
 pub use list::{
     DEFAULT_LIST_MAX_KEYS, DEFAULT_MAX_LIST_RESPONSE_BYTES, ListObjectsOptions, ListObjectsPage,
-    ListedObject, MAX_CONTINUATION_TOKEN_LEN, MAX_LIST_KEYS_PER_PAGE, S3ListXmlError,
-    extract_s3_xml_error_code, parse_s3_list_objects_v2_xml,
+    ListedObject, MAX_CONTINUATION_TOKEN_LEN, MAX_LIST_KEYS_PER_PAGE,
 };
+#[cfg(feature = "s3")]
+pub use list::{S3ListXmlError, extract_s3_xml_error_code, parse_s3_list_objects_v2_xml};
 pub use range::{ByteRange, ContentRange, RangeError, parse_content_range};
 
 // Zero-Tokio AWS SigV4 (S3 / R2) presigning and header signing primitives.
@@ -79,25 +79,26 @@ pub use sigv4::{
     uri_encode_component, uri_encode_path,
 };
 
-// Async object-storage contract and helpers (`backend` feature).
-#[cfg(feature = "backend")]
+// Async object-storage contract, bounded streaming, and helpers (`local-fs` or `s3`).
+#[cfg(any(feature = "local-fs", feature = "s3"))]
 pub use storage::{
-    DEFAULT_MAX_CONCURRENT_READS, DEFAULT_MAX_CONCURRENT_WRITES, DEFAULT_MAX_OBJECT_BYTES,
-    DEFAULT_MAX_RANGE_BYTES, DynObjectStorage, ObjectData, ObjectMeta, ObjectStorage, PutOptions,
-    RangeRead, StorageConcurrency, StorageError, get_content_addressed, put_content_addressed,
+    BoxByteStream, DEFAULT_MAX_CONCURRENT_READS, DEFAULT_MAX_CONCURRENT_WRITES,
+    DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, DynObjectStorage, ObjectByteStream,
+    ObjectData, ObjectMeta, ObjectStorage, PutOptions, RangeRead, StorageConcurrency, StorageError,
+    byte_stream_from_chunks, get_content_addressed, put_content_addressed,
     register_storage_readiness,
 };
 
-// Unified ObjectStore handle & configuration slice (`backend` feature).
-#[cfg(feature = "backend")]
-pub use handle::{LocalPresignConfig, ObjectStore, ObjectStoreConfig, S3AddressingModeConfig};
+// Unified ObjectStore handle & configuration slice (`local-fs` or `s3`).
+#[cfg(any(feature = "local-fs", feature = "s3"))]
+pub use handle::{ObjectStore, ObjectStoreConfig};
 
-// Local filesystem backend (`backend` feature).
-#[cfg(feature = "backend")]
+// Local filesystem backend (`local-fs` feature).
+#[cfg(feature = "local-fs")]
 pub use providers::local_fs::{CleanupReport, LocalFsConfig, LocalFsStorage};
 
-// S3-compatible HTTP/HTTPS backend (`backend` feature).
-#[cfg(feature = "backend")]
+// S3-compatible HTTP/HTTPS backend (`s3` feature).
+#[cfg(feature = "s3")]
 pub use providers::s3::{
     DEFAULT_S3_CONNECT_TIMEOUT, DEFAULT_S3_REQUEST_TIMEOUT, S3Storage, S3StorageConfig,
 };

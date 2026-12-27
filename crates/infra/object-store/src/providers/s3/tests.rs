@@ -458,10 +458,11 @@ fn s3_config_uses_secret_string_accepts_str_string_secret_and_redacts_debug() {
     .with_no_proxy(true)
     .with_clock(EpochClock::fixed(EpochMs::from_secs(1_700_000_000)));
 
-    assert_eq!(cfg.access_key_id.expose_secret(), MOCK_AK);
-    assert_eq!(cfg.secret_access_key.expose_secret(), MOCK_SK);
+    assert!(cfg.no_proxy());
+    assert_eq!(cfg.access_key_id().expose_secret(), MOCK_AK);
+    assert_eq!(cfg.secret_access_key().expose_secret(), MOCK_SK);
     assert_eq!(
-        cfg.session_token.as_ref().map(SecretString::expose_secret),
+        cfg.session_token().map(SecretString::expose_secret),
         Some("TEMP_SESSION_TOKEN_SECRET")
     );
 
@@ -790,4 +791,78 @@ async fn s3_rejects_redirects_enforces_concurrency_and_integrates_readiness() {
     let report_bad = registry.refresh_all().await;
     assert!(!report_bad.public.ready);
     assert_eq!(report_bad.public.reason, Some("dependency check failed"));
+}
+
+#[tokio::test]
+async fn s3_auto_addressing_outbound_policy_streaming_and_tolerant_listing() {
+    use crate::byte_stream_from_chunks;
+    use svrkit_http_client::OutboundUrlPolicy;
+
+    let server = spawn_mock_s3().await;
+
+    // 1. Default S3StorageConfig (`no_proxy = true`, `addressing_style = Auto`) preserves
+    //    `/{bucket}` on `http://127.0.0.1:<port>` without manually setting PathStyle!
+    let cfg = S3StorageConfig::new(&server.endpoint, MOCK_BUCKET, MOCK_REGION, MOCK_AK, MOCK_SK)
+        .with_clock(EpochClock::fixed(EpochMs::from_secs(1_700_000_000)));
+    assert!(cfg.no_proxy());
+    assert_eq!(cfg.addressing_style(), S3AddressingStyle::Auto);
+
+    let storage = S3Storage::new(cfg).expect("build S3Storage");
+    let key = ObjectKey::parse("streamed/file.bin").unwrap();
+    let payload = b"hello-from-s3-stream-test";
+    let digest = Sha256Digest::of_bytes(payload);
+
+    let put_meta = storage
+        .put_stream(
+            &key,
+            byte_stream_from_chunks([
+                Ok(Bytes::from_static(b"hello-from-")),
+                Ok(Bytes::from_static(b"s3-stream-test")),
+            ]),
+            PutOptions::new()
+                .with_content_type("application/octet-stream")
+                .with_expected_sha256(digest),
+        )
+        .await
+        .expect("s3 put_stream");
+    assert_eq!(put_meta.size, payload.len() as u64);
+    assert_eq!(put_meta.sha256, Some(digest));
+
+    let stream = storage.get_stream(&key).await.expect("s3 get_stream");
+    let collected = stream
+        .collect_bytes(Some(digest))
+        .await
+        .expect("collect s3 stream");
+    assert_eq!(collected.bytes.as_ref(), payload);
+
+    // 2. External unparseable keys in bucket are skipped gracefully without failing the page.
+    server.state.objects.lock().unwrap().insert(
+        "streamed/bad key with spaces.txt".to_owned(),
+        (b"x".to_vec(), None),
+    );
+    let listed = storage
+        .list_prefix(
+            &ListObjectsOptions::new()
+                .try_with_prefix("streamed/")
+                .unwrap(),
+        )
+        .await
+        .expect("tolerant list");
+    assert_eq!(listed.objects.len(), 1);
+    assert_eq!(listed.objects[0].key, key);
+    assert_eq!(listed.skipped_invalid_keys, 1);
+
+    // 3. OutboundUrlPolicy is enforced by underlying hardened HttpClient before any I/O.
+    let blocked = S3Storage::new(
+        S3StorageConfig::new(&server.endpoint, MOCK_BUCKET, MOCK_REGION, MOCK_AK, MOCK_SK)
+            .with_outbound_policy(OutboundUrlPolicy::new()),
+    )
+    .expect("build policy-guarded S3Storage");
+    let before = server.state.requests_seen.load(Ordering::Relaxed);
+    let err = blocked
+        .head(&key)
+        .await
+        .expect_err("OutboundUrlPolicy must block plaintext loopback");
+    assert!(matches!(err, StorageError::Transport(_)));
+    assert_eq!(server.state.requests_seen.load(Ordering::Relaxed), before);
 }

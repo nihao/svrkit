@@ -11,7 +11,8 @@
 //!   JSON Pointer token helpers.
 //! - `export` (feature `fs`): Filesystem snapshot verification and canonical export shell.
 //! - `axum` (feature `axum`): Assembly-time audited OpenAPI 3.1 JSON route (`openapi_router`).
-//! - `scalar` (feature `scalar`, implies `axum`): Scalar API Reference UI and combined docs routes.
+//! - `scalar` (feature `scalar`, implies `axum`): Offline CSP-safe Scalar API Reference UI and
+//!   combined docs routes.
 //! - `schemars` (feature `schemars`): `schemars` 0.8 to OpenAPI 3.1 schema normalization.
 //! - `utoipa` (feature `utoipa`): Fail-closed `utoipa` 6 document merger.
 //!
@@ -80,7 +81,6 @@ mod audit_kernel;
 mod canonical_json;
 mod model;
 mod security_closure;
-pub mod ts_codegen;
 
 #[cfg(feature = "axum")]
 mod axum_route;
@@ -151,13 +151,12 @@ pub use canonical::{
 pub use export::{
     OpenApiExportError, OpenApiExportMode, OpenApiSnapshotOutcome, verify_or_export_openapi,
 };
-pub use ts_codegen::{TsCodegenError, TsCodegenOutput, generate_typescript_from_openapi};
 
 #[cfg(feature = "axum")]
 pub use axum::{OpenApiRouteError, openapi_router, openapi_router_with_policy};
 #[cfg(feature = "scalar")]
 pub use scalar::{
-    DEFAULT_SCALAR_CDN_URL, DEFAULT_SCALAR_TITLE, ScalarConfig, ScalarConfigError,
+    DEFAULT_SCALAR_SCRIPT_URL, DEFAULT_SCALAR_TITLE, ScalarConfig, ScalarConfigError,
     render_scalar_html, scalar_docs_router, scalar_docs_router_with_policy, scalar_ui_router,
 };
 #[cfg(feature = "schemars")]

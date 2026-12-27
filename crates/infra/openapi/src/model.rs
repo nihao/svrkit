@@ -7,7 +7,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Fixed HTTP operation methods defined by OpenAPI 3.1 Path Item Objects.
+/// Fixed HTTP operation methods defined by OpenAPI 3.1 / 3.2 Path Item Objects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OpenApiHttpMethod {
@@ -19,11 +19,13 @@ pub enum OpenApiHttpMethod {
     Head,
     Patch,
     Trace,
+    /// OpenAPI 3.2 / RFC `QUERY` method.
+    Query,
 }
 
 impl OpenApiHttpMethod {
-    /// All eight OpenAPI 3.1 Path Item HTTP methods in deterministic order.
-    pub const ALL: [Self; 8] = [
+    /// All nine fixed OpenAPI 3.1 / 3.2 Path Item HTTP methods in deterministic order.
+    pub const ALL: [Self; 9] = [
         Self::Get,
         Self::Put,
         Self::Post,
@@ -32,6 +34,7 @@ impl OpenApiHttpMethod {
         Self::Head,
         Self::Patch,
         Self::Trace,
+        Self::Query,
     ];
 
     /// Parses an HTTP method name (ASCII case-insensitive, no surrounding whitespace).
@@ -52,6 +55,8 @@ impl OpenApiHttpMethod {
             Ok(Self::Patch)
         } else if raw.eq_ignore_ascii_case("trace") {
             Ok(Self::Trace)
+        } else if raw.eq_ignore_ascii_case("query") {
+            Ok(Self::Query)
         } else {
             Err(PublicPathError::InvalidMethod {
                 method: raw.to_owned(),
@@ -59,7 +64,7 @@ impl OpenApiHttpMethod {
         }
     }
 
-    /// Returns the lowercase OpenAPI Path Item field key (e.g. `"get"`).
+    /// Returns the lowercase OpenAPI Path Item field key (e.g. `"get"`, `"query"`).
     #[must_use]
     pub const fn as_oas_key(self) -> &'static str {
         match self {
@@ -71,10 +76,11 @@ impl OpenApiHttpMethod {
             Self::Head => "head",
             Self::Patch => "patch",
             Self::Trace => "trace",
+            Self::Query => "query",
         }
     }
 
-    /// Returns the uppercase HTTP verb (e.g. `"GET"`).
+    /// Returns the uppercase HTTP verb (e.g. `"GET"`, `"QUERY"`).
     #[must_use]
     pub const fn as_upper_str(self) -> &'static str {
         match self {
@@ -86,6 +92,7 @@ impl OpenApiHttpMethod {
             Self::Head => "HEAD",
             Self::Patch => "PATCH",
             Self::Trace => "TRACE",
+            Self::Query => "QUERY",
         }
     }
 }
@@ -115,17 +122,25 @@ pub enum PublicPathError {
     InvalidPath { path: String, reason: &'static str },
 }
 
-/// Strongly typed allowlist entry declaring an intentionally public `(method, path)` operation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum PublicMethod {
+    Standard(OpenApiHttpMethod),
+    Additional(String),
+}
+
+/// Strongly typed allowlist entry declaring an intentionally public `(method, path)` operation,
+/// supporting both fixed OpenAPI 3.1/3.2 HTTP methods and custom OAS 3.2 `additionalOperations`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PublicOpenApiPath {
-    method: OpenApiHttpMethod,
+    method: PublicMethod,
     path: String,
 }
 
 impl PublicOpenApiPath {
-    /// Parses and validates a `(method, path)` pair for public security allowlisting.
+    /// Parses and validates a `(method, path)` pair for a fixed OpenAPI 3.1/3.2 HTTP method.
     ///
-    /// `method` is matched ASCII case-insensitively against the eight OpenAPI 3.1 HTTP verbs.
+    /// `method` is matched ASCII case-insensitively against the fixed OpenAPI HTTP verbs
+    /// (`GET`, `PUT`, `POST`, `DELETE`, `OPTIONS`, `HEAD`, `PATCH`, `TRACE`, `QUERY`).
     /// `path` must start with `'/'`, contain no whitespace, control characters, query (`?`),
     /// fragment (`#`), or empty interior segments (`//`), and have balanced `{param}` braces.
     pub fn new(method: impl AsRef<str>, path: impl AsRef<str>) -> Result<Self, PublicPathError> {
@@ -144,21 +159,59 @@ impl PublicOpenApiPath {
             reason,
         })?;
         Ok(Self {
-            method,
+            method: PublicMethod::Standard(method),
             path: raw_path.to_owned(),
         })
     }
 
-    /// Returns the typed HTTP method.
-    #[must_use]
-    pub const fn method(&self) -> OpenApiHttpMethod {
-        self.method
+    /// Parses and validates an allowlist entry targeting an OpenAPI 3.2 `additionalOperations`
+    /// custom HTTP method (must be a non-empty RFC 9110 token, e.g. `"PROPFIND"` or `"PURGE"`).
+    pub fn additional(
+        method: impl AsRef<str>,
+        path: impl AsRef<str>,
+    ) -> Result<Self, PublicPathError> {
+        let raw_method = method.as_ref();
+        if raw_method.is_empty() || !raw_method.bytes().all(svrkit_core::is_rfc9110_tchar) {
+            return Err(PublicPathError::InvalidMethod {
+                method: raw_method.to_owned(),
+            });
+        }
+        let raw_path = path.as_ref();
+        validate_path_syntax(raw_path).map_err(|reason| PublicPathError::InvalidPath {
+            path: raw_path.to_owned(),
+            reason,
+        })?;
+        Ok(Self {
+            method: PublicMethod::Additional(raw_method.to_owned()),
+            path: raw_path.to_owned(),
+        })
     }
 
-    /// Returns the uppercase HTTP method name.
+    /// Returns the typed standard HTTP method, or `None` for custom `additionalOperations` verbs.
     #[must_use]
-    pub const fn method_str(&self) -> &'static str {
-        self.method.as_upper_str()
+    pub const fn method(&self) -> Option<OpenApiHttpMethod> {
+        match &self.method {
+            PublicMethod::Standard(m) => Some(*m),
+            PublicMethod::Additional(_) => None,
+        }
+    }
+
+    /// Returns the custom `additionalOperations` method name, if constructed via [`Self::additional`].
+    #[must_use]
+    pub fn additional_method(&self) -> Option<&str> {
+        match &self.method {
+            PublicMethod::Standard(_) => None,
+            PublicMethod::Additional(m) => Some(m.as_str()),
+        }
+    }
+
+    /// Returns the HTTP method string (uppercase for standard methods, exact token for custom).
+    #[must_use]
+    pub fn method_str(&self) -> &str {
+        match &self.method {
+            PublicMethod::Standard(m) => m.as_upper_str(),
+            PublicMethod::Additional(m) => m.as_str(),
+        }
     }
 
     /// Returns the OpenAPI path template string.
@@ -170,7 +223,7 @@ impl PublicOpenApiPath {
 
 impl fmt::Display for PublicOpenApiPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", self.method, self.path)
+        write!(f, "{} {}", self.method_str(), self.path)
     }
 }
 
@@ -238,20 +291,14 @@ pub(crate) fn extract_path_template_params(path: &str) -> Result<Vec<String>, &'
     Ok(params)
 }
 
-/// Data policy controlling structural OpenAPI 3.1 contract audits.
+/// Encapsulated policy controlling structural OpenAPI 3.1 contract audits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenApiAuditPolicy {
-    /// When `true`, static path segments must use lowercase ASCII `kebab-case`.
-    pub require_kebab_case_paths: bool,
-    /// Paths exempted from `require_kebab_case_paths` (e.g. `/.well-known/...`).
-    pub kebab_case_exempt_paths: BTreeSet<String>,
-    /// When `true`, every schema in `components.schemas` must be reachable from `paths`/`webhooks`.
-    pub check_orphan_schemas: bool,
-    /// When `false` (default), non-local `$ref` values (not starting with `#/`) are rejected.
-    pub allow_external_refs: bool,
-    /// When `true`, bare untyped `{ "type": "object" }` schemas on operation request bodies or
-    /// responses are rejected.
-    pub forbid_untyped_object_schemas: bool,
+    require_kebab_case_paths: bool,
+    kebab_case_exempt_paths: BTreeSet<String>,
+    check_orphan_schemas: bool,
+    allow_external_refs: bool,
+    forbid_untyped_object_schemas: bool,
 }
 
 impl Default for OpenApiAuditPolicy {
@@ -310,6 +357,36 @@ impl OpenApiAuditPolicy {
     pub fn with_forbid_untyped_object_schemas(mut self, forbid: bool) -> Self {
         self.forbid_untyped_object_schemas = forbid;
         self
+    }
+
+    /// Returns whether static path segments must use lowercase ASCII `kebab-case`.
+    #[must_use]
+    pub const fn require_kebab_case_paths(&self) -> bool {
+        self.require_kebab_case_paths
+    }
+
+    /// Returns paths exempted from `kebab-case` enforcement.
+    #[must_use]
+    pub const fn kebab_case_exempt_paths(&self) -> &BTreeSet<String> {
+        &self.kebab_case_exempt_paths
+    }
+
+    /// Returns whether unreachable orphan schema detection is enabled.
+    #[must_use]
+    pub const fn check_orphan_schemas(&self) -> bool {
+        self.check_orphan_schemas
+    }
+
+    /// Returns whether non-local `$ref` values are permitted.
+    #[must_use]
+    pub const fn allow_external_refs(&self) -> bool {
+        self.allow_external_refs
+    }
+
+    /// Returns whether bare untyped `{ "type": "object" }` schemas on operations are rejected.
+    #[must_use]
+    pub const fn forbid_untyped_object_schemas(&self) -> bool {
+        self.forbid_untyped_object_schemas
     }
 }
 
@@ -567,6 +644,8 @@ pub enum SecurityScope {
         path: String,
         method: OpenApiHttpMethod,
     },
+    /// OpenAPI 3.2 `additionalOperations` custom HTTP method operation.
+    AdditionalOperation { path: String, method: String },
 }
 
 impl fmt::Display for SecurityScope {
@@ -574,6 +653,9 @@ impl fmt::Display for SecurityScope {
         match self {
             Self::Document => f.write_str("document top-level `security`"),
             Self::Operation { path, method } => write!(f, "operation `{method} {path}`"),
+            Self::AdditionalOperation { path, method } => {
+                write!(f, "additional operation `{method} {path}`")
+            }
         }
     }
 }
@@ -634,15 +716,27 @@ pub enum SecurityAuditIssue {
     },
     /// Path Item value is not a JSON object.
     PathItemNotObject { path: String },
+    /// Path Item `$ref` failed local resolution (dangling, cyclic, external, or non-object).
+    InvalidPathItemRef { path: String, reason: String },
+    /// Path Item `additionalOperations` map is malformed or contains an invalid HTTP method key.
+    InvalidAdditionalOperations { path: String, reason: String },
     /// Operation value is not a JSON object.
     OperationNotObject {
         path: String,
         method: OpenApiHttpMethod,
     },
+    /// Additional operation value is not a JSON object.
+    AdditionalOperationNotObject { path: String, method: String },
     /// Operation allows anonymous access but is not allowlisted in `public_paths`.
     UnprotectedOperation {
         path: String,
         method: OpenApiHttpMethod,
+        reason: AnonymousAccessReason,
+    },
+    /// Custom `additionalOperations` entry allows anonymous access but is not allowlisted.
+    UnprotectedAdditionalOperation {
+        path: String,
+        method: String,
         reason: AnonymousAccessReason,
     },
     /// Entry in `public_paths` does not match any operation present in `paths`.
@@ -650,11 +744,15 @@ pub enum SecurityAuditIssue {
         path: String,
         method: OpenApiHttpMethod,
     },
+    /// Custom `additionalOperations` entry in `public_paths` does not match any operation in `paths`.
+    PublicAdditionalPathNotFound { path: String, method: String },
     /// Entry in `public_paths` points to an operation that actually requires authentication.
     PublicPathIsProtected {
         path: String,
         method: OpenApiHttpMethod,
     },
+    /// Custom `additionalOperations` entry in `public_paths` targets a protected operation.
+    PublicAdditionalPathIsProtected { path: String, method: String },
 }
 
 impl fmt::Display for SecurityAuditIssue {
@@ -685,8 +783,20 @@ impl fmt::Display for SecurityAuditIssue {
             Self::PathItemNotObject { path } => {
                 write!(f, "path item `{path}` must be a JSON object")
             }
+            Self::InvalidPathItemRef { path, reason } => {
+                write!(f, "invalid path item `$ref` on `{path}`: {reason}")
+            }
+            Self::InvalidAdditionalOperations { path, reason } => {
+                write!(f, "invalid `additionalOperations` on `{path}`: {reason}")
+            }
             Self::OperationNotObject { path, method } => {
                 write!(f, "operation `{method} {path}` must be a JSON object")
+            }
+            Self::AdditionalOperationNotObject { path, method } => {
+                write!(
+                    f,
+                    "additional operation `{method} {path}` must be a JSON object"
+                )
             }
             Self::UnprotectedOperation {
                 path,
@@ -696,13 +806,29 @@ impl fmt::Display for SecurityAuditIssue {
                 f,
                 "operation `{method} {path}` allows anonymous access ({reason}) but is not in `public_paths`"
             ),
+            Self::UnprotectedAdditionalOperation {
+                path,
+                method,
+                reason,
+            } => write!(
+                f,
+                "additional operation `{method} {path}` allows anonymous access ({reason}) but is not in `public_paths`"
+            ),
             Self::PublicPathNotFound { path, method } => write!(
                 f,
                 "redundant `public_paths` entry `{method} {path}` does not match any operation in `paths`"
             ),
+            Self::PublicAdditionalPathNotFound { path, method } => write!(
+                f,
+                "redundant `public_paths` additional entry `{method} {path}` does not match any operation in `paths`"
+            ),
             Self::PublicPathIsProtected { path, method } => write!(
                 f,
                 "redundant `public_paths` entry `{method} {path}` targets a protected operation"
+            ),
+            Self::PublicAdditionalPathIsProtected { path, method } => write!(
+                f,
+                "redundant `public_paths` additional entry `{method} {path}` targets a protected operation"
             ),
         }
     }
