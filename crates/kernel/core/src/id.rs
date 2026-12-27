@@ -61,10 +61,7 @@ pub struct TypedId<Tag: ?Sized> {
 }
 
 impl<Tag: ?Sized> TypedId<Tag> {
-    /// Trims surrounding whitespace and validates that the identifier is non-empty,
-    /// at most [`MAX_ID_LEN`] bytes, and contains no Unicode control characters.
-    pub fn parse(raw: &str) -> Result<Self, IdFormatError> {
-        let trimmed = raw.trim();
+    fn validate_trimmed(trimmed: &str) -> Result<(), IdFormatError> {
         if trimmed.is_empty() {
             return Err(IdFormatError::Empty);
         }
@@ -77,6 +74,14 @@ impl<Tag: ?Sized> TypedId<Tag> {
         if trimmed.chars().any(char::is_control) {
             return Err(IdFormatError::ControlCharacter);
         }
+        Ok(())
+    }
+
+    /// Trims surrounding whitespace and validates that the identifier is non-empty,
+    /// at most [`MAX_ID_LEN`] bytes, and contains no Unicode control characters.
+    pub fn parse(raw: &str) -> Result<Self, IdFormatError> {
+        let trimmed = raw.trim();
+        Self::validate_trimmed(trimmed)?;
         Ok(Self {
             value: trimmed.to_owned(),
             _marker: PhantomData,
@@ -208,7 +213,17 @@ impl<Tag: ?Sized> TryFrom<String> for TypedId<Tag> {
     type Error = IdFormatError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::parse(&value)
+        let trimmed = value.trim();
+        Self::validate_trimmed(trimmed)?;
+        let value = if trimmed.len() == value.len() {
+            value
+        } else {
+            trimmed.to_owned()
+        };
+        Ok(Self {
+            value,
+            _marker: PhantomData,
+        })
     }
 }
 
@@ -221,7 +236,7 @@ impl<Tag: ?Sized> Serialize for TypedId<Tag> {
 impl<'de, Tag: ?Sized> Deserialize<'de> for TypedId<Tag> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
+        Self::try_from(raw).map_err(serde::de::Error::custom)
     }
 }
 

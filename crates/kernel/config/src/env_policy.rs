@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::template::parse_ascii_identifier_len;
 
@@ -65,14 +65,25 @@ impl FromStr for RuntimeEnv {
     type Err = RuntimeEnvParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "development" | "dev" => Ok(Self::Development),
-            "test" | "testing" => Ok(Self::Test),
-            "production" | "prod" => Ok(Self::Production),
-            _ => Err(RuntimeEnvParseError {
-                raw: s.trim().to_owned(),
-            }),
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("development") || trimmed.eq_ignore_ascii_case("dev") {
+            Ok(Self::Development)
+        } else if trimmed.eq_ignore_ascii_case("test") || trimmed.eq_ignore_ascii_case("testing") {
+            Ok(Self::Test)
+        } else if trimmed.eq_ignore_ascii_case("production") || trimmed.eq_ignore_ascii_case("prod")
+        {
+            Ok(Self::Production)
+        } else {
+            Err(RuntimeEnvParseError {
+                raw: trimmed.to_owned(),
+            })
         }
+    }
+}
+
+impl Serialize for RuntimeEnv {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
     }
 }
 
@@ -188,14 +199,14 @@ pub fn validate_dotenv_allowlist(
 ) -> Result<(), SecretTemplateError> {
     let entries = parse_dotenv_entries(raw_dotenv)?;
     let allowed: BTreeSet<&str> = allowed_secret_keys.iter().copied().collect();
-    let mut seen = BTreeSet::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
 
-    for (key, _) in entries {
-        if !seen.insert(key.clone()) {
-            return Err(SecretTemplateError::DuplicateKey { key });
+    for (key, _) in &entries {
+        if !seen.insert(key.as_str()) {
+            return Err(SecretTemplateError::DuplicateKey { key: key.clone() });
         }
         if !allowed.contains(key.as_str()) {
-            return Err(SecretTemplateError::UnexpectedNonSecretKey { key });
+            return Err(SecretTemplateError::UnexpectedNonSecretKey { key: key.clone() });
         }
     }
 
@@ -222,7 +233,13 @@ pub enum EnvError {
 pub(crate) fn parse_optional_trimmed(raw: Option<String>) -> Option<String> {
     raw.and_then(|value| {
         let trimmed = value.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        if trimmed.is_empty() {
+            None
+        } else if trimmed.len() == value.len() {
+            Some(value)
+        } else {
+            Some(trimmed.to_owned())
+        }
     })
 }
 
@@ -263,11 +280,23 @@ pub(crate) fn parse_bool_option(
 ) -> Result<bool, EnvError> {
     match value {
         None => Ok(default),
-        Some(text) => match text.to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => Ok(true),
-            "0" | "false" | "no" | "off" => Ok(false),
-            _ => Err(EnvError::InvalidBool { name, raw: text }),
-        },
+        Some(text) => {
+            if text == "1"
+                || text.eq_ignore_ascii_case("true")
+                || text.eq_ignore_ascii_case("yes")
+                || text.eq_ignore_ascii_case("on")
+            {
+                Ok(true)
+            } else if text == "0"
+                || text.eq_ignore_ascii_case("false")
+                || text.eq_ignore_ascii_case("no")
+                || text.eq_ignore_ascii_case("off")
+            {
+                Ok(false)
+            } else {
+                Err(EnvError::InvalidBool { name, raw: text })
+            }
+        }
     }
 }
 

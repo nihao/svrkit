@@ -10,7 +10,7 @@ use core::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::sha256;
+use crate::crypto::sha256_slices;
 use crate::id::{MAX_ID_LEN, is_valid_token};
 use crate::retry::RetryClass;
 use crate::time::EpochMs;
@@ -48,9 +48,7 @@ pub enum OutboxValidationError {
 pub struct OutboxTopic(String);
 
 impl OutboxTopic {
-    /// Parses and validates an outbox topic name.
-    pub fn parse(raw: &str) -> Result<Self, OutboxValidationError> {
-        let trimmed = raw.trim();
+    fn validate_trimmed(trimmed: &str) -> Result<(), OutboxValidationError> {
         if trimmed.is_empty() {
             return Err(OutboxValidationError::Empty { field: "topic" });
         }
@@ -67,6 +65,13 @@ impl OutboxTopic {
         {
             return Err(OutboxValidationError::InvalidCharacters { field: "topic" });
         }
+        Ok(())
+    }
+
+    /// Parses and validates an outbox topic name.
+    pub fn parse(raw: &str) -> Result<Self, OutboxValidationError> {
+        let trimmed = raw.trim();
+        Self::validate_trimmed(trimmed)?;
         Ok(Self(trimmed.to_owned()))
     }
 
@@ -100,7 +105,13 @@ impl TryFrom<String> for OutboxTopic {
     type Error = OutboxValidationError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::parse(&value)
+        let trimmed = value.trim();
+        Self::validate_trimmed(trimmed)?;
+        if trimmed.len() == value.len() {
+            Ok(Self(value))
+        } else {
+            Ok(Self(trimmed.to_owned()))
+        }
     }
 }
 
@@ -159,7 +170,12 @@ pub fn sanitize_outbox_error(reason: &str) -> String {
         }
         out.push(normalized);
     }
-    out.trim().to_owned()
+    out.truncate(out.trim_end().len());
+    let leading = out.len() - out.trim_start().len();
+    if leading > 0 {
+        out.drain(..leading);
+    }
+    out
 }
 
 /// Persisted lifecycle state of an outbox job.
@@ -413,11 +429,7 @@ pub fn decide_outbox_failure(
         if span == 0 {
             base_ms
         } else {
-            let mut input = Vec::with_capacity(job_id.len() + 5);
-            input.extend_from_slice(job_id.as_bytes());
-            input.push(b':');
-            input.extend_from_slice(&attempts.to_be_bytes());
-            let digest = sha256(&input);
+            let digest = sha256_slices(&[job_id.as_bytes(), b":", &attempts.to_be_bytes()]);
             let sample = u64::from_be_bytes([
                 digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6],
                 digest[7],

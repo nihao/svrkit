@@ -4,7 +4,9 @@
 //! RSA/ECDSA payment gateway callbacks, etc.) through the synchronous [`WebhookVerifier`]
 //! contract without pulling heavy asymmetric crypto dependencies into `svrkit-http`.
 
-use svrkit_core::crypto::{constant_time_eq, hex_lower, hmac_sha256};
+use std::fmt::Write as _;
+
+use svrkit_core::crypto::{constant_time_eq, hex_lower, hmac_sha256_slices};
 use svrkit_core::{EpochMs, EpochSecs, SecretString};
 
 /// Default HTTP signature header inspected by [`HmacSha256WebhookVerifier`].
@@ -217,12 +219,14 @@ pub fn sign_hmac_webhook_payload(
     payload: &[u8],
 ) -> String {
     let ts_str = timestamp.as_secs().to_string();
-    let mut signed_bytes = Vec::with_capacity(ts_str.len() + 1 + payload.len());
-    signed_bytes.extend_from_slice(ts_str.as_bytes());
-    signed_bytes.push(b'.');
-    signed_bytes.extend_from_slice(payload);
-    let mac = hmac_sha256(secret.expose_secret().as_bytes(), &signed_bytes);
-    format!("t={ts_str},v1={}", hex_lower(&mac))
+    let mac = hmac_sha256_slices(
+        secret.expose_secret().as_bytes(),
+        &[ts_str.as_bytes(), b".", payload],
+    );
+    let mut out = String::with_capacity(ts_str.len() + 6 + 64);
+    let _ = write!(&mut out, "t={ts_str},v1=");
+    out.push_str(&hex_lower(&mac));
+    out
 }
 
 /// Verifies a `t=<unix_secs>,v1=<hex>` webhook signature header in constant time against one or
@@ -252,25 +256,49 @@ pub fn verify_hmac_webhook_header(
             header: header_name,
         });
     };
-    if sig_hex.len() != 64 || !sig_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let Some(presented_mac) = decode_hex_32(sig_hex) else {
         return Err(WebhookVerificationError::MalformedHeader {
             header: header_name,
         });
-    }
+    };
 
     let ts_secs = EpochSecs::from_secs(ts);
     replay_window.check_epoch_secs(ts_secs, now)?;
 
-    let sig_lower = sig_hex.to_ascii_lowercase();
+    let ts_str = ts_secs.as_secs().to_string();
+    let parts: [&[u8]; 3] = [ts_str.as_bytes(), b".", payload];
     for secret in secrets {
-        let expected = sign_hmac_webhook_payload(secret, ts_secs, payload);
-        let expected_hex = expected.split_once(",v1=").map_or("", |(_, hex)| hex);
-        if constant_time_eq(sig_lower.as_bytes(), expected_hex.as_bytes()) {
+        let expected_mac = hmac_sha256_slices(secret.expose_secret().as_bytes(), &parts);
+        if constant_time_eq(&presented_mac, &expected_mac) {
             return Ok(ts_secs.to_ms());
         }
     }
 
     Err(WebhookVerificationError::InvalidSignature)
+}
+
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let (pairs, _) = bytes.as_chunks::<2>();
+    let mut out = [0u8; 32];
+    for (dst, &[hi_b, lo_b]) in out.iter_mut().zip(pairs) {
+        let hi = hex_nibble(hi_b)?;
+        let lo = hex_nibble(lo_b)?;
+        *dst = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Built-in constant-time HMAC-SHA256 [`WebhookVerifier`] supporting secret rotation and

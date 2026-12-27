@@ -10,6 +10,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::lifecycle::{Lifecycle, ShutdownSignal};
+use crate::timer::{MAX_TIMER_DURATION, checked_deadline, clamp_timer_duration};
 
 /// Error returned when a supervised background task fails or panics.
 #[derive(Debug, thiserror::Error)]
@@ -48,20 +49,6 @@ pub struct PeriodicTask {
     cancel_in_flight_on_shutdown: bool,
 }
 
-/// Upper bound applied to periodic intervals and initial delays so `Instant + Duration`
-/// never overflows Tokio's timer wheel.
-const MAX_PERIODIC_DURATION: Duration = Duration::from_secs(60 * 60 * 24 * 365 * 30);
-
-const fn min_duration(a: Duration, b: Duration) -> Duration {
-    if a.as_secs() < b.as_secs()
-        || (a.as_secs() == b.as_secs() && a.subsec_nanos() <= b.subsec_nanos())
-    {
-        a
-    } else {
-        b
-    }
-}
-
 impl PeriodicTask {
     /// Creates a [`PeriodicTask`] running every `interval`.
     ///
@@ -71,7 +58,7 @@ impl PeriodicTask {
     pub fn new(name: impl Into<String>, interval: Duration) -> Self {
         Self {
             name: name.into(),
-            interval: interval.clamp(Duration::from_nanos(1), MAX_PERIODIC_DURATION),
+            interval: interval.clamp(Duration::from_nanos(1), MAX_TIMER_DURATION),
             initial_delay: Duration::ZERO,
             run_immediately: true,
             stop_on_error: true,
@@ -82,7 +69,7 @@ impl PeriodicTask {
     /// Delays the first tick by an explicit `delay`.
     #[must_use]
     pub const fn with_initial_delay(mut self, delay: Duration) -> Self {
-        self.initial_delay = min_duration(delay, MAX_PERIODIC_DURATION);
+        self.initial_delay = clamp_timer_duration(delay);
         self
     }
 
@@ -90,7 +77,7 @@ impl PeriodicTask {
     #[must_use]
     pub fn with_initial_jitter(mut self, max_jitter: Duration, seed: u64) -> Self {
         self.initial_delay =
-            deterministic_jitter(&self.name, max_jitter.min(MAX_PERIODIC_DURATION), seed);
+            deterministic_jitter(&self.name, clamp_timer_duration(max_jitter), seed);
         self
     }
 
@@ -163,9 +150,8 @@ impl PeriodicTask {
             self.initial_delay
         } else {
             self.initial_delay.saturating_add(self.interval)
-        }
-        .min(MAX_PERIODIC_DURATION);
-        let first_tick = started_at.checked_add(first_offset).unwrap_or(started_at);
+        };
+        let first_tick = checked_deadline(started_at, first_offset);
         let mut ticker = interval_at(first_tick, self.interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -305,42 +291,18 @@ impl<E: 'static> TaskSupervisor<E> {
     }
 }
 
-struct CriticalExitGuard {
+struct TaskExitGuard {
     name: String,
+    kind: &'static str,
+    escalate_on_failure: bool,
     exited_tx: Arc<watch::Sender<bool>>,
     lifecycle: Option<Arc<Lifecycle>>,
     completed: bool,
 }
 
-impl CriticalExitGuard {
+impl TaskExitGuard {
     fn trigger_escalation(&self) {
-        if let Some(lifecycle) = &self.lifecycle {
-            lifecycle.begin_shutdown();
-        }
-        let _ = self.exited_tx.send(true);
-    }
-}
-
-impl Drop for CriticalExitGuard {
-    fn drop(&mut self) {
-        if !self.completed && std::thread::panicking() {
-            tracing::error!(task = %self.name, "critical supervised task panicked");
-            self.trigger_escalation();
-        }
-    }
-}
-
-struct OneShotExitGuard {
-    name: String,
-    policy: OneShotFailurePolicy,
-    exited_tx: Arc<watch::Sender<bool>>,
-    lifecycle: Option<Arc<Lifecycle>>,
-    completed: bool,
-}
-
-impl OneShotExitGuard {
-    fn trigger_failure_policy(&self) {
-        if matches!(self.policy, OneShotFailurePolicy::TriggerEarlyExit) {
+        if self.escalate_on_failure {
             if let Some(lifecycle) = &self.lifecycle {
                 lifecycle.begin_shutdown();
             }
@@ -349,11 +311,11 @@ impl OneShotExitGuard {
     }
 }
 
-impl Drop for OneShotExitGuard {
+impl Drop for TaskExitGuard {
     fn drop(&mut self) {
         if !self.completed && std::thread::panicking() {
-            tracing::error!(task = %self.name, "one-shot supervised task panicked");
-            self.trigger_failure_policy();
+            tracing::error!(task = %self.name, kind = self.kind, "supervised task panicked");
+            self.trigger_escalation();
         }
     }
 }
@@ -372,8 +334,10 @@ impl<E: Send + 'static> TaskSupervisor<E> {
         let exited_tx = Arc::clone(&self.exited_tx);
         let lifecycle = self.lifecycle.clone();
         self.tasks.spawn(async move {
-            let mut guard = CriticalExitGuard {
+            let mut guard = TaskExitGuard {
                 name,
+                kind: "critical",
+                escalate_on_failure: true,
                 exited_tx,
                 lifecycle,
                 completed: false,
@@ -429,9 +393,10 @@ impl<E: Send + 'static> TaskSupervisor<E> {
         let exited_tx = Arc::clone(&self.exited_tx);
         let lifecycle = self.lifecycle.clone();
         self.tasks.spawn(async move {
-            let mut guard = OneShotExitGuard {
+            let mut guard = TaskExitGuard {
                 name,
-                policy,
+                kind: "one-shot",
+                escalate_on_failure: matches!(policy, OneShotFailurePolicy::TriggerEarlyExit),
                 exited_tx,
                 lifecycle,
                 completed: false,
@@ -446,8 +411,8 @@ impl<E: Send + 'static> TaskSupervisor<E> {
                 }
                 Err(err) => {
                     tracing::error!(task = %guard.name, "one-shot supervised task failed");
-                    guard.trigger_failure_policy();
-                    match guard.policy {
+                    guard.trigger_escalation();
+                    match policy {
                         OneShotFailurePolicy::TriggerEarlyExit => Err(err),
                         OneShotFailurePolicy::LogOnly => Ok(()),
                     }
@@ -471,8 +436,10 @@ impl<E: Send + 'static> TaskSupervisor<E> {
         let name = task.name().to_owned();
         let started_at = Instant::now();
         self.tasks.spawn(async move {
-            let mut guard = CriticalExitGuard {
+            let mut guard = TaskExitGuard {
                 name,
+                kind: "periodic",
+                escalate_on_failure: true,
                 exited_tx,
                 lifecycle,
                 completed: false,
@@ -928,8 +895,8 @@ mod tests {
             .with_initial_delay(Duration::MAX)
             .with_run_immediately(false)
             .with_cancel_in_flight_on_shutdown(true);
-        assert_eq!(huge_task.interval(), MAX_PERIODIC_DURATION);
-        assert_eq!(huge_task.initial_delay(), MAX_PERIODIC_DURATION);
+        assert_eq!(huge_task.interval(), MAX_TIMER_DURATION);
+        assert_eq!(huge_task.initial_delay(), MAX_TIMER_DURATION);
 
         supervisor.spawn_periodic(huge_task, lifecycle.signal(), || async { Ok(()) });
         tokio::task::yield_now().await;

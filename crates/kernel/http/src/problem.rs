@@ -77,28 +77,6 @@ pub fn resolve_status_code(err: &ApplicationError, status_override: Option<u16>)
     candidate
 }
 
-/// Structured invalid-parameter entry for RFC 9457 Problem Details validation responses.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub struct ProblemInvalidParam {
-    pub name: String,
-    pub reason: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_values: Vec<String>,
-}
-
-impl From<InvalidParameter> for ProblemInvalidParam {
-    fn from(param: InvalidParameter) -> Self {
-        Self {
-            name: param.name.into_owned(),
-            reason: param.reason.into_owned(),
-            allowed_values: param.allowed_values,
-        }
-    }
-}
-
 /// Request correlation and request identifiers passed into [`render_problem`] and
 /// [`render_problem_with_options`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -436,13 +414,24 @@ pub fn render_problem_with_options(
         title = alias.title.trim().to_owned();
     }
 
-    let problem_type = explicit_type
-        .unwrap_or_else(|| format!("{}{}", policy.urn_prefix, code.to_ascii_lowercase()));
+    let code_lower = if explicit_type.is_none() || policy.include_legacy_error_mirror {
+        Some(code.to_ascii_lowercase())
+    } else {
+        None
+    };
+
+    let problem_type = explicit_type.unwrap_or_else(|| {
+        format!(
+            "{}{}",
+            policy.urn_prefix,
+            code_lower.as_deref().unwrap_or_default()
+        )
+    });
 
     let error = policy
         .include_legacy_error_mirror
         .then(|| ProblemLegacyMirror {
-            code: code.to_ascii_lowercase(),
+            code: code_lower.unwrap_or_else(|| code.to_ascii_lowercase()),
             message: detail.clone().unwrap_or_else(|| title.clone()),
         });
 
@@ -503,18 +492,6 @@ mod tests {
             .with_source(DataIntegrityError::new("accounts", "balance", "negative"));
         assert_eq!(status_code(&corrupt_in_4xx), 500);
         assert_eq!(resolve_status_code(&corrupt_in_4xx, Some(400)), 500);
-
-        // ProblemInvalidParam conversion from InvalidParameter.
-        let param = InvalidParameter::new("email", "must be valid");
-        let legacy: ProblemInvalidParam = param.into();
-        assert_eq!(
-            legacy,
-            ProblemInvalidParam {
-                name: "email".into(),
-                reason: "must be valid".into(),
-                allowed_values: Vec::new(),
-            }
-        );
     }
 
     #[test]

@@ -20,11 +20,9 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[must_use]
 pub fn hex_lower(bytes: &[u8]) -> String {
     #[inline]
-    fn nibble(n: u8) -> char {
-        match n & 0x0f {
-            v @ 0..=9 => (b'0' + v) as char,
-            v => (b'a' + (v - 10)) as char,
-        }
+    const fn nibble(n: u8) -> char {
+        let v = n & 0x0f;
+        (if v < 10 { b'0' + v } else { b'a' + (v - 10) }) as char
     }
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -46,13 +44,33 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
 
+/// Computes the FIPS 180-4 SHA-256 digest incrementally over `parts` without intermediate heap
+/// concatenation.
+#[must_use]
+pub fn sha256_slices(parts: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    hasher.finalize().into()
+}
+
 /// Pure-Rust, 100% safe RFC 2104 HMAC-SHA256 implementation.
 #[must_use]
 pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    hmac_sha256_slices(key, &[message])
+}
+
+/// Computes RFC 2104 HMAC-SHA256 incrementally over `parts` without intermediate heap
+/// concatenation.
+#[must_use]
+pub fn hmac_sha256_slices(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let Ok(mut mac) = HmacSha256::new_from_slice(key) else {
         unreachable!("HMAC-SHA256 accepts keys of any length");
     };
-    mac.update(message);
+    for part in parts {
+        mac.update(part);
+    }
     mac.finalize().into_bytes().into()
 }
 
@@ -69,6 +87,13 @@ pub fn base64url_encode(input: &[u8]) -> String {
 #[must_use]
 pub fn base64url_decode(input: &str) -> Option<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(input).ok()
+}
+
+/// Strictly decodes RFC 4648 §5 URL-safe unpadded Base64 directly into caller-provided `out`,
+/// returning the decoded byte count without heap allocation.
+#[must_use]
+pub fn base64url_decode_slice(input: &str, out: &mut [u8]) -> Option<usize> {
+    URL_SAFE_NO_PAD.decode_slice(input, out).ok()
 }
 
 /// Encodes `input` using RFC 4648 §4 standard Base64 with `=` padding.

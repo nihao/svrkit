@@ -74,18 +74,14 @@ impl SseFrame {
         self
     }
 
-    /// Alias for [`Self::with_retry_ms`].
-    #[must_use]
-    pub const fn with_retry(self, retry_ms: u64) -> Self {
-        self.with_retry_ms(retry_ms)
-    }
-
     /// Encodes this frame into a WHATWG Server-Sent Events wire string (`\n\n`-terminated).
     ///
     /// Strips `\r`, `\n`, and `\0` from `id` and `event` to prevent frame injection, and prefixes
     /// every line of `data` (splitting on `\r\n`, `\n`, and `\r`) with `data: `.
     #[must_use]
     pub fn encode_string(&self) -> String {
+        use core::fmt::Write as _;
+
         let mut out = String::with_capacity(self.data.len().saturating_add(32));
         if let Some(id) = &self.id {
             out.push_str("id: ");
@@ -98,13 +94,17 @@ impl SseFrame {
             out.push('\n');
         }
         if let Some(retry_ms) = self.retry_ms {
-            out.push_str("retry: ");
-            out.push_str(&retry_ms.to_string());
-            out.push('\n');
+            let _ = writeln!(&mut out, "retry: {retry_ms}");
         }
 
         if self.data.is_empty() {
             out.push_str("data: \n");
+        } else if !self.data.contains('\r') {
+            for line in self.data.split('\n') {
+                out.push_str("data: ");
+                out.push_str(line);
+                out.push('\n');
+            }
         } else {
             let normalized = self.data.replace("\r\n", "\n");
             for line in normalized.split(['\n', '\r']) {
@@ -295,7 +295,19 @@ impl SseDecoder {
 
     fn process_completed_line(&mut self, items: &mut Vec<SseItem>) -> Result<(), SseDecodeError> {
         let raw_line = std::mem::take(&mut self.line_buf);
-        let mut line = std::str::from_utf8(&raw_line)?;
+        let result = self.process_line_bytes(&raw_line, items);
+        let mut reused = raw_line;
+        reused.clear();
+        self.line_buf = reused;
+        result
+    }
+
+    fn process_line_bytes(
+        &mut self,
+        raw_line: &[u8],
+        items: &mut Vec<SseItem>,
+    ) -> Result<(), SseDecodeError> {
+        let mut line = std::str::from_utf8(raw_line)?;
         if !self.seen_first_line {
             self.seen_first_line = true;
             if let Some(stripped) = line.strip_prefix('\u{feff}') {
@@ -432,7 +444,7 @@ mod tests {
     fn frame_and_comment_encoding_sanitizes_control_chars_and_splits_multiline_data() {
         let frame = SseFrame::event("msg\r\n\0injected", "line1\nline2\r\nline3\rline4")
             .with_id("42\nbad\0id")
-            .with_retry(3000);
+            .with_retry_ms(3000);
         assert_eq!(
             frame.encode_string(),
             "id: 42badid\nevent: msginjected\nretry: 3000\ndata: line1\ndata: line2\ndata: line3\ndata: line4\n\n"

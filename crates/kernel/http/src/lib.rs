@@ -36,23 +36,23 @@ pub use etag::{
     ConditionalMethod, EntityTag, EntityTagCondition, EtagError, IfMatchOutcome,
     IfMatchVersionError, IfNoneMatchOutcome, InitialVersion, MAX_ETAG_HEADER_BYTES,
     MAX_ETAG_LIST_EMPTY_ITEMS, MAX_ETAG_LIST_ITEMS, PreconditionError, evaluate_if_match,
-    evaluate_if_none_match, evaluate_if_none_match_for_get, format_sha256_etag,
-    format_version_etag, format_weak_etag, parse_entity_tag_condition, parse_if_match_version,
-    parse_if_match_version_headers, require_if_match,
+    evaluate_if_none_match, format_sha256_etag, format_version_etag, format_weak_etag,
+    parse_entity_tag_condition, parse_if_match_version, parse_if_match_version_headers,
+    require_if_match,
 };
 pub use idempotency::IdempotencyMismatchPolicy;
 pub use origin::{
     HOST_COOKIE_PREFIX, HostCookieAttributes, HostCookieError, MAX_HOST_COOKIE_NAME_LEN,
     OriginCheckError, OriginTlsPolicy, OriginValidationError, SameSite, WebOrigin,
     build_clear_host_cookie_header, build_host_cookie_header, evaluate_origin_allowlist,
-    is_safe_http_method, parse_allowed_origins, validate_allowed_origins,
-    validate_host_cookie_name,
+    is_safe_http_method, is_valid_host, parse_allowed_origins, parse_host_port,
+    validate_allowed_origins, validate_host_cookie_name,
 };
 pub use outbound::{OutboundUrlError, OutboundUrlPolicy};
 pub use problem::{
-    ProblemAlias, ProblemDetails, ProblemInvalidParam, ProblemLegacyMirror, ProblemPolicy,
-    ProblemRenderOptions, TraceIds, kind_status_code, render_problem, render_problem_with_options,
-    resolve_status_code, status_code,
+    ProblemAlias, ProblemDetails, ProblemLegacyMirror, ProblemPolicy, ProblemRenderOptions,
+    TraceIds, kind_status_code, render_problem, render_problem_with_options, resolve_status_code,
+    status_code,
 };
 pub use sse::{
     DEFAULT_MAX_SSE_EVENT_BYTES, SseDecodeError, SseDecoder, SseFrame, SseItem, encode_sse_comment,

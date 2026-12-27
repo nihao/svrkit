@@ -146,6 +146,10 @@ pub fn classify_application_error_in_phase(
     if contains_unknown_outcome(err) {
         return RetryClass::UnknownOutcome;
     }
+    classify_application_error_checked(err, phase)
+}
+
+fn classify_application_error_checked(err: &ApplicationError, phase: CommitPhase) -> RetryClass {
     match (phase, err.kind()) {
         (
             CommitPhase::DuringCommit,
@@ -160,7 +164,7 @@ pub fn classify_application_error_in_phase(
             | ErrorKind::GatewayTimeout,
         ) => RetryClass::Transient,
         (_, ErrorKind::Internal) => err.source().map_or(RetryClass::Permanent, |src| {
-            classify_error_chain_in_phase(src, phase)
+            classify_error_chain_checked(src, phase)
         }),
         (
             _,
@@ -235,34 +239,10 @@ pub fn classify_io_error(error: &io::Error) -> RetryClass {
 /// Classifies a `std::io::Error` accounting for whether the error happened before or during commit.
 #[must_use]
 pub fn classify_io_error_in_phase(error: &io::Error, phase: CommitPhase) -> RetryClass {
-    use io::ErrorKind as K;
-
     if contains_corrupt_fact(error) {
         return RetryClass::Permanent;
     }
-
-    match (phase, error.kind()) {
-        (
-            CommitPhase::DuringCommit,
-            K::TimedOut
-            | K::ConnectionReset
-            | K::ConnectionAborted
-            | K::BrokenPipe
-            | K::UnexpectedEof,
-        ) => RetryClass::UnknownOutcome,
-        (
-            _,
-            K::Interrupted
-            | K::WouldBlock
-            | K::TimedOut
-            | K::ConnectionReset
-            | K::ConnectionAborted
-            | K::ConnectionRefused
-            | K::BrokenPipe
-            | K::UnexpectedEof,
-        ) => RetryClass::Transient,
-        _ => RetryClass::Permanent,
-    }
+    classify_io_kind_in_phase(error.kind(), phase)
 }
 
 /// Classifies any error chain assuming [`CommitPhase::BeforeCommit`].
@@ -323,19 +303,22 @@ pub fn classify_error_chain_in_phase(
     if contains_unknown_outcome(error) {
         return RetryClass::UnknownOutcome;
     }
+    classify_error_chain_checked(error, phase)
+}
 
+fn classify_error_chain_checked(error: &(dyn Error + 'static), phase: CommitPhase) -> RetryClass {
     let mut cur = Some(error);
     while let Some(cause) = cur {
         if let Some(app_err) = cause.downcast_ref::<ApplicationError>() {
-            return classify_application_error_in_phase(app_err, phase);
+            return classify_application_error_checked(app_err, phase);
         }
         if let Some(io_err) = cause.downcast_ref::<io::Error>() {
-            let class = classify_io_error_in_phase(io_err, phase);
+            let class = classify_io_kind_in_phase(io_err.kind(), phase);
             if class != RetryClass::Permanent || io_err.kind() != io::ErrorKind::Other {
                 return class;
             }
             if let Some(inner) = io_err.get_ref() {
-                let inner_class = classify_error_chain_in_phase(inner, phase);
+                let inner_class = classify_error_chain_checked(inner, phase);
                 if inner_class != RetryClass::Permanent {
                     return inner_class;
                 }
@@ -345,6 +328,33 @@ pub fn classify_error_chain_in_phase(
     }
 
     RetryClass::Permanent
+}
+
+fn classify_io_kind_in_phase(kind: io::ErrorKind, phase: CommitPhase) -> RetryClass {
+    use io::ErrorKind as K;
+
+    match (phase, kind) {
+        (
+            CommitPhase::DuringCommit,
+            K::TimedOut
+            | K::ConnectionReset
+            | K::ConnectionAborted
+            | K::BrokenPipe
+            | K::UnexpectedEof,
+        ) => RetryClass::UnknownOutcome,
+        (
+            _,
+            K::Interrupted
+            | K::WouldBlock
+            | K::TimedOut
+            | K::ConnectionReset
+            | K::ConnectionAborted
+            | K::ConnectionRefused
+            | K::BrokenPipe
+            | K::UnexpectedEof,
+        ) => RetryClass::Transient,
+        _ => RetryClass::Permanent,
+    }
 }
 
 #[cfg(test)]

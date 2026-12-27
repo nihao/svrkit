@@ -331,6 +331,18 @@ impl From<PageLimit> for usize {
     }
 }
 
+impl From<PageLimit> for u32 {
+    fn from(limit: PageLimit) -> Self {
+        limit.0.get()
+    }
+}
+
+impl From<PageLimit> for i64 {
+    fn from(limit: PageLimit) -> Self {
+        i64::from(limit.0.get())
+    }
+}
+
 impl Serialize for PageLimit {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_u64(self.get() as u64)

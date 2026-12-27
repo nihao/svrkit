@@ -281,28 +281,18 @@ impl EpochMs {
     }
 
     #[must_use]
-    pub const fn saturating_add_ms(self, delta: i64) -> Self {
-        Self(self.0.saturating_add(delta))
-    }
-
-    #[must_use]
-    pub const fn saturating_sub_ms(self, delta: i64) -> Self {
-        Self(self.0.saturating_sub(delta))
-    }
-
-    #[must_use]
     pub const fn saturating_diff_ms(self, other: Self) -> i64 {
         self.0.saturating_sub(other.0)
     }
 
     #[must_use]
     pub fn saturating_add_duration(self, duration: Duration) -> Self {
-        self.saturating_add_ms(duration_millis_i64(duration))
+        self.saturating_add(duration_millis_i64(duration))
     }
 
     #[must_use]
     pub fn saturating_sub_duration(self, duration: Duration) -> Self {
-        self.saturating_sub_ms(duration_millis_i64(duration))
+        self.saturating_sub(duration_millis_i64(duration))
     }
 }
 
@@ -513,8 +503,8 @@ mod tests {
         assert_eq!(EpochSecs::MAX.to_ms(), EpochMs::MAX);
         assert_eq!(EpochSecs::MIN.to_micros(), EpochMicros::MIN);
 
-        assert_eq!(EpochMs::MAX.saturating_add_ms(1), EpochMs::MAX);
-        assert_eq!(EpochMs::MIN.saturating_sub_ms(1), EpochMs::MIN);
+        assert_eq!(EpochMs::MAX.saturating_add(1), EpochMs::MAX);
+        assert_eq!(EpochMs::MIN.saturating_sub(1), EpochMs::MIN);
         assert_eq!(EpochMs::MAX.checked_add(1), None);
         assert_eq!(EpochMs::MIN.checked_sub(1), None);
         assert_eq!(

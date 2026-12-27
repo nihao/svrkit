@@ -1,14 +1,10 @@
 //! Process environment variable parsing and `.env` loading helpers.
 
 use crate::env_policy::{self, EnvError};
-use crate::template::{ConfigTemplateError, try_expand_env_template};
+#[cfg(feature = "toml")]
+use crate::template::ConfigTemplateError;
 
-/// Expands `${...}` placeholders against process environment variables (`std::env::var`),
-/// surfacing invalid UTF-8 values as [`ConfigTemplateError::NonUnicodeEnv`].
-pub fn expand_env_template_os(template: &str) -> Result<String, ConfigTemplateError> {
-    try_expand_env_template(template, &os_env_lookup)
-}
-
+#[cfg(feature = "toml")]
 pub(crate) fn os_env_lookup(name: &str) -> Result<Option<String>, ConfigTemplateError> {
     match std::env::var(name) {
         Ok(val) => Ok(Some(val)),

@@ -57,7 +57,12 @@ pub fn decode_basic_component(raw: &str) -> Result<String, BasicAuthError> {
             rest = tail;
         }
     }
-    percent_decode_str(&raw.replace('+', " "))
+    let input = if raw.contains('+') {
+        std::borrow::Cow::Owned(raw.replace('+', " "))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    percent_decode_str(&input)
         .decode_utf8()
         .map(std::borrow::Cow::into_owned)
         .map_err(|_| BasicAuthError)

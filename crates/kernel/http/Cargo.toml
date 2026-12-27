@@ -23,7 +23,6 @@ svrkit-core.workspace = true
 thiserror.workspace = true
 url = "2"
 utoipa = { workspace = true, optional = true }
-zeroize = "1"
 
 [lints]
 workspace = true

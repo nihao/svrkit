@@ -257,7 +257,20 @@ impl TryFrom<String> for IdempotencyKey {
     type Error = IdempotencyKeyError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::try_from(value.as_str())
+        let trimmed = value.trim();
+        validate_idempotency_key_str(
+            trimmed,
+            IdempotencyPolicy {
+                required: true,
+                max_len: MAX_SAFE_IDEMPOTENCY_KEY_LEN,
+                charset: IdempotencyKeyCharset::PrintableAscii,
+            },
+        )?;
+        if trimmed.len() == value.len() {
+            Ok(Self(value))
+        } else {
+            Ok(Self(trimmed.to_owned()))
+        }
     }
 }
 
@@ -304,15 +317,7 @@ impl Serialize for IdempotencyKey {
 impl<'de> Deserialize<'de> for IdempotencyKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
-        Self::parse(
-            &raw,
-            IdempotencyPolicy {
-                required: true,
-                max_len: MAX_SAFE_IDEMPOTENCY_KEY_LEN,
-                charset: IdempotencyKeyCharset::PrintableAscii,
-            },
-        )
-        .map_err(serde::de::Error::custom)
+        Self::try_from(raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -395,18 +400,25 @@ impl IdempotencyScope {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawIdempotencyScope {
     scope_kind: String,
     scope_key: String,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RawIdempotencyScopeRef<'a> {
+    scope_kind: &'a str,
+    scope_key: &'a str,
+}
+
 impl Serialize for IdempotencyScope {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        RawIdempotencyScope {
-            scope_kind: self.scope_kind.as_ref().to_owned(),
-            scope_key: self.scope_key.as_ref().to_owned(),
+        RawIdempotencyScopeRef {
+            scope_kind: self.scope_kind.as_ref(),
+            scope_key: self.scope_key.as_ref(),
         }
         .serialize(serializer)
     }

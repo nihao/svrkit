@@ -375,29 +375,34 @@ fn validate_raw_path(raw_path: &str) -> Result<(), HttpBaseUrlError> {
 
 fn validate_path_segment_percent_encoding(segment: &str) -> Result<(), HttpBaseUrlError> {
     let bytes = segment.as_bytes();
-    let mut decoded_dot_check = Vec::with_capacity(bytes.len());
+    let mut decoded_len = 0usize;
+    let mut all_dots = true;
     let mut i = 0;
 
     while let Some(&byte) = bytes.get(i) {
-        if byte == b'%' {
+        let decoded = if byte == b'%' {
             let (Some(&b1), Some(&b2)) = (bytes.get(i + 1), bytes.get(i + 2)) else {
                 return Err(HttpBaseUrlError::AmbiguousPath);
             };
             let hi = hex_val(b1).ok_or(HttpBaseUrlError::AmbiguousPath)?;
             let lo = hex_val(b2).ok_or(HttpBaseUrlError::AmbiguousPath)?;
-            let decoded = (hi << 4) | lo;
-            if matches!(decoded, 0x00..=0x1f | 0x7f | b'/' | b'\\' | b'?' | b'#') {
+            let val = (hi << 4) | lo;
+            if matches!(val, 0x00..=0x1f | 0x7f | b'/' | b'\\' | b'?' | b'#') {
                 return Err(HttpBaseUrlError::AmbiguousPath);
             }
-            decoded_dot_check.push(decoded);
             i += 3;
+            val
         } else {
-            decoded_dot_check.push(byte);
             i += 1;
+            byte
+        };
+        decoded_len += 1;
+        if decoded != b'.' {
+            all_dots = false;
         }
     }
 
-    if decoded_dot_check == b"." || decoded_dot_check == b".." {
+    if all_dots && matches!(decoded_len, 1 | 2) {
         return Err(HttpBaseUrlError::AmbiguousPath);
     }
     Ok(())

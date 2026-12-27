@@ -11,7 +11,7 @@ use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::crypto::{base64_std_decode, base64_std_encode, sha256};
+use crate::crypto::{base64_std_decode, base64_std_encode, sha256_slices};
 use crate::error::{ApplicationError, ErrorKind};
 use crate::secret::Secret;
 
@@ -80,14 +80,11 @@ impl AeadKey {
         Self(Secret::new(bytes))
     }
 
-    /// Derives a domain-separated 256-bit key as `SHA-256(domain_separator || master_secret)`.
+    /// Derives a domain-separated 256-bit key as `SHA-256(domain_separator || master_secret)`
+    /// without copying `master_secret` onto the heap.
     #[must_use]
     pub fn derive_domain(domain_separator: &[u8], master_secret: &[u8]) -> Self {
-        let mut material = Vec::with_capacity(domain_separator.len() + master_secret.len());
-        material.extend_from_slice(domain_separator);
-        material.extend_from_slice(master_secret);
-        let derived = sha256(&material);
-        Self::from_bytes(derived)
+        Self::from_bytes(sha256_slices(&[domain_separator, master_secret]))
     }
 
     /// Exposes the raw 32-byte key material.
@@ -95,11 +92,113 @@ impl AeadKey {
     pub fn as_bytes(&self) -> &[u8; AEAD_KEY_LEN] {
         self.0.expose()
     }
+
+    /// Expands this key into a reusable [`AeadCipher`] so hot-path seal/open loops avoid
+    /// repeating AES-256 key-schedule expansion on every call.
+    pub fn into_cipher(&self) -> Result<AeadCipher, AeadError> {
+        AeadCipher::new(self)
+    }
 }
 
 impl fmt::Debug for AeadKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("AeadKey(\"[REDACTED]\")")
+    }
+}
+
+/// Pre-expanded AES-256-GCM cipher handle avoiding per-call key-schedule setup.
+pub struct AeadCipher {
+    key: LessSafeKey,
+}
+
+impl AeadCipher {
+    /// Expands `key` into a reusable AES-256-GCM cipher.
+    pub fn new(key: &AeadKey) -> Result<Self, AeadError> {
+        let unbound =
+            UnboundKey::new(&AES_256_GCM, key.as_bytes()).map_err(|_| AeadError::SealFailed)?;
+        Ok(Self {
+            key: LessSafeKey::new(unbound),
+        })
+    }
+
+    /// Encrypts `plaintext` with AES-256-GCM using explicit `nonce` and `aad`, returning
+    /// `ciphertext || tag`.
+    pub fn seal(
+        &self,
+        nonce: [u8; AEAD_NONCE_LEN],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, AeadError> {
+        let mut in_out = Vec::with_capacity(plaintext.len() + AEAD_TAG_LEN);
+        in_out.extend_from_slice(plaintext);
+        self.key
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(aad),
+                &mut in_out,
+            )
+            .map_err(|_| AeadError::SealFailed)?;
+        Ok(in_out)
+    }
+
+    /// Decrypts and authenticates `ciphertext_with_tag` in place, reusing the single buffer.
+    pub fn open(
+        &self,
+        nonce: [u8; AEAD_NONCE_LEN],
+        aad: &[u8],
+        ciphertext_with_tag: &[u8],
+    ) -> Result<Vec<u8>, AeadError> {
+        let mut buf = ciphertext_with_tag.to_vec();
+        let plain_len = self
+            .key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(aad),
+                &mut buf,
+            )
+            .map_err(|_| AeadError::OpenFailed)?
+            .len();
+        buf.truncate(plain_len);
+        Ok(buf)
+    }
+
+    /// Seals `plaintext` into a standard-Base64 [`SealedEnvelope`].
+    pub fn seal_base64(
+        &self,
+        nonce: [u8; AEAD_NONCE_LEN],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<SealedEnvelope, AeadError> {
+        if plaintext.is_empty() {
+            return Err(AeadError::EmptyPlaintext);
+        }
+        let sealed = self.seal(nonce, aad, plaintext)?;
+        Ok(SealedEnvelope {
+            ciphertext_b64: base64_std_encode(&sealed),
+            nonce_b64: base64_std_encode(&nonce),
+        })
+    }
+
+    /// Opens standard-Base64 ciphertext and nonce strings verifying `aad` integrity.
+    pub fn open_base64_parts(
+        &self,
+        aad: &[u8],
+        ciphertext_b64: &str,
+        nonce_b64: &str,
+    ) -> Result<Vec<u8>, AeadError> {
+        let nonce_vec = base64_std_decode(nonce_b64.trim()).ok_or(AeadError::InvalidBase64)?;
+        let nonce: [u8; AEAD_NONCE_LEN] = nonce_vec
+            .try_into()
+            .map_err(|_| AeadError::InvalidNonceLength)?;
+        let ciphertext =
+            base64_std_decode(ciphertext_b64.trim()).ok_or(AeadError::InvalidBase64)?;
+        self.open(nonce, aad, &ciphertext)
+    }
+}
+
+impl fmt::Debug for AeadCipher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AeadCipher(\"[REDACTED]\")")
     }
 }
 
@@ -120,19 +219,7 @@ pub fn seal_aes256_gcm(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, AeadError> {
-    let unbound =
-        UnboundKey::new(&AES_256_GCM, key.as_bytes()).map_err(|_| AeadError::SealFailed)?;
-    let less_safe = LessSafeKey::new(unbound);
-    let mut in_out = Vec::with_capacity(plaintext.len() + AEAD_TAG_LEN);
-    in_out.extend_from_slice(plaintext);
-    less_safe
-        .seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(aad),
-            &mut in_out,
-        )
-        .map_err(|_| AeadError::SealFailed)?;
-    Ok(in_out)
+    AeadCipher::new(key)?.seal(nonce, aad, plaintext)
 }
 
 /// Decrypts and authenticates `ciphertext_with_tag` using AES-256-GCM with `key`, `nonce`, and
@@ -143,18 +230,9 @@ pub fn open_aes256_gcm(
     aad: &[u8],
     ciphertext_with_tag: &[u8],
 ) -> Result<Vec<u8>, AeadError> {
-    let unbound =
-        UnboundKey::new(&AES_256_GCM, key.as_bytes()).map_err(|_| AeadError::OpenFailed)?;
-    let less_safe = LessSafeKey::new(unbound);
-    let mut buf = ciphertext_with_tag.to_vec();
-    let plain = less_safe
-        .open_in_place(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(aad),
-            &mut buf,
-        )
-        .map_err(|_| AeadError::OpenFailed)?;
-    Ok(plain.to_vec())
+    AeadCipher::new(key)
+        .map_err(|_| AeadError::OpenFailed)?
+        .open(nonce, aad, ciphertext_with_tag)
 }
 
 /// Seals `plaintext` into a standard-Base64 [`SealedEnvelope`].

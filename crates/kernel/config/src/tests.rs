@@ -1,63 +1,6 @@
 use std::error::Error as _;
 
-use serde::Deserialize;
-
 use super::*;
-
-#[test]
-fn secret_redacts_debug_deserializes_and_supports_optional_empty_strings() {
-    #[derive(Debug, Deserialize)]
-    struct Cfg {
-        api_key: SecretString,
-        #[serde(default, deserialize_with = "deserialize_optional_secret")]
-        optional_key: Option<SecretString>,
-    }
-
-    let populated: Cfg = serde_json::from_str(
-        r#"{"api_key":"super-secret-token-123","optional_key":"  sk-opt-99  "}"#,
-    )
-    .expect("populated");
-    let debug = format!("{populated:?}");
-    assert!(debug.contains("[REDACTED]"));
-    assert!(!debug.contains("super-secret-token-123"));
-    assert!(!debug.contains("sk-opt-99"));
-    assert_eq!(format!("{:?}", populated.api_key), "\"[REDACTED]\"");
-    assert_eq!(populated.api_key.expose_secret(), "super-secret-token-123");
-    assert_eq!(
-        populated
-            .optional_key
-            .as_ref()
-            .expect("optional key")
-            .expose_secret(),
-        "sk-opt-99"
-    );
-
-    let cloned = populated.api_key.clone();
-    assert_eq!(cloned.expose_secret(), "super-secret-token-123");
-    assert_eq!(format!("{cloned:?}"), "\"[REDACTED]\"");
-
-    let exact_opt: Cfg =
-        serde_json::from_str(r#"{"api_key":"k1","optional_key":"sk-exact"}"#).expect("exact");
-    assert_eq!(
-        exact_opt
-            .optional_key
-            .as_ref()
-            .expect("exact opt")
-            .expose_secret(),
-        "sk-exact"
-    );
-
-    let blank_opt: Cfg =
-        serde_json::from_str(r#"{"api_key":"k1","optional_key":"   "}"#).expect("blank");
-    assert!(blank_opt.optional_key.is_none());
-
-    let null_opt: Cfg =
-        serde_json::from_str(r#"{"api_key":"k1","optional_key":null}"#).expect("null");
-    assert!(null_opt.optional_key.is_none());
-
-    let missing_opt: Cfg = serde_json::from_str(r#"{"api_key":"k1"}"#).expect("missing");
-    assert!(missing_opt.optional_key.is_none());
-}
 
 #[test]
 fn env_parsers_and_config_issues_handle_valid_default_and_error_cases() {

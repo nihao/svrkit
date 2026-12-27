@@ -9,9 +9,9 @@
 
 use std::fmt;
 
-use svrkit_core::crypto::{base64url_encode, constant_time_eq, hmac_sha256, sha256};
+use svrkit_core::Secret;
+use svrkit_core::crypto::{base64url_encode, constant_time_eq, hmac_sha256_slices, sha256_slices};
 use thiserror::Error;
-use zeroize::Zeroizing;
 
 /// Character length of an unpadded Base64URL-encoded 256-bit (32-byte) token or digest.
 pub const BASE64URL_256BIT_LEN: usize = 43;
@@ -59,11 +59,25 @@ pub enum CsrfError {
     InvalidToken,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 enum CsrfScheme {
     Sha256Domain,
-    HmacSha256 { secret: Zeroizing<Vec<u8>> },
+    HmacSha256 { secret: Secret<Vec<u8>> },
 }
+
+impl PartialEq for CsrfScheme {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Sha256Domain, Self::Sha256Domain) => true,
+            (Self::HmacSha256 { secret: a }, Self::HmacSha256 { secret: b }) => {
+                constant_time_eq(a.expose(), b.expose())
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for CsrfScheme {}
 
 /// Data policy defining how session-bound CSRF tokens are derived and verified.
 ///
@@ -100,9 +114,9 @@ impl CsrfPolicy {
         domain: impl Into<String>,
         secret: impl Into<Vec<u8>>,
     ) -> Result<Self, CsrfConfigError> {
-        let secret = Zeroizing::new(secret.into());
+        let secret = Secret::new(secret.into());
         let domain = validate_domain(domain.into())?;
-        if secret.is_empty() {
+        if secret.expose().is_empty() {
             return Err(CsrfConfigError::EmptySecret);
         }
         Ok(Self {
@@ -172,14 +186,10 @@ pub fn is_base64url_256bit_token(value: &str) -> bool {
 pub fn derive_csrf_token(policy: &CsrfPolicy, session_binding: &str) -> Result<String, CsrfError> {
     validate_session_binding(policy.binding_format, session_binding)?;
 
-    let mut payload = Vec::with_capacity(policy.domain.len() + 1 + session_binding.len());
-    payload.extend_from_slice(policy.domain.as_bytes());
-    payload.push(b':');
-    payload.extend_from_slice(session_binding.as_bytes());
-
+    let parts: [&[u8]; 3] = [policy.domain.as_bytes(), b":", session_binding.as_bytes()];
     let digest = match &policy.scheme {
-        CsrfScheme::Sha256Domain => sha256(&payload),
-        CsrfScheme::HmacSha256 { secret } => hmac_sha256(secret, &payload),
+        CsrfScheme::Sha256Domain => sha256_slices(&parts),
+        CsrfScheme::HmacSha256 { secret } => hmac_sha256_slices(secret.expose(), &parts),
     };
     Ok(base64url_encode(&digest))
 }
@@ -233,6 +243,8 @@ fn validate_session_binding(
 
 #[cfg(test)]
 mod tests {
+    use svrkit_core::crypto::sha256;
+
     use super::*;
 
     const SYNTHETIC_COOKIE_A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";

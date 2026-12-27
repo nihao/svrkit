@@ -297,35 +297,7 @@ impl ReadinessState {
             });
         }
 
-        let public = if shutting_down {
-            ReadinessSnapshot {
-                ready: false,
-                degraded: false,
-                code: ReadinessCode::ShuttingDown,
-                reason: ReadinessCode::ShuttingDown.public_reason(),
-            }
-        } else if let Some(code) = worst_critical {
-            ReadinessSnapshot {
-                ready: false,
-                degraded: any_non_critical_unhealthy,
-                code,
-                reason: code.public_reason(),
-            }
-        } else if any_non_critical_unhealthy {
-            ReadinessSnapshot {
-                ready: true,
-                degraded: true,
-                code: ReadinessCode::Degraded,
-                reason: None,
-            }
-        } else {
-            ReadinessSnapshot {
-                ready: true,
-                degraded: false,
-                code: ReadinessCode::Ready,
-                reason: None,
-            }
-        };
+        let public = build_snapshot(shutting_down, worst_critical, any_non_critical_unhealthy);
 
         ReadinessReport {
             public,
@@ -334,10 +306,35 @@ impl ReadinessState {
         }
     }
 
-    /// Evaluates only the sanitized [`ReadinessSnapshot`] at `now_micros`.
+    /// Evaluates only the sanitized [`ReadinessSnapshot`] at `now_micros` without allocating
+    /// per-probe diagnostic records.
     #[must_use]
     pub fn snapshot(&self, now_micros: i64, shutting_down: bool) -> ReadinessSnapshot {
-        self.evaluate(now_micros, shutting_down).public
+        if shutting_down {
+            return build_snapshot(true, None, false);
+        }
+        let mut worst_critical: Option<ReadinessCode> = None;
+        let mut any_non_critical_unhealthy = false;
+
+        for entry in self.probes.values() {
+            let max_age = entry.spec.max_age.unwrap_or(self.default_max_age);
+            let code = evaluate_entry_code(entry, now_micros, duration_to_micros(max_age));
+            if code != ReadinessCode::Ready {
+                match entry.spec.criticality {
+                    ProbeCriticality::Critical => {
+                        worst_critical = Some(match worst_critical {
+                            Some(prev) => higher_severity(prev, code),
+                            None => code,
+                        });
+                    }
+                    ProbeCriticality::NonCritical => {
+                        any_non_critical_unhealthy = true;
+                    }
+                }
+            }
+        }
+
+        build_snapshot(false, worst_critical, any_non_critical_unhealthy)
     }
 
     /// Returns `true` iff the service is ready at `now_micros`.
@@ -347,8 +344,59 @@ impl ReadinessState {
     }
 }
 
+const fn build_snapshot(
+    shutting_down: bool,
+    worst_critical: Option<ReadinessCode>,
+    any_non_critical_unhealthy: bool,
+) -> ReadinessSnapshot {
+    if shutting_down {
+        ReadinessSnapshot {
+            ready: false,
+            degraded: false,
+            code: ReadinessCode::ShuttingDown,
+            reason: ReadinessCode::ShuttingDown.public_reason(),
+        }
+    } else if let Some(code) = worst_critical {
+        ReadinessSnapshot {
+            ready: false,
+            degraded: any_non_critical_unhealthy,
+            code,
+            reason: code.public_reason(),
+        }
+    } else if any_non_critical_unhealthy {
+        ReadinessSnapshot {
+            ready: true,
+            degraded: true,
+            code: ReadinessCode::Degraded,
+            reason: None,
+        }
+    } else {
+        ReadinessSnapshot {
+            ready: true,
+            degraded: false,
+            code: ReadinessCode::Ready,
+            reason: None,
+        }
+    }
+}
+
 fn duration_to_micros(duration: Duration) -> i64 {
     i64::try_from(duration.as_micros()).unwrap_or(i64::MAX)
+}
+
+fn evaluate_entry_code(entry: &ProbeEntry, now_micros: i64, max_age_micros: i64) -> ReadinessCode {
+    match (&entry.last_result, entry.checked_at_micros) {
+        (None, _) | (_, None) => ReadinessCode::ProbePending,
+        (Some(ProbeCheckResult::Failed(_)), _) => ReadinessCode::ProbeFailed,
+        (Some(ProbeCheckResult::TimedOut(_)), _) => ReadinessCode::ProbeTimedOut,
+        (Some(ProbeCheckResult::Healthy), Some(checked_at)) => {
+            if now_micros.saturating_sub(checked_at).max(0) > max_age_micros {
+                ReadinessCode::ProbeStale
+            } else {
+                ReadinessCode::Ready
+            }
+        }
+    }
 }
 
 fn evaluate_entry(

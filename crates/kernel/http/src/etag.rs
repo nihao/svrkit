@@ -133,6 +133,22 @@ impl fmt::Display for EntityTag {
     }
 }
 
+impl core::str::FromStr for EntityTag {
+    type Err = EtagError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<&str> for EntityTag {
+    type Error = EtagError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
 /// Parsed RFC 9110 `If-Match` / `If-None-Match` condition (`"*"` or `1#entity-tag`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntityTagCondition {
@@ -337,6 +353,29 @@ where
 
 /// Evaluates `If-Match` header values against `current_etag` using RFC 9110 §13.1.1 **strong
 /// comparison**.
+fn evaluate_etag_condition(
+    condition: &EntityTagCondition,
+    current_etag: Option<&str>,
+    strong: bool,
+) -> Result<bool, EtagError> {
+    match condition {
+        EntityTagCondition::Any => Ok(current_etag.is_some()),
+        EntityTagCondition::Tags(tags) => match current_etag {
+            None => Ok(false),
+            Some(raw_current) => {
+                let current = EntityTag::parse(raw_current)?;
+                Ok(tags.iter().any(|tag| {
+                    if strong {
+                        tag.strong_eq(&current)
+                    } else {
+                        tag.weak_eq(&current)
+                    }
+                }))
+            }
+        },
+    }
+}
+
 pub fn evaluate_if_match<I, S>(
     header_values: I,
     current_etag: Option<&str>,
@@ -349,18 +388,7 @@ where
         return Ok(IfMatchOutcome::NoHeader);
     };
 
-    let matched = match condition {
-        EntityTagCondition::Any => current_etag.is_some(),
-        EntityTagCondition::Tags(tags) => match current_etag {
-            None => false,
-            Some(raw_current) => {
-                let current = EntityTag::parse(raw_current)?;
-                tags.iter().any(|tag| tag.strong_eq(&current))
-            }
-        },
-    };
-
-    if matched {
+    if evaluate_etag_condition(&condition, current_etag, true)? {
         Ok(IfMatchOutcome::Matched)
     } else {
         Ok(IfMatchOutcome::Failed)
@@ -403,18 +431,7 @@ where
         return Ok(IfNoneMatchOutcome::Proceed);
     };
 
-    let matched = match condition {
-        EntityTagCondition::Any => current_etag.is_some(),
-        EntityTagCondition::Tags(tags) => match current_etag {
-            None => false,
-            Some(raw_current) => {
-                let current = EntityTag::parse(raw_current)?;
-                tags.iter().any(|tag| tag.weak_eq(&current))
-            }
-        },
-    };
-
-    if !matched {
+    if !evaluate_etag_condition(&condition, current_etag, false)? {
         return Ok(IfNoneMatchOutcome::Proceed);
     }
 
@@ -422,18 +439,6 @@ where
         ConditionalMethod::GetOrHead => Ok(IfNoneMatchOutcome::NotModified),
         ConditionalMethod::Other => Ok(IfNoneMatchOutcome::PreconditionFailed),
     }
-}
-
-/// Convenience wrapper for [`evaluate_if_none_match`] on `GET`/`HEAD` requests.
-pub fn evaluate_if_none_match_for_get<I, S>(
-    header_values: I,
-    current_etag: Option<&str>,
-) -> Result<IfNoneMatchOutcome, EtagError>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    evaluate_if_none_match(header_values, current_etag, ConditionalMethod::GetOrHead)
 }
 
 fn trim_http_ows(s: &str) -> &str {

@@ -4,7 +4,7 @@
 //! secret values containing quotes, newlines, or TOML control characters never alter document
 //! structure or cause TOML injection.
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
@@ -99,7 +99,9 @@ where
 {
     match value {
         toml::Value::String(text) => {
-            *text = try_expand_env_template(text, lookup)?;
+            if text.contains('$') {
+                *text = try_expand_env_template(text, lookup)?;
+            }
         }
         toml::Value::Array(items) => {
             for item in items {
@@ -247,7 +249,7 @@ impl<'a> TomlConfigLoader<'a> {
         T: DeserializeOwned,
         F: Fn(&str) -> Result<Option<String>, ConfigTemplateError>,
     {
-        let (source_desc, raw_toml) = self.resolve_raw_toml(lookup)?;
+        let (source_desc, raw_toml) = self.resolve_raw_toml(lookup, true)?;
         let parsed = parse_source_toml(source_desc.clone(), &raw_toml, lookup)?;
         Ok((parsed, source_desc))
     }
@@ -263,16 +265,9 @@ impl<'a> TomlConfigLoader<'a> {
         V: AsRef<str>,
         S: BuildHasher,
     {
-        let hermetic = Self {
-            embedded_name: self.embedded_name,
-            embedded_toml: self.embedded_toml,
-            default_path: None,
-            env_override_var: self.env_override_var.clone(),
-            explicit_path: self.explicit_path.clone(),
-        };
-        let (parsed, _) = hermetic
-            .try_load_with_lookup(&|key| Ok(vars.get(key).map(|v| v.as_ref().to_owned())))?;
-        Ok(parsed)
+        let lookup = |key: &str| Ok(vars.get(key).map(|v| v.as_ref().to_owned()));
+        let (source_desc, raw_toml) = self.resolve_raw_toml(&lookup, false)?;
+        parse_source_toml(source_desc, &raw_toml, &lookup)
     }
 
     /// Loads configuration using process environment variables, returning both the typed config
@@ -295,7 +290,11 @@ impl<'a> TomlConfigLoader<'a> {
         self.load_from_env()
     }
 
-    fn resolve_raw_toml<F>(&self, lookup: &F) -> Result<(ConfigSource, String), ConfigLoadError>
+    fn resolve_raw_toml<F>(
+        &self,
+        lookup: &F,
+        allow_default_path: bool,
+    ) -> Result<(ConfigSource, Cow<'a, str>), ConfigLoadError>
     where
         F: Fn(&str) -> Result<Option<String>, ConfigTemplateError>,
     {
@@ -305,7 +304,7 @@ impl<'a> TomlConfigLoader<'a> {
                 source_desc: source_desc.clone(),
                 source,
             })?;
-            return Ok((source_desc, raw));
+            return Ok((source_desc, Cow::Owned(raw)));
         }
 
         if let Some(ref var) = self.env_override_var {
@@ -334,11 +333,12 @@ impl<'a> TomlConfigLoader<'a> {
                         source_desc: source_desc.clone(),
                         source,
                     })?;
-                return Ok((source_desc, raw));
+                return Ok((source_desc, Cow::Owned(raw)));
             }
         }
 
-        if let Some(ref default_path) = self.default_path
+        if allow_default_path
+            && let Some(ref default_path) = self.default_path
             && default_path.is_file()
         {
             let source_desc = ConfigSource::DefaultPath(default_path.clone());
@@ -347,14 +347,14 @@ impl<'a> TomlConfigLoader<'a> {
                     source_desc: source_desc.clone(),
                     source,
                 })?;
-            return Ok((source_desc, raw));
+            return Ok((source_desc, Cow::Owned(raw)));
         }
 
         Ok((
             ConfigSource::Embedded {
                 name: self.embedded_name,
             },
-            self.embedded_toml.to_owned(),
+            Cow::Borrowed(self.embedded_toml),
         ))
     }
 }

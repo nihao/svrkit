@@ -17,8 +17,7 @@ pub use env::load_dotenv;
 #[cfg(feature = "toml")]
 pub(crate) use env::os_env_lookup;
 pub use env::{
-    expand_env_template_os, parse_bool_env, parse_optional_env, parse_optional_u64,
-    parse_positive_u32, parse_required_env,
+    parse_bool_env, parse_optional_env, parse_optional_u64, parse_positive_u32, parse_required_env,
 };
 pub use env_policy::{
     EnvError, RuntimeEnv, RuntimeEnvParseError, SecretTemplateError, parse_dotenv_entries,

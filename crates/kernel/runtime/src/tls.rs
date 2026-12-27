@@ -42,8 +42,6 @@ fn is_ring_default_provider(installed: &rustls::crypto::CryptoProvider) -> bool 
             .iter()
             .map(|group| group.name())
             .eq(expected.kx_groups.iter().map(|group| group.name()))
-        && format!("{:?}", installed.secure_random) == format!("{:?}", expected.secure_random)
-        && format!("{:?}", installed.key_provider) == format!("{:?}", expected.key_provider)
         && format!("{installed:?}") == format!("{expected:?}")
 }
 

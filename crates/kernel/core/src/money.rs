@@ -10,6 +10,8 @@ use core::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::error::ApplicationError;
+
 /// Maximum valid basis-points value (`10_000` bps = `100.00%`).
 pub const MAX_BASIS_POINTS: u32 = 10_000;
 
@@ -31,6 +33,37 @@ pub enum MoneyError {
     Overflow,
     #[error("invalid allocation parameters: {reason}")]
     InvalidAllocation { reason: &'static str },
+}
+
+impl From<MoneyError> for ApplicationError {
+    fn from(err: MoneyError) -> Self {
+        match err {
+            MoneyError::InvalidCurrencyCode => {
+                Self::bad_request("INVALID_CURRENCY_CODE", "Invalid currency code")
+                    .with_detail(err.to_string())
+            }
+            MoneyError::CurrencyMismatch { .. } => {
+                Self::validation("CURRENCY_MISMATCH", "Currency mismatch")
+                    .with_detail(err.to_string())
+            }
+            MoneyError::NegativeAmount => {
+                Self::validation("NEGATIVE_AMOUNT", "Monetary amount must be non-negative")
+                    .with_detail(err.to_string())
+            }
+            MoneyError::BasisPointsOutOfRange => {
+                Self::validation("INVALID_BASIS_POINTS", "Basis points out of range")
+                    .with_detail(err.to_string())
+            }
+            MoneyError::Overflow => {
+                Self::validation("MONEY_OVERFLOW", "Monetary arithmetic overflow")
+                    .with_detail(err.to_string())
+            }
+            MoneyError::InvalidAllocation { .. } => {
+                Self::validation("INVALID_ALLOCATION", "Invalid allocation parameters")
+                    .with_detail(err.to_string())
+            }
+        }
+    }
 }
 
 /// Signed exact integer amount in minor currency units (for example fen or cents).

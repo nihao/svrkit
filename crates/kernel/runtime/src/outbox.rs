@@ -116,6 +116,41 @@ pub trait DynOutboxStore: Send + Sync {
     ) -> BoxFuture<'a, Result<OutboxFailureAction, Self::Error>>;
 }
 
+impl<T: OutboxStore + ?Sized> OutboxStore for std::sync::Arc<T> {
+    type Error = T::Error;
+
+    fn claim_batch(
+        &self,
+        owner: &str,
+        limit: usize,
+        lease_duration: Duration,
+        now: EpochMs,
+    ) -> impl Future<Output = Result<Vec<OutboxJob>, Self::Error>> + Send {
+        (**self).claim_batch(owner, limit, lease_duration, now)
+    }
+
+    fn ack(
+        &self,
+        job_id: &str,
+        owner: &str,
+        now: EpochMs,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        (**self).ack(job_id, owner, now)
+    }
+
+    fn fail(
+        &self,
+        job_id: &str,
+        owner: &str,
+        reason: &str,
+        retry_class: RetryClass,
+        policy: OutboxRetryPolicy,
+        now: EpochMs,
+    ) -> impl Future<Output = Result<OutboxFailureAction, Self::Error>> + Send {
+        (**self).fail(job_id, owner, reason, retry_class, policy, now)
+    }
+}
+
 impl<T: OutboxStore> DynOutboxStore for T {
     type Error = T::Error;
 
@@ -374,7 +409,7 @@ mod tests {
         }
     }
 
-    impl OutboxStore for Arc<MemoryOutboxStore> {
+    impl OutboxStore for MemoryOutboxStore {
         type Error = std::io::Error;
 
         async fn claim_batch(

@@ -7,8 +7,15 @@ pub const MAX_TIMER_DURATION: std::time::Duration =
 
 /// Clamps `duration` to [`MAX_TIMER_DURATION`] so timer calculations never overflow.
 #[must_use]
-pub fn clamp_timer_duration(duration: std::time::Duration) -> std::time::Duration {
-    duration.min(MAX_TIMER_DURATION)
+pub const fn clamp_timer_duration(duration: std::time::Duration) -> std::time::Duration {
+    if duration.as_secs() < MAX_TIMER_DURATION.as_secs()
+        || (duration.as_secs() == MAX_TIMER_DURATION.as_secs()
+            && duration.subsec_nanos() <= MAX_TIMER_DURATION.subsec_nanos())
+    {
+        duration
+    } else {
+        MAX_TIMER_DURATION
+    }
 }
 
 /// Computes `start + duration` safely without panicking on [`std::time::Duration::MAX`] or

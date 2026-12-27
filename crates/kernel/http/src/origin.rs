@@ -2,9 +2,9 @@
 //! safe HTTP method checks, Origin allowlist evaluation, and RFC 6265bis `__Host-` cookie
 //! formatting rules.
 //!
-//! Uses only `core::net` address parsers with zero I/O, Tokio, Axum, or external URL dependencies.
+//! Uses only `core::net` address parsers with zero I/O, Tokio, or Axum dependencies.
 
-use core::fmt;
+use core::fmt::{self, Write as _};
 use core::net::{Ipv4Addr, Ipv6Addr};
 use core::str::FromStr;
 
@@ -190,6 +190,22 @@ impl FromStr for WebOrigin {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::parse_any(s)
+    }
+}
+
+impl TryFrom<&str> for WebOrigin {
+    type Error = OriginValidationError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::parse_any(value)
+    }
+}
+
+impl TryFrom<String> for WebOrigin {
+    type Error = OriginValidationError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse_any(&value)
     }
 }
 
@@ -388,8 +404,7 @@ pub fn build_host_cookie_header(
     out.push_str("; SameSite=");
     out.push_str(attrs.same_site.as_str());
     if let Some(max_age) = attrs.max_age_secs {
-        out.push_str("; Max-Age=");
-        out.push_str(&max_age.max(0).to_string());
+        let _ = write!(&mut out, "; Max-Age={}", max_age.max(0));
     }
     Ok(out)
 }
@@ -406,7 +421,9 @@ pub fn build_clear_host_cookie_header(
     build_host_cookie_header(name, "", &clear_attrs)
 }
 
-fn parse_host_port(host_port: &str) -> Option<(&str, Option<u16>)> {
+/// Parses an RFC 9110 `host[:port]` authority (hostname, IPv4, or bracketed IPv6) rejecting port 0.
+#[must_use]
+pub fn parse_host_port(host_port: &str) -> Option<(&str, Option<u16>)> {
     if host_port.is_empty() {
         return None;
     }
@@ -416,7 +433,7 @@ fn parse_host_port(host_port: &str) -> Option<(&str, Option<u16>)> {
         if ipv6_str.parse::<Ipv6Addr>().is_err() {
             return None;
         }
-        let bracketed_host = &host_port[..ipv6_str.len() + 2];
+        let bracketed_host = host_port.get(..ipv6_str.len() + 2)?;
         let port = match remainder {
             "" => None,
             _ => Some(parse_port(remainder.strip_prefix(':')?)?),
@@ -444,21 +461,22 @@ fn parse_port(port_str: &str) -> Option<u16> {
     (port > 0).then_some(port)
 }
 
-fn is_valid_host(host: &str) -> bool {
+/// Validates an unbracketed hostname or IPv4 address (rejecting all-numeric DNS labels).
+#[must_use]
+pub fn is_valid_host(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 {
         return false;
     }
     if host.parse::<Ipv4Addr>().is_ok() {
         return true;
     }
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels
-        .iter()
+    if host
+        .split('.')
         .all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit()))
     {
         return false;
     }
-    labels.iter().all(|label| {
+    host.split('.').all(|label| {
         !label.is_empty()
             && label.len() <= 63
             && label
