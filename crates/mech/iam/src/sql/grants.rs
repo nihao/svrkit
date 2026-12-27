@@ -207,9 +207,7 @@ fn decode_grant_row(row: &DbRow) -> Result<OwnedGrant, SqlIamError> {
         }
     };
 
-    let actions_json: String = row.try_get("actions_json")?;
-    let actions: Vec<String> = serde_json::from_str(&actions_json)
-        .map_err(|err| DataIntegrityError::decode(IAM_GRANTS_TABLE, "actions_json", err))?;
+    let actions: Vec<String> = row.try_get_json(IAM_GRANTS_TABLE, "actions_json")?;
     if actions.iter().any(|a| !is_valid_token(a)) {
         return Err(DataIntegrityError::new(
             IAM_GRANTS_TABLE,

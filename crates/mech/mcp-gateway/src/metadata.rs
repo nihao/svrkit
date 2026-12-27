@@ -2,12 +2,9 @@
 //! and Axum response / router helpers.
 
 #[cfg(feature = "axum")]
-use std::sync::Arc;
-
-#[cfg(feature = "axum")]
 use axum::Router;
 #[cfg(feature = "axum")]
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 #[cfg(feature = "axum")]
 use axum::http::{HeaderValue, StatusCode, header};
 #[cfg(feature = "axum")]
@@ -25,23 +22,26 @@ pub use crate::policy::{
     build_www_authenticate_bearer, is_valid_scope_list,
 };
 
+#[cfg(feature = "axum")]
+fn metadata_bytes_response(bytes: Bytes) -> Response {
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 /// Builds a `200 OK` `application/json` response with `Cache-Control: no-store` for `metadata`.
 #[cfg(feature = "axum")]
 #[must_use]
 pub fn protected_resource_metadata_response(metadata: &ProtectedResourceMetadata) -> Response {
     match serde_json::to_vec(metadata) {
-        Ok(bytes) => {
-            let mut response = Response::new(Body::from(bytes));
-            *response.status_mut() = StatusCode::OK;
-            response.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            );
-            response
-                .headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            response
-        }
+        Ok(bytes) => metadata_bytes_response(Bytes::from(bytes)),
         Err(_) => ApiError::new(ApplicationError::internal(
             "METADATA_SERIALIZATION_ERROR",
             "Failed to serialize metadata",
@@ -66,12 +66,22 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let path = metadata.well_known_path().to_owned();
-    let shared = Arc::new(metadata);
+    let pre_serialized = serde_json::to_vec(&metadata).ok().map(Bytes::from);
     Router::new().route(
         &path,
         get(move || {
-            let metadata = Arc::clone(&shared);
-            async move { protected_resource_metadata_response(&metadata) }
+            let body = pre_serialized.clone();
+            async move {
+                match body {
+                    Some(bytes) => metadata_bytes_response(bytes),
+                    None => ApiError::new(ApplicationError::internal(
+                        "METADATA_SERIALIZATION_ERROR",
+                        "Failed to serialize metadata",
+                    ))
+                    .with_no_store()
+                    .into_response(),
+                }
+            }
         }),
     )
 }

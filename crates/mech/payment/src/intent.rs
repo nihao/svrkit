@@ -127,6 +127,18 @@ pub enum ProviderChargeStatus {
     Closed,
 }
 
+impl ProviderChargeStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Closed => "closed",
+        }
+    }
+}
+
 /// Channel-neutral refund status reported by an external payment provider (callback or query).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -135,6 +147,18 @@ pub enum ProviderRefundStatus {
     Succeeded,
     Failed,
     Closed,
+}
+
+impl ProviderRefundStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Processing => "processing",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Closed => "closed",
+        }
+    }
 }
 
 /// Channel-neutral charge snapshot returned by provider query or verified webhook decoding.
@@ -184,8 +208,6 @@ pub enum PaymentError {
         "merchant refund number `{merchant_refund_no}` already exists with conflicting payload"
     )]
     DuplicateMerchantRefundNo { merchant_refund_no: String },
-    #[error("invalid state transition from `{from}`")]
-    InvalidTransition { from: &'static str },
     #[error("payment `{intent_id}` cannot be refunded while in status `{status}`")]
     PaymentNotRefundable {
         intent_id: String,
@@ -222,7 +244,6 @@ impl From<PaymentError> for svrkit_core::ApplicationError {
             }
             PaymentError::DuplicateMerchantTradeNo { .. }
             | PaymentError::DuplicateMerchantRefundNo { .. }
-            | PaymentError::InvalidTransition { .. }
             | PaymentError::PaymentNotRefundable { .. }
             | PaymentError::ProviderSnapshotMismatch { .. }
             | PaymentError::ConflictingTerminalState { .. } => {
@@ -934,42 +955,15 @@ pub fn converge_payment(
             })
         }
         // Conflicting terminal states fail closed for reconciliation/alerting.
-        (PaymentStatus::Succeeded, ProviderChargeStatus::Failed) => {
-            Err(PaymentError::ConflictingTerminalState {
-                local: "succeeded",
-                provider: "failed",
-            })
-        }
-        (PaymentStatus::Succeeded, ProviderChargeStatus::Closed) => {
-            Err(PaymentError::ConflictingTerminalState {
-                local: "succeeded",
-                provider: "closed",
-            })
-        }
-        (PaymentStatus::Failed, ProviderChargeStatus::Succeeded) => {
-            Err(PaymentError::ConflictingTerminalState {
-                local: "failed",
-                provider: "succeeded",
-            })
-        }
-        (PaymentStatus::Failed, ProviderChargeStatus::Closed) => {
-            Err(PaymentError::ConflictingTerminalState {
-                local: "failed",
-                provider: "closed",
-            })
-        }
-        (PaymentStatus::Closed, ProviderChargeStatus::Succeeded) => {
-            Err(PaymentError::ConflictingTerminalState {
-                local: "closed",
-                provider: "succeeded",
-            })
-        }
-        (PaymentStatus::Closed, ProviderChargeStatus::Failed) => {
-            Err(PaymentError::ConflictingTerminalState {
-                local: "closed",
-                provider: "failed",
-            })
-        }
+        (
+            local @ (PaymentStatus::Succeeded | PaymentStatus::Failed | PaymentStatus::Closed),
+            provider @ (ProviderChargeStatus::Succeeded
+            | ProviderChargeStatus::Failed
+            | ProviderChargeStatus::Closed),
+        ) => Err(PaymentError::ConflictingTerminalState {
+            local: local.as_str(),
+            provider: provider.as_str(),
+        }),
         // Valid forward transitions from PendingSubmission / AwaitingAction / OutcomeUnknown.
         (
             PaymentStatus::PendingSubmission | PaymentStatus::OutcomeUnknown,
@@ -1252,42 +1246,15 @@ pub fn converge_refund(
             })
         }
         // Conflicting terminal states fail closed.
-        (RefundStatus::Succeeded, ProviderRefundStatus::Failed) => {
-            Err(PaymentError::ConflictingTerminalState {
-                local: "succeeded",
-                provider: "failed",
-            })
-        }
-        (RefundStatus::Succeeded, ProviderRefundStatus::Closed) => {
-            Err(PaymentError::ConflictingTerminalState {
-                local: "succeeded",
-                provider: "closed",
-            })
-        }
-        (RefundStatus::Failed, ProviderRefundStatus::Succeeded) => {
-            Err(PaymentError::ConflictingTerminalState {
-                local: "failed",
-                provider: "succeeded",
-            })
-        }
-        (RefundStatus::Failed, ProviderRefundStatus::Closed) => {
-            Err(PaymentError::ConflictingTerminalState {
-                local: "failed",
-                provider: "closed",
-            })
-        }
-        (RefundStatus::Closed, ProviderRefundStatus::Succeeded) => {
-            Err(PaymentError::ConflictingTerminalState {
-                local: "closed",
-                provider: "succeeded",
-            })
-        }
-        (RefundStatus::Closed, ProviderRefundStatus::Failed) => {
-            Err(PaymentError::ConflictingTerminalState {
-                local: "closed",
-                provider: "failed",
-            })
-        }
+        (
+            local @ (RefundStatus::Succeeded | RefundStatus::Failed | RefundStatus::Closed),
+            provider @ (ProviderRefundStatus::Succeeded
+            | ProviderRefundStatus::Failed
+            | ProviderRefundStatus::Closed),
+        ) => Err(PaymentError::ConflictingTerminalState {
+            local: local.as_str(),
+            provider: provider.as_str(),
+        }),
         // Forward non-terminal transition.
         (
             RefundStatus::PendingSubmission | RefundStatus::OutcomeUnknown,

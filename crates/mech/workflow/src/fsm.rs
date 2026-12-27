@@ -49,7 +49,7 @@ pub struct FsmTransition<S, A> {
 /// Builder for a validated [`StateMachine`].
 #[derive(Debug, Clone)]
 pub struct StateMachineBuilder<S, A> {
-    rules: HashMap<(S, A), S>,
+    rules: HashMap<S, HashMap<A, S>>,
     terminals: HashSet<S>,
 }
 
@@ -78,11 +78,11 @@ where
 
     /// Declares a transition `from --action--> to`, failing on duplicate `(from, action)` keys.
     pub fn transition(mut self, from: S, action: A, to: S) -> Result<Self, FsmError<S, A>> {
-        let key = (from.clone(), action.clone());
-        if self.rules.contains_key(&key) {
+        let edges = self.rules.entry(from.clone()).or_default();
+        if edges.contains_key(&action) {
             return Err(FsmError::DuplicateRule { from, action });
         }
-        self.rules.insert(key, to);
+        edges.insert(action, to);
         Ok(self)
     }
 
@@ -95,7 +95,7 @@ where
 
     /// Finalizes the [`StateMachine`], verifying that no terminal state defines outgoing rules.
     pub fn build(self) -> Result<StateMachine<S, A>, FsmError<S, A>> {
-        for (from, _) in self.rules.keys() {
+        for from in self.rules.keys() {
             if self.terminals.contains(from) {
                 return Err(FsmError::TerminalState {
                     state: from.clone(),
@@ -112,7 +112,7 @@ where
 /// Immutable, pure table-driven finite state machine.
 #[derive(Debug, Clone)]
 pub struct StateMachine<S, A> {
-    rules: HashMap<(S, A), S>,
+    rules: HashMap<S, HashMap<A, S>>,
     terminals: HashSet<S>,
 }
 
@@ -139,10 +139,9 @@ where
             return Vec::new();
         }
         self.rules
-            .keys()
-            .filter(|(from, _)| from == current)
-            .map(|(_, action)| action.clone())
-            .collect()
+            .get(current)
+            .map(|edges| edges.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Evaluates `current --action--> next` without an extra guard predicate.
@@ -171,7 +170,7 @@ where
                 state: current.clone(),
             });
         }
-        let Some(to) = self.rules.get(&(current.clone(), action.clone())) else {
+        let Some(to) = self.rules.get(current).and_then(|edges| edges.get(&action)) else {
             return Err(FsmError::InvalidTransition {
                 from: current.clone(),
                 action,

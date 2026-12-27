@@ -11,10 +11,11 @@ use std::fmt;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use svrkit_core::EpochSecs;
-use svrkit_core::crypto::{base64url_decode, base64url_encode, constant_time_eq, hmac_sha256};
+use svrkit_core::crypto::{
+    base64url_decode, base64url_decode_slice, base64url_encode, constant_time_eq, hmac_sha256,
+};
+use svrkit_core::{EpochSecs, Secret};
 use thiserror::Error;
-use zeroize::Zeroizing;
 
 /// Character length of an unpadded Base64URL-encoded 256-bit (32-byte) HMAC-SHA256 MAC.
 const BASE64URL_256BIT_LEN: usize = 43;
@@ -106,7 +107,7 @@ impl From<SignedTokenError> for svrkit_core::ApplicationError {
 #[derive(Clone)]
 pub struct SignedTokenCodec {
     prefix: String,
-    secret: Zeroizing<Vec<u8>>,
+    secret: Secret<Vec<u8>>,
     max_payload_bytes: usize,
 }
 
@@ -118,9 +119,9 @@ impl SignedTokenCodec {
         prefix: impl Into<String>,
         secret: impl Into<Vec<u8>>,
     ) -> Result<Self, SignedTokenConfigError> {
-        let secret = Zeroizing::new(secret.into());
+        let secret = Secret::new(secret.into());
         let prefix = validate_prefix(prefix.into())?;
-        if secret.is_empty() {
+        if secret.expose().is_empty() {
             return Err(SignedTokenConfigError::EmptySecret);
         }
         Ok(Self {
@@ -181,7 +182,7 @@ impl SignedTokenCodec {
         out.push('.');
         out.push_str(&payload_b64);
 
-        let mac = hmac_sha256(&self.secret, out.as_bytes());
+        let mac = hmac_sha256(self.secret.expose(), out.as_bytes());
         let mac_b64 = base64url_encode(&mac);
         out.push('.');
         out.push_str(&mac_b64);
@@ -257,14 +258,16 @@ impl SignedTokenCodec {
         if mac_b64.len() != BASE64URL_256BIT_LEN {
             return Err(SignedTokenError::InvalidMacEncoding);
         }
-        let provided_mac = base64url_decode(mac_b64).ok_or(SignedTokenError::InvalidMacEncoding)?;
-        if provided_mac.len() != HMAC_SHA256_LEN {
+        let mut provided_mac = [0u8; HMAC_SHA256_LEN];
+        if base64url_decode_slice(mac_b64, &mut provided_mac) != Some(HMAC_SHA256_LEN) {
             return Err(SignedTokenError::InvalidMacEncoding);
         }
 
         // Authenticate `<prefix>.<payload_b64>` before decoding or parsing untrusted payload bytes.
-        let signing_input = &token[..prefix.len() + 1 + payload_b64.len()];
-        let expected_mac = hmac_sha256(&self.secret, signing_input.as_bytes());
+        let signing_input = token
+            .get(..prefix.len() + 1 + payload_b64.len())
+            .ok_or(SignedTokenError::MalformedFormat)?;
+        let expected_mac = hmac_sha256(self.secret.expose(), signing_input.as_bytes());
         if !constant_time_eq(&provided_mac, &expected_mac) {
             return Err(SignedTokenError::InvalidSignature);
         }

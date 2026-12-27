@@ -79,56 +79,89 @@ pub fn reconcile_settlements(
 
     let mut matched_count = 0usize;
     let mut diffs = Vec::new();
+    let mut local_iter = local_map.into_iter().peekable();
+    let mut prov_iter = provider_map.into_iter().peekable();
 
-    for (&trade_no, &loc) in &local_map {
-        match provider_map.get(trade_no) {
-            None => diffs.push(ReconciliationDiff {
-                merchant_trade_no: trade_no.to_owned(),
-                kind: ReconciliationDiffKind::MissingInProvider,
-                local_amount_minor: Some(loc.amount_minor),
-                provider_amount_minor: None,
-            }),
-            Some(&prov) => {
-                if loc.currency != prov.currency {
-                    diffs.push(ReconciliationDiff {
-                        merchant_trade_no: trade_no.to_owned(),
-                        kind: ReconciliationDiffKind::CurrencyMismatch,
-                        local_amount_minor: Some(loc.amount_minor),
-                        provider_amount_minor: Some(prov.amount_minor),
-                    });
-                } else if loc.amount_minor != prov.amount_minor {
-                    diffs.push(ReconciliationDiff {
-                        merchant_trade_no: trade_no.to_owned(),
-                        kind: ReconciliationDiffKind::AmountMismatch,
-                        local_amount_minor: Some(loc.amount_minor),
-                        provider_amount_minor: Some(prov.amount_minor),
-                    });
-                } else if !statuses_equivalent(loc.status, prov.status) {
-                    diffs.push(ReconciliationDiff {
-                        merchant_trade_no: trade_no.to_owned(),
-                        kind: ReconciliationDiffKind::StatusMismatch,
-                        local_amount_minor: Some(loc.amount_minor),
-                        provider_amount_minor: Some(prov.amount_minor),
-                    });
-                } else {
-                    matched_count += 1;
+    loop {
+        match (local_iter.peek(), prov_iter.peek()) {
+            (Some(&(l_no, _)), Some(&(p_no, _))) => match l_no.cmp(p_no) {
+                std::cmp::Ordering::Less => {
+                    if let Some((trade_no, loc)) = local_iter.next() {
+                        diffs.push(ReconciliationDiff {
+                            merchant_trade_no: trade_no.to_owned(),
+                            kind: ReconciliationDiffKind::MissingInProvider,
+                            local_amount_minor: Some(loc.amount_minor),
+                            provider_amount_minor: None,
+                        });
+                    }
                 }
+                std::cmp::Ordering::Greater => {
+                    if let Some((trade_no, prov)) = prov_iter.next() {
+                        diffs.push(ReconciliationDiff {
+                            merchant_trade_no: trade_no.to_owned(),
+                            kind: ReconciliationDiffKind::MissingInLocal,
+                            local_amount_minor: None,
+                            provider_amount_minor: Some(prov.amount_minor),
+                        });
+                    }
+                }
+                std::cmp::Ordering::Equal => {
+                    if let (Some((trade_no, loc)), Some((_, prov))) =
+                        (local_iter.next(), prov_iter.next())
+                    {
+                        if loc.currency != prov.currency {
+                            diffs.push(ReconciliationDiff {
+                                merchant_trade_no: trade_no.to_owned(),
+                                kind: ReconciliationDiffKind::CurrencyMismatch,
+                                local_amount_minor: Some(loc.amount_minor),
+                                provider_amount_minor: Some(prov.amount_minor),
+                            });
+                        } else if loc.amount_minor != prov.amount_minor {
+                            diffs.push(ReconciliationDiff {
+                                merchant_trade_no: trade_no.to_owned(),
+                                kind: ReconciliationDiffKind::AmountMismatch,
+                                local_amount_minor: Some(loc.amount_minor),
+                                provider_amount_minor: Some(prov.amount_minor),
+                            });
+                        } else if !statuses_equivalent(loc.status, prov.status) {
+                            diffs.push(ReconciliationDiff {
+                                merchant_trade_no: trade_no.to_owned(),
+                                kind: ReconciliationDiffKind::StatusMismatch,
+                                local_amount_minor: Some(loc.amount_minor),
+                                provider_amount_minor: Some(prov.amount_minor),
+                            });
+                        } else {
+                            matched_count += 1;
+                        }
+                    }
+                }
+            },
+            (Some(_), None) => {
+                for (trade_no, loc) in local_iter {
+                    diffs.push(ReconciliationDiff {
+                        merchant_trade_no: trade_no.to_owned(),
+                        kind: ReconciliationDiffKind::MissingInProvider,
+                        local_amount_minor: Some(loc.amount_minor),
+                        provider_amount_minor: None,
+                    });
+                }
+                break;
             }
+            (None, Some(_)) => {
+                for (trade_no, prov) in prov_iter {
+                    diffs.push(ReconciliationDiff {
+                        merchant_trade_no: trade_no.to_owned(),
+                        kind: ReconciliationDiffKind::MissingInLocal,
+                        local_amount_minor: None,
+                        provider_amount_minor: Some(prov.amount_minor),
+                    });
+                }
+                break;
+            }
+            (None, None) => break,
         }
     }
 
-    for (&trade_no, &prov) in &provider_map {
-        if !local_map.contains_key(trade_no) {
-            diffs.push(ReconciliationDiff {
-                merchant_trade_no: trade_no.to_owned(),
-                kind: ReconciliationDiffKind::MissingInLocal,
-                local_amount_minor: None,
-                provider_amount_minor: Some(prov.amount_minor),
-            });
-        }
-    }
-
-    diffs.sort_by(|a, b| a.merchant_trade_no.cmp(&b.merchant_trade_no));
     ReconciliationReport {
         matched_count,
         diffs,

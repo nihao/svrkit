@@ -122,12 +122,22 @@ fn normalize_gemini_model(model: &str) -> Result<&str, ProtocolError> {
 /// Returns `true` when `path` targets a Vertex AI project/location root such as
 /// `/v1/projects/{project}/locations/{location}` or `/v1beta1/projects/{project}/locations/{location}`.
 fn is_vertex_location_path(path: &str) -> bool {
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if let [prefix @ .., "locations", location] = segments.as_slice() {
-        prefix.len() >= 2 && !location.is_empty() && prefix.contains(&"projects")
-    } else {
-        false
+    let mut rev = path.split('/').filter(|s| !s.is_empty()).rev();
+    let Some(location) = rev.next() else {
+        return false;
+    };
+    if location.is_empty() || rev.next() != Some("locations") {
+        return false;
     }
+    let mut prefix_count = 0usize;
+    let mut has_projects = false;
+    for seg in rev {
+        prefix_count += 1;
+        if seg == "projects" {
+            has_projects = true;
+        }
+    }
+    prefix_count >= 2 && has_projects
 }
 
 fn resolve_gemini_action_url(

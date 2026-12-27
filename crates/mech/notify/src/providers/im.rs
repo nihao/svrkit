@@ -80,13 +80,21 @@ impl ImWebhookChannel {
     }
 }
 
+fn severity_upper(severity: crate::message::NotificationSeverity) -> &'static str {
+    match severity {
+        crate::message::NotificationSeverity::Info => "INFO",
+        crate::message::NotificationSeverity::Warning => "WARNING",
+        crate::message::NotificationSeverity::Critical => "CRITICAL",
+    }
+}
+
 fn format_heading_and_body(message: &NotificationMessage) -> String {
     if message.subject.is_empty() {
         message.body.clone()
     } else {
         format!(
             "[{}] {}\n{}",
-            message.severity.as_str().to_uppercase(),
+            severity_upper(message.severity),
             message.subject,
             message.body
         )

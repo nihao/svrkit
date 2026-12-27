@@ -606,23 +606,25 @@ impl OwnedPrincipalSnapshot {
     /// Projects this owned snapshot into a borrowed [`PrincipalSnapshot`] for `f` without cloning
     /// grant strings.
     pub fn with_borrowed<R>(&self, f: impl FnOnce(PrincipalSnapshot<'_>) -> R) -> R {
-        let action_slices: Vec<Vec<&str>> = self
-            .grants
-            .iter()
-            .map(|g| g.actions.iter().map(String::as_str).collect())
-            .collect();
-        let grants: Vec<Grant<'_>> = self
-            .grants
-            .iter()
-            .zip(&action_slices)
-            .map(|(g, actions)| Grant {
+        let total_actions: usize = self.grants.iter().map(|g| g.actions.len()).sum();
+        let mut flat_actions: Vec<&str> = Vec::with_capacity(total_actions);
+        for g in &self.grants {
+            flat_actions.extend(g.actions.iter().map(String::as_str));
+        }
+        let mut offset = 0usize;
+        let mut grants: Vec<Grant<'_>> = Vec::with_capacity(self.grants.len());
+        for g in &self.grants {
+            let end = offset + g.actions.len();
+            let actions = flat_actions.get(offset..end).unwrap_or(&[]);
+            offset = end;
+            grants.push(Grant {
                 source: g.source.as_source(),
                 scope: g.scope.as_scope(),
-                actions: actions.as_slice(),
+                actions,
                 revoked: g.revoked,
                 validity: g.validity,
-            })
-            .collect();
+            });
+        }
         f(PrincipalSnapshot {
             principal: &self.principal,
             active: self.active,

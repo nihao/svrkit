@@ -755,11 +755,11 @@ fn collect_unique_actors(
     raw: &[String],
     field: &'static str,
 ) -> Result<Vec<String>, ApprovalError> {
-    let mut seen = BTreeSet::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut out = Vec::with_capacity(raw.len());
     for actor in raw {
         validate_actor_token(field, actor)?;
-        if seen.insert(actor.clone()) {
+        if seen.insert(actor.as_str()) {
             out.push(actor.clone());
         }
     }
@@ -767,7 +767,7 @@ fn collect_unique_actors(
 }
 
 fn compute_deadline(now: EpochMs, timeout_ms: Option<u64>) -> Option<EpochMs> {
-    timeout_ms.map(|ms| now.saturating_add_ms(i64::try_from(ms).unwrap_or(i64::MAX)))
+    timeout_ms.map(|ms| now.saturating_add(i64::try_from(ms).unwrap_or(i64::MAX)))
 }
 
 #[cfg(test)]

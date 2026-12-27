@@ -234,8 +234,8 @@ impl TokenExtractionStrategy {
 }
 
 #[cfg(feature = "identity")]
-fn extract_cookie_token(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
-    let mut found: Option<&str> = None;
+fn extract_cookie_token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
+    let mut found: Option<&'a str> = None;
     for value in headers.get_all(http::header::COOKIE) {
         let Ok(raw) = value.to_str() else {
             return None;
@@ -258,11 +258,11 @@ fn extract_cookie_token(headers: &HeaderMap, cookie_name: &str) -> Option<String
             }
         }
     }
-    found.map(str::to_owned)
+    found
 }
 
 #[cfg(feature = "identity")]
-fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(http::header::AUTHORIZATION).iter();
     let first = values.next()?;
     // Reject duplicate Authorization headers fail-closed.
@@ -270,13 +270,14 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
         return None;
     }
     let raw = first.to_str().ok()?;
-    svrkit_http::parse_bearer_authorization(raw)
-        .ok()
-        .map(str::to_owned)
+    svrkit_http::parse_bearer_authorization(raw).ok()
 }
 
 #[cfg(feature = "identity")]
-fn extract_token(headers: &HeaderMap, strategy: &TokenExtractionStrategy) -> Option<String> {
+fn extract_token<'a>(
+    headers: &'a HeaderMap,
+    strategy: &TokenExtractionStrategy,
+) -> Option<&'a str> {
     match strategy {
         TokenExtractionStrategy::BearerOnly => extract_bearer_token(headers),
         TokenExtractionStrategy::CookieOnly { cookie_name } => {
@@ -341,7 +342,7 @@ where
         let Some(raw_token) = extract_token(headers, &self.strategy) else {
             return AuthLookupOutcome::Unauthenticated;
         };
-        let digest = hash_opaque_token(&raw_token);
+        let digest = hash_opaque_token(raw_token);
         let now = EpochMs::from_millis(self.clock.now_millis());
         match self
             .store
@@ -456,7 +457,7 @@ impl IdentityAuthenticator for SignedTokenAuthenticator {
         let now_secs = svrkit_core::EpochSecs::from_secs(self.clock.now_secs());
         let Ok(claims) = self
             .codec
-            .decode_at::<SignedTokenClaims>(&raw_token, now_secs)
+            .decode_at::<SignedTokenClaims>(raw_token, now_secs)
         else {
             return AuthLookupOutcome::Unauthenticated;
         };

@@ -124,6 +124,9 @@ impl NotificationChannel for WebhookChannel {
             created_at_ms: message.created_at.as_millis(),
         };
 
+        let payload_bytes = serde_json::to_vec(&envelope)
+            .map_err(|err| NotificationError::Permanent(err.to_string()))?;
+
         let mut opts = RequestOptions::new();
         for (k, v) in &self.config.static_headers {
             opts = opts.with_header(k.clone(), v.clone());
@@ -132,8 +135,6 @@ impl NotificationChannel for WebhookChannel {
             opts = opts.with_header("idempotency-key", key.clone());
         }
         if let Some(ref secret) = self.config.signing_secret {
-            let payload_bytes = serde_json::to_vec(&envelope)
-                .map_err(|err| NotificationError::Permanent(err.to_string()))?;
             let now_secs = self.config.clock.now().to_secs();
             let sig = sign_hmac_webhook_payload(secret, now_secs, &payload_bytes);
             opts = opts
@@ -141,11 +142,24 @@ impl NotificationChannel for WebhookChannel {
                 .with_header("x-webhook-signature", sig);
         }
 
-        let _ = self
+        let resp = self
             .transport
-            .post_json_text(&self.config.endpoint, &envelope, &opts)
+            .send_raw(
+                svrkit_http_client::HttpMethod::Post,
+                &self.config.endpoint,
+                Some(payload_bytes.into()),
+                &opts,
+            )
             .await
             .map_err(|err| map_transport_error(&self.config.provider_name, err))?;
+        if !(200..300).contains(&resp.status()) {
+            return Err(map_transport_error(
+                &self.config.provider_name,
+                svrkit_http_client::TransportError::HttpStatus {
+                    status: resp.status(),
+                },
+            ));
+        }
 
         Ok(NotificationDeliveryResult::sent(None))
     }

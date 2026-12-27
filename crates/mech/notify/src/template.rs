@@ -77,8 +77,7 @@ pub fn render_template(
             });
         };
 
-        let escaped = escape_value(val, escape);
-        append_bounded(&mut out, &escaped, max_output_bytes)?;
+        append_escaped_bounded(&mut out, val, escape, max_output_bytes)?;
         cursor = key_start + rel_close + 2;
     }
 
@@ -105,43 +104,61 @@ fn append_bounded(
     Ok(())
 }
 
-fn escape_value(raw: &str, escape: TemplateEscape) -> String {
+fn append_char_bounded(
+    out: &mut String,
+    ch: char,
+    max_bytes: usize,
+) -> Result<(), NotifyTemplateError> {
+    if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+        return Err(NotifyTemplateError::OutputLimitExceeded { max_bytes });
+    }
+    out.push(ch);
+    Ok(())
+}
+
+fn append_escaped_bounded(
+    out: &mut String,
+    raw: &str,
+    escape: TemplateEscape,
+    max_bytes: usize,
+) -> Result<(), NotifyTemplateError> {
+    use core::fmt::Write as _;
+
     match escape {
-        TemplateEscape::Plain => raw.to_owned(),
+        TemplateEscape::Plain => append_bounded(out, raw, max_bytes),
         TemplateEscape::Html => {
-            let mut out = String::with_capacity(raw.len());
             for ch in raw.chars() {
                 match ch {
-                    '&' => out.push_str("&amp;"),
-                    '<' => out.push_str("&lt;"),
-                    '>' => out.push_str("&gt;"),
-                    '"' => out.push_str("&quot;"),
-                    '\'' => out.push_str("&#x27;"),
-                    other => out.push(other),
+                    '&' => append_bounded(out, "&amp;", max_bytes)?,
+                    '<' => append_bounded(out, "&lt;", max_bytes)?,
+                    '>' => append_bounded(out, "&gt;", max_bytes)?,
+                    '"' => append_bounded(out, "&quot;", max_bytes)?,
+                    '\'' => append_bounded(out, "&#x27;", max_bytes)?,
+                    other => append_char_bounded(out, other, max_bytes)?,
                 }
             }
-            out
+            Ok(())
         }
         TemplateEscape::JsonString => {
-            let mut out = String::with_capacity(raw.len());
+            let mut esc_buf = String::with_capacity(6);
             for ch in raw.chars() {
                 match ch {
-                    '"' => out.push_str("\\\""),
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
+                    '"' => append_bounded(out, "\\\"", max_bytes)?,
+                    '\\' => append_bounded(out, "\\\\", max_bytes)?,
+                    '\n' => append_bounded(out, "\\n", max_bytes)?,
+                    '\r' => append_bounded(out, "\\r", max_bytes)?,
+                    '\t' => append_bounded(out, "\\t", max_bytes)?,
                     c if (c as u32) < 0x20 => {
-                        let code = c as u32;
-                        out.push_str(&format!("\\u{code:04x}"));
+                        esc_buf.clear();
+                        let _ = write!(&mut esc_buf, "\\u{:04x}", c as u32);
+                        append_bounded(out, &esc_buf, max_bytes)?;
                     }
-                    other => out.push(other),
+                    other => append_char_bounded(out, other, max_bytes)?,
                 }
             }
-            out
+            Ok(())
         }
         TemplateEscape::Markdown => {
-            let mut out = String::with_capacity(raw.len());
             for ch in raw.chars() {
                 if matches!(
                     ch,
@@ -160,11 +177,11 @@ fn escape_value(raw: &str, escape: TemplateEscape) -> String {
                         | '!'
                         | '|'
                 ) {
-                    out.push('\\');
+                    append_char_bounded(out, '\\', max_bytes)?;
                 }
-                out.push(ch);
+                append_char_bounded(out, ch, max_bytes)?;
             }
-            out
+            Ok(())
         }
     }
 }

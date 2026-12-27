@@ -52,7 +52,7 @@ impl LlmWireCodec for OpenAiChatCodec {
         &self,
         base_url: &HttpBaseUrl,
     ) -> Result<HttpBaseUrl, ProtocolError> {
-        Ok(resolve_openai_chat_completions_url(base_url.as_str())?)
+        Ok(resolve_openai_chat_completions_base_url(base_url)?)
     }
 
     fn prepare_request(
@@ -61,15 +61,13 @@ impl LlmWireCodec for OpenAiChatCodec {
         request: &ChatCompletionRequest,
         stream: bool,
     ) -> Result<PreparedProviderRequest, ProtocolError> {
-        let url = resolve_openai_chat_completions_url(base_url.as_str())?;
-        let mut req = request.clone();
-        req.stream = stream;
+        let url = resolve_openai_chat_completions_base_url(base_url)?;
         Ok(PreparedProviderRequest {
             url,
             query_params: Vec::new(),
             extra_headers: Vec::new(),
             auth_scheme: self.effective_auth(),
-            body: build_openai_chat_request(&req),
+            body: build_openai_chat_request_with_stream(request, stream),
         })
     }
 
@@ -82,16 +80,22 @@ impl LlmWireCodec for OpenAiChatCodec {
     }
 }
 
+fn resolve_openai_chat_completions_base_url(
+    base_url: &HttpBaseUrl,
+) -> Result<HttpBaseUrl, HttpBaseUrlError> {
+    if base_url.path().ends_with("/chat/completions") {
+        Ok(base_url.clone())
+    } else {
+        base_url.join_path("/chat/completions")
+    }
+}
+
 /// Resolves a clean base URL into an OpenAI-compatible `/chat/completions` [`HttpBaseUrl`].
 pub fn resolve_openai_chat_completions_url(
     base_url: &str,
 ) -> Result<HttpBaseUrl, HttpBaseUrlError> {
     let clean = HttpBaseUrl::parse(base_url.trim())?;
-    if clean.path().ends_with("/chat/completions") {
-        Ok(clean)
-    } else {
-        clean.join_path("/chat/completions")
-    }
+    resolve_openai_chat_completions_base_url(&clean)
 }
 
 /// Builds an OpenAI Chat Completions `response_format` JSON Schema object.
@@ -114,6 +118,10 @@ pub fn build_openai_json_schema_response_format(spec: &JsonSchemaSpec) -> Value 
 /// Builds an OpenAI Chat Completions JSON request body.
 #[must_use]
 pub fn build_openai_chat_request(req: &ChatCompletionRequest) -> Value {
+    build_openai_chat_request_with_stream(req, req.stream)
+}
+
+fn build_openai_chat_request_with_stream(req: &ChatCompletionRequest, stream: bool) -> Value {
     let messages: Vec<Value> = req
         .messages
         .iter()
@@ -248,7 +256,7 @@ pub fn build_openai_chat_request(req: &ChatCompletionRequest) -> Value {
             build_openai_json_schema_response_format(schema),
         );
     }
-    if req.stream {
+    if stream {
         body.insert("stream".to_owned(), Value::Bool(true));
     }
     Value::Object(body)

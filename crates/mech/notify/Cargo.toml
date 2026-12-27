@@ -15,7 +15,6 @@ default = []
 http = [
     "dep:svrkit-http-client",
     "dep:svrkit-runtime",
-    "svrkit-runtime/tokio",
 ]
 
 [dependencies]

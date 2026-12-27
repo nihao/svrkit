@@ -151,6 +151,42 @@ impl HttpEmailChannel {
             codec,
         })
     }
+
+    /// Convenience constructor for the built-in [`ResendEmailCodec`].
+    pub fn resend(
+        transport: JsonTransport,
+        endpoint: HttpBaseUrl,
+        policy: OutboundUrlPolicy,
+        from: impl Into<String>,
+        api_key: SecretString,
+    ) -> Result<Self, NotificationError> {
+        Self::new(
+            transport,
+            endpoint,
+            policy,
+            from,
+            api_key,
+            Arc::new(ResendEmailCodec),
+        )
+    }
+
+    /// Convenience constructor for the built-in [`PostmarkEmailCodec`].
+    pub fn postmark(
+        transport: JsonTransport,
+        endpoint: HttpBaseUrl,
+        policy: OutboundUrlPolicy,
+        from: impl Into<String>,
+        api_key: SecretString,
+    ) -> Result<Self, NotificationError> {
+        Self::new(
+            transport,
+            endpoint,
+            policy,
+            from,
+            api_key,
+            Arc::new(PostmarkEmailCodec),
+        )
+    }
 }
 
 impl NotificationChannel for HttpEmailChannel {

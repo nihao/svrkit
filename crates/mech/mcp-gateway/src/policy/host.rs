@@ -1,10 +1,10 @@
-//! Pure `Host` / HTTP/2 `:authority` parsing and allowlist evaluation (`SK-AR-02`).
+//! Pure `Host` / HTTP/2 `:authority` parsing and allowlist evaluation.
 
 use core::fmt;
-use core::net::{Ipv4Addr, Ipv6Addr};
 use core::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use svrkit_http::parse_host_port;
 use thiserror::Error;
 
 /// Error returned when parsing an [`AllowedHost`] entry or allowlist fails.
@@ -177,75 +177,6 @@ pub fn evaluate_host_and_authority(
     } else {
         Err(HostCheckError::HostNotAllowed)
     }
-}
-
-fn parse_host_port(host_port: &str) -> Option<(&str, Option<u16>)> {
-    if host_port.is_empty() {
-        return None;
-    }
-
-    if let Some(after_open) = host_port.strip_prefix('[') {
-        let (ipv6_str, remainder) = after_open.split_once(']')?;
-        if ipv6_str.parse::<Ipv6Addr>().is_err() {
-            return None;
-        }
-        let bracketed_host = &host_port[..ipv6_str.len() + 2];
-        let port = match remainder {
-            "" => None,
-            _ => Some(parse_port(remainder.strip_prefix(':')?)?),
-        };
-        return Some((bracketed_host, port));
-    }
-
-    let (host, port_opt) = match host_port.split_once(':') {
-        Some((h, p)) => (h, Some(parse_port(p)?)),
-        None => (host_port, None),
-    };
-
-    if !is_valid_host(host) {
-        return None;
-    }
-
-    Some((host, port_opt))
-}
-
-fn parse_port(port_str: &str) -> Option<u16> {
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let port = port_str.parse::<u16>().ok()?;
-    (port > 0).then_some(port)
-}
-
-fn is_valid_host(host: &str) -> bool {
-    if host.is_empty() || host.len() > 253 {
-        return false;
-    }
-    if host.parse::<Ipv4Addr>().is_ok() {
-        return true;
-    }
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels
-        .iter()
-        .all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return false;
-    }
-    labels.iter().all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && label
-                .bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_alphanumeric())
-            && label
-                .bytes()
-                .last()
-                .is_some_and(|b| b.is_ascii_alphanumeric())
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
 }
 
 #[cfg(test)]

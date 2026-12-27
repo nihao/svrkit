@@ -49,6 +49,8 @@ CREATE TABLE IF NOT EXISTS workflow_events (
 /// Protocol-agnostic errors returned by SQL workflow persistence operations.
 #[derive(Debug, thiserror::Error)]
 pub enum SqlWorkflowError {
+    #[error("workflow instance `{instance_id}` already exists")]
+    AlreadyExists { instance_id: String },
     #[error(
         "workflow instance `{instance_id}` version conflict (expected version {expected_version})"
     )]
@@ -65,6 +67,9 @@ pub enum SqlWorkflowError {
 impl From<SqlWorkflowError> for ApplicationError {
     fn from(err: SqlWorkflowError) -> Self {
         match err {
+            SqlWorkflowError::AlreadyExists { .. } => {
+                Self::conflict("WORKFLOW_ALREADY_EXISTS", err.to_string())
+            }
             SqlWorkflowError::VersionConflict { .. } => {
                 Self::conflict("WORKFLOW_VERSION_CONFLICT", err.to_string())
             }
@@ -80,6 +85,7 @@ impl ClassifyRetry for SqlWorkflowError {
             return RetryClass::Permanent;
         }
         match self {
+            Self::AlreadyExists { .. } => RetryClass::Permanent,
             Self::VersionConflict { .. } => RetryClass::Transient,
             Self::Corrupt(_) => RetryClass::Permanent,
             Self::Db(err) => err.retry_class(),
@@ -90,6 +96,7 @@ impl ClassifyRetry for SqlWorkflowError {
 impl From<SqlWorkflowError> for WorkflowStoreError {
     fn from(err: SqlWorkflowError) -> Self {
         match err {
+            SqlWorkflowError::AlreadyExists { instance_id } => Self::AlreadyExists { instance_id },
             SqlWorkflowError::VersionConflict {
                 instance_id,
                 expected_version,
@@ -144,7 +151,7 @@ impl SqlWorkflowStore {
         let current_step = i64::try_from(inst.current_step).unwrap_or(i64::MAX);
         let version = i64::try_from(inst.version).unwrap_or(i64::MAX);
 
-        query(
+        if let Err(err) = query(
             "INSERT INTO workflow_instances (
                 instance_id, workflow_kind, subject_id, initiator_id, status, current_step,
                 version, state_json, deadline_at_ms, created_at_ms, updated_at_ms
@@ -162,7 +169,15 @@ impl SqlWorkflowStore {
         .bind(inst.created_at)
         .bind(inst.updated_at)
         .execute(tx)
-        .await?;
+        .await
+        {
+            if err.is_unique_violation() {
+                return Err(SqlWorkflowError::AlreadyExists {
+                    instance_id: inst.instance_id.clone(),
+                });
+            }
+            return Err(err.into());
+        }
 
         insert_event(tx, &created.event).await
     }
