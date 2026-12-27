@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Lightweight single-node SQLite benchmark service built on svrkit-kit-sqlite, 1W+NR pool, principal-scoped idempotent writes, transactional OutboxWorker, and health/readiness probes"
+description = "Lightweight single-node SQLite service built on svrkit-db, svrkit-server, svrkit-axum, and svrkit-authn"
 
 [package.metadata.svrkit]
 role = "example"
@@ -15,14 +15,12 @@ axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["sqlite", "uuid", "json"] }
+svrkit-authn = { workspace = true, features = ["identity", "tower", "axum"] }
 svrkit-axum.workspace = true
 svrkit-core = { workspace = true, features = ["rt", "telemetry"] }
+svrkit-db = { workspace = true, features = ["sqlite"] }
 svrkit-http.workspace = true
-svrkit-authn = { workspace = true, features = ["identity", "tower", "axum"] }
-svrkit-kit-sqlite.workspace = true
-svrkit-outbox = { workspace = true, features = ["sqlite"] }
 svrkit-server.workspace = true
-svrkit-sqlite.workspace = true
 svrkit-tower.workspace = true
 tokio.workspace = true
 tracing.workspace = true

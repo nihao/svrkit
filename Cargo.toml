@@ -3,9 +3,7 @@ resolver = "3"
 members = [
     "crates/core",
     "crates/http",
-    "crates/pg",
-    "crates/sqlite",
-    "crates/outbox",
+    "crates/db",
     "crates/object-store",
     "crates/tower",
     "crates/axum",
@@ -13,8 +11,6 @@ members = [
     "crates/http-client",
     "crates/openapi",
     "crates/server",
-    "crates/kit-pg",
-    "crates/kit-sqlite",
     "crates/testing",
     "examples/lightweight-sqlite-service",
     "xtask",
@@ -98,14 +94,10 @@ webpki-roots = "1"
 svrkit-authn = { path = "crates/authn", version = "0.8.0", default-features = false }
 svrkit-axum = { path = "crates/axum", version = "0.8.0" }
 svrkit-core = { path = "crates/core", version = "0.8.0", default-features = false }
+svrkit-db = { path = "crates/db", version = "0.8.0", default-features = false }
 svrkit-http = { path = "crates/http", version = "0.8.0" }
 svrkit-http-client = { path = "crates/http-client", version = "0.8.0" }
-svrkit-kit-sqlite = { path = "crates/kit-sqlite", version = "0.8.0" }
-svrkit-openapi = { path = "crates/openapi", version = "0.8.0" }
-svrkit-outbox = { path = "crates/outbox", version = "0.8.0", default-features = false }
-svrkit-pg = { path = "crates/pg", version = "0.8.0" }
 svrkit-server = { path = "crates/server", version = "0.8.0" }
-svrkit-sqlite = { path = "crates/sqlite", version = "0.8.0" }
 svrkit-testing = { path = "crates/testing", version = "0.8.0" }
 svrkit-tower = { path = "crates/tower", version = "0.8.0" }
 

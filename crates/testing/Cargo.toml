@@ -12,7 +12,7 @@ pure = false
 
 [features]
 default = []
-sqlite = ["dep:svrkit-sqlite"]
+sqlite = ["dep:svrkit-db", "svrkit-db/sqlite"]
 
 [dependencies]
 axum.workspace = true
@@ -24,7 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 svrkit-axum.workspace = true
 svrkit-core = { workspace = true, features = ["rt"] }
-svrkit-sqlite = { workspace = true, optional = true }
+svrkit-db = { workspace = true, optional = true }
 svrkit-http.workspace = true
 svrkit-http-client.workspace = true
 thiserror.workspace = true

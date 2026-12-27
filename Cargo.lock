@@ -1079,11 +1079,9 @@ dependencies = [
  "svrkit-authn",
  "svrkit-axum",
  "svrkit-core",
+ "svrkit-db",
  "svrkit-http",
- "svrkit-kit-sqlite",
- "svrkit-outbox",
  "svrkit-server",
- "svrkit-sqlite",
  "svrkit-testing",
  "svrkit-tower",
  "tokio",
@@ -2334,6 +2332,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "svrkit-db"
+version = "0.8.0"
+dependencies = [
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "svrkit-core",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "svrkit-http"
 version = "0.8.0"
 dependencies = [
@@ -2365,50 +2379,6 @@ dependencies = [
  "tokio",
  "url",
  "webpki-roots 1.0.12",
-]
-
-[[package]]
-name = "svrkit-kit-pg"
-version = "0.8.0"
-dependencies = [
- "axum",
- "serde",
- "serde_json",
- "sqlx",
- "svrkit-axum",
- "svrkit-core",
- "svrkit-http",
- "svrkit-openapi",
- "svrkit-outbox",
- "svrkit-pg",
- "svrkit-server",
- "svrkit-tower",
- "tokio",
- "tower",
- "tracing",
- "tracing-core",
- "uuid",
-]
-
-[[package]]
-name = "svrkit-kit-sqlite"
-version = "0.8.0"
-dependencies = [
- "axum",
- "serde",
- "serde_json",
- "sqlx",
- "svrkit-axum",
- "svrkit-core",
- "svrkit-http",
- "svrkit-openapi",
- "svrkit-outbox",
- "svrkit-server",
- "svrkit-sqlite",
- "svrkit-tower",
- "tokio",
- "tower",
- "uuid",
 ]
 
 [[package]]
@@ -2446,38 +2416,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "svrkit-outbox"
-version = "0.8.0"
-dependencies = [
- "serde",
- "serde_json",
- "sqlx",
- "svrkit-core",
- "svrkit-pg",
- "svrkit-sqlite",
- "tempfile",
- "thiserror 2.0.24",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "svrkit-pg"
-version = "0.8.0"
-dependencies = [
- "rust_decimal",
- "serde",
- "serde_json",
- "sqlx",
- "svrkit-core",
- "thiserror 2.0.24",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "svrkit-server"
 version = "0.8.0"
 dependencies = [
@@ -2496,20 +2434,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "svrkit-sqlite"
-version = "0.8.0"
-dependencies = [
- "serde",
- "serde_json",
- "sqlx",
- "svrkit-core",
- "tempfile",
- "thiserror 2.0.24",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "svrkit-testing"
 version = "0.8.0"
 dependencies = [
@@ -2524,9 +2448,9 @@ dependencies = [
  "svrkit-authn",
  "svrkit-axum",
  "svrkit-core",
+ "svrkit-db",
  "svrkit-http",
  "svrkit-http-client",
- "svrkit-sqlite",
  "thiserror 2.0.24",
  "tokio",
  "tower",

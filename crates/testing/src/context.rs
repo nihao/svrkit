@@ -280,14 +280,14 @@ impl TestContext {
         )
     }
 
-    /// Opens an isolated, keep-alive in-memory SQLite [`svrkit_sqlite::SqlitePoolHandle`] wired
+    /// Opens an isolated, keep-alive in-memory SQLite [`svrkit_db::sqlite::SqlitePoolHandle`] wired
     /// with this context's shared [`EpochClock`] for fast transactional integration tests.
     #[cfg(feature = "sqlite")]
     pub async fn open_in_memory_db(
         &self,
-    ) -> Result<svrkit_sqlite::SqlitePoolHandle, svrkit_sqlite::SqliteError> {
-        svrkit_sqlite::SqlitePoolHandle::connect(
-            svrkit_sqlite::SqlitePoolConfig::in_memory().with_clock(self.clock.clone()),
+    ) -> Result<svrkit_db::sqlite::SqlitePoolHandle, svrkit_db::sqlite::SqliteError> {
+        svrkit_db::sqlite::SqlitePoolHandle::connect(
+            svrkit_db::sqlite::SqlitePoolConfig::in_memory().with_clock(self.clock.clone()),
         )
         .await
     }

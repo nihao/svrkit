@@ -147,7 +147,7 @@ xtask                      (xtask)                               → 无工作�
 
 ## 4. 原生 PostgreSQL / SQLite 存储不变量
 
-### 4.1 PostgreSQL `CatalogOnly` 与 `<schema>.` 全限定卫生（[crates/infra/pg/src/lib.rs](../crates/pg/src/lib.rs)）
+### 4.1 PostgreSQL `CatalogOnly` 与 `<schema>.` 全限定卫生（[crates/infra/pg/src/lib.rs](../crates/db/src/pg/mod.rs)）
 
 - **`CatalogOnly` 默认搜索路径**：`PgPoolConfig` 强制在每条连接建立时执行 `SET search_path = pg_catalog`（`PgSearchPath::CatalogOnly`），消除 `public` schema 劫持风险，并钳制 `statement_timeout`、`lock_timeout`、`idle_in_transaction_session_timeout` 且消除多余的 `after_release` 网络 RTT。
 - **全限定 SQL 卫生门禁**：`PgSchema` 与 `QualifiedTable` 在构造期严格校验标识符；`xtask` AST 门禁扫描 `crates/infra/pg/src/**` 与全部机制包 PG 源码，强制所有 DDL/DML 均带 `"{schema}".<table>` 前缀，禁止任何裸表名。
@@ -167,7 +167,7 @@ xtask                      (xtask)                               → 无工作�
 - **心跳 Outbox（`"{schema}".outbox_jobs`）**：针对待领取队列与已锁租约分别建立两个部分索引（`WHERE status = 'pending'` 与 `WHERE status = 'processing'`），结合 `FOR UPDATE SKIP LOCKED` 实现无锁竞争领取；`OutboxWorker` 周期调用 `renew_lease` 续期心跳，防止长任务被误判超时重投。
 - **SHA-256 哈希链审计账本（`"{schema}".audit_log_entries`）**：按顺序号递增写入，每条记录基于 `prev_hash` 与规范化负载计算 SHA-256 链哈希（创世哈希 `AUDIT_GENESIS_PREV_HASH`）；提供纯无 I/O 的 `verify_audit_chain` / `verify_audit_chain_segment` 离线验真函数，任何历史记录篡改或跳号均触发 `AuditChainTamperError`。
 
-### 4.4 SQLite 1W+NR 池与共享内存隔离（[crates/infra/sqlite/src/lib.rs](../crates/sqlite/src/lib.rs)）
+### 4.4 SQLite 1W+NR 池与共享内存隔离（[crates/infra/sqlite/src/lib.rs](../crates/db/src/sqlite/mod.rs)）
 
 - 文件模式自动拆分 `1` 专用 `BEGIN IMMEDIATE` 写连接池 + `N` 只读 `PRAGMA query_only = ON` WAL 读连接池，双池均接线 `acquire_timeout` 与 `busy_timeout`；
 - 内存测试模式使用隔离命名共享缓存 URI（`file:svrkit_mem_<id>?mode=memory&cache=shared`），彻底消除写锁与读连接自死锁；纯 `uri` 模块拒绝矛盾或危险 URI 标志。

@@ -1,0 +1,57 @@
+[package]
+name = "svrkit-db"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Hardened PostgreSQL and SQLite database engines with transactional idempotency, namespaced migrations, sealed audit ledger, and outbox worker for svrkit"
+
+[package.metadata.svrkit]
+role = "capability"
+pure = false
+pure_modules = [
+    "shared/outbox/model",
+    "shared/outbox/typed",
+    "pg/schema",
+    "pg/sqlstate",
+    "sqlite/code",
+    "sqlite/uri",
+]
+
+[features]
+default = []
+postgres = [
+    "dep:rust_decimal",
+    "dep:sqlx",
+    "sqlx/postgres",
+    "sqlx/tls-rustls-ring",
+    "sqlx/uuid",
+    "sqlx/json",
+    "sqlx/rust_decimal",
+    "dep:uuid",
+]
+sqlite = [
+    "dep:sqlx",
+    "sqlx/sqlite",
+    "sqlx/uuid",
+    "sqlx/json",
+    "dep:uuid",
+]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+svrkit-core = { workspace = true, features = ["rt"] }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+rust_decimal = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true, features = ["v7"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

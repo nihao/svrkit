@@ -142,17 +142,21 @@ pub fn verify_namespaced_migrations(
         }
     }
 
-    let mut pending = Vec::new();
+    let mut pending_keys: std::collections::BTreeSet<(&str, i64)> =
+        std::collections::BTreeSet::new();
     for (ns, migs) in expected_by_ns {
         let records: Vec<MigrationRecord> = migs.iter().map(|m| m.to_record()).collect();
         let applied_rows = applied_by_ns.get(ns).map_or(&[][..], Vec::as_slice);
         let pending_records = verify_applied_migrations(&records, applied_rows)?;
         for rec in pending_records {
-            if let Some(found) = migs.iter().find(|m| m.version() == rec.version) {
-                pending.push((*found).clone());
-            }
+            pending_keys.insert((ns, rec.version));
         }
     }
+    let pending = expected
+        .iter()
+        .filter(|m| pending_keys.contains(&(m.namespace(), m.version())))
+        .cloned()
+        .collect();
     Ok(pending)
 }
 
