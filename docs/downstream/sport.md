@@ -1,126 +1,168 @@
-# `sport` 服务端渐进迁移指南（`svrkit` 0.6）
+# `sport` 服务端边缘适配与迁移指南（`svrkit` `0.7.0`）
 
-本文档面向 `sport` 仓库，给出从 `svrkit` 0.2 消费基线对齐至 `svrkit` 0.6 的模块/类型对应表、行为与脱敏差异、分阶段升级顺序及每步独立回滚策略。分层实践与反例见 [`docs/dop-fcis-guide.md`](../dop-fcis-guide.md)。
+本文档面向 `sport` 仓库，给出对齐至 `svrkit` `0.7.0` 纯虚拟工作区的窄子包映射、4 个精简边缘适配模式（10–15 行，不污染核心框架）以及脱敏与回归验证清单。分层实践与反例见 [DOP / FCIS 工程指南](../dop-fcis-guide.md)，完整 `0.6 → 0.7` 变更见 [0.6 → 0.7 迁移指南](../migration/0.6-to-0.7.md)。
 
-> **核心原则：不要求任何领域层依赖 `svrkit`。**
-> `crates/core`（`sport_core`）、`crates/club`、`crates/billing`、`crates/game`、`crates/commerce`、`crates/competition`、`crates/community`、`crates/venue`、`crates/media`、`crates/capture`、`crates/ffi` 等纯业务/领域与边缘端 crate **全部保持零 `svrkit` 依赖**；仅在 `apps/server` 组合根与极少数平台适配层按需对齐。
-
-### 基线、主仓现状与隔离验证范围界定
-
-- **旧基线（历史前序架构）**：早期曾存在自研 `crates/platform/transport`、`crates/platform/database` 等平台子包。
-- **原始主仓现状**：`sport` 原始主仓**已是 `svrkit` 0.2 消费者**，仓库内**已无** `crates/platform/transport` 与 `crates/platform/database`，相关 HTTP 管线、SQLite WAL/幂等、配置、预签名、LLM 传输与认证纯决策已通过 `svrkit` 0.2 及 `apps/server` / `crates/platform/identity` 等落点承载；升级 `0.3` 属于 **`0.2` → `0.3` 契约与 Feature 对齐**，而非从零替换旧平台子包。
-- **本次独立消费者隔离验证范围（非已部署迁移）**：在独立消费者隔离验证副本中，已围绕 `server`（含 `axum`/`http`/`runtime`）、`sqlite`、`llm`/`http-client`、`s3-presign`、`toml`/`dotenv`、`auth` 与 `testing` 对齐 `0.3` 接口（并同步评估零 Tokio 的 `iam-access`/`iam-identity` 接入点）；**隔离验证仅验证接口兼容性与编译/测试通过，不代表 `sport` 原始主仓已合入或已完成线上部署迁移**。
+> **核心原则：零领域层耦合。**
+> `crates/core`（`sport_core`）、`crates/club`、`crates/billing`、`crates/game`、`crates/commerce`、`crates/competition`、`crates/community`、`crates/venue`、`crates/media`、`crates/capture`、`crates/ffi` 等纯业务域与边缘端 crate **全部保持零 `svrkit` 依赖**；仅在 `apps/server` 组合根与极少数平台适配点引入所需窄子包。
 
 ---
 
-## 1. 公开模块与类型对应表（`0.2` 消费基线 → `0.3`）
+## 1. `0.7.0` 窄子包依赖映射（移除根门面 `svrkit` 与 `svrkit-db`）
 
-### 1.1 协议投影（`svrkit::http`）、Axum 路由管线（`svrkit::axum`）与 Server 宿主（`svrkit::server`）
-
-| `sport` 现行落点 / `0.2` 消费面 | `svrkit` 0.5 对应模块 / 类型 | 所需 Feature | 说明 |
-| :--- | :--- | :--- | :--- |
-| `apps/server/src/error.rs` 及原 `0.2` `svrkit::core::Problem*` / `svrkit::http::response::ApiError` | `svrkit::core::{ApplicationError, DataIntegrityError, InvalidParameter, SafeDiagnostic}` + `svrkit::http::{ProblemDetails, ProblemPolicy, ProblemAlias, ProblemLegacyMirror, render_problem}` + `svrkit::axum::response::ApiError` | `http`, `axum`（默认 `server` 已含） | `core` 错误协议无关；`svrkit::http` 负责 RFC 9457 投影与 `ProblemPolicy::with_aliases` 映射脱敏后的公开码（见第 2 节） |
-| `apps/server` 请求观测与指标（原 `0.2` `svrkit::http::{observation, middleware::HttpMetricsCollector}`） | `svrkit::axum::observation::{with_observation, ObservationConfig, ObservedContext, current_observed_context, current_correlation_id}` + `svrkit::axum::middleware::{HttpMetricsCollector, HttpMetricsSnapshot}` + `svrkit::runtime::EpochClock` | `axum` | 与 `RouterBuilder::new()` + `HttpDefaults` 协同保证单 `http.request` Span，通过 `ObservationConfig::with_hook(collector)` 无锁采集 |
-| `apps/server` 请求头与幂等键提取（原 `0.2` `svrkit::http::{headers, request}`） | `svrkit::axum::headers::{extract_optional_bearer_str, single_header, HEADER_*}` + `svrkit::axum::request::OptionalIdempotencyKey` + `svrkit::core::IdempotencyPolicy::OPTIONAL_128_PRINTABLE` | `axum` | 提取层先剥离首尾 HTTP OWS（`SP`/`HTAB`），重复头报 `400 DUPLICATE_IDEMPOTENCY_KEY` |
-| `apps/server/src/{app,main}.rs`（原 `0.2` `AppBuilder` / `HttpStack` / `ServerHost` / `health_router`） | `svrkit::axum::routing::{RouterBuilder, RouteGroup}` + `svrkit::axum::stack::HttpDefaults` + `svrkit::axum::health::health_router` + `svrkit::server::{Server, StartupContext, ServerParts}` | `server`（默认） | `RouterBuilder::new()` 默认启用推荐管线（`bare()` 退出）；`Server::run` 预分配并自动管理 `ctx.readiness`（启动单次刷新 + 周期刷新），挂载 `/health/live` & `/health/ready` 或按需兼容旧 `/health` |
-| `apps/server/tests/*`（原 `0.2` `test-support` / `TestHost`） | `svrkit::testing::{TestContext, TestClient}` | `testing`（dev-dep） | 零 `svrkit-server` 依赖，`TestContext::readiness()` 与应用共享可控 `EpochClock` |
-
-### 1.2 SQLite WAL 与幂等（统一 `svrkit::db`，`sqlite` Feature）
-
-| `sport` 现行落点 / `0.2` 消费面 | `svrkit` 0.6 对应模块 / 类型 | 所需 Feature | 说明 |
-| :--- | :--- | :--- | :--- |
-| SQLite 连接池与写锁观测（原 `0.2` `svrkit::db_sqlite::{SqlitePool, SqliteConfig, WriteLockWaitStats}`） | `svrkit::db::{Db, DbConfig, SqlitePoolConfig, WriteLockWaitStats}` | `sqlite` | 100% `sqlx 0.8`：1 专用 `IMMEDIATE` 写池 + N 只读 WAL 读池（`PRAGMA query_only = ON`）与 `:memory:` 保活模式；支持 `Db::register_readiness_probe` 接入 `ctx.readiness` |
-| SQLite 迁移器（原 `0.2` `svrkit::db_sqlite::{Migration, migrate}`） | `svrkit::db::{Migration, Db::migrate}` | `sqlite` | SHA-256 校验 `_schema_migrations`，篡改历史 SQL 返回 `DataIntegrityError`（`ErrorExposure::CorruptFact`） |
-| `apps/server/src/platform/idempotency.rs`（原 `0.2` `db_sqlite` 幂等外壳 + `core::IdempotencyMismatchPolicy`） | `svrkit::db::DbIdempotencyStore` + `svrkit::core::{IdempotencyReceipt, IdempotentExecution, IdempotencyScope, compute_payload_sha256_bytes}` + `svrkit::http::IdempotencyMismatchPolicy` | `sqlite`, `http` | `svrkit::db` **只做事务内存取并返回协议无关决策** `IdempotentExecution::{Executed, Replayed, Mismatch}`；HTTP 边缘可通过 `RouteGroup::with_idempotency_mismatch_policy` + `ReplyWithEtag::from_idempotent_auto` 自动投影 `422`/`409` |
-
-### 1.3 Config、对象存储预签名与出站 HTTP / LLM 客户端
-
-| `sport` 现行落点 / `0.2` 消费面 | `svrkit` 0.5 对应模块 / 类型 | 所需 Feature | 说明 |
-| :--- | :--- | :--- | :--- |
-| `apps/server/src/config.rs`（`TomlConfigLoader` / `SecretString` / `RuntimeEnv` / `${ENV}` 插值） | `svrkit::config::{TomlConfigLoader, RuntimeEnv, SecretString, ConfigIssues, expand_env_template, validate_secret_env_template, validate_dotenv_allowlist}` | `toml`, `dotenv` | AST 级 `${ENV}` 插值 + `.env` 白名单门禁；`AuthMode`（`CompatDev`/`Strict`）仍留在 `apps/server` |
-| `apps/server/src/platform/s3_presign.rs`（原 `0.2` `s3_presign`） | `svrkit::object_store::{PresignRequestUnixParams, PresignedUrl, SigV4Method, S3AddressingStyle, presign_url_unix, validate_safe_path_segment}`（时间戳使用强类型 `EpochSecs`） | `s3-presign` | 纯同步零 Tokio，支持 `PUT`/`GET`/`HEAD`/`DELETE`；若未来引入服务端对象读写再开启 `object-store` |
-| `apps/server/src/platform/llm_client.rs`（原 `0.2` `ai-client` / `client` / `AiClient`） | `svrkit::http_client::{JsonTransport, TransportConfig, RequestOptions, HttpBaseUrl}` + `svrkit::llm::{LlmClient, LlmProvider, LlmError, ChatCompletionRequest, ChatMessage, strip_json_fence, build_openai_chat_request, parse_openai_chat_response}` | `llm`（自动启用 `http-client`） | 0.3 将出站 HTTP 传输（`http-client`）与多协议 LLM 编解码（`llm`）拆包，统一返回结构化 `LlmError`；**`HttpBaseUrl::parse` 仅检查 URL 语法卫生，不等于出站授权 / SSRF 防护** |
-
-### 1.4 错误、认证、可选 IAM 纯核与 OpenAPI
-
-| `sport` 现行落点 / `0.2` 消费面 | `svrkit` 0.5 对应模块 / 类型 | 所需 Feature | 说明 |
-| :--- | :--- | :--- | :--- |
-| `apps/server/src/error.rs`：`AppError` 与 `sport_core::ApplicationError` 边缘转换 | 边缘 `From<sport_core::ApplicationError> for svrkit::core::ApplicationError` 适配器 + `svrkit::axum::response::ApiError` | `axum` | `sport_core::ApplicationError` 留在领域层不强改，在 `apps/server` 边缘映射为协议无关 `svrkit::core::ApplicationError` |
-| `apps/server/src/platform/auth.rs`：`SPT1` `sign_principal_token` / `verify_principal_token` | `svrkit::iam::credential::{SignedTokenCodec, ExpiringClaims}` | `iam-identity` | `SignedTokenCodec::new("SPT1", secret)` 与线格式一致；注意消费端 DTO 需转换 `exp_epoch_s` 有效期边界语义（见第 2 节） |
-| `crates/platform/identity/src/model.rs`：会话与刷新纯决策 | `svrkit::iam::identity::{evaluate_access_session, decide_refresh_rotation, AccessSessionRecord, RefreshSessionRecord, RefreshDecision, RefreshRotationPolicy}` + `svrkit::iam::credential::hash_opaque_token` | `iam-identity` | 纯决策核零 I/O，支持 RFC 9700 刷新令牌轮换与重放家族吊销；如需精确 scope/委托评估可增选零 Tokio `iam-access`（默认不启） |
-| `apps/server/src/contracts/openapi.rs`：手写 `schemars` 组装与校验 | `svrkit::openapi::{audit_openapi_31_with_policy, audit_security_closure, to_canonical_json, normalize_schema_for, insert_normalized_schemas}` | `openapi-schemars` | 复用 JSON-AST 3.1 安全闭合审计与 Canonical JSON 防漂移校验 |
-
-> **0.2 → 0.3 命名速览（仅对照参考）**：`db-sqlite`/`db_sqlite` → `sqlite`；`s3_presign`/`storage` → `object_store`（`s3-presign` / `object-store`）；`client`/`ai-client`/`AiClient` → `http-client`（`http_client`）+ `llm`（`LlmClient`/`LlmError`）；`AppBuilder`/`HttpStack`/`ServerHost` → `svrkit::axum::routing::RouterBuilder` + `HttpDefaults` + `svrkit::server::Server`；`CorruptFact` → `DataIntegrityError`（`ErrorExposure::CorruptFact`）；`test-support`/`TestHost` → `testing`/`TestClient`。
+| `sport` 现行落点 / 职责 | `svrkit` `0.7.0` 窄子包与核心类型 | 说明 |
+| :--- | :--- | :--- |
+| 单节点 SQLite 宿主与组装（`apps/server`） | `svrkit-kit-sqlite`（`SqliteServiceApp`, `SqliteAppModule`, `SqliteTxContext`）+ `svrkit-server`（`Server`, `ServerConfig`） | 瘦身套件零捆绑机制/厂商包；参考基准示例 [lightweight-sqlite-service](../../examples/lightweight-sqlite-service/src/main.rs) |
+| SQLite WAL、幂等与发件箱（`platform/idempotency.rs`） | `svrkit-sqlite`（`SqlitePoolHandle`, `SqlitePoolConfig`, `SqliteTxEnv`, `idempotent_write_tx`, `SqliteOutboxStore`, `SqliteOutboxTxExt`） | 1 `IMMEDIATE` 写池 + N `query_only` 读池；主体隔离 TTL 幂等写事务；`SqlitePoolHandle::open_in_memory` 隔离命名共享内存消除自死锁 |
+| HTTP 管线与零 `task_local!` 路由 | `svrkit-tower`（`RequestContextLayer`, `ConcurrencyLimitBodyLayer`, `ShardedGcraRateLimitLayer`）+ `svrkit-axum`（`RouterPolicyExt`, `HttpPolicyConfig`, Fail-Safe `ApiError`, `ReplyWithEtag`） | 替代旧 `RouterBuilder`/`RouteGroup` 与 `current_correlation_id()`；Handler 提取 `Extension<RequestContext>` |
+| 签名令牌与会话纯决策（`platform/auth.rs`, `identity`） | `svrkit-iam`（`identity`, `tower`, `axum`） | 4 段多密钥 `kid` `SignedTokenCodec`（`<prefix>.<kid>.<payload>.<mac>`）+ RFC 9700 刷新轮换；历史 3 段 `"SPT1"` 令牌由边缘兼容层平滑过渡 |
+| 微信小程序与微信支付 v3 | `svrkit-wechat`（`miniapp`, `pay-v3`） | 通用 `UpdatableMsgParam` / `WechatSetUpdatableMsgPayload`、泛型 `decrypt_miniapp_data<T>`（零 `unsafe` AES-128-CBC）、`SingleflightTokenCache` 与纯 `ring` 微信支付 v3 |
+| 配置与 S3 预签名（`config.rs`, `s3_presign.rs`） | `svrkit-config`（`toml`, `dotenv`）+ `svrkit-object-store`（默认零 Tokio SigV4） | `EpochSecs` 显式时间戳预签名；若仅做预签名可零 Tokio 引入 `svrkit-object-store` |
+| 出站 HTTP / LLM 客户端（`llm_client.rs`） | `svrkit-http-client`（`HttpClient`, `HttpClientConfig`）+ `svrkit-llm`（`http-client`） | 显式 `OutboundUrlPolicy` 防 DNS-Rebinding；业务 Prompt 与 RFC-0001 数据诚实校验留在 `sport` |
+| OpenAPI 3.1 + `schemars` 0.8（`contracts/openapi.rs`） | `svrkit-openapi`（`schemars`）+ `svrkit-core/schemars` + `svrkit-http/schemars` | `normalize_schema_for` / `insert_normalized_schemas` + `audit_openapi_31_with_policy` + `audit_security_closure` |
+| 零端口集成与取消安全测试 | `svrkit-testing`（`sqlite`，仅 `[dev-dependencies]`） | `TestContext`、`TestClient`、`run_cancel_matrix` |
 
 ---
 
-## 2. 兼容配置、脱敏收紧与未涵盖差异
+## 2. 四大边缘适配模式（10–15 行薄适配）
 
-### 2.1 推荐兼容配置（消费端显式装配）
+### 2.1 历史 `"SPT1"` 令牌前缀与 `kid` 无停机过渡（`SignedTokenCodec`）
 
-```rust
-use svrkit::http::{ProblemAlias, ProblemPolicy};
+`0.7.0` `SignedTokenCodec` 升级为 4 段多密钥线格式 `<prefix>.<kid>.<payload>.<mac>`，便于密钥零停机轮换（`from_keyring` / `rotate_active_key`）。同时 `ExpiringClaims::exp_epoch_secs` 采用标准 RFC 7519 **first-invalid-second**（`now >= exp` 过期），而 `sport` 旧 `PrincipalClaims::exp_epoch_s` 为 **last-valid-second**。在 `apps/server/src/platform/auth.rs` 中用 ~15 行完成双格式验签（新签一律走 4 段 `"SPT1"."k1"`，过渡期读取旧 3 段 `"SPT1.<payload>.<mac>"`）：
 
-const SPORT_ALIASES: &[ProblemAlias] = &[
-    ProblemAlias::new("INTERNAL_ERROR", "internal_error", "Internal server error"),
-    ProblemAlias::new("DUPLICATE_IDEMPOTENCY_KEY", "DUPLICATE_HEADER", "Duplicate header"),
-];
+```rust,ignore
+use svrkit_core::EpochSecs;
+use svrkit_iam::{ExpiringClaims, SignedTokenCodec, SignedTokenError};
 
-pub fn sport_problem_policy() -> ProblemPolicy {
-    ProblemPolicy::new("urn:sport:problem:")
-        .with_include_request_id(false)
-        .with_legacy_error_mirror(true)
-        .with_fallback_5xx_title("Internal server error")
-        .with_aliases(SPORT_ALIASES)
-}
-```
-
-- `ProblemPolicy::with_aliases` **仅作用于脱敏后的公开码**（至多匹配一次、不链式递归），因此 `INTERNAL_ERROR -> internal_error` 不会还原任何内部错误细节；`DUPLICATE_IDEMPOTENCY_KEY -> DUPLICATE_HEADER` 对齐重复头旧码（首尾 HTTP OWS 已由 `svrkit::axum::request` 预先处理）。
-- **`SPT1` 有效期边界 DTO 转换**：`svrkit::iam::credential::ExpiringClaims::exp_epoch_secs` 采用默认安全检查（**first-invalid-second**：`now >= exp` 即过期），而 `sport` 旧 `PrincipalClaims::exp_epoch_s` 为 **last-valid-second**（`now > exp_epoch_s` 才过期）。请在消费端 DTO 上转换，不要削弱纯核默认校验：
-
-```rust
-impl svrkit::iam::credential::ExpiringClaims for PrincipalClaims {
+impl ExpiringClaims for PrincipalClaims {
     fn exp_epoch_secs(&self) -> i64 {
         self.exp_epoch_s.saturating_add(1) // last-valid-second -> first-invalid-second
     }
 }
+
+pub fn new_sport_token_codec(active_secret: Vec<u8>) -> SignedTokenCodec {
+    SignedTokenCodec::with_active_key("SPT1", "k1", active_secret).expect("valid SPT1 codec")
+}
+
+pub fn verify_sport_token(
+    codec: &SignedTokenCodec,
+    raw_token: &str,
+    now: EpochSecs,
+    legacy_verify: impl FnOnce(&str, EpochSecs) -> Result<PrincipalClaims, SignedTokenError>,
+) -> Result<PrincipalClaims, SignedTokenError> {
+    match codec.decode(raw_token, now) {
+        Ok(claims) => Ok(claims),
+        // 过渡窗口：仅当线格式为历史 3 段 "SPT1.<payload>.<mac>" 时回退旧验签，存量过期后移除
+        Err(SignedTokenError::MalformedFormat) if raw_token.matches('.').count() == 2 => {
+            legacy_verify(raw_token, now)
+        }
+        Err(err) => Err(err),
+    }
+}
 ```
 
-### 2.2 未涵盖的脱敏与行为差异
+### 2.2 移动端旧错误包络边缘包装（替代已移除的 `ProblemLegacyMirror`）
 
-1. **所有非白名单 `5xx` 统一 Fail-Closed 收紧**：`sport` 现状对 `503 Unavailable` 透传原 `code`/`title`/`detail`；`svrkit::http::render_problem` 对除 `DataIntegrityError`（`500 corrupt_fact`）与 `ApplicationError::service_not_ready`（`503 SERVICE_NOT_READY`）外的所有 `5xx` 均强制脱敏并剥离 `detail`/`hint`/`invalidParams`。
-2. **`DataIntegrityError` 触发与日志脱敏**：`svrkit` 不按字符串 `"CORRUPT_FACT"` 猜测，边缘转换 `sport_core::ApplicationError -> svrkit::core::ApplicationError` 须显式构造 `ApplicationError::corrupt_fact(DataIntegrityError::new(...))`（或挂入 `.source()` 链）。0.3 已移除旧兼容 `ErrorChain`，日志侧统一使用默认 Fail-Closed 的 `svrkit::core::SafeDiagnostic`（`DataIntegrityError` 仅记录 `corrupt_fact(entity.field)`，未命中 `DiagnosticRedactor` 时回退 `"redacted_diagnostic"`）。
-3. **幂等决策与 HTTP 投影解耦 + 统一 `LlmError`**：`svrkit::db::DbIdempotencyStore::execute_optional` 只返回 `IdempotentExecution::{Executed, Replayed, Mismatch}`，旧 `apps/server/src/platform/idempotency.rs` 的 `409` 与新路径默认 `422 IDEMPOTENCY_KEY_REUSED` 均由边缘层按路由显式选用 `RouteGroup::with_idempotency_mismatch_policy`（`Rejected422` / `Conflict409`）。出站 LLM 统一采用 `svrkit::llm::{LlmClient, LlmError}`。
-4. **验收边界**：`svrkit` 兼容性测试仅覆盖显式声明的契约子集，**不代表外部 `sport` 仓库已完成迁移或端到端集成验收**。
+`0.7.0` `svrkit-http` 移除 `ProblemLegacyMirror` 与 `ProblemPolicy::with_legacy_error_mirror`，严格输出纯净 RFC 9457 `ProblemDetails`。若老版本移动端仍读取 `{ "error": { "code", "message" } }`，在 `apps/server/src/error.rs` 边缘用 ~12 行包装 `render_problem` 输出即可，同时完整保留 `5xx` Fail-Closed 脱敏与 `500 DATA_INTEGRITY_VIOLATION`：
+
+```rust,ignore
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+use svrkit_core::ApplicationError;
+use svrkit_http::{ProblemPolicy, TraceIds, render_problem};
+
+pub fn render_sport_mobile_problem(
+    err: &ApplicationError,
+    policy: &ProblemPolicy,
+    trace_ids: &TraceIds,
+) -> Response {
+    let problem = render_problem(err, policy, trace_ids);
+    let status = StatusCode::from_u16(problem.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut body: Value = serde_json::to_value(&problem).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert(
+            "error".to_owned(),
+            json!({ "code": problem.code, "message": problem.title }),
+        );
+    }
+    (status, [(axum::http::header::CONTENT_TYPE, "application/problem+json")], axum::Json(body))
+        .into_response()
+}
+```
+
+### 2.3 `svrkit-wechat` 通用 `UpdatableMsgParam` 与泛型 `decrypt_miniapp_data<T>`
+
+`0.7.0` `svrkit-wechat` 剥离业务字段，提供官方协议通用的 `UpdatableMsgParam` / `WechatSetUpdatableMsgPayload` 与泛型 `decrypt_miniapp_data<T>`（底层使用零 `unsafe` RustCrypto `aes` + `cbc` 并强制校验 `watermark.appid`）：
+
+```rust,ignore
+use serde::Deserialize;
+use svrkit_wechat::{
+    MiniappVersionType, UpdatableMsgParam, WechatSetUpdatableMsgPayload, decrypt_miniapp_data,
+};
+
+#[derive(Deserialize)]
+pub struct SportPhonePayload {
+    #[serde(rename = "purePhoneNumber")]
+    pub pure_phone_number: String,
+}
+
+pub fn build_match_updatable_msg(
+    activity_id: &str,
+    joined: u32,
+    capacity: u32,
+) -> Result<WechatSetUpdatableMsgPayload, svrkit_wechat::WechatApiError> {
+    let payload = WechatSetUpdatableMsgPayload::new(
+        activity_id,
+        0,
+        vec![
+            UpdatableMsgParam::new("member_count", joined.to_string())?,
+            UpdatableMsgParam::new("room_limit", capacity.to_string())?,
+        ],
+        MiniappVersionType::Release,
+    )?;
+    Ok(payload)
+}
+
+pub fn decrypt_sport_phone(
+    session_key_b64: &str,
+    encrypted_data_b64: &str,
+    iv_b64: &str,
+    app_id: &str,
+) -> Result<SportPhonePayload, svrkit_wechat::WechatCryptoError> {
+    decrypt_miniapp_data(session_key_b64, encrypted_data_b64, iv_b64, app_id)
+}
+```
+
+（亦可使用 `.with_param(...)` 链式追加参数；群 `openGId` 解密可继续使用内置便捷函数 `svrkit_wechat::decrypt_group_open_gid`。）
+
+### 2.4 `schemars` 0.8 OpenAPI 3.1 集成
+
+开启 `svrkit-core/schemars`、`svrkit-http/schemars` 与 `svrkit-openapi/schemars` 后，核心类型（`Id<Tag>`、`EpochMs`、`PageLimit`、`CursorPage`、`NumberedPage`、`Money`、`ProblemDetails`）原生实现 `schemars::JsonSchema`，直接归一化写入 OpenAPI 3.1 文档并通过严格安全闭合审计：
+
+```rust,ignore
+use serde_json::Value;
+use svrkit_openapi::{
+    OpenApiAuditPolicy, PublicOpenApiPath, audit_openapi_31_with_policy, audit_security_closure,
+    insert_normalized_schemas, normalize_schema_for, to_canonical_json,
+};
+
+pub fn assemble_and_audit_sport_openapi(mut doc: Value) -> Result<String, Box<dyn std::error::Error>> {
+    let problem_bundle = normalize_schema_for::<svrkit_http::ProblemDetails>()?;
+    insert_normalized_schemas(&mut doc, &problem_bundle)?;
+    audit_openapi_31_with_policy(&doc, &OpenApiAuditPolicy::strict())?;
+    audit_security_closure(&doc, &[PublicOpenApiPath::new("GET", "/health/live")?])?;
+    Ok(to_canonical_json(&doc)?)
+}
+```
 
 ---
 
-## 3. 未覆盖范围（保持留在 `sport` 仓库）
+## 3. 脱敏与行为差异及回归验证清单
 
-以下内容属于 `sport` 业务域或专属外部集成，`svrkit` 不替代：
-
-- **领域内核与跨端类型**：`sport_core` 中的 `TimestampNs`、`NormPoint`、`CourtPoint`、`MinorUnit`、`HighlightHit`、`ts-rs` TypeScript 绑定与 `schemars` 业务模型，以及全部业务域 crate（`club`/`billing`/`game`/`commerce`/`competition`/`community`/`venue`/`media`/`capture`/`ffi`）。
-- **业务身份与权限**：WeChat 小程序 `jscode2session` 外部交换（`sport_identity::wechat`）、SQLite `auth_sessions` 持久化与 `hydrate_actor`、`sport_access` RBAC 授权规则、`AuthMode::CompatDev` 下的 `x-organizer-club-id` 兼容头。
-- **AI 教练业务规则**：`OpenAiCompatibleCoach` 中的羽毛球生物力学 `SYSTEM_PROMPT`、4 帧关键帧拼图限制与 RFC-0001 数据诚实校验（仅替换底层 `svrkit::http_client` / `svrkit::llm` 传输与编解码）。
-- **边缘端与 FFI**：`apps/edge` 设备控制器与 `crates/ffi`。
-
----
-
-## 4. `0.2` → `0.3` 渐进对齐顺序与独立回滚方案
-
-因 `sport` 原始主仓已在消费 `svrkit` 0.2（且无 `crates/platform/{transport,database}`），建议按单个 Feature / 适配面分步对齐 `0.3`，保留现有 `apps/server/tests/*` 全套契约测试作回归护栏，任意一步均可**单 PR 独立回滚**；路由、SQLite 幂等与就绪托管装配可参考历史示例 `examples/modular-fcis-api/main.rs` 与 `examples/minimal/main.rs`（`0.7.0` 独立示例将在 Stage 5 重构）。
-
-| 阶段 | 对齐目标 | 具体做法 | 独立回滚方式 |
-| :--- | :--- | :--- | :--- |
-| **Phase 1：配置与预签名 Feature 对齐** | `apps/server/src/{config,platform/s3_presign}.rs` | `Cargo.toml` 切换为 `s3-presign,toml,dotenv`，预签名调用对齐 `svrkit::object_store::presign_url_unix` | 切回 `0.2` `s3_presign` 路径，外部接口不变 |
-| **Phase 2：出站 HTTP 与 LLM 拆包对齐** | `apps/server/src/platform/llm_client.rs` | 移除旧 `ai-client`/`client` 别名，改用 `llm`（自动启用 `http-client`），`OpenAiCompatibleCoach` 内部对齐 `LlmClient` / `JsonTransport` / `LlmError`，保留 `MultimodalCoach` Trait 与业务 Prompt/Schema 校验 | 还原 `OpenAiCompatibleCoach` 内部发送封装，`MultimodalCoach` 上层零改动 |
-| **Phase 3：认证纯核对齐** | `apps/server/src/platform/auth.rs`、`crates/platform/identity` | 切换 `iam-identity` 特性，`SPT1` 签验通过 DTO 边界转换 `exp_epoch_s` 对齐 `SignedTokenCodec` / `ExpiringClaims`；会话与刷新纯决策继续委托 `svrkit::iam::identity` | 保留公开类型与签名，回退内部委托调用即可 |
-| **Phase 4：SQLite 池与幂等投影解耦** | `apps/server` SQLite 适配与 `platform/idempotency.rs` | 将旧 `db-sqlite` / `svrkit::db_sqlite` 切换为 `sqlite` / `svrkit::db`（统一 `sqlx 0.8`）；幂等冲突由路由级 `with_idempotency_mismatch_policy` 投影 `422`/`409`，通过 `DbIdempotencyStore` 迁移至 `idempotency_receipts` 表 | 回退 `apps/server` SQLite 与幂等边缘封装，恢复原有迁移清单 |
-| **Phase 5：HTTP 观测、错误、Server 宿主与测试** | `apps/server/src/{error,app,main}.rs`、`apps/server/tests/*` | 切换默认 `server`（含 `axum`/`http`/`runtime`，按需独立加 `telemetry` / `rustls-ring`）；错误映射对齐 `DataIntegrityError` / `SafeDiagnostic` / `ProblemPolicy`；宿主切换 `RouterBuilder::new()` + `HttpDefaults` + `Server`（`ctx.readiness` 自动刷新）；测试切换 dev-only `testing`（`TestContext`/`TestClient`） | 保留 `apps/server/src/error.rs::AppError` 外壳，回退 `app.rs` / `main.rs` 与测试 harness 装配 |
-| **Phase 6：OpenAPI 契约审计** | `apps/server/src/contracts/openapi.rs` | 启用 `openapi-schemars`，在 `tests/openapi_and_routes.rs` 启用 `audit_openapi_31_with_policy` 与 `audit_security_closure` | 仅移除测试中的审计断言即可回滚 |
-
-### 主仓落地必跑验证（在 `sport` 原始主仓执行）
-
-- `apps/server` 全量契约测试（重点核对 `auth_and_publish_idempotency`、`security_and_invariants`、`openapi_and_routes`、`p0_core_journey_contracts`）。
-- 人工抽检 `500` / `503` / `corrupt_fact` 响应体 JSON 与 `error.code`、`detail` 脱敏是否符合客户端预期。
-- 检查 `cargo tree` 确认所有业务域 crate（`sport_core`、`sport_billing` 等）均未引入 `svrkit`。
+1. **数据损坏公开码升级**：`DataIntegrityError` 对外公开码由 `"corrupt_fact"` 收口为 **`"DATA_INTEGRITY_VIOLATION"`**（`500`，静态标题 `"Data integrity error"`）；`apps/server` 边缘映射 `sport_core::ApplicationError -> svrkit_core::ApplicationError` 须显式构造 `ApplicationError::corrupt_fact(DataIntegrityError::new(...))`。
+2. **`5xx` Fail-Closed 收紧**：除 `DataIntegrityError`（`500 DATA_INTEGRITY_VIOLATION`）与 `ApplicationError::service_not_ready`（`503 SERVICE_NOT_READY`）外，所有 `5xx` 一律脱敏并剥离 `detail`/`hint`/`invalidParams`。
+3. **微信支付 v3 密码学**：`svrkit-wechat/pay-v3` 全链路使用 `ring` RSA-SHA256 验签与 `AEAD_AES_256_GCM` 解密，工作区彻底移除 `rsa` 与 `rusqlite` 编译依赖。
+4. **未覆盖业务范围**：`sport_core` 领域原语与 `ts-rs` 绑定、全部业务域 crate、`AuthMode::CompatDev`、`OpenAiCompatibleCoach` 羽毛球 Prompt 与 `apps/edge` / `crates/ffi` 留在 `sport` 仓库。
+5. **落地必跑回归**：
+   - 运行 `apps/server` 全部契约测试（重点核对 `SPT1` 双格式过渡、`500`/`503`/`DATA_INTEGRITY_VIOLATION` 响应 JSON、`openapi_and_routes` 安全闭合与幂等重放）；
+   - 检查 `cargo tree` 确认 `sport_core` 及各业务域 crate 零 `svrkit-*` 依赖。

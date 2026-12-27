@@ -5,7 +5,7 @@
 //! - Modular [`PgAppModule`] + [`PgServiceApp`] assembly with schema-qualified migrations.
 //! - `utoipa` OpenAPI 3.1 generation + [`OpenApiAuditPolicy::strict`] + [`audit_security_closure`]
 //!   + offline CSP-safe Scalar UI (`/_openapi/scalar.js`, zero external CDN).
-//! - `svrkit-iam` `(iss, aud)`-bound [`SignedTokenCodec`] + [`AuthenticateLayer`] (`401` RFC 9457
+//! - `svrkit-iam` `(iss, aud)`-bound [`SignedTokenCodec`] + [`svrkit_iam::tower::AuthenticateLayer`] (`401` RFC 9457
 //!   with `Cache-Control: no-store`).
 //! - [`ShardedGcraRateLimitLayer`] (`429 RATE_LIMITED` RFC 9457 + `Retry-After`).
 //! - Domain write handler composing `PgTxContext` (`tx.workflow()`, `tx.ledger()`,

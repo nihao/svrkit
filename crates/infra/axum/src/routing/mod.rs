@@ -9,7 +9,7 @@
 //! - `15s` time-to-response-headers timeout (`408 REQUEST_TIMEOUT` Problem Details)
 //! - Baseline [`SecurityHeadersConfig`] (`nosniff`, `DENY`, `no-referrer`)
 //! - Unified `404`/`405` (preserving RFC 9110 `Allow`) RFC 9457 Problem Details fallbacks
-//! - Outer single-span [`RequestContextLayer`] (zero `tokio::task_local!`, zero `Box::pin`)
+//! - Outer single-span [`svrkit_tower::RequestContextLayer`] (zero `tokio::task_local!`, zero `Box::pin`)
 
 use std::time::Duration;
 

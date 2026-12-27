@@ -130,7 +130,7 @@ where
         self
     }
 
-    /// Overrides the [`HttpPolicyConfig`] applied via [`RouterPolicyExt::with_http_policy`].
+    /// Overrides the [`HttpPolicyConfig`] applied via [`svrkit_axum::RouterPolicyExt::with_http_policy`].
     #[must_use]
     pub fn with_http_policy(mut self, policy: HttpPolicyConfig) -> Self {
         self.http_policy = policy;
