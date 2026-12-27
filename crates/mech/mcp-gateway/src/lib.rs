@@ -1,28 +1,29 @@
 #![forbid(unsafe_code)]
 //! Composable, stateless Streamable HTTP MCP security gateway, RFC 9728 OAuth Protected Resource
-//! Metadata builder/router, and fail-closed `rmcp::ErrorData` JSON-RPC error mapping for `svrkit`.
+//! Metadata builder/router, strict tool input-schema normalizer, [`AiRiskTier`] enforcement, and
+//! spec-compliant JSON-RPC 2.0 error mapping for `svrkit`.
 //!
 //! # Architecture & Security Boundaries
 //! - **Policy** ([`policy`]): zero-I/O `Host`/`:authority` parsing, explicit [`OriginPolicy`],
-//!   and [`McpErrorPolicy`] configuration backed by a private pure-decision core.
+//!   and [`McpErrorPolicy`] strictly adhering to JSON-RPC 2.0 `-32700..-32000` error codes and
+//!   RFC 9457 HTTP transport rejections.
 //! - **Metadata** ([`metadata`]): RFC 9728 OAuth Protected Resource Metadata builder/router
 //!   (supporting root and path-bearing `resource` URLs) and header-safe
 //!   `WWW-Authenticate: Bearer` formatting.
-//! - **Gateway** ([`gateway`]): stateless Axum/Tower middleware rejecting ambient `Cookie` headers
-//!   (`401` + `WWW-Authenticate: Bearer resource_metadata="..."`), enforcing `Host`/`:authority`
-//!   and `Origin` allowlists (`403`), `64 KiB` body limits including chunked bodies (`413`), and
-//!   unconditional `Cache-Control: no-store`.
-//! - **Explicit Auth Boundary**: Bearer token verification and real application authorization are
-//!   never approximated by header-presence checks; callers must inject a [`BearerVerifier`] via
-//!   [`BearerAuthPolicy::Verified`] or explicitly choose [`BearerAuthPolicy::DelegatedToUpstream`]
-//!   (which never auto-authenticates or fabricates [`VerifiedBearerPrincipal`]).
-//! - **Audit Boundary**: [`svrkit_axum::security::SecurityAuditSink`] is observation-only;
-//!   strong-consistency/persistent auditing remains the responsibility of the external
-//!   [`BearerVerifier`] or application layer (return [`BearerAuthError::ServiceUnavailable`] to
-//!   fail closed with `503`).
-//! - **JSON-RPC Mapping** ([`jsonrpc`]): pure mapping from `svrkit_core::ApplicationError`
-//!   (`ErrorKind` and `ErrorExposure`) to real `rmcp::ErrorData`, strictly redacting all internal,
-//!   `ServiceNotReady`, and `DataIntegrityError` errors with zero internal diagnostics.
+//! - **Risk Governance** ([`risk`]): four-tier [`AiRiskTier`] (`ReadOnly`, `ReversibleWrite`,
+//!   `HighImpactWrite`, `HumanOnlyCommit`) and [`ToolRiskRegistry`] deterministically rejecting
+//!   autonomous `tools/call` invocations targeting `HumanOnlyCommit` tools with
+//!   `HUMAN_CONFIRMATION_REQUIRED` and a security audit event.
+//! - **Strict Tool Schemas** ([`schema`]): recursive `"additionalProperties": false` normalizer
+//!   and optional `utoipa` MCP Tool `inputSchema` generator (`feature = "utoipa"`).
+//! - **Gateway** ([`gateway`], `feature = "axum"`): stateless Axum/Tower middleware rejecting
+//!   ambient `Cookie` headers (`401` + `WWW-Authenticate`), enforcing `Host`/`:authority` and
+//!   `Origin` allowlists (`403`), upfront `Content-Length` + streaming body limits (default
+//!   `256 KiB`, `413`), optional [`ToolRiskRegistry`] blocking, and unconditional
+//!   `Cache-Control: no-store`.
+//! - **JSON-RPC Mapping** ([`jsonrpc`], `feature = "rmcp"`): pure mapping from
+//!   `svrkit_core::ApplicationError` to `rmcp::ErrorData` and [`JsonRpcErrorEnvelope`] always
+//!   including the mandatory JSON-RPC 2.0 §5 `"id"` member (`null` or echoed string/number).
 
 #[cfg(feature = "axum")]
 pub mod gateway;
@@ -30,6 +31,8 @@ pub mod gateway;
 pub mod jsonrpc;
 pub mod metadata;
 pub mod policy;
+pub mod risk;
+pub mod schema;
 
 #[cfg(feature = "axum")]
 pub use gateway::{
@@ -39,7 +42,8 @@ pub use gateway::{
 };
 #[cfg(feature = "rmcp")]
 pub use jsonrpc::{
-    DEFAULT_INTERNAL_JSONRPC_MESSAGE, ErrorCode, ErrorData, map_application_error_to_jsonrpc,
+    DEFAULT_INTERNAL_JSONRPC_MESSAGE, ErrorCode, ErrorData, HUMAN_CONFIRMATION_REQUIRED_ERROR_CODE,
+    JsonRpcErrorEnvelope, map_application_error_to_jsonrpc,
     map_application_error_to_jsonrpc_with_policy,
 };
 pub use metadata::{
@@ -52,6 +56,13 @@ pub use metadata::{protected_resource_metadata_response, protected_resource_meta
 pub use policy::{
     AllowedHost, CookieRejectionSpec, DEFAULT_INTERNAL_ERROR_CODE, DEFAULT_INTERNAL_ERROR_TITLE,
     DEFAULT_MAX_BODY_BYTES, HostCheckError, HostValidationError, McpErrorPolicy, OriginPolicy,
-    OriginRejectionJsonRpcSpec, evaluate_host_and_authority, evaluate_mcp_origin,
-    parse_allowed_hosts,
+    evaluate_host_and_authority, evaluate_mcp_origin, parse_allowed_hosts,
 };
+pub use risk::{
+    AiRiskTier, HUMAN_CONFIRMATION_REQUIRED_CODE, HUMAN_CONFIRMATION_REQUIRED_JSONRPC_CODE,
+    JsonRpcId, ToolRiskRegistry, ToolRiskRejection, ToolRiskViolation, evaluate_jsonrpc_tool_risk,
+    extract_jsonrpc_id,
+};
+pub use schema::{ToolSchemaError, normalize_strict_tool_schema};
+#[cfg(feature = "utoipa")]
+pub use schema::{strict_tool_input_schema, strict_tool_input_schema_from_ref_or};
