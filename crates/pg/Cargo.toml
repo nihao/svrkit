@@ -15,9 +15,7 @@ rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["postgres", "tls-rustls-ring", "uuid", "json", "rust_decimal"] }
-svrkit-config.workspace = true
-svrkit-core.workspace = true
-svrkit-runtime = { workspace = true, features = ["tokio"] }
+svrkit-core = { workspace = true, features = ["rt"] }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use svrkit_runtime::{
+use svrkit_core::runtime::{
     DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, ProbeCriticality, ReadinessCode,
     ShutdownListener, TaskSupervisionError, TelemetryConfig, TracingInitError, try_init_tracing,
 };
@@ -53,7 +53,7 @@ pub enum ServerError<E = BoxError> {
 }
 
 /// High-level HTTP server orchestrating bootstrap, fail-fast initial
-/// [`svrkit_runtime::ReadinessRegistry`] verification, supervised periodic readiness refresh,
+/// [`svrkit_core::runtime::ReadinessRegistry`] verification, supervised periodic readiness refresh,
 /// hardened HTTP/1.1 + HTTP/2 connection handling, OS signal handling, dual-phase graceful drain
 /// (`before_drain` / `after_drain`), bounded shutdown budgets, and supervised task cleanup.
 ///
@@ -284,7 +284,7 @@ impl Server {
 
     /// Serves a stateless Axum [`axum::Router`] directly with OS signal listeners and graceful
     /// shutdown, without requiring a custom build closure or manual
-    /// [`svrkit_runtime::TaskSupervisor`].
+    /// [`svrkit_core::runtime::TaskSupervisor`].
     pub async fn serve(self, router: axum::Router) -> Result<(), ServerError> {
         self.run(move |ctx| async move { Ok(ServerParts::from_router(router, ctx.lifecycle)) })
             .await
@@ -362,7 +362,7 @@ impl Server {
                 }
                 hooks.reverse();
                 if !hooks.is_empty() {
-                    let close_deadline = svrkit_runtime::checked_deadline(
+                    let close_deadline = svrkit_core::runtime::checked_deadline(
                         tokio::time::Instant::now(),
                         close_timeout,
                     );
@@ -509,7 +509,7 @@ impl Server {
         lifecycle.begin_shutdown();
 
         let cleanup_deadline =
-            svrkit_runtime::checked_deadline(tokio::time::Instant::now(), cleanup_timeout);
+            svrkit_core::runtime::checked_deadline(tokio::time::Instant::now(), cleanup_timeout);
         let cleanup_outcome: Result<Result<(), TaskSupervisionError<E>>, ServerError<E>> =
             match tokio::time::timeout_at(cleanup_deadline, async {
                 run_shutdown_hooks(after_drain).await;
@@ -534,7 +534,7 @@ impl Server {
             Ok(())
         } else {
             let close_deadline =
-                svrkit_runtime::checked_deadline(tokio::time::Instant::now(), close_timeout);
+                svrkit_core::runtime::checked_deadline(tokio::time::Instant::now(), close_timeout);
             match tokio::time::timeout_at(close_deadline, run_shutdown_hooks(on_close)).await {
                 Ok(()) => Ok(()),
                 Err(_) => {

@@ -19,11 +19,11 @@ pub use app::{
 pub use tx_context::SqliteTxContext;
 
 pub use svrkit_axum as axum_http;
-pub use svrkit_config as config;
 pub use svrkit_core as core;
+pub use svrkit_core::config;
+pub use svrkit_core::runtime;
 pub use svrkit_http as http;
 pub use svrkit_openapi as openapi;
-pub use svrkit_runtime as runtime;
 pub use svrkit_server as server;
 pub use svrkit_sqlite as sqlite;
 pub use svrkit_tower as tower;

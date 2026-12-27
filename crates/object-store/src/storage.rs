@@ -1,6 +1,6 @@
 //! Asynchronous [`ObjectStorage`] boundary, bounded streaming primitives (`ObjectByteStream`,
 //! `BoxByteStream`), shared metadata/error types, single-pass content-addressed SHA-256 helpers,
-//! and [`svrkit_runtime::ReadinessRegistry`] probe integration.
+//! and [`svrkit_core::runtime::ReadinessRegistry`] probe integration.
 
 use std::fmt;
 use std::future::Future;
@@ -13,7 +13,7 @@ use bytes::Bytes;
 use futures_core::Stream;
 use sha2::{Digest as _, Sha256};
 use svrkit_core::BoxFuture;
-use svrkit_runtime::readiness::{ProbeSpec, ReadinessRegistrationError, ReadinessRegistry};
+use svrkit_core::runtime::readiness::{ProbeSpec, ReadinessRegistrationError, ReadinessRegistry};
 #[cfg(feature = "s3")]
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
@@ -812,7 +812,7 @@ pub async fn get_content_addressed<S: ObjectStorage + ?Sized>(
 }
 
 /// Registers an [`ObjectStorage`] backend's [`ObjectStorage::check_readiness`] probe with a
-/// [`svrkit_runtime::ReadinessRegistry`].
+/// [`svrkit_core::runtime::ReadinessRegistry`].
 ///
 /// Works for both concrete backends (`Arc<LocalFsStorage>`, `Arc<S3Storage>`) and trait objects
 /// (`Arc<dyn DynObjectStorage>`).

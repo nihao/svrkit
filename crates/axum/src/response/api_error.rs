@@ -13,13 +13,13 @@ use std::sync::Arc;
 
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use svrkit_core::runtime::clock::EpochClock;
 use svrkit_core::{
     ApplicationError, Clock as _, DiagnosticRedactor, SafeDiagnosticError, format_safe_diagnostic,
 };
 use svrkit_http::{
     ProblemPolicy, ProblemRenderOptions, TraceIds, render_problem_with_options, resolve_status_code,
 };
-use svrkit_runtime::clock::EpochClock;
 pub use svrkit_tower::{
     DiagnosticErrorExtension, ProblemObservation, RequestContext, RequestContextConfig,
     RequestContextLayer, RequestContextService,

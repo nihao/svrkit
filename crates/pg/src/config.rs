@@ -4,9 +4,11 @@ use std::fmt;
 use std::time::Duration;
 
 use serde::Deserialize;
-use svrkit_config::{ConfigIssues, require_non_empty, require_positive_u32, require_positive_u64};
 use svrkit_core::SecretString;
-use svrkit_runtime::EpochClock;
+use svrkit_core::config::{
+    ConfigIssues, require_non_empty, require_positive_u32, require_positive_u64,
+};
+use svrkit_core::runtime::EpochClock;
 
 use crate::error::PgError;
 use crate::schema::{MAX_PG_IDENTIFIER_LEN, PgSchema, PgSearchPath};

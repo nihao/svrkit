@@ -7,13 +7,13 @@
 use std::time::Duration;
 
 use sqlx::Executor as _;
+use svrkit_core::runtime::EpochClock;
 use svrkit_core::{EpochMs, RetryClass};
 use svrkit_outbox::{
     OutboxEnqueueOutcome, OutboxFailureAction, OutboxJobSpec, OutboxRetryPolicy, OutboxStatus,
     OutboxStore as _, OutboxTopic, PgOutboxStore, PgOutboxTxExt as _, pg_outbox_migration,
 };
 use svrkit_pg::{PgPoolConfig, PgPoolHandle, PgSchema, apply_migrations};
-use svrkit_runtime::EpochClock;
 
 #[tokio::test]
 #[ignore = "requires SVRKIT_TEST_PG_URL pointing to a disposable PostgreSQL database"]

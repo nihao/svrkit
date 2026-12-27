@@ -18,10 +18,8 @@ local-fs = [
     "dep:serde",
     "dep:serde_json",
     "dep:sha2",
-    "dep:svrkit-config",
-    "dep:svrkit-runtime",
     "dep:tokio",
-    "svrkit-runtime/tokio",
+    "svrkit-core/rt",
 ]
 s3 = [
     "dep:bytes",
@@ -30,11 +28,9 @@ s3 = [
     "dep:quick-xml",
     "dep:serde",
     "dep:sha2",
-    "dep:svrkit-config",
     "dep:svrkit-http-client",
-    "dep:svrkit-runtime",
     "dep:tokio",
-    "svrkit-runtime/tokio",
+    "svrkit-core/rt",
 ]
 
 [dependencies]
@@ -49,9 +45,7 @@ quick-xml = { workspace = true, default-features = false, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
-svrkit-config = { workspace = true, optional = true }
 svrkit-http-client = { workspace = true, optional = true }
-svrkit-runtime = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [lints]

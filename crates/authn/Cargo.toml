@@ -14,7 +14,7 @@ io_modules = ["axum", "password_service", "tower"]
 default = []
 identity = []
 password = ["dep:argon2"]
-runtime = ["dep:svrkit-runtime", "svrkit-runtime/tokio"]
+runtime = ["svrkit-core/rt"]
 tower = ["identity", "dep:http", "dep:tower", "dep:svrkit-http", "dep:svrkit-tower", "runtime"]
 axum = ["tower", "dep:axum", "dep:svrkit-axum"]
 
@@ -27,7 +27,6 @@ serde_json.workspace = true
 svrkit-axum = { workspace = true, optional = true }
 svrkit-core.workspace = true
 svrkit-http = { workspace = true, optional = true }
-svrkit-runtime = { workspace = true, optional = true }
 svrkit-tower = { workspace = true, optional = true }
 thiserror.workspace = true
 tower = { workspace = true, optional = true }
@@ -36,7 +35,7 @@ uuid.workspace = true
 [dev-dependencies]
 http-body-util.workspace = true
 proptest.workspace = true
-svrkit-runtime = { workspace = true, features = ["tokio"] }
+svrkit-core = { workspace = true, features = ["rt"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tower = { workspace = true, features = ["util"] }
 

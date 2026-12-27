@@ -79,7 +79,7 @@ pub enum ConfigLoadError {
     Validation(#[from] ConfigValidationError),
     #[cfg(feature = "dotenv")]
     #[error("failed to load `.env` file: {0}")]
-    Dotenv(#[from] crate::env::DotenvLoadError),
+    Dotenv(#[from] crate::config::env::DotenvLoadError),
 }
 
 /// Parses a raw TOML string into `T` without environment variable interpolation.
@@ -457,7 +457,8 @@ impl<'a> TomlConfigLoader<'a> {
 mod tests {
     use serde::Deserialize;
 
-    use crate::{RuntimeEnv, SecretString, deserialize_optional_secret};
+    use crate::config::RuntimeEnv;
+    use crate::{SecretString, deserialize_optional_secret};
 
     use super::*;
 

@@ -5,9 +5,9 @@ use std::collections::HashMap;
 #[cfg(feature = "dotenv")]
 use std::path::Path;
 
-use crate::env_policy::{self, EnvError};
+use crate::config::env_policy::{self, EnvError};
 #[cfg(feature = "toml")]
-use crate::template::ConfigTemplateError;
+use crate::config::template::ConfigTemplateError;
 
 #[cfg(feature = "toml")]
 pub(crate) fn os_env_lookup(name: &str) -> Result<Option<String>, ConfigTemplateError> {

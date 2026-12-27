@@ -17,7 +17,7 @@ use svrkit_axum::response::{
     SequencedSseHub, SseConfig, SseFrame, spawn_sequenced_sse_response, spawn_sse_response,
 };
 use svrkit_axum::routing::{HttpPolicyConfig, RouterPolicyExt as _};
-use svrkit_runtime::{
+use svrkit_core::runtime::{
     CancellationToken, ReadinessCode, ReadinessRegistry, TaskSupervisionError, TaskSupervisor,
 };
 use svrkit_server::{

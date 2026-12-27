@@ -10,12 +10,12 @@ use axum::Router;
 use svrkit_axum::middleware::{HttpMetricsCollector, HttpMetricsSnapshot};
 use svrkit_axum::observation::{ObservationConfig, ObservationHook};
 use svrkit_axum::routing::{HttpPolicyConfig, RouterPolicyExt as _};
-use svrkit_core::{Clock as _, EpochMs, EpochSecs};
-use svrkit_runtime::clock::EpochClock;
-use svrkit_runtime::{
+use svrkit_core::runtime::clock::EpochClock;
+use svrkit_core::runtime::{
     DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, Lifecycle, ReadinessRegistry,
     ShutdownSignal,
 };
+use svrkit_core::{Clock as _, EpochMs, EpochSecs};
 
 use crate::client::TestClient;
 use crate::cookies::CookieJar;

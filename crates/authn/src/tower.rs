@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use http::{Extensions, HeaderMap, Request};
+use svrkit_core::runtime::clock::EpochClock;
 use svrkit_core::{Clock as _, EpochMs, EpochSecs};
-use svrkit_runtime::clock::EpochClock;
 use svrkit_tower::RequestContext;
 use tower::{Layer, Service};
 

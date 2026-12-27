@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! Config-first settings management, AST-level `${ENV}` interpolation with scalar deserialization,
 //! secret redaction, zero-mutation read-only `.env` merging, and aggregated startup validation.
 
@@ -14,6 +13,7 @@ mod validation;
 #[cfg(test)]
 mod tests;
 
+pub use crate::secret::{Secret, SecretString, deserialize_optional_secret};
 #[cfg(feature = "toml")]
 pub use de::ConfigDeError;
 #[cfg(feature = "toml")]
@@ -33,7 +33,6 @@ pub use loader::{
     load_toml_with_map, parse_toml_str, parse_toml_with_env, parse_toml_with_lookup,
     parse_toml_with_map, try_interpolate_toml_value,
 };
-pub use svrkit_core::secret::{Secret, SecretString, deserialize_optional_secret};
 pub use template::{ConfigTemplateError, expand_env_template, try_expand_env_template};
 pub use validation::{
     ConfigIssues, ConfigValidationError, ValidateConfig, require_host_port, require_http_url,

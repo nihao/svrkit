@@ -15,9 +15,9 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::http::StatusCode;
+use svrkit_core::runtime::ReadinessRegistry;
 use svrkit_core::{DiagnosticRedactor, IdempotencyPolicy};
 use svrkit_http::{IdempotencyMismatchPolicy, ProblemPolicy};
-use svrkit_runtime::ReadinessRegistry;
 use svrkit_tower::{
     CorsLayer, RequestContextConfig, SecurityHeadersConfig, SecurityHeadersLayer,
     TrustedProxyPolicy,
@@ -464,7 +464,7 @@ mod tests {
     use axum::http::{HeaderValue, Method, Request, header};
     use axum::routing::{get, post};
     use serde_json::{Value, json};
-    use svrkit_runtime::{Lifecycle, ReadinessRegistry};
+    use svrkit_core::runtime::{Lifecycle, ReadinessRegistry};
     use tower::ServiceExt as _;
 
     use super::*;

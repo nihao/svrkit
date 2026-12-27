@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::get;
-use svrkit_runtime::{ReadinessCode, ReadinessRegistry, TaskSupervisionError, TaskSupervisor};
+use svrkit_core::runtime::{
+    ReadinessCode, ReadinessRegistry, TaskSupervisionError, TaskSupervisor,
+};
 use tokio::sync::{Notify, oneshot};
 
 use super::*;
@@ -559,8 +561,8 @@ async fn build_failure_runs_registered_on_close_hooks_in_lifo_order() {
 
 #[test]
 fn server_config_validates_and_resolves_telemetry_by_runtime_env() {
-    use svrkit_config::ValidateConfig as _;
-    use svrkit_runtime::LogFormat;
+    use svrkit_core::config::ValidateConfig as _;
+    use svrkit_core::runtime::LogFormat;
 
     let dev = ServerConfig::new("127.0.0.1:8080").with_env(RuntimeEnv::Development);
     assert!(dev.validate_all().is_ok());

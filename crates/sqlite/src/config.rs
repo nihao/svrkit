@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use svrkit_runtime::EpochClock;
+use svrkit_core::runtime::EpochClock;
 
 use crate::error::SqliteError;
 use crate::uri::ParsedSqliteUri;

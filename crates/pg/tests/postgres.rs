@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sqlx::Executor as _;
+use svrkit_core::runtime::EpochClock;
 use svrkit_core::{
     Clock as _, EpochMs, IdempotencyPolicy, IdempotencyReceipt, IdempotentExecution, PrincipalId,
 };
@@ -15,7 +16,6 @@ use svrkit_pg::{
     apply_migrations, audit_migration, idempotency_migration, idempotent_write_tx,
     purge_expired_idempotency_receipts, verify_audit_chain,
 };
-use svrkit_runtime::EpochClock;
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct DemoCmd {

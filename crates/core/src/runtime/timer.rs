@@ -24,7 +24,7 @@ pub const fn clamp_timer_duration(duration: std::time::Duration) -> std::time::D
 /// Clamps `duration` to [`MAX_TIMER_DURATION`] first; if the underlying platform `Instant` is
 /// still too close to its maximum representable value, saturates upward by halving the remaining
 /// offset until `checked_add` succeeds.
-#[cfg(feature = "tokio")]
+#[cfg(feature = "rt")]
 #[must_use]
 pub fn checked_deadline(
     start: tokio::time::Instant,
@@ -44,7 +44,7 @@ pub fn checked_deadline(
     start
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, feature = "rt"))]
 mod tests {
     use std::time::Duration;
 

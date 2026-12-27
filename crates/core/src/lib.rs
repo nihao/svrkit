@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
-//! Zero-I/O, zero-Tokio, protocol-agnostic core primitives for `svrkit`:
+//! Zero-Tokio pure core primitives, config loading/validation, and optional async runtime/telemetry
+//! for `svrkit`:
 //! - Audited cryptographic & encoding helpers ([`crypto`])
 //! - Deterministic RFC 8785-style canonical JSON & SHA-256 hashing ([`canonical_json`])
-//! - Pure SHA-256 schema migration checksum & history verification ([`migration`])
+//! - Pure SHA-256 schema migration checksum, namespaced descriptors, and history verification ([`migration`])
 //! - Redacted, zeroizing secret wrappers ([`secret`])
 //! - Strongly-typed epoch timestamps ([`time`]), 16-byte `Copy` UUIDv7 [`Id`] / [`SymbolId`] /
 //!   [`IdGenerator`] ([`id`]), and [`PrincipalId`] / [`PrincipalKind`] ([`principal`])
@@ -10,10 +11,13 @@
 //!   [`SafeDiagnostic`] ([`error`])
 //! - Canonical boxed future alias ([`future::BoxFuture`])
 //! - Dual-track pagination and bounded Base64URL JSON cursors ([`pagination`])
-//! - Pure idempotency key/scope validation and replay evaluation ([`idempotency`])
+//! - Pure idempotency key/scope/digest validation, retry state machine, and replay evaluation ([`idempotency`])
 //! - Fail-closed semantic retry classification ([`retry`])
+//! - Config-first validation, zero-mutation `.env` policy, and optional TOML loading ([`config`])
+//! - Synchronous clock/cancellation/readiness state and optional `rt`/`telemetry` ([`runtime`])
 
 pub mod canonical_json;
+pub mod config;
 pub mod crypto;
 pub mod error;
 pub mod future;
@@ -23,6 +27,7 @@ pub mod migration;
 pub mod pagination;
 pub mod principal;
 pub mod retry;
+pub mod runtime;
 pub mod secret;
 pub mod time;
 
@@ -41,15 +46,19 @@ pub use id::{
     is_rfc9110_tchar, is_valid_token, is_valid_visible_token,
 };
 pub use idempotency::{
-    DEFAULT_RECEIPT_CODE, DigestBindingOutcome, IdempotencyKey, IdempotencyKeyCharset,
-    IdempotencyKeyError, IdempotencyOutcome, IdempotencyPolicy, IdempotencyReceipt,
-    IdempotencyScope, IdempotencyScopeError, IdempotentExecution, MAX_RECEIPT_CODE,
-    MIN_RECEIPT_CODE, StoredIdempotencyRecord, compute_payload_sha256,
-    compute_payload_sha256_bytes, evaluate_digest_binding, evaluate_idempotency_replay,
+    DEFAULT_IDEMPOTENCY_TTL, DEFAULT_IDEMPOTENT_TX_MAX_ATTEMPTS, DEFAULT_RECEIPT_CODE,
+    DigestBindingOutcome, IdempotencyKey, IdempotencyKeyCharset, IdempotencyKeyError,
+    IdempotencyOutcome, IdempotencyPolicy, IdempotencyPrincipal, IdempotencyReceipt,
+    IdempotencyScope, IdempotencyScopeError, IdempotentAttemptDecision,
+    IdempotentAttemptTransition, IdempotentExecution, IdempotentTxConfig,
+    MAX_IDEMPOTENT_TX_ATTEMPTS, MAX_RECEIPT_CODE, MIN_RECEIPT_CODE, RequestDigest,
+    StoredIdempotencyRecord, compute_payload_sha256, compute_payload_sha256_bytes,
+    compute_receipt_expires_at, evaluate_digest_binding, evaluate_idempotency_replay,
 };
 pub use migration::{
-    AppliedMigrationRecord, MigrationRecord, MigrationVerificationError, migration_checksum_sha256,
-    verify_applied_migrations,
+    AppliedMigrationRecord, AppliedNamespacedMigration, DEFAULT_MIGRATION_NAMESPACE,
+    MigrationRecord, MigrationReport, MigrationVerificationError, NamespacedMigration,
+    migration_checksum_sha256, verify_applied_migrations, verify_namespaced_migrations,
 };
 pub use pagination::{
     CursorError, CursorPage, NumberedPage, PageLimit, PageLimitError, decode_bounded_json_cursor,

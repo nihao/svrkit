@@ -3,9 +3,9 @@
 use std::fmt;
 use std::time::Duration;
 
+use svrkit_core::runtime::cancel::CancellationToken;
 use svrkit_core::{ApplicationError, ErrorKind, SecretString};
 use svrkit_http::{OutboundUrlError, OutboundUrlPolicy};
-use svrkit_runtime::cancel::CancellationToken;
 
 use crate::url::HttpBaseUrlError;
 

@@ -8,7 +8,7 @@ use bytes::Bytes;
 use http::Method;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use svrkit_runtime::cancel::CancellationToken;
+use svrkit_core::runtime::cancel::CancellationToken;
 
 use crate::url::HttpBaseUrl;
 
@@ -390,8 +390,9 @@ impl HttpClient {
             .unwrap_or_else(|| self.config.max_response_bytes());
 
         let started_at = tokio::time::Instant::now();
-        let wall_deadline = svrkit_runtime::checked_deadline(started_at, total_wall_timeout);
-        let first_byte_deadline = svrkit_runtime::checked_deadline(started_at, first_byte_timeout);
+        let wall_deadline = svrkit_core::runtime::checked_deadline(started_at, total_wall_timeout);
+        let first_byte_deadline =
+            svrkit_core::runtime::checked_deadline(started_at, first_byte_timeout);
         let effective_deadline = first_byte_deadline.min(wall_deadline);
 
         let send_fut = self.send_backend(method, url, body, options);

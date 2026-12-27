@@ -3,20 +3,38 @@ name = "svrkit-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Zero-I/O pure core primitives for svrkit"
+description = "Zero-Tokio pure core primitives, config loading/validation, and optional runtime/telemetry for svrkit"
 
 [package.metadata.svrkit]
 role = "core"
-pure = true
+pure_default = true
+io_modules = [
+    "config/env",
+    "config/loader",
+    "runtime/blocking",
+    "runtime/cancel",
+    "runtime/clock",
+    "runtime/lifecycle",
+    "runtime/readiness/registry",
+    "runtime/supervisor",
+    "runtime/telemetry",
+    "runtime/timer",
+]
 
 [features]
 default = []
+dotenv = []
+toml = ["dep:toml"]
+rt = ["dep:ring", "dep:tokio", "dep:tokio-util", "dep:tracing"]
+telemetry = ["dep:tracing", "dep:tracing-subscriber"]
 utoipa = ["dep:utoipa"]
 schemars = ["dep:schemars"]
 
 [dependencies]
 base64.workspace = true
+dotenvy.workspace = true
 hmac.workspace = true
+ring = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }
 secrecy.workspace = true
 serde.workspace = true
@@ -24,8 +42,18 @@ serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 utoipa = { workspace = true, optional = true }
 uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tracing-core.workspace = true
 
 [lints]
 workspace = true

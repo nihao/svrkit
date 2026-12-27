@@ -12,12 +12,12 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::StatusCode;
 use sha2::{Digest as _, Sha256};
+use svrkit_core::runtime::clock::EpochClock;
 use svrkit_core::{Clock as _, SecretString};
 use svrkit_http_client::{
     HttpBaseUrl, HttpClient, HttpClientConfig, OutboundUrlPolicy, RawHttpResponse, RequestOptions,
     TransportError,
 };
-use svrkit_runtime::clock::EpochClock;
 use tokio::sync::Semaphore;
 
 use crate::sigv4::redact_endpoint_for_debug;

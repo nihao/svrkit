@@ -5,13 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use svrkit_core::{Clock, EpochMicros, EpochMs, EpochSecs};
+use crate::{Clock, EpochMicros, EpochMs, EpochSecs};
 
-/// Wall-clock time source implementing [`svrkit_core::Clock`].
+/// Wall-clock time source implementing [`crate::Clock`].
 ///
 /// Supports live system time, custom function pointers (constructible in `const` contexts),
 /// and mutable fixed clocks for deterministic tests. All timestamp getters are provided via
-/// [`svrkit_core::Clock`] (`now_ms`, `now_secs`, `now_micros`) returning typed epoch units.
+/// [`crate::Clock`] (`now_ms`, `now_secs`, `now_micros`) returning typed epoch units.
 #[derive(Clone)]
 pub struct EpochClock {
     kind: ClockKind,
@@ -133,21 +133,21 @@ impl Clock for EpochClock {
     }
 }
 
-/// Cryptographically secure OS-RNG [`svrkit_core::IdGenerator`] backed by `ring::rand::SystemRandom`.
-#[cfg(feature = "tokio")]
+/// Cryptographically secure OS-RNG [`crate::IdGenerator`] backed by `ring::rand::SystemRandom`.
+#[cfg(feature = "rt")]
 #[derive(Debug, Clone)]
 pub struct OsIdGenerator {
     rng: ring::rand::SystemRandom,
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(feature = "rt")]
 impl Default for OsIdGenerator {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(feature = "rt")]
 impl OsIdGenerator {
     /// Creates a new OS-entropy UUIDv7 identifier generator.
     #[must_use]
@@ -158,8 +158,8 @@ impl OsIdGenerator {
     }
 }
 
-#[cfg(feature = "tokio")]
-impl svrkit_core::IdGenerator for OsIdGenerator {
+#[cfg(feature = "rt")]
+impl crate::IdGenerator for OsIdGenerator {
     fn next_random_bytes(&self, out: &mut [u8; 10]) {
         use ring::rand::SecureRandom as _;
 
@@ -168,7 +168,7 @@ impl svrkit_core::IdGenerator for OsIdGenerator {
             static FALLBACK_SEQ: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(1);
             let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
-            let digest = svrkit_core::crypto::sha256_slices(&[
+            let digest = crate::crypto::sha256_slices(&[
                 &seq.to_be_bytes(),
                 &(std::ptr::from_ref(self) as usize).to_be_bytes(),
             ]);
@@ -230,10 +230,10 @@ mod tests {
         assert!(format!("{clock:?}").contains("EpochClock::Fixed"));
     }
 
-    #[cfg(feature = "tokio")]
+    #[cfg(feature = "rt")]
     #[test]
     fn os_id_generator_produces_unique_uuid_v7_values() {
-        use svrkit_core::IdGenerator as _;
+        use crate::IdGenerator as _;
 
         let generator = OsIdGenerator::new();
         let now = EpochMs::from_millis(1_700_000_000_000);

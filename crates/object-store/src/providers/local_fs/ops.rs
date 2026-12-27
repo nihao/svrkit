@@ -10,7 +10,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use bytes::Bytes;
 use sha2::{Digest as _, Sha256};
 use svrkit_core::crypto::sha256;
-use svrkit_runtime::cancel::CancellationToken;
+use svrkit_core::runtime::cancel::CancellationToken;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::storage::{ObjectData, ObjectMeta, RangeRead, STREAM_CHUNK_BYTES, StorageError};

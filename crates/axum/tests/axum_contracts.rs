@@ -736,8 +736,8 @@ async fn streaming_body_holds_concurrency_slot_until_eof_or_drop()
 async fn dual_budget_metrics_guard_unmatched_collapse_and_end_of_body_latency()
 -> Result<(), Box<dyn std::error::Error>> {
     let metrics = Arc::new(HttpMetricsCollector::new());
-    let lifecycle = svrkit_runtime::Lifecycle::default();
-    let readiness = svrkit_runtime::ReadinessRegistry::new(lifecycle.signal());
+    let lifecycle = svrkit_core::runtime::Lifecycle::default();
+    let readiness = svrkit_core::runtime::ReadinessRegistry::new(lifecycle.signal());
     let _ = readiness.refresh_all().await;
 
     let app = Router::new()

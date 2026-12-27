@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::Router;
 use svrkit_axum::{HttpPolicyConfig, RouterPolicyExt as _};
-use svrkit_runtime::{Lifecycle, ReadinessRegistrationError, ReadinessRegistry};
+use svrkit_core::runtime::{Lifecycle, ReadinessRegistrationError, ReadinessRegistry};
 use svrkit_server::{Server, ServerConfig, ServerError, ServerParts, StartupContext};
 use svrkit_sqlite::{
     MigrationReport, SqliteError, SqliteMigration, SqlitePoolHandle, apply_migrations,

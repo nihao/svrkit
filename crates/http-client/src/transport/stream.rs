@@ -8,7 +8,7 @@ use bytes::Bytes;
 use http::{HeaderMap, Request, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use svrkit_core::BoxFuture;
-use svrkit_runtime::cancel::CancellationToken;
+use svrkit_core::runtime::cancel::CancellationToken;
 
 use super::client::classify_reqwest_error;
 use super::config::TransportError;
@@ -213,7 +213,7 @@ impl StreamResponse {
 
             let now = tokio::time::Instant::now();
             let wall_deadline =
-                svrkit_runtime::checked_deadline(self.started_at, self.total_wall_timeout);
+                svrkit_core::runtime::checked_deadline(self.started_at, self.total_wall_timeout);
             if now >= wall_deadline {
                 self.finished = true;
                 return Err(TransportError::TotalWallTimeout {
@@ -221,7 +221,8 @@ impl StreamResponse {
                 });
             }
 
-            let idle_deadline = svrkit_runtime::checked_deadline(now, self.chunk_idle_timeout);
+            let idle_deadline =
+                svrkit_core::runtime::checked_deadline(now, self.chunk_idle_timeout);
             let effective_deadline = idle_deadline.min(wall_deadline);
 
             let chunk_res = tokio::select! {

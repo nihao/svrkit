@@ -11,7 +11,7 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 use svrkit_core::EpochMs;
 use svrkit_core::crypto::{hex_lower, sha256};
-use svrkit_runtime::cancel::CancellationToken;
+use svrkit_core::runtime::cancel::CancellationToken;
 
 use crate::ObjectKey;
 use crate::storage::StorageError;

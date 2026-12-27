@@ -17,7 +17,7 @@ pub struct CancelledError;
 
 struct CancelState {
     cancelled: AtomicBool,
-    #[cfg(feature = "tokio")]
+    #[cfg(feature = "rt")]
     async_token: tokio_util::sync::CancellationToken,
 }
 
@@ -31,7 +31,7 @@ struct CancelState {
 /// # Examples
 ///
 /// ```
-/// use svrkit_runtime::cancel::{CancellationToken, CancelledError};
+/// use svrkit_core::runtime::cancel::{CancellationToken, CancelledError};
 ///
 /// let token = CancellationToken::new();
 /// let worker_token = token.clone();
@@ -71,7 +71,7 @@ impl CancellationToken {
         Self {
             state: Arc::new(CancelState {
                 cancelled: AtomicBool::new(false),
-                #[cfg(feature = "tokio")]
+                #[cfg(feature = "rt")]
                 async_token: tokio_util::sync::CancellationToken::new(),
             }),
         }
@@ -80,7 +80,7 @@ impl CancellationToken {
     /// Marks this token (and all its clones) as cancelled and wakes any async waiters.
     pub fn cancel(&self) {
         self.state.cancelled.store(true, Ordering::Release);
-        #[cfg(feature = "tokio")]
+        #[cfg(feature = "rt")]
         self.state.async_token.cancel();
     }
 
@@ -111,7 +111,7 @@ impl CancellationToken {
     /// Uses the atomic fast path when already cancelled and awaits the underlying
     /// `tokio_util::sync::CancellationToken` otherwise, avoiding lost wakeups even
     /// when `cancel()` races with waiter registration across OS threads.
-    #[cfg(feature = "tokio")]
+    #[cfg(feature = "rt")]
     pub async fn cancelled(&self) {
         if self.is_cancelled() {
             return;
@@ -203,7 +203,7 @@ mod tests {
         assert_eq!(token.checkpoint(), Err(CancelledError));
     }
 
-    #[cfg(feature = "tokio")]
+    #[cfg(feature = "rt")]
     #[tokio::test]
     async fn cancelled_future_resolves_immediately_and_wakes_multiple_waiters_without_lost_wakeups()
     {
@@ -241,7 +241,7 @@ mod tests {
         assert!(token.is_cancelled());
     }
 
-    #[cfg(feature = "tokio")]
+    #[cfg(feature = "rt")]
     #[tokio::test]
     async fn cancelled_stress_race_never_loses_wakeup() {
         for _ in 0..128 {
@@ -266,7 +266,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "tokio")]
+    #[cfg(feature = "rt")]
     #[tokio::test]
     async fn cancelled_is_cancel_safe_and_repeated_cancel_is_idempotent() {
         let token = CancellationToken::new();

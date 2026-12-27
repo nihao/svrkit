@@ -14,8 +14,7 @@ pure_modules = ["code", "uri"]
 serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["sqlite", "uuid", "json"] }
-svrkit-core.workspace = true
-svrkit-runtime = { workspace = true, features = ["tokio"] }
+svrkit-core = { workspace = true, features = ["rt"] }
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v7"] }
 

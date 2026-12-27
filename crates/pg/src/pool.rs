@@ -8,8 +8,10 @@ use std::time::Duration;
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions as _, Connection as _, Executor as _, PgPool};
+use svrkit_core::runtime::{
+    EpochClock, OsIdGenerator, ReadinessRegistrationError, ReadinessRegistry,
+};
 use svrkit_core::{IdGenerator, PrincipalId};
-use svrkit_runtime::{EpochClock, OsIdGenerator, ReadinessRegistrationError, ReadinessRegistry};
 
 use crate::config::PgPoolConfig;
 use crate::error::PgError;

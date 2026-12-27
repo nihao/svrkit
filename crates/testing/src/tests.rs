@@ -24,9 +24,9 @@ use svrkit_axum::routing::{HttpPolicyConfig, RouterPolicyExt as _};
 use svrkit_axum::security::{
     DEFAULT_CSRF_HEADER, clear_host_cookie_header, set_host_cookie_header,
 };
+use svrkit_core::runtime::clock::EpochClock;
 use svrkit_core::{ApplicationError, Clock as _, EpochMs, EpochSecs};
 use svrkit_http::{HostCookieAttributes, ProblemPolicy};
-use svrkit_runtime::clock::EpochClock;
 
 use super::*;
 

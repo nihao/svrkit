@@ -13,8 +13,8 @@ use serde_json::Value;
 use svrkit_axum::headers::{HEADER_CORRELATION_ID, HEADER_IDEMPOTENCY_KEY, HEADER_REQUEST_ID};
 use svrkit_axum::middleware::{HttpMetricsCollector, HttpMetricsSnapshot};
 use svrkit_axum::security::{CsrfError, CsrfPolicy, DEFAULT_CSRF_HEADER, derive_csrf_token};
+use svrkit_core::runtime::clock::EpochClock;
 use svrkit_core::{Clock as _, EpochMs};
-use svrkit_runtime::clock::EpochClock;
 use tower::ServiceExt as _;
 
 use crate::cookies::CookieJar;

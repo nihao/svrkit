@@ -12,12 +12,12 @@ use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use svrkit_core::Clock as _;
+use crate::Clock as _;
 use tokio::task::JoinSet;
 
-use crate::clock::EpochClock;
-use crate::lifecycle::ShutdownSignal;
-use crate::supervisor::{PeriodicTask, TaskSupervisor};
+use crate::runtime::clock::EpochClock;
+use crate::runtime::lifecycle::ShutdownSignal;
+use crate::runtime::supervisor::{PeriodicTask, TaskSupervisor};
 
 use super::state::{
     AtomicSnapshotSummary, DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL,
@@ -35,7 +35,7 @@ fn sanitize_refresh_interval(interval: Duration) -> Duration {
         );
         DEFAULT_READINESS_REFRESH_INTERVAL
     } else {
-        crate::clamp_timer_duration(interval)
+        crate::runtime::clamp_timer_duration(interval)
     }
 }
 
@@ -347,7 +347,7 @@ impl ReadinessRegistry {
         for (name, timeout, runner) in snapshot_probes {
             let clock = self.inner.clock.clone();
             let probe_name = name.clone();
-            let effective_timeout = crate::clamp_timer_duration(timeout);
+            let effective_timeout = crate::runtime::clamp_timer_duration(timeout);
             let abort_handle = join_set.spawn(async move {
                 let started = Instant::now();
                 let outcome = match tokio::time::timeout(effective_timeout, runner()).await {
@@ -466,11 +466,11 @@ impl ReadinessRegistry {
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use svrkit_core::EpochMs;
+    use crate::EpochMs;
     use tokio::sync::Barrier;
 
-    use crate::lifecycle::Lifecycle;
-    use crate::readiness::ProbeOutcome;
+    use crate::runtime::lifecycle::Lifecycle;
+    use crate::runtime::readiness::ProbeOutcome;
 
     use super::*;
 

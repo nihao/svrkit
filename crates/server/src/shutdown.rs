@@ -14,7 +14,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
-use svrkit_runtime::Lifecycle;
+use svrkit_core::runtime::Lifecycle;
 use tokio::task::JoinSet;
 use tower::ServiceExt as _;
 
@@ -210,7 +210,7 @@ where
     drop(listener);
 
     let drain_deadline =
-        svrkit_runtime::checked_deadline(tokio::time::Instant::now(), drain_timeout);
+        svrkit_core::runtime::checked_deadline(tokio::time::Instant::now(), drain_timeout);
     match tokio::time::timeout_at(drain_deadline, async {
         tokio::join!(run_shutdown_hooks(before_drain), graceful.shutdown());
     })

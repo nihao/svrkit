@@ -16,12 +16,11 @@ serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["sqlite", "uuid", "json"] }
 svrkit-axum.workspace = true
-svrkit-core.workspace = true
+svrkit-core = { workspace = true, features = ["rt", "telemetry"] }
 svrkit-http.workspace = true
 svrkit-authn = { workspace = true, features = ["identity", "tower", "axum"] }
 svrkit-kit-sqlite.workspace = true
 svrkit-outbox = { workspace = true, features = ["sqlite"] }
-svrkit-runtime = { workspace = true, features = ["tokio", "telemetry"] }
 svrkit-server.workspace = true
 svrkit-sqlite.workspace = true
 svrkit-tower.workspace = true

@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use svrkit_core::Clock as _;
-use svrkit_runtime::blocking::{BlockingContext, BlockingExecutor};
-use svrkit_runtime::clock::EpochClock;
+use svrkit_core::runtime::blocking::{BlockingContext, BlockingExecutor};
+use svrkit_core::runtime::clock::EpochClock;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::storage::{

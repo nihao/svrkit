@@ -12,7 +12,7 @@ use serde::de::{
     Visitor,
 };
 
-use crate::template::{ConfigTemplateError, try_expand_env_template};
+use crate::config::template::{ConfigTemplateError, try_expand_env_template};
 
 /// Deserialization error emitted when projecting an interpolated TOML AST into a typed struct.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

@@ -23,11 +23,10 @@ httpdate.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 svrkit-axum.workspace = true
-svrkit-core.workspace = true
+svrkit-core = { workspace = true, features = ["rt"] }
 svrkit-sqlite = { workspace = true, optional = true }
 svrkit-http.workspace = true
 svrkit-http-client.workspace = true
-svrkit-runtime = { workspace = true, features = ["tokio"] }
 thiserror.workspace = true
 tokio.workspace = true
 tower = { workspace = true, features = ["util"] }

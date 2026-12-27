@@ -16,11 +16,11 @@ pub use app::{DEFAULT_PG_PROBE_TIMEOUT, PgAppModule, PgKitError, PgServiceApp, m
 pub use tx_context::PgTxContext;
 
 pub use svrkit_axum as axum_http;
-pub use svrkit_config as config;
 pub use svrkit_core as core;
+pub use svrkit_core::config;
+pub use svrkit_core::runtime;
 pub use svrkit_http as http;
 pub use svrkit_openapi as openapi;
 pub use svrkit_pg as pg;
-pub use svrkit_runtime as runtime;
 pub use svrkit_server as server;
 pub use svrkit_tower as tower;

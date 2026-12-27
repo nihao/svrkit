@@ -14,7 +14,7 @@ use svrkit_axum::middleware::{HstsConfig, SecurityHeadersConfig};
 use svrkit_axum::request::{Json, Path, Query};
 use svrkit_axum::response::{SseConfig, SseFrame, spawn_sse_response};
 use svrkit_axum::routing::{DEFAULT_MAX_BODY_BYTES, HttpPolicyConfig, RouterPolicyExt as _};
-use svrkit_runtime::{Lifecycle, ReadinessRegistry};
+use svrkit_core::runtime::{Lifecycle, ReadinessRegistry};
 use tokio::sync::{Barrier, Notify};
 use tower::ServiceExt as _;
 

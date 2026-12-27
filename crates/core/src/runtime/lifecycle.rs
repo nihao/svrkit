@@ -2,7 +2,7 @@
 
 use tokio::sync::watch;
 
-use crate::cancel::CancellationToken;
+use crate::runtime::cancel::CancellationToken;
 
 /// Process-wide shutdown coordinator.
 #[derive(Default, Debug)]

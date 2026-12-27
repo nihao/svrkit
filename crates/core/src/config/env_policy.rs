@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::template::parse_ascii_identifier_len;
+use crate::config::template::parse_ascii_identifier_len;
 
 /// Closed runtime deployment environment boundary (`development`, `test`, `production`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

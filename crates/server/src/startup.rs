@@ -5,7 +5,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use svrkit_runtime::{
+use svrkit_core::runtime::{
     DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, Lifecycle,
     ReadinessRegistrationError, ReadinessRegistry, ShutdownSignal, TaskSupervisor,
 };

@@ -1,5 +1,5 @@
 //! Async Argon2id password service offloading CPU/memory-intensive hashing and verification onto
-//! a bounded [`svrkit_runtime::BlockingExecutor`].
+//! a bounded [`svrkit_core::runtime::BlockingExecutor`].
 //!
 //! Gated behind `all(feature = "password", feature = "runtime")` so `svrkit-authn --features password`
 //! remains 100% zero-Tokio.
@@ -7,8 +7,8 @@
 use std::fmt;
 
 use svrkit_core::ApplicationError;
+use svrkit_core::runtime::{BlockingError, BlockingExecutor};
 use svrkit_core::secret::SecretString;
-use svrkit_runtime::{BlockingError, BlockingExecutor};
 use thiserror::Error;
 
 use crate::credential::password::{

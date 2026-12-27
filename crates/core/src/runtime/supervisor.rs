@@ -5,13 +5,13 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use svrkit_core::{DiagnosticRedactor, SafeDiagnostic};
+use crate::{DiagnosticRedactor, SafeDiagnostic};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
-use crate::lifecycle::{Lifecycle, ShutdownSignal};
-use crate::timer::{MAX_TIMER_DURATION, checked_deadline, clamp_timer_duration};
+use crate::runtime::lifecycle::{Lifecycle, ShutdownSignal};
+use crate::runtime::timer::{MAX_TIMER_DURATION, checked_deadline, clamp_timer_duration};
 
 /// Error returned when one or more supervised background tasks fail or panic.
 #[derive(Debug, thiserror::Error)]
@@ -368,7 +368,7 @@ impl<E: Send + 'static> TaskSupervisor<E> {
                 Err(_) => {
                     tracing::error!(
                         task = %guard.name,
-                        error = svrkit_core::error::DEFAULT_SAFE_DIAGNOSTIC_FALLBACK,
+                        error = crate::error::DEFAULT_SAFE_DIAGNOSTIC_FALLBACK,
                         "critical supervised task failed"
                     );
                     guard.trigger_escalation();
@@ -421,7 +421,7 @@ impl<E: Send + 'static> TaskSupervisor<E> {
                 Err(err) => {
                     tracing::error!(
                         task = %guard.name,
-                        error = svrkit_core::error::DEFAULT_SAFE_DIAGNOSTIC_FALLBACK,
+                        error = crate::error::DEFAULT_SAFE_DIAGNOSTIC_FALLBACK,
                         "one-shot supervised task failed"
                     );
                     guard.trigger_escalation();

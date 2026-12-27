@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sqlx::Executor as _;
+use svrkit_core::runtime::EpochClock;
 use svrkit_core::{
     Clock as _, EpochMs, IdempotencyPolicy, IdempotencyReceipt, IdempotentExecution, PrincipalId,
 };
-use svrkit_runtime::EpochClock;
 use svrkit_sqlite::{
     IdempotencyPrincipal, IdempotentTxConfig, IdempotentTxRequest, SqliteError, SqliteMigration,
     SqlitePoolConfig, SqlitePoolHandle, SqliteSynchronous, SqliteTxEnv as _, apply_migrations,

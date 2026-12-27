@@ -6,6 +6,155 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::crypto::{constant_time_eq, sha256_hex};
+use crate::time::EpochMs;
+
+/// Default migration namespace assigned by [`NamespacedMigration::new`].
+pub const DEFAULT_MIGRATION_NAMESPACE: &str = "app";
+
+/// Declarative database schema migration scoped to an orthogonal `(namespace, version)` track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespacedMigration {
+    namespace: String,
+    version: i64,
+    description: String,
+    sql: String,
+    checksum_sha256: String,
+}
+
+impl NamespacedMigration {
+    /// Creates a [`NamespacedMigration`] in the default `"app"` namespace and computes its
+    /// normalized SHA-256 checksum.
+    #[must_use]
+    pub fn new(version: i64, description: impl Into<String>, sql: impl Into<String>) -> Self {
+        Self::namespaced(DEFAULT_MIGRATION_NAMESPACE, version, description, sql)
+    }
+
+    /// Creates a [`NamespacedMigration`] in an explicit `namespace` (e.g. `"svrkit_pg"`,
+    /// `"svrkit_outbox"`, or an external domain namespace) so version tracks never collide.
+    #[must_use]
+    pub fn namespaced(
+        namespace: impl Into<String>,
+        version: i64,
+        description: impl Into<String>,
+        sql: impl Into<String>,
+    ) -> Self {
+        let ns = namespace.into();
+        let effective_ns = if ns.trim().is_empty() {
+            DEFAULT_MIGRATION_NAMESPACE.to_owned()
+        } else {
+            ns
+        };
+        let sql_str = sql.into();
+        let checksum_sha256 = migration_checksum_sha256(&sql_str);
+        Self {
+            namespace: effective_ns,
+            version,
+            description: description.into(),
+            sql: sql_str,
+            checksum_sha256,
+        }
+    }
+
+    #[must_use]
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    #[must_use]
+    pub const fn version(&self) -> i64 {
+        self.version
+    }
+
+    #[must_use]
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    #[must_use]
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    #[must_use]
+    pub fn checksum_sha256(&self) -> &str {
+        &self.checksum_sha256
+    }
+
+    #[must_use]
+    pub fn to_record(&self) -> MigrationRecord {
+        MigrationRecord {
+            version: self.version,
+            name: self.description.clone(),
+            checksum_sha256: self.checksum_sha256.clone(),
+        }
+    }
+}
+
+/// Persisted migration history row loaded from `_schema_migrations`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedNamespacedMigration {
+    pub namespace: String,
+    pub version: i64,
+    pub description: String,
+    pub checksum_sha256: String,
+    pub applied_at: EpochMs,
+}
+
+/// Summary returned after executing schema migrations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MigrationReport {
+    pub previously_applied: usize,
+    pub newly_applied: Vec<i64>,
+}
+
+/// Verifies applied migration history across orthogonal `(namespace, version)` tracks and returns
+/// the deterministic list of pending [`NamespacedMigration`]s to execute (sorted by `(namespace, version)`).
+pub fn verify_namespaced_migrations(
+    expected: &[NamespacedMigration],
+    applied: &[AppliedNamespacedMigration],
+) -> Result<Vec<NamespacedMigration>, MigrationVerificationError> {
+    let mut expected_by_ns: BTreeMap<&str, Vec<&NamespacedMigration>> = BTreeMap::new();
+    for mig in expected {
+        expected_by_ns.entry(mig.namespace()).or_default().push(mig);
+    }
+
+    let mut applied_by_ns: BTreeMap<&str, Vec<AppliedMigrationRecord>> = BTreeMap::new();
+    for row in applied {
+        applied_by_ns
+            .entry(row.namespace.as_str())
+            .or_default()
+            .push(AppliedMigrationRecord {
+                version: row.version,
+                name: row.description.clone(),
+                checksum_sha256: row.checksum_sha256.clone(),
+            });
+    }
+
+    // Fail closed if any applied row belongs to an unknown namespace not present in expected.
+    for (ns, rows) in &applied_by_ns {
+        if !expected_by_ns.contains_key(ns)
+            && let Some(first) = rows.first()
+        {
+            return Err(MigrationVerificationError::UnknownAppliedMigration {
+                version: first.version,
+                name: first.name.clone(),
+            });
+        }
+    }
+
+    let mut pending = Vec::new();
+    for (ns, migs) in expected_by_ns {
+        let records: Vec<MigrationRecord> = migs.iter().map(|m| m.to_record()).collect();
+        let applied_rows = applied_by_ns.get(ns).map_or(&[][..], Vec::as_slice);
+        let pending_records = verify_applied_migrations(&records, applied_rows)?;
+        for rec in pending_records {
+            if let Some(found) = migs.iter().find(|m| m.version() == rec.version) {
+                pending.push((*found).clone());
+            }
+        }
+    }
+    Ok(pending)
+}
 
 /// Computes the deterministic lowercase SHA-256 hex digest of a SQL migration script.
 ///
@@ -214,6 +363,42 @@ mod tests {
                 applied_version: 2,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn namespaced_migrations_verify_orthogonal_tracks_and_reject_unknown_namespace() {
+        let app1 = NamespacedMigration::new(1, "init_orders", "CREATE TABLE orders(id INT);");
+        let app2 = NamespacedMigration::new(2, "add_idx", "CREATE INDEX idx ON orders(id);");
+        let outbox1 = NamespacedMigration::namespaced(
+            "svrkit_outbox",
+            1,
+            "outbox_jobs",
+            "CREATE TABLE outbox_jobs(id TEXT);",
+        );
+        let applied = vec![AppliedNamespacedMigration {
+            namespace: "app".to_owned(),
+            version: 1,
+            description: "init_orders".to_owned(),
+            checksum_sha256: app1.checksum_sha256().to_owned(),
+            applied_at: EpochMs::from_millis(100),
+        }];
+
+        let pending =
+            verify_namespaced_migrations(&[app1.clone(), app2.clone(), outbox1.clone()], &applied)
+                .unwrap();
+        assert_eq!(pending, vec![app2, outbox1]);
+
+        let rogue = vec![AppliedNamespacedMigration {
+            namespace: "rogue_ns".to_owned(),
+            version: 1,
+            description: "rogue".to_owned(),
+            checksum_sha256: "abcd".to_owned(),
+            applied_at: EpochMs::from_millis(100),
+        }];
+        assert!(matches!(
+            verify_namespaced_migrations(std::slice::from_ref(&app1), &rogue),
+            Err(MigrationVerificationError::UnknownAppliedMigration { version: 1, .. })
         ));
     }
 }

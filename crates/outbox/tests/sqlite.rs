@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use svrkit_core::runtime::{EpochClock, Lifecycle};
 use svrkit_core::{Clock as _, EpochMs, RetryClass};
 use svrkit_outbox::{
     OutboxBatchSummary, OutboxDispatchOutcome, OutboxEnqueueOutcome, OutboxFailureAction,
@@ -15,7 +16,6 @@ use svrkit_outbox::{
     OutboxWakeup, OutboxWorker, OutboxWorkerConfig, SqliteOutboxError, SqliteOutboxStore,
     SqliteOutboxTxExt as _, sqlite_outbox_migration,
 };
-use svrkit_runtime::{EpochClock, Lifecycle};
 use svrkit_sqlite::{SqlitePoolConfig, SqlitePoolHandle, apply_migrations};
 use tempfile::tempdir;
 

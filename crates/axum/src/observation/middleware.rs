@@ -48,7 +48,7 @@ mod tests {
     use axum::http::{HeaderName, HeaderValue, Request, StatusCode};
     use axum::routing::get;
     use svrkit_core::EpochMs;
-    use svrkit_runtime::EpochClock;
+    use svrkit_core::runtime::EpochClock;
     use tower::ServiceExt as _;
 
     use crate::observation::{

@@ -24,6 +24,7 @@ use svrkit_axum::headers::{HEADER_CORRELATION_ID, HEADER_IDEMPOTENCY_KEY};
 use svrkit_axum::observation::{RequestContext, RequestContextConfig};
 use svrkit_axum::response::conditional::HEADER_IDEMPOTENCY_REPLAYED;
 use svrkit_axum::{ApiError, HttpPolicyConfig};
+use svrkit_core::runtime::EpochClock;
 use svrkit_core::{
     ApplicationError, CommitPhase, DeterministicIdGenerator, EpochMs, IdempotencyPolicy,
     IdempotencyReceipt, IdempotentExecution, PrincipalId, RetryClass, SafeDiagnosticError,
@@ -35,7 +36,6 @@ use svrkit_outbox::{
     OutboxWorkerConfig, SqliteOutboxError, SqliteOutboxStore, SqliteOutboxTxExt as _,
     sqlite_outbox_migration,
 };
-use svrkit_runtime::EpochClock;
 use svrkit_sqlite::{
     IdempotencyPrincipal, IdempotentTxConfig, IdempotentTxRequest, idempotent_write_tx,
 };

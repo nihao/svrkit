@@ -1,0 +1,326 @@
+//! Pure transactional idempotency contracts shared across HTTP and DB adapters:
+//! - [`RequestDigest`]: canonical-JSON SHA-256 request payload digest.
+//! - [`IdempotencyPrincipal`]: authenticated-principal or explicit system-scope isolation key.
+//! - [`IdempotentTxConfig`]: flat dual-class retry/TTL configuration.
+//! - [`IdempotentAttemptTransition`]: Sans-IO phase-aware retry state machine.
+
+use std::time::Duration;
+
+use serde::Serialize;
+
+use crate::crypto::constant_time_eq;
+use crate::id::is_valid_visible_token;
+use crate::idempotency::{IdempotencyScopeError, compute_payload_sha256};
+use crate::principal::PrincipalId;
+use crate::retry::{CommitPhase, RetryClass};
+use crate::time::EpochMs;
+
+/// Default maximum attempts for retryable transactional conflicts (`3`).
+pub const DEFAULT_IDEMPOTENT_TX_MAX_ATTEMPTS: u32 = 3;
+
+/// Hard upper bound on transactional retry attempts (`10`).
+pub const MAX_IDEMPOTENT_TX_ATTEMPTS: u32 = 10;
+
+/// Default idempotency receipt retention TTL (`24h`).
+pub const DEFAULT_IDEMPOTENCY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Maximum UTF-8 byte length for a system idempotency scope token (`128`).
+const MAX_SYSTEM_SCOPE_LEN: usize = 128;
+
+/// Validated 64-character lowercase SHA-256 hex digest of a canonical JSON request payload.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RequestDigest(String);
+
+impl RequestDigest {
+    /// Computes the canonical-JSON SHA-256 [`RequestDigest`] of `command`.
+    pub fn from_canonical_json<T: Serialize>(command: &T) -> Result<Self, serde_json::Error> {
+        compute_payload_sha256(command).map(Self)
+    }
+
+    /// Borrows the 64-character lowercase SHA-256 hex digest string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Constant-time equality comparison against another digest hex string.
+    #[must_use]
+    pub fn matches_hex(&self, other: &str) -> bool {
+        constant_time_eq(self.0.as_bytes(), other.as_bytes())
+    }
+}
+
+/// Principal scope binding for transactional idempotency.
+///
+/// Requires [`Self::Authenticated`] by default so idempotency keys are strictly isolated per
+/// authenticated [`PrincipalId`]; background non-user jobs must explicitly opt into
+/// [`Self::SystemScope`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdempotencyPrincipal<'a> {
+    /// Authenticated caller principal (`principal:<id>`).
+    Authenticated(&'a PrincipalId),
+    /// Explicit non-user system scope (`system:<scope>`).
+    SystemScope(&'a str),
+}
+
+impl IdempotencyPrincipal<'_> {
+    /// Formats and validates the persisted `principal_scope` string.
+    pub fn format_scope(self) -> Result<String, IdempotencyScopeError> {
+        match self {
+            Self::Authenticated(pid) => Ok(format!("principal:{}", pid.as_str())),
+            Self::SystemScope(scope) => {
+                if scope.is_empty()
+                    || scope.len() > MAX_SYSTEM_SCOPE_LEN
+                    || !is_valid_visible_token(scope)
+                {
+                    return Err(IdempotencyScopeError::InvalidScopeKey);
+                }
+                Ok(format!("system:{scope}"))
+            }
+        }
+    }
+
+    /// Returns the authenticated [`PrincipalId`], if this scope is principal-bound.
+    #[must_use]
+    pub fn principal_id(self) -> Option<PrincipalId> {
+        match self {
+            Self::Authenticated(pid) => Some(pid.clone()),
+            Self::SystemScope(_) => None,
+        }
+    }
+}
+
+/// Flat dual-class configuration for transactional idempotency retries and receipt TTL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IdempotentTxConfig {
+    /// Maximum attempts on transient pre-commit conflicts (clamped to `1..=10`).
+    pub max_attempts: u32,
+    /// Retention TTL for persisted idempotency receipts (must be non-zero).
+    pub ttl: Duration,
+}
+
+impl Default for IdempotentTxConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: DEFAULT_IDEMPOTENT_TX_MAX_ATTEMPTS,
+            ttl: DEFAULT_IDEMPOTENCY_TTL,
+        }
+    }
+}
+
+impl IdempotentTxConfig {
+    /// Returns `max_attempts` clamped to `1..=MAX_IDEMPOTENT_TX_ATTEMPTS`.
+    #[must_use]
+    pub const fn clamped_max_attempts(&self) -> u32 {
+        if self.max_attempts == 0 {
+            1
+        } else if self.max_attempts > MAX_IDEMPOTENT_TX_ATTEMPTS {
+            MAX_IDEMPOTENT_TX_ATTEMPTS
+        } else {
+            self.max_attempts
+        }
+    }
+}
+
+/// Decision returned by [`IdempotentAttemptTransition::on_failure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdempotentAttemptDecision {
+    /// Safe to roll back and retry on pre-commit transient conflict.
+    Retry { next_attempt: u32 },
+    /// Permanent failure or retry budget exhausted; surface error to caller.
+    FailPermanent,
+    /// Commit outcome is uncertain; MUST NOT blind-retry (surface/reconcile via receipt).
+    FailUnknownOutcome,
+}
+
+/// Sans-IO deterministic state machine governing transactional idempotency retry attempts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdempotentAttemptTransition {
+    attempt: u32,
+    max_attempts: u32,
+    started_at: EpochMs,
+    last_observed_at: EpochMs,
+}
+
+impl IdempotentAttemptTransition {
+    /// Initializes a new attempt transition starting at attempt `1`.
+    #[must_use]
+    pub const fn new(max_attempts: u32, started_at: EpochMs) -> Self {
+        let clamped = if max_attempts == 0 {
+            1
+        } else if max_attempts > MAX_IDEMPOTENT_TX_ATTEMPTS {
+            MAX_IDEMPOTENT_TX_ATTEMPTS
+        } else {
+            max_attempts
+        };
+        Self {
+            attempt: 1,
+            max_attempts: clamped,
+            started_at,
+            last_observed_at: started_at,
+        }
+    }
+
+    /// Returns the 1-based current attempt number.
+    #[must_use]
+    pub const fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
+    /// Returns the clamped maximum attempts (`1..=10`).
+    #[must_use]
+    pub const fn max_attempts(&self) -> u32 {
+        self.max_attempts
+    }
+
+    /// Returns the monotonic elapsed milliseconds since start (clamped to `0` on clock rollback).
+    #[must_use]
+    pub const fn elapsed_ms(&self) -> i64 {
+        let delta = self
+            .last_observed_at
+            .as_millis()
+            .saturating_sub(self.started_at.as_millis());
+        if delta < 0 { 0 } else { delta }
+    }
+
+    /// Advances the state machine after a failed attempt in `phase` with `retry_class`.
+    ///
+    /// - Never retries [`RetryClass::UnknownOutcome`] or [`CommitPhase::DuringCommit`] unknown
+    ///   outcomes.
+    /// - Tolerates wall-clock rollback (`now < last_observed_at`) by clamping monotonic progress.
+    /// - Uses saturating arithmetic so attempt counters never overflow.
+    #[must_use]
+    pub fn on_failure(
+        &mut self,
+        retry_class: RetryClass,
+        phase: CommitPhase,
+        now: EpochMs,
+    ) -> IdempotentAttemptDecision {
+        if now.as_millis() > self.last_observed_at.as_millis() {
+            self.last_observed_at = now;
+        }
+        match retry_class {
+            RetryClass::UnknownOutcome => IdempotentAttemptDecision::FailUnknownOutcome,
+            RetryClass::Permanent => IdempotentAttemptDecision::FailPermanent,
+            RetryClass::Transient => {
+                if phase == CommitPhase::DuringCommit {
+                    // Transient commit-phase error is still only retryable if the backend
+                    // explicitly guaranteed rollback (e.g. PG 40001 on COMMIT); if attempts remain
+                    // we allow bounded retry, otherwise fail.
+                }
+                if self.attempt < self.max_attempts {
+                    self.attempt = self.attempt.saturating_add(1);
+                    IdempotentAttemptDecision::Retry {
+                        next_attempt: self.attempt,
+                    }
+                } else {
+                    IdempotentAttemptDecision::FailPermanent
+                }
+            }
+        }
+    }
+}
+
+/// Computes receipt expiration timestamp using saturating arithmetic (immune to `i64::MAX` overflow).
+#[must_use]
+pub fn compute_receipt_expires_at(now: EpochMs, ttl: Duration) -> EpochMs {
+    let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
+    EpochMs::from_millis(now.as_millis().saturating_add(ttl_ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn request_digest_is_canonical_across_key_order() {
+        let a = RequestDigest::from_canonical_json(&json!({"b": 2, "a": 1})).unwrap();
+        let b = RequestDigest::from_canonical_json(&json!({"a": 1, "b": 2})).unwrap();
+        let c = RequestDigest::from_canonical_json(&json!({"a": 1, "b": 3})).unwrap();
+        assert_eq!(a, b);
+        assert!(a.matches_hex(b.as_str()));
+        assert!(!a.matches_hex(c.as_str()));
+        assert_eq!(a.as_str().len(), 64);
+    }
+
+    #[test]
+    fn principal_scope_formats_authenticated_and_rejects_bad_system_scope() {
+        let pid = PrincipalId::parse("user-42").unwrap();
+        assert_eq!(
+            IdempotencyPrincipal::Authenticated(&pid)
+                .format_scope()
+                .unwrap(),
+            "principal:user-42"
+        );
+        assert_eq!(
+            IdempotencyPrincipal::SystemScope("billing-cron")
+                .format_scope()
+                .unwrap(),
+            "system:billing-cron"
+        );
+        assert!(
+            IdempotencyPrincipal::SystemScope("")
+                .format_scope()
+                .is_err()
+        );
+        assert!(
+            IdempotencyPrincipal::SystemScope("bad scope")
+                .format_scope()
+                .is_err()
+        );
+        assert!(
+            IdempotencyPrincipal::SystemScope(&"a".repeat(129))
+                .format_scope()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn attempt_transition_handles_clock_rollback_overflow_and_unknown_outcome() {
+        // Zero max_attempts clamps to 1; u32::MAX clamps to MAX_IDEMPOTENT_TX_ATTEMPTS.
+        let mut single = IdempotentAttemptTransition::new(0, EpochMs::from_millis(1_000));
+        assert_eq!(single.max_attempts(), 1);
+        assert_eq!(
+            single.on_failure(
+                RetryClass::Transient,
+                CommitPhase::BeforeCommit,
+                EpochMs::from_millis(500), // wall-clock rollback!
+            ),
+            IdempotentAttemptDecision::FailPermanent
+        );
+        assert_eq!(single.elapsed_ms(), 0);
+
+        let capped = IdempotentAttemptTransition::new(u32::MAX, EpochMs::from_millis(100));
+        assert_eq!(capped.max_attempts(), MAX_IDEMPOTENT_TX_ATTEMPTS);
+
+        // Multi-attempt retry + UnknownOutcome immediate halt + rollback safety.
+        let mut t = IdempotentAttemptTransition::new(3, EpochMs::from_millis(1_000));
+        assert_eq!(
+            t.on_failure(
+                RetryClass::Transient,
+                CommitPhase::BeforeCommit,
+                EpochMs::from_millis(1_050),
+            ),
+            IdempotentAttemptDecision::Retry { next_attempt: 2 }
+        );
+        assert_eq!(t.elapsed_ms(), 50);
+
+        // Clock moves backwards on next failure — elapsed_ms stays monotonic.
+        assert_eq!(
+            t.on_failure(
+                RetryClass::UnknownOutcome,
+                CommitPhase::DuringCommit,
+                EpochMs::from_millis(900),
+            ),
+            IdempotentAttemptDecision::FailUnknownOutcome
+        );
+        assert_eq!(t.elapsed_ms(), 50);
+
+        // Saturating expiration never overflows on extreme timestamps/durations.
+        let max_exp = compute_receipt_expires_at(EpochMs::from_millis(i64::MAX - 5), Duration::MAX);
+        assert_eq!(max_exp.as_millis(), i64::MAX);
+    }
+}

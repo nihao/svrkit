@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use svrkit_core::crypto::constant_time_eq;
+use svrkit_core::runtime::EpochClock;
 use svrkit_core::{Clock as _, EpochMs, SecretString};
-use svrkit_runtime::EpochClock;
 use tokio::sync::{Mutex, RwLock};
 
 /// Upstream token material returned by a refresh fetcher.

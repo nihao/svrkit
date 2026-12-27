@@ -5,7 +5,7 @@
 //! Dropping a [`BlockingExecutor::run`] / [`BlockingExecutor::try_run`] future or exceeding its
 //! deadline does **not** forcibly kill the OS thread executing the blocking closure. Instead:
 //!
-//! 1. An internal [`crate::cancel::CancelOnDrop`] guard immediately flips the closure's
+//! 1. An internal [`crate::runtime::cancel::CancelOnDrop`] guard immediately flips the closure's
 //!    [`CancellationToken`], causing [`BlockingContext::checkpoint`] to return
 //!    `Err(CancelledError)` so the closure can exit promptly.
 //! 2. The [`OwnedSemaphorePermit`] is moved **into** the `spawn_blocking` closure and is only
@@ -19,7 +19,7 @@
 //! ```
 //! # #[tokio::main(flavor = "current_thread")]
 //! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! use svrkit_runtime::BlockingExecutor;
+//! use svrkit_core::runtime::BlockingExecutor;
 //!
 //! let executor = BlockingExecutor::new(2);
 //! let sum = executor
@@ -29,7 +29,7 @@
 //!             ctx.checkpoint()?;
 //!             acc += i;
 //!         }
-//!         Ok::<u64, svrkit_runtime::CancelledError>(acc)
+//!         Ok::<u64, svrkit_core::runtime::CancelledError>(acc)
 //!     })
 //!     .await??;
 //!
@@ -47,7 +47,7 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::time::Instant;
 
-use crate::cancel::{CancellationToken, CancelledError};
+use crate::runtime::cancel::{CancellationToken, CancelledError};
 
 /// Configuration for [`BlockingExecutor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,7 +417,7 @@ impl BlockingExecutor {
     pub async fn drain(&self, timeout: Duration) -> Result<(), BlockingDrainTimeout> {
         self.draining.store(true, Ordering::Release);
         let max_permits = u32::try_from(self.max_concurrency).unwrap_or(u32::MAX);
-        let wait = crate::clamp_timer_duration(timeout);
+        let wait = crate::runtime::clamp_timer_duration(timeout);
         let outcome = tokio::time::timeout(wait, self.permits.acquire_many(max_permits)).await;
         match outcome {
             Ok(Ok(all_permits)) => {
@@ -476,7 +476,9 @@ impl BlockingExecutor {
         }
 
         let now = Instant::now();
-        let deadline_at = options.deadline.map(|d| crate::checked_deadline(now, d));
+        let deadline_at = options
+            .deadline
+            .map(|d| crate::runtime::checked_deadline(now, d));
         let acquire_timeout = options.acquire_timeout.or(self.default_acquire_timeout);
 
         let permit = self
@@ -542,7 +544,7 @@ impl BlockingExecutor {
 
         let deadline_at = options
             .deadline
-            .map(|d| crate::checked_deadline(Instant::now(), d));
+            .map(|d| crate::runtime::checked_deadline(Instant::now(), d));
         self.execute_with_permit(permit, options.deadline, deadline_at, options.cancel, work)
             .await
     }
@@ -567,14 +569,14 @@ impl BlockingExecutor {
         let _queued_guard = AtomicCounterGuard::enter_queued(Arc::clone(&self.metrics));
         let wait_deadline = match (acquire_timeout, deadline_at) {
             (Some(t), Some(dl)) => {
-                let acq_dl = crate::checked_deadline(started, t);
+                let acq_dl = crate::runtime::checked_deadline(started, t);
                 if dl <= acq_dl {
                     Some((dl, true))
                 } else {
                     Some((acq_dl, false))
                 }
             }
-            (Some(t), None) => Some((crate::checked_deadline(started, t), false)),
+            (Some(t), None) => Some((crate::runtime::checked_deadline(started, t), false)),
             (None, Some(dl)) => Some((dl, true)),
             (None, None) => None,
         };

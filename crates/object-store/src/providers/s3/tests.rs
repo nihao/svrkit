@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use svrkit_core::runtime::clock::EpochClock;
+use svrkit_core::runtime::lifecycle::Lifecycle;
+use svrkit_core::runtime::readiness::{ProbeSpec, ReadinessRegistry};
 use svrkit_core::{EpochMs, SecretString};
-use svrkit_runtime::clock::EpochClock;
-use svrkit_runtime::lifecycle::Lifecycle;
-use svrkit_runtime::readiness::{ProbeSpec, ReadinessRegistry};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 

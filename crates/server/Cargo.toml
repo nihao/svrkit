@@ -18,8 +18,7 @@ http.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 serde.workspace = true
-svrkit-config.workspace = true
-svrkit-runtime = { workspace = true, features = ["tokio", "telemetry"] }
+svrkit-core = { workspace = true, features = ["rt", "telemetry"] }
 thiserror.workspace = true
 tokio.workspace = true
 tower = { workspace = true, features = ["util"] }

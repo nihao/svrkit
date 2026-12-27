@@ -27,6 +27,7 @@ use svrkit_authn::identity::OwnedIdentityBinding;
 use svrkit_axum::Reply;
 use svrkit_axum::headers::HEADER_IDEMPOTENCY_KEY;
 use svrkit_axum::observation::{RequestContext, RequestContextConfig};
+use svrkit_core::runtime::EpochClock;
 use svrkit_core::{
     ApplicationError, CommitPhase, IdempotencyPolicy, IdempotencyReceipt, IdempotentExecution,
     RetryClass, SafeDiagnosticError,
@@ -38,7 +39,6 @@ use svrkit_outbox::{
     OutboxWorkerConfig, SqliteOutboxError, SqliteOutboxStore, SqliteOutboxTxExt as _,
     sqlite_outbox_migration,
 };
-use svrkit_runtime::EpochClock;
 use svrkit_server::{BoxError, RuntimeScope, Server, ServerConfig, ServerParts};
 use svrkit_sqlite::{
     IdempotencyPrincipal, IdempotentTxConfig, IdempotentTxRequest, idempotent_write_tx,

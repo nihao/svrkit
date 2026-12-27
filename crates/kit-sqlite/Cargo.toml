@@ -13,11 +13,9 @@ pure = false
 axum.workspace = true
 sqlx = { workspace = true, features = ["sqlite", "uuid", "json"] }
 svrkit-axum.workspace = true
-svrkit-config.workspace = true
-svrkit-core.workspace = true
+svrkit-core = { workspace = true, features = ["rt", "telemetry"] }
 svrkit-http.workspace = true
 svrkit-openapi.workspace = true
-svrkit-runtime = { workspace = true, features = ["tokio", "telemetry"] }
 svrkit-server.workspace = true
 svrkit-sqlite.workspace = true
 svrkit-tower.workspace = true

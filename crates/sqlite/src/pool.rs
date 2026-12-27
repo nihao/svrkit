@@ -11,8 +11,10 @@ use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use sqlx::{ConnectOptions as _, Executor as _};
+use svrkit_core::runtime::{
+    EpochClock, OsIdGenerator, ReadinessRegistrationError, ReadinessRegistry,
+};
 use svrkit_core::{IdGenerator, PrincipalId};
-use svrkit_runtime::{EpochClock, OsIdGenerator, ReadinessRegistrationError, ReadinessRegistry};
 
 use crate::config::SqlitePoolConfig;
 use crate::error::SqliteError;

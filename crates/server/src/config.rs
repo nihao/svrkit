@@ -4,16 +4,16 @@ use std::net::{AddrParseError, SocketAddr};
 use std::time::Duration;
 
 use serde::Deserialize;
-use svrkit_config::{
+use svrkit_core::config::{
     ConfigIssues, ValidateConfig, require_non_zero_duration_ms,
     require_optional_non_zero_duration_ms,
 };
-use svrkit_runtime::TelemetryConfig;
+use svrkit_core::runtime::TelemetryConfig;
 
 use crate::server::Server;
 use crate::shutdown::{GRACEFUL_SHUTDOWN_TIMEOUT, ProtocolLimits};
 
-pub use svrkit_config::RuntimeEnv;
+pub use svrkit_core::config::RuntimeEnv;
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
 const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 30_000;
@@ -260,7 +260,7 @@ impl ServerConfig {
         &self.telemetry
     }
 
-    /// Returns a [`TelemetryConfig`] with any unset [`svrkit_runtime::LogFormat`] resolved from
+    /// Returns a [`TelemetryConfig`] with any unset [`svrkit_core::runtime::LogFormat`] resolved from
     /// [`Self::env`] (`Json` in production, `Compact` in development/test).
     #[must_use]
     pub fn resolved_telemetry(&self) -> TelemetryConfig {

@@ -9,13 +9,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use serde::Deserialize;
-use svrkit_config::{ConfigIssues, require_positive_u64};
-#[cfg(feature = "s3")]
-use svrkit_config::{require_http_url_normalized, require_non_empty};
 #[cfg(feature = "s3")]
 use svrkit_core::SecretString;
+use svrkit_core::config::{ConfigIssues, require_positive_u64};
+#[cfg(feature = "s3")]
+use svrkit_core::config::{require_http_url_normalized, require_non_empty};
+use svrkit_core::runtime::readiness::{ProbeSpec, ReadinessRegistrationError, ReadinessRegistry};
 use svrkit_core::{Clock as _, EpochMs};
-use svrkit_runtime::readiness::{ProbeSpec, ReadinessRegistrationError, ReadinessRegistry};
 
 use crate::key::{ObjectKey, Sha256Digest};
 use crate::list::{ListObjectsOptions, ListObjectsPage};
@@ -478,7 +478,7 @@ impl ObjectStore {
         }
     }
 
-    /// Generates a presigned URL using the backend's configured [`svrkit_runtime::EpochClock`].
+    /// Generates a presigned URL using the backend's configured [`svrkit_core::runtime::EpochClock`].
     ///
     /// - On S3: issues a standard AWS SigV4 presigned URL.
     /// - On LocalFs: always fails closed with [`StorageError::UnsupportedOperation`].
@@ -654,9 +654,9 @@ mod tests {
     #[cfg(feature = "local-fs")]
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use svrkit_core::{ApplicationError, ErrorKind};
     #[cfg(feature = "local-fs")]
-    use svrkit_runtime::Lifecycle;
+    use svrkit_core::runtime::Lifecycle;
+    use svrkit_core::{ApplicationError, ErrorKind};
 
     use crate::{PresignError, RangeError};
 

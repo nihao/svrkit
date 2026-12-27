@@ -4,8 +4,8 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use sqlx::{PgConnection, Postgres, Transaction};
+use svrkit_core::runtime::{EpochClock, OsIdGenerator};
 use svrkit_core::{Clock, IdGenerator, PrincipalId};
-use svrkit_runtime::{EpochClock, OsIdGenerator};
 
 use crate::error::PgError;
 use crate::schema::PgSchema;

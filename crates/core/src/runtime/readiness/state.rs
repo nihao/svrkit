@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-use svrkit_core::EpochMs;
+use crate::EpochMs;
 
 /// Default interval between periodic readiness probe refreshes.
 pub const DEFAULT_READINESS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
@@ -111,7 +111,7 @@ impl ReadinessCode {
         }
     }
 
-    #[cfg(feature = "tokio")]
+    #[cfg(feature = "rt")]
     pub(super) const fn from_u8(raw: u8) -> Self {
         match raw {
             0 => Self::Ready,
@@ -188,7 +188,7 @@ struct ProbeEntry {
 
 /// Atomic-cacheable summary of probe states so [`super::ReadinessRegistry::snapshot`] executes
 /// 100% lock-free on the hot path while remaining exact on staleness expiry.
-#[cfg(feature = "tokio")]
+#[cfg(feature = "rt")]
 #[derive(Debug, Clone, Copy)]
 pub(super) struct AtomicSnapshotSummary {
     pub base_code: ReadinessCode,
@@ -352,7 +352,7 @@ impl ReadinessState {
         self.snapshot(now, shutting_down).ready
     }
 
-    #[cfg(feature = "tokio")]
+    #[cfg(feature = "rt")]
     pub(super) fn atomic_summary(&self) -> AtomicSnapshotSummary {
         let mut worst_critical: Option<ReadinessCode> = None;
         let mut any_non_critical_unhealthy = false;

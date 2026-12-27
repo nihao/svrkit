@@ -6,8 +6,8 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use svrkit_core::runtime::{EpochClock, ShutdownSignal, clamp_timer_duration};
 use svrkit_core::{Clock as _, DiagnosticRedactor, EpochMs, RetryClass, SafeDiagnostic};
-use svrkit_runtime::{EpochClock, ShutdownSignal, clamp_timer_duration};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 
@@ -682,7 +682,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use svrkit_runtime::Lifecycle;
+    use svrkit_core::runtime::Lifecycle;
 
     use crate::model::{OutboxJobSpec, OutboxStatus, OutboxTopic, decide_outbox_failure};
 

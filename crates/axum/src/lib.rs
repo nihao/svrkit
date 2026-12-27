@@ -19,7 +19,7 @@
 //! use axum::Router;
 //! use axum::routing::get;
 //! use svrkit_axum::{HttpPolicyConfig, RouterPolicyExt as _};
-//! use svrkit_runtime::{Lifecycle, ReadinessRegistry};
+//! use svrkit_core::runtime::{Lifecycle, ReadinessRegistry};
 //!
 //! let lifecycle = Lifecycle::default();
 //! let registry = ReadinessRegistry::new(lifecycle.signal());

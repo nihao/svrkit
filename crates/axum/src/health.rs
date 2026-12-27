@@ -8,8 +8,8 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
 use svrkit_core::ApplicationError;
+use svrkit_core::runtime::ReadinessRegistry;
 use svrkit_http::ProblemPolicy;
-use svrkit_runtime::ReadinessRegistry;
 
 use crate::response::ApiError;
 
@@ -267,7 +267,7 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
     use serde_json::Value;
-    use svrkit_runtime::{EpochClock, Lifecycle, ReadinessRegistry};
+    use svrkit_core::runtime::{EpochClock, Lifecycle, ReadinessRegistry};
     use tower::ServiceExt as _;
 
     use crate::headers::{HEADER_CORRELATION_ID, PROBLEM_JSON_CONTENT_TYPE};
