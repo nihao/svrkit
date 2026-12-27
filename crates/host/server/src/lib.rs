@@ -2,7 +2,7 @@
 //! Hardened HTTP/1.1 + HTTP/2 Axum server host and bootstrap context.
 //!
 //! Runtime primitives (`Lifecycle`, `ShutdownSignal`, `ReadinessRegistry`, `TaskSupervisor`,
-//! `telemetry`, `tls`) live in `svrkit-runtime`, and standard `/health/live` & `/health/ready`
+//! `telemetry`) live in `svrkit-runtime`, and standard `/health/live` & `/health/ready`
 //! routes live in `svrkit-axum::health`.
 
 pub mod config;
@@ -18,8 +18,8 @@ pub use config::{
     DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE, DEFAULT_HTTP2_INITIAL_STREAM_WINDOW_SIZE,
     DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL, DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT,
     DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS, DEFAULT_HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS,
-    MIN_HTTP1_MAX_BUF_SIZE, ServerConfig,
+    MIN_HTTP1_MAX_BUF_SIZE, RuntimeEnv, ServerConfig,
 };
-pub use server::{Server, ServerError};
+pub use server::{BoxError, Server, ServerError};
 pub use shutdown::{GRACEFUL_SHUTDOWN_TIMEOUT, ServeError, serve_with_graceful_shutdown};
-pub use startup::{ServerParts, StartupContext};
+pub use startup::{RuntimeScope, ServerParts, StartupContext};

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use svrkit_runtime::{
     DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, ProbeCriticality, ReadinessCode,
-    ShutdownListener, TaskSupervisionError,
+    ShutdownListener, TaskSupervisionError, TelemetryConfig, TracingInitError, try_init_tracing,
 };
 
 use crate::config::{MIN_HTTP1_MAX_BUF_SIZE, ServerConfig};
@@ -22,10 +22,14 @@ use crate::shutdown::{
 };
 use crate::startup::{ServerParts, StartupContext};
 
+/// Erased sendable error type used as the default error parameter for [`ServerError`] and
+/// [`ServerParts`].
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
 /// Errors returned by [`Server::run`], [`Server::run_with_shutdown`],
 /// [`Server::serve_with_shutdown`], and [`Server::serve`].
 #[derive(Debug, thiserror::Error)]
-pub enum ServerError<E = String> {
+pub enum ServerError<E = BoxError> {
     #[error("server builder failed: {0}")]
     Build(E),
     #[error(
@@ -44,6 +48,8 @@ pub enum ServerError<E = String> {
     Task(#[from] TaskSupervisionError<E>),
     #[error("background tasks timed out after {timeout_secs}s during shutdown")]
     CleanupTimeout { timeout_secs: u64 },
+    #[error("resource close hooks timed out after {timeout_secs}s during shutdown")]
+    CloseTimeout { timeout_secs: u64 },
 }
 
 /// High-level HTTP server orchestrating bootstrap, fail-fast initial
@@ -57,11 +63,14 @@ pub struct Server {
     bind: SocketAddr,
     drain_timeout: Duration,
     cleanup_timeout: Option<Duration>,
+    close_timeout: Option<Duration>,
     readiness_refresh_interval: Duration,
     readiness_max_age: Duration,
+    telemetry: TelemetryConfig,
     protocol_limits: ProtocolLimits,
     before_drain: Vec<ShutdownHook>,
     after_drain: Vec<ShutdownHook>,
+    on_close: Vec<ShutdownHook>,
 }
 
 impl fmt::Debug for Server {
@@ -70,6 +79,7 @@ impl fmt::Debug for Server {
             .field("bind", &self.bind)
             .field("drain_timeout", &self.drain_timeout)
             .field("cleanup_timeout", &self.cleanup_timeout)
+            .field("close_timeout", &self.close_timeout)
             .field(
                 "readiness_refresh_interval",
                 &self.readiness_refresh_interval,
@@ -78,6 +88,7 @@ impl fmt::Debug for Server {
             .field("protocol_limits", &self.protocol_limits)
             .field("before_drain_len", &self.before_drain.len())
             .field("after_drain_len", &self.after_drain.len())
+            .field("on_close_len", &self.on_close.len())
             .finish()
     }
 }
@@ -91,11 +102,14 @@ impl Server {
             bind,
             drain_timeout: GRACEFUL_SHUTDOWN_TIMEOUT,
             cleanup_timeout: None,
+            close_timeout: None,
             readiness_refresh_interval: DEFAULT_READINESS_REFRESH_INTERVAL,
             readiness_max_age: DEFAULT_READINESS_MAX_AGE,
+            telemetry: TelemetryConfig::default(),
             protocol_limits: ProtocolLimits::default(),
             before_drain: Vec::new(),
             after_drain: Vec::new(),
+            on_close: Vec::new(),
         }
     }
 
@@ -106,8 +120,26 @@ impl Server {
         if let Some(cleanup) = config.cleanup_timeout() {
             server = server.with_cleanup_timeout(cleanup);
         }
+        if let Some(close) = config.close_timeout() {
+            server = server.with_close_timeout(close);
+        }
+        server.telemetry = config.resolved_telemetry();
         server.protocol_limits = config.protocol_limits();
         Ok(server)
+    }
+
+    /// Overrides the [`TelemetryConfig`] used by [`Server::init_tracing`].
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: TelemetryConfig) -> Self {
+        self.telemetry = telemetry;
+        self
+    }
+
+    /// Explicitly and idempotently initializes the global `tracing` subscriber using this server's
+    /// resolved [`TelemetryConfig`] (`Compact` in dev/test, `Json` in production).
+    pub fn init_tracing(self) -> Result<Self, TracingInitError> {
+        let _ = try_init_tracing(&self.telemetry)?;
+        Ok(self)
     }
 
     /// Overrides the graceful connection drain timeout (also used as the default cleanup timeout
@@ -122,10 +154,20 @@ impl Server {
     /// `supervisor.join_all()`.
     ///
     /// When omitted, defaults to `drain_timeout`, giving an explicit worst-case total shutdown
-    /// budget of `drain_timeout + cleanup_timeout`.
+    /// budget of `drain_timeout + cleanup_timeout + close_timeout`.
     #[must_use]
     pub const fn with_cleanup_timeout(mut self, timeout: Duration) -> Self {
         self.cleanup_timeout = Some(timeout);
+        self
+    }
+
+    /// Overrides the Stage 4 resource teardown timeout covering LIFO `on_close` hooks after all
+    /// supervised workers have exited.
+    ///
+    /// When omitted, defaults to `cleanup_timeout` (which itself defaults to `drain_timeout`).
+    #[must_use]
+    pub const fn with_close_timeout(mut self, timeout: Duration) -> Self {
+        self.close_timeout = Some(timeout);
         self
     }
 
@@ -227,6 +269,19 @@ impl Server {
         self
     }
 
+    /// Appends a server-level Stage 4 `on_close` hook executed AFTER HTTP drain AND AFTER
+    /// `supervisor.join_all()` finishes, in deterministic LIFO order (`ServerParts` reverse ->
+    /// `StartupContext` reverse -> `Server` reverse).
+    #[must_use]
+    pub fn with_on_close<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.on_close.push(box_shutdown_hook(hook));
+        self
+    }
+
     /// Serves a stateless Axum [`axum::Router`] directly with OS signal listeners and graceful
     /// shutdown, without requiring a custom build closure or manual
     /// [`svrkit_runtime::TaskSupervisor`].
@@ -287,16 +342,40 @@ impl Server {
         );
         let lifecycle = Arc::clone(&ctx.lifecycle);
         let readiness = ctx.readiness.clone();
+        let ctx_on_close = ctx.on_close_handle();
+        let cleanup_timeout = self.cleanup_timeout.unwrap_or(self.drain_timeout);
+        let close_timeout = self.close_timeout.unwrap_or(cleanup_timeout);
 
         let ServerParts {
             router,
             mut supervisor,
             before_drain: build_before_drain,
             after_drain: build_after_drain,
+            on_close: build_on_close,
         } = match build(ctx).await {
             Ok(parts) => parts,
             Err(err) => {
                 lifecycle.begin_shutdown();
+                let mut hooks = self.on_close;
+                if let Ok(mut registered) = ctx_on_close.lock() {
+                    hooks.append(&mut registered);
+                }
+                hooks.reverse();
+                if !hooks.is_empty() {
+                    let close_deadline = svrkit_runtime::checked_deadline(
+                        tokio::time::Instant::now(),
+                        close_timeout,
+                    );
+                    if tokio::time::timeout_at(close_deadline, run_shutdown_hooks(hooks))
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!(
+                            timeout_secs = close_timeout.as_secs(),
+                            "on_close hooks timed out while rolling back failed startup"
+                        );
+                    }
+                }
                 return Err(ServerError::Build(err));
             }
         };
@@ -310,6 +389,15 @@ impl Server {
         let mut after_drain = self.after_drain;
         after_drain.extend(build_after_drain);
         after_drain.reverse();
+
+        // Stage 4 `on_close` runs in deterministic LIFO teardown order AFTER `supervisor.join_all()`:
+        // parts hooks (reverse) -> startup-context hooks (reverse) -> server hooks (reverse).
+        let mut on_close = self.on_close;
+        if let Ok(mut registered) = ctx_on_close.lock() {
+            on_close.append(&mut registered);
+        }
+        on_close.extend(build_on_close);
+        on_close.reverse();
 
         let early_exit_fired = Arc::new(AtomicBool::new(false));
         let early_exit_flag = Arc::clone(&early_exit_fired);
@@ -420,7 +508,6 @@ impl Server {
 
         lifecycle.begin_shutdown();
 
-        let cleanup_timeout = self.cleanup_timeout.unwrap_or(self.drain_timeout);
         let cleanup_deadline =
             svrkit_runtime::checked_deadline(tokio::time::Instant::now(), cleanup_timeout);
         let cleanup_outcome: Result<Result<(), TaskSupervisionError<E>>, ServerError<E>> =
@@ -443,6 +530,25 @@ impl Server {
                 }
             };
 
+        let close_outcome: Result<(), ServerError<E>> = if on_close.is_empty() {
+            Ok(())
+        } else {
+            let close_deadline =
+                svrkit_runtime::checked_deadline(tokio::time::Instant::now(), close_timeout);
+            match tokio::time::timeout_at(close_deadline, run_shutdown_hooks(on_close)).await {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    tracing::warn!(
+                        timeout_secs = close_timeout.as_secs(),
+                        "Stage 4 on_close hooks timed out during shutdown"
+                    );
+                    Err(ServerError::CloseTimeout {
+                        timeout_secs: close_timeout.as_secs(),
+                    })
+                }
+            }
+        };
+
         if early_exit_fired.load(Ordering::Acquire)
             && let Ok(Err(task_err)) = cleanup_outcome
         {
@@ -458,6 +564,7 @@ impl Server {
 
         serve_result?;
         cleanup_outcome??;
+        close_outcome?;
         Ok(())
     }
 }

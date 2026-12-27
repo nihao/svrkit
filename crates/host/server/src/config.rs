@@ -4,9 +4,16 @@ use std::net::{AddrParseError, SocketAddr};
 use std::time::Duration;
 
 use serde::Deserialize;
+use svrkit_config::{
+    ConfigIssues, ValidateConfig, require_non_zero_duration_ms,
+    require_optional_non_zero_duration_ms,
+};
+use svrkit_runtime::TelemetryConfig;
 
 use crate::server::Server;
 use crate::shutdown::{GRACEFUL_SHUTDOWN_TIMEOUT, ProtocolLimits};
+
+pub use svrkit_config::RuntimeEnv;
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
 const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 30_000;
@@ -76,12 +83,18 @@ const fn default_http2_initial_connection_window_size() -> u32 {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
+    #[serde(default)]
+    env: RuntimeEnv,
+    #[serde(default)]
+    telemetry: TelemetryConfig,
     #[serde(default = "default_bind_addr")]
     bind: String,
     #[serde(default = "default_drain_timeout_ms")]
     drain_timeout_ms: u64,
     #[serde(default)]
     cleanup_timeout_ms: Option<u64>,
+    #[serde(default)]
+    close_timeout_ms: Option<u64>,
     #[serde(default = "default_http1_header_read_timeout_ms")]
     http1_header_read_timeout_ms: u64,
     #[serde(default = "default_http1_max_buf_size")]
@@ -103,9 +116,12 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            env: RuntimeEnv::default(),
+            telemetry: TelemetryConfig::default(),
             bind: default_bind_addr(),
             drain_timeout_ms: DEFAULT_DRAIN_TIMEOUT_MS,
             cleanup_timeout_ms: None,
+            close_timeout_ms: None,
             http1_header_read_timeout_ms: default_http1_header_read_timeout_ms(),
             http1_max_buf_size: DEFAULT_HTTP1_MAX_BUF_SIZE,
             http2_max_concurrent_streams: DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS,
@@ -132,6 +148,20 @@ impl ServerConfig {
         }
     }
 
+    /// Overrides the deployment [`RuntimeEnv`] (`development`, `test`, `production`).
+    #[must_use]
+    pub const fn with_env(mut self, env: RuntimeEnv) -> Self {
+        self.env = env;
+        self
+    }
+
+    /// Overrides the embedded [`TelemetryConfig`] used by [`Server::init_tracing`].
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: TelemetryConfig) -> Self {
+        self.telemetry = telemetry;
+        self
+    }
+
     /// Overrides the TCP socket bind address string (for example `"0.0.0.0:8080"`).
     #[must_use]
     pub fn with_bind_addr(mut self, bind: impl Into<String>) -> Self {
@@ -150,6 +180,14 @@ impl ServerConfig {
     #[must_use]
     pub fn with_cleanup_timeout(mut self, timeout: Duration) -> Self {
         self.cleanup_timeout_ms = Some(duration_to_ms_u64(timeout));
+        self
+    }
+
+    /// Overrides the Stage 4 resource close timeout covering LIFO `on_close` hooks after all
+    /// supervised workers have exited.
+    #[must_use]
+    pub fn with_close_timeout(mut self, timeout: Duration) -> Self {
+        self.close_timeout_ms = Some(duration_to_ms_u64(timeout));
         self
     }
 
@@ -210,6 +248,27 @@ impl ServerConfig {
         self
     }
 
+    /// Returns the configured [`RuntimeEnv`].
+    #[must_use]
+    pub const fn env(&self) -> RuntimeEnv {
+        self.env
+    }
+
+    /// Returns the raw configured [`TelemetryConfig`].
+    #[must_use]
+    pub const fn telemetry(&self) -> &TelemetryConfig {
+        &self.telemetry
+    }
+
+    /// Returns a [`TelemetryConfig`] with any unset [`svrkit_runtime::LogFormat`] resolved from
+    /// [`Self::env`] (`Json` in production, `Compact` in development/test).
+    #[must_use]
+    pub fn resolved_telemetry(&self) -> TelemetryConfig {
+        self.telemetry
+            .clone()
+            .resolve_for_production(self.env.is_production())
+    }
+
     /// Returns the raw configured bind address string.
     #[must_use]
     pub fn bind_addr(&self) -> &str {
@@ -236,6 +295,15 @@ impl ServerConfig {
     #[must_use]
     pub const fn cleanup_timeout(&self) -> Option<Duration> {
         match self.cleanup_timeout_ms {
+            Some(ms) if ms > 0 => Some(Duration::from_millis(ms)),
+            _ => None,
+        }
+    }
+
+    /// Returns the optional Stage 4 resource close [`Duration`] (`None` if unset or zero).
+    #[must_use]
+    pub const fn close_timeout(&self) -> Option<Duration> {
+        match self.close_timeout_ms {
             Some(ms) if ms > 0 => Some(Duration::from_millis(ms)),
             _ => None,
         }
@@ -339,5 +407,33 @@ impl ServerConfig {
     /// Builds a configured [`Server`] from this config slice.
     pub fn into_server(&self) -> Result<Server, AddrParseError> {
         Server::from_config(self)
+    }
+}
+
+impl ValidateConfig for ServerConfig {
+    fn validate(&self, issues: &mut ConfigIssues) {
+        if let Err(err) = self.parse_bind_addr() {
+            issues.push("server.bind", err);
+        }
+        let _ = issues.record(
+            "server.drain_timeout_ms",
+            require_non_zero_duration_ms("server", "drain_timeout_ms", self.drain_timeout_ms),
+        );
+        let _ = issues.record(
+            "server.cleanup_timeout_ms",
+            require_optional_non_zero_duration_ms(
+                "server",
+                "cleanup_timeout_ms",
+                self.cleanup_timeout_ms,
+            ),
+        );
+        let _ = issues.record(
+            "server.close_timeout_ms",
+            require_optional_non_zero_duration_ms(
+                "server",
+                "close_timeout_ms",
+                self.close_timeout_ms,
+            ),
+        );
     }
 }
