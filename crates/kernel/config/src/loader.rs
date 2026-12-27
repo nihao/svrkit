@@ -13,8 +13,12 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 
+use super::de::{ConfigDeError, ConfigValue};
+#[cfg(feature = "dotenv")]
+use super::env::{merged_env_lookup, read_dotenv_default, read_dotenv_file};
 use super::os_env_lookup;
 use super::template::{ConfigTemplateError, try_expand_env_template};
+use super::validation::{ConfigValidationError, ValidateConfig};
 
 /// Origin of the raw TOML document resolved by [`TomlConfigLoader`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,8 +73,10 @@ pub enum ConfigLoadError {
     TomlSchema {
         source_desc: ConfigSource,
         #[source]
-        source: Box<toml::de::Error>,
+        source: ConfigDeError,
     },
+    #[error(transparent)]
+    Validation(#[from] ConfigValidationError),
     #[cfg(feature = "dotenv")]
     #[error("failed to load `.env` file: {0}")]
     Dotenv(#[from] crate::env::DotenvLoadError),
@@ -170,22 +176,65 @@ where
     T: DeserializeOwned,
     F: Fn(&str) -> Result<Option<String>, ConfigTemplateError>,
 {
-    let mut ast: toml::Value =
+    let ast: toml::Value =
         toml::from_str(raw_toml).map_err(|source| ConfigLoadError::TomlSyntax {
             source_desc: source_desc.clone(),
             source: Box::new(source),
         })?;
-    try_interpolate_toml_value(&mut ast, lookup).map_err(|source| {
+    let interpolated = ConfigValue::from_toml_and_interpolate(ast, lookup).map_err(|source| {
         ConfigLoadError::Interpolation {
             source_desc: source_desc.clone(),
             source: Box::new(source),
         }
     })?;
-    ast.try_into()
+    interpolated
+        .deserialize_into()
         .map_err(|source| ConfigLoadError::TomlSchema {
             source_desc,
-            source: Box::new(source),
+            source,
         })
+}
+
+/// One-line configuration loader: resolves TOML (`APP_CONFIG` env override -> `default_path` ->
+/// `embedded_toml`), merges optional `.env` in read-only memory without mutating process
+/// environment variables (when the `dotenv` feature is active; precedence: OS Env > `.env` > TOML
+/// default), expands `${...}` placeholders with scalar coercion, deserializes `T`, and runs
+/// [`ValidateConfig::validate_all`].
+pub fn load_toml<T>(
+    default_path: impl AsRef<Path>,
+    embedded_toml: &str,
+) -> Result<T, ConfigLoadError>
+where
+    T: DeserializeOwned + ValidateConfig,
+{
+    let loader = TomlConfigLoader::new("embedded.toml", embedded_toml)
+        .with_default_path(default_path.as_ref())
+        .with_env_override_var("APP_CONFIG");
+    #[cfg(feature = "dotenv")]
+    {
+        loader.load_validated_with_dotenv()
+    }
+    #[cfg(not(feature = "dotenv"))]
+    {
+        loader.load_validated()
+    }
+}
+
+/// Hermetic one-line configuration loader for tests: parses `raw_toml` against `vars`,
+/// deserializes `T` with scalar-aware interpolation, and runs [`ValidateConfig::validate_all`].
+pub fn load_toml_with_map<T, K, V, S>(
+    raw_toml: &str,
+    vars: &HashMap<K, V, S>,
+) -> Result<T, ConfigLoadError>
+where
+    T: DeserializeOwned + ValidateConfig,
+    K: Borrow<str> + Eq + Hash,
+    V: AsRef<str>,
+    S: BuildHasher,
+{
+    let cfg: T = parse_toml_with_map(raw_toml, vars)?;
+    cfg.validate_all()?;
+    Ok(cfg)
 }
 
 /// Declarative loader implementing the config-first resolution hierarchy:
@@ -205,6 +254,8 @@ pub struct TomlConfigLoader<'a> {
     default_path: Option<PathBuf>,
     env_override_var: Option<String>,
     explicit_path: Option<PathBuf>,
+    #[cfg(feature = "dotenv")]
+    dotenv_path: Option<PathBuf>,
 }
 
 impl<'a> TomlConfigLoader<'a> {
@@ -217,6 +268,8 @@ impl<'a> TomlConfigLoader<'a> {
             default_path: None,
             env_override_var: None,
             explicit_path: None,
+            #[cfg(feature = "dotenv")]
+            dotenv_path: None,
         }
     }
 
@@ -240,6 +293,15 @@ impl<'a> TomlConfigLoader<'a> {
     #[must_use]
     pub fn with_explicit_path(mut self, path: Option<&Path>) -> Self {
         self.explicit_path = path.map(Path::to_path_buf);
+        self
+    }
+
+    /// Sets an explicit `.env` file path for read-only in-memory credential merging (without
+    /// mutating process environment variables).
+    #[cfg(feature = "dotenv")]
+    #[must_use]
+    pub fn with_dotenv_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.dotenv_path = Some(path.into());
         self
     }
 
@@ -286,14 +348,40 @@ impl<'a> TomlConfigLoader<'a> {
         self.load_with_source().map(|(cfg, _)| cfg)
     }
 
-    /// Loads `.env` credentials (if present) and then resolves + interpolates the TOML config.
+    /// Loads and validates configuration using process environment variables.
+    pub fn load_validated<T: DeserializeOwned + ValidateConfig>(
+        &self,
+    ) -> Result<T, ConfigLoadError> {
+        let cfg: T = self.load_from_env()?;
+        cfg.validate_all()?;
+        Ok(cfg)
+    }
+
+    /// Reads optional `.env` credentials into an in-memory read-only lookup table (precedence:
+    /// OS Env > `.env` > TOML defaults, **zero** `setenv` mutation) and resolves + interpolates
+    /// the TOML config.
     ///
     /// Missing `.env` is ignored; malformed or unreadable `.env` fails closed with
     /// [`ConfigLoadError::Dotenv`].
     #[cfg(feature = "dotenv")]
-    pub fn load_dotenv_and_env<T: DeserializeOwned>(&self) -> Result<T, ConfigLoadError> {
-        let _ = super::load_dotenv()?;
-        self.load_from_env()
+    pub fn load_with_dotenv<T: DeserializeOwned>(&self) -> Result<T, ConfigLoadError> {
+        let dotenv_map = match &self.dotenv_path {
+            Some(path) => read_dotenv_file(path)?,
+            None => read_dotenv_default()?,
+        };
+        let lookup = |key: &str| merged_env_lookup(dotenv_map.as_ref(), key);
+        self.try_load_with_lookup(&lookup).map(|(cfg, _)| cfg)
+    }
+
+    /// Reads optional `.env` credentials in read-only memory, loads the TOML config, and runs
+    /// [`ValidateConfig::validate_all`].
+    #[cfg(feature = "dotenv")]
+    pub fn load_validated_with_dotenv<T: DeserializeOwned + ValidateConfig>(
+        &self,
+    ) -> Result<T, ConfigLoadError> {
+        let cfg: T = self.load_with_dotenv()?;
+        cfg.validate_all()?;
+        Ok(cfg)
     }
 
     fn resolve_raw_toml<F>(

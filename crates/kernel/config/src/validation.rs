@@ -238,6 +238,22 @@ impl ConfigIssues {
     }
 }
 
+/// Uniform configuration validation contract aggregating all field issues into [`ConfigIssues`].
+///
+/// Implement on application and subsystem `*Config` structs to enable one-line loading +
+/// validation via `load_toml` / `TomlConfigLoader::load_validated`.
+pub trait ValidateConfig {
+    /// Records any configuration validation issues into `issues`.
+    fn validate(&self, issues: &mut ConfigIssues);
+
+    /// Validates `self` and returns all accumulated issues as a single [`ConfigValidationError`].
+    fn validate_all(&self) -> Result<(), ConfigValidationError> {
+        let mut issues = ConfigIssues::new();
+        self.validate(&mut issues);
+        issues.into_result()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
