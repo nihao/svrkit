@@ -2,10 +2,12 @@
 //! preconditions, idempotency, CORS, rate-limiting, security headers, conditional ETag/attachment,
 //! SSE backpressure/cancellation, CSRF/Origin guards, and body-lifetime concurrency budgets).
 
+use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
@@ -21,7 +23,7 @@ use svrkit_axum::headers::{HEADER_IDEMPOTENCY_KEY, PROBLEM_JSON_CONTENT_TYPE};
 use svrkit_axum::middleware::admission::ConcurrencyBudget;
 use svrkit_axum::middleware::{
     HttpMetricsCollector, RateLimitConfig, RateLimitKeyExtractor, RateLimiter,
-    SecurityHeadersConfig,
+    SecurityHeadersConfig, UNMATCHED_ROUTE_LABEL,
 };
 use svrkit_axum::observation::{
     HEADER_CORRELATION_ID, HEADER_REQUEST_ID, RequestCompletion, RequestContext,
@@ -385,7 +387,13 @@ async fn preconditions_and_policy_idempotency_extractors_work_without_task_local
 async fn rate_limiter_cors_security_headers_and_metrics_work_end_to_end()
 -> Result<(), Box<dyn std::error::Error>> {
     let metrics = Arc::new(HttpMetricsCollector::new());
-    let limiter = RateLimiter::new(RateLimitConfig::new(1, 0.01), RateLimitKeyExtractor::Global);
+    let limiter = RateLimiter::new(
+        RateLimitConfig::from_emission_interval(
+            Duration::from_secs(100),
+            NonZeroU32::new(1).ok_or("nonzero")?,
+        )?,
+        RateLimitKeyExtractor::Global,
+    );
     let cors = CorsPolicy::mcp(&["https://client.example".to_owned()]).build()?;
 
     let app = Router::new()
@@ -421,6 +429,7 @@ async fn rate_limiter_cors_security_headers_and_metrics_work_end_to_end()
         r1.headers().get(header::X_CONTENT_TYPE_OPTIONS),
         Some(&HeaderValue::from_static("nosniff"))
     );
+    let _ = to_bytes(r1.into_body(), 64).await?;
 
     let r2 = app
         .oneshot(
@@ -432,6 +441,7 @@ async fn rate_limiter_cors_security_headers_and_metrics_work_end_to_end()
         .await?;
     assert_problem_json(&r2, StatusCode::TOO_MANY_REQUESTS);
     assert!(r2.headers().contains_key(header::RETRY_AFTER));
+    let _ = to_bytes(r2.into_body(), 1024).await?;
 
     let snap = metrics.snapshot();
     assert_eq!(snap.requests_total, 2);
@@ -719,5 +729,131 @@ async fn streaming_body_holds_concurrency_slot_until_eof_or_drop()
     drop(sse_body);
     let _ = State::<()>(());
     let _ = Json::<Value>(json!({}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn dual_budget_metrics_guard_unmatched_collapse_and_end_of_body_latency()
+-> Result<(), Box<dyn std::error::Error>> {
+    let metrics = Arc::new(HttpMetricsCollector::new());
+    let lifecycle = svrkit_runtime::Lifecycle::default();
+    let readiness = svrkit_runtime::ReadinessRegistry::new(lifecycle.signal());
+    let _ = readiness.refresh_all().await;
+
+    let app = Router::new()
+        .route("/api/ping", get(|| async { "pong" }))
+        .route(
+            "/events",
+            get(|| async {
+                spawn_sse_response(SseConfig::with_capacity(2), |tx, cancel| async move {
+                    let _ = tx.send(SseFrame::data("hello")).await;
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                    let _ = tx.send(SseFrame::data("done")).await;
+                    drop(cancel);
+                })
+            }),
+        )
+        .with_health_routes("stage2a-test", "0.7.0", &readiness)
+        .with_http_policy(
+            HttpPolicyConfig::default()
+                .with_max_in_flight(Some(1))
+                .with_max_stream_subscriptions(Some(1))
+                .with_request_context(Some(
+                    RequestContextConfig::new()
+                        .with_http_trace(false)
+                        .with_hook(Arc::clone(&metrics) as Arc<dyn RequestContextHook>),
+                )),
+        );
+
+    // 1. Saturate stream budget (1/1) with an active SSE stream.
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/events")
+                .header(header::ACCEPT, "text/event-stream")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+
+    // While SSE body is still open, completion hook has NOT fired yet (end-of-body latency!).
+    assert_eq!(metrics.snapshot().requests_total, 0);
+
+    // Second SSE stream is rejected with 503 + Retry-After: 1.
+    let sse_shed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/events")
+                .header(header::ACCEPT, "text/event-stream")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(sse_shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let _ = to_bytes(sse_shed.into_body(), 1024).await?;
+
+    // Short REST endpoint STILL succeeds while stream budget is 100% saturated!
+    let ping = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/ping").body(Body::empty())?)
+        .await?;
+    assert_eq!(ping.status(), StatusCode::OK);
+    let _ = to_bytes(ping.into_body(), 64).await?;
+
+    // 2. Flood 50 distinct unmatched 404 attacker URIs -> all collapse to "__unmatched__".
+    for i in 0..50u32 {
+        let nf = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/attacker/probe-{i}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(nf.status(), StatusCode::NOT_FOUND);
+        let _ = to_bytes(nf.into_body(), 1024).await?;
+    }
+
+    // 3. Health probes are exempt from business route metrics counters.
+    let live = app
+        .clone()
+        .oneshot(Request::builder().uri("/health/live").body(Body::empty())?)
+        .await?;
+    assert_eq!(live.status(), StatusCode::OK);
+    let _ = to_bytes(live.into_body(), 1024).await?;
+
+    let ready = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health/ready")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(ready.status(), StatusCode::OK);
+    let _ = to_bytes(ready.into_body(), 1024).await?;
+
+    // 4. Consume SSE stream to EOF -> end-of-body latency recorded (>= 25ms)!
+    let sse_bytes = to_bytes(sse_resp.into_body(), 4096).await?;
+    assert!(sse_bytes.ends_with(b"data: done\n\n"));
+
+    let routes = metrics.route_snapshot();
+    assert!(!routes.contains_key("/health/live"));
+    assert!(!routes.contains_key("/health/ready"));
+    assert_eq!(routes.get("/api/ping").map(|r| r.requests), Some(1));
+    assert_eq!(
+        routes.get(UNMATCHED_ROUTE_LABEL).map(|r| r.status_4xx),
+        Some(50)
+    );
+    // No attacker URI leaked into route labels!
+    assert_eq!(routes.len(), 3); // "/api/ping", "/events", "__unmatched__"
+    let sse_route = routes.get("/events").ok_or("missing /events route")?;
+    assert_eq!(sse_route.requests, 2);
+    assert!(
+        sse_route.latency_ms_max >= 25,
+        "expected end-of-body latency >= 25ms, got {}ms",
+        sse_route.latency_ms_max
+    );
     Ok(())
 }

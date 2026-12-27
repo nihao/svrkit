@@ -21,10 +21,13 @@ use svrkit_runtime::ReadinessRegistry;
 use svrkit_tower::{CorsLayer, RequestContextConfig, SecurityHeadersConfig, SecurityHeadersLayer};
 
 use crate::health::health_router;
-use crate::middleware::admission::ConcurrencyBudget;
+use crate::middleware::admission::{
+    ConcurrencyBudget, RequestConcurrencyBudget, StreamSubscriptionBudget,
+};
 use crate::middleware::limits::apply_global_concurrency_budget_layer;
 use crate::middleware::{
     RateLimitLayer, RateLimiter, apply_body_limit_layer, apply_concurrency_budget_layer,
+    apply_dual_concurrency_budget_layer, apply_stream_concurrency_budget_layer,
     apply_timeout_layer, with_problem_fallbacks,
 };
 use crate::observation::with_request_context;
@@ -32,8 +35,10 @@ use crate::request::{IdempotencyMismatchPolicyLayer, IdempotencyPolicyLayer};
 
 /// Default maximum request body size (`1 MiB`).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
-/// Default global maximum in-flight concurrent requests (`512`).
+/// Default global maximum in-flight short requests (`512`).
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 512;
+/// Default global maximum concurrent long-lived SSE / MCP stream subscriptions (`256`).
+pub const DEFAULT_MAX_STREAM_SUBSCRIPTIONS: usize = 256;
 /// Default per-request time-to-response-headers timeout duration (`15s`).
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default HTTP status returned on request timeout (`408 Request Timeout`).
@@ -47,6 +52,7 @@ pub const DEFAULT_TIMEOUT_STATUS: StatusCode = StatusCode::REQUEST_TIMEOUT;
 pub struct HttpPolicyConfig {
     max_body_bytes: Option<usize>,
     max_in_flight: Option<usize>,
+    max_stream_subscriptions: Option<usize>,
     request_timeout: Option<(StatusCode, Duration)>,
     cors: Option<CorsLayer>,
     security_headers: Option<SecurityHeadersConfig>,
@@ -62,6 +68,7 @@ impl Default for HttpPolicyConfig {
         Self {
             max_body_bytes: Some(DEFAULT_MAX_BODY_BYTES),
             max_in_flight: Some(DEFAULT_MAX_IN_FLIGHT),
+            max_stream_subscriptions: Some(DEFAULT_MAX_STREAM_SUBSCRIPTIONS),
             request_timeout: Some((DEFAULT_TIMEOUT_STATUS, DEFAULT_REQUEST_TIMEOUT)),
             cors: None,
             security_headers: Some(SecurityHeadersConfig::default()),
@@ -87,6 +94,7 @@ impl HttpPolicyConfig {
         Self {
             max_body_bytes: None,
             max_in_flight: None,
+            max_stream_subscriptions: None,
             request_timeout: None,
             cors: None,
             security_headers: None,
@@ -105,11 +113,22 @@ impl HttpPolicyConfig {
         self
     }
 
-    /// Configures or disables (`None`) the global in-flight concurrency guardrail
+    /// Configures or disables (`None`) the global short-request in-flight concurrency guardrail
     /// (`/health/live` and `/health/ready` are always exempt).
     #[must_use]
     pub const fn with_max_in_flight(mut self, max_in_flight: Option<usize>) -> Self {
         self.max_in_flight = max_in_flight;
+        self
+    }
+
+    /// Configures or disables (`None`) the dedicated [`StreamSubscriptionBudget`] isolating
+    /// long-lived SSE / MCP streams from short request-response endpoints.
+    #[must_use]
+    pub const fn with_max_stream_subscriptions(
+        mut self,
+        max_stream_subscriptions: Option<usize>,
+    ) -> Self {
+        self.max_stream_subscriptions = max_stream_subscriptions;
         self
     }
 
@@ -214,6 +233,11 @@ impl HttpPolicyConfig {
     }
 
     #[must_use]
+    pub const fn max_stream_subscriptions(&self) -> Option<usize> {
+        self.max_stream_subscriptions
+    }
+
+    #[must_use]
     pub const fn request_timeout(&self) -> Option<(StatusCode, Duration)> {
         self.request_timeout
     }
@@ -268,6 +292,24 @@ where
         acquire_timeout: Option<Duration>,
     ) -> Self;
 
+    /// Applies a dual-budget ([`RequestConcurrencyBudget`] + [`StreamSubscriptionBudget`])
+    /// admission layer isolating short requests from long-lived streams.
+    #[must_use]
+    fn with_dual_concurrency_budget(
+        self,
+        request_budget: RequestConcurrencyBudget,
+        stream_budget: StreamSubscriptionBudget,
+        acquire_timeout: Option<Duration>,
+    ) -> Self;
+
+    /// Applies a stream-only [`StreamSubscriptionBudget`] admission layer for SSE/MCP sub-routers.
+    #[must_use]
+    fn with_stream_concurrency_budget(
+        self,
+        stream_budget: StreamSubscriptionBudget,
+        acquire_timeout: Option<Duration>,
+    ) -> Self;
+
     /// Mounts standard `/health/live` and `/health/ready` endpoints onto this router.
     #[must_use]
     fn with_health_routes(
@@ -301,7 +343,11 @@ where
             router = router.layer(RateLimitLayer::new(limiter));
         }
         if let Some(max_in_flight) = policy.max_in_flight {
-            router = apply_global_concurrency_budget_layer(router, max_in_flight);
+            router = apply_global_concurrency_budget_layer(
+                router,
+                max_in_flight,
+                policy.max_stream_subscriptions,
+            );
         }
         if let Some(cors) = policy.cors {
             router = router.layer(cors);
@@ -338,6 +384,23 @@ where
         acquire_timeout: Option<Duration>,
     ) -> Self {
         apply_concurrency_budget_layer(self, budget, acquire_timeout)
+    }
+
+    fn with_dual_concurrency_budget(
+        self,
+        request_budget: RequestConcurrencyBudget,
+        stream_budget: StreamSubscriptionBudget,
+        acquire_timeout: Option<Duration>,
+    ) -> Self {
+        apply_dual_concurrency_budget_layer(self, request_budget, stream_budget, acquire_timeout)
+    }
+
+    fn with_stream_concurrency_budget(
+        self,
+        stream_budget: StreamSubscriptionBudget,
+        acquire_timeout: Option<Duration>,
+    ) -> Self {
+        apply_stream_concurrency_budget_layer(self, stream_budget, acquire_timeout)
     }
 
     fn with_health_routes(

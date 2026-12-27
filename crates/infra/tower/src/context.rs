@@ -5,11 +5,12 @@ use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
-use http::{HeaderMap, HeaderName};
+use bytes::Bytes;
+use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, header};
 use svrkit_core::{
     ApplicationError, DiagnosticRedactor, EpochMs, ErrorKind, IdGenerator, SafeDiagnosticError,
 };
-use svrkit_http::{ProblemPolicy, ProblemRenderOptions, TraceIds};
+use svrkit_http::{ProblemPolicy, ProblemRenderOptions, TraceIds, render_problem_with_options};
 use uuid::Uuid;
 
 /// Standard correlation identifier header name.
@@ -20,6 +21,80 @@ pub const HEADER_REQUEST_ID: &str = "x-request-id";
 pub const PROBLEM_JSON_CONTENT_TYPE: &str = "application/problem+json";
 /// Maximum accepted byte length for incoming request or correlation IDs.
 pub const MAX_CORRELATION_ID_LEN: usize = 128;
+/// Constant low-cardinality route label assigned to unmatched (`404`) requests.
+pub const UNMATCHED_ROUTE_LABEL: &str = "__unmatched__";
+/// Standard liveness probe endpoint path.
+pub const HEALTH_LIVE_PATH: &str = "/health/live";
+/// Standard readiness probe endpoint path.
+pub const HEALTH_READY_PATH: &str = "/health/ready";
+
+const FALLBACK_PROBLEM_BODY: &[u8] =
+    br#"{"status":500,"title":"Internal Server Error","detail":"failed to serialize problem response"}"#;
+
+/// Returns `true` when `path` is a standard `/health/live` or `/health/ready` probe path.
+#[must_use]
+pub fn is_health_probe_path(path: &str) -> bool {
+    matches!(path, HEALTH_LIVE_PATH | HEALTH_READY_PATH)
+}
+
+/// Returns `true` when `(method, path)` is a standard `GET`/`HEAD` liveness or readiness probe.
+#[must_use]
+pub fn is_exempt_health_probe(method: &Method, path: &str) -> bool {
+    matches!(*method, Method::GET | Method::HEAD) && is_health_probe_path(path)
+}
+
+/// Renders an RFC 9457 Problem Details HTTP [`Response`] using any [`ProblemPolicy`] and
+/// [`RequestContext`] already present in `extensions`, attaching [`DiagnosticErrorExtension`] so
+/// an outer [`crate::RequestContextLayer`] can re-render and record [`ProblemObservation`].
+pub(crate) fn render_problem_response<ResBody>(
+    app_error: ApplicationError,
+    extensions: &Extensions,
+    no_store: bool,
+    extra_headers: &[(HeaderName, HeaderValue)],
+) -> Response<ResBody>
+where
+    ResBody: From<Bytes>,
+{
+    let policy = extensions
+        .get::<ProblemPolicy>()
+        .cloned()
+        .unwrap_or_default();
+    let trace = extensions.get::<RequestContext>().map_or_else(
+        || TraceIds::new(String::new()),
+        RequestContext::to_trace_ids,
+    );
+    let options = ProblemRenderOptions::new();
+    let doc = render_problem_with_options(&app_error, &trace, &policy, &options);
+    let (status, body_bytes) = match serde_json::to_vec(&doc) {
+        Ok(vec) => (doc.http_status(), Bytes::from(vec)),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Bytes::from_static(FALLBACK_PROBLEM_BODY),
+        ),
+    };
+
+    let mut response = Response::new(ResBody::from(body_bytes));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(PROBLEM_JSON_CONTENT_TYPE),
+    );
+    if no_store {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    for (name, value) in extra_headers {
+        response.headers_mut().insert(name.clone(), value.clone());
+    }
+    response
+        .extensions_mut()
+        .insert(DiagnosticErrorExtension::from_application_error(
+            Arc::new(app_error),
+            options,
+        ));
+    response
+}
 
 /// Validates and trims an incoming request/correlation identifier.
 ///

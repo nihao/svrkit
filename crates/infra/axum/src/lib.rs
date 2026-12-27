@@ -55,8 +55,8 @@ pub use response::{
     ReplyWithEtag, project_idempotent_execution,
 };
 pub use routing::{
-    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IN_FLIGHT, DEFAULT_REQUEST_TIMEOUT, DEFAULT_TIMEOUT_STATUS,
-    HttpPolicyConfig, RouterPolicyExt,
+    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_STREAM_SUBSCRIPTIONS,
+    DEFAULT_REQUEST_TIMEOUT, DEFAULT_TIMEOUT_STATUS, HttpPolicyConfig, RouterPolicyExt,
 };
 pub use webhook::{
     DEFAULT_MAX_WEBHOOK_BODY_BYTES, VerifiedWebhook, WebhookVerifyConfig, WebhookVerifyLayer,
