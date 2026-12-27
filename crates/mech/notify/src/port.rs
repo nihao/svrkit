@@ -108,3 +108,69 @@ impl ChannelRouter {
         channel.send(message).await
     }
 }
+
+impl core::fmt::Debug for ChannelRouter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let routes: Vec<(&str, &str)> = self
+            .routes
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.provider_name()))
+            .collect();
+        f.debug_struct("ChannelRouter")
+            .field("routes", &routes)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use svrkit_core::EpochMs;
+
+    use super::*;
+
+    struct MemoryChannel;
+
+    impl NotificationChannel for MemoryChannel {
+        fn kind(&self) -> ChannelKind {
+            ChannelKind::InApp
+        }
+
+        fn provider_name(&self) -> &str {
+            "in-memory"
+        }
+
+        async fn send(
+            &self,
+            message: &NotificationMessage,
+        ) -> Result<NotificationDeliveryResult, NotificationError> {
+            Ok(NotificationDeliveryResult::sent(Some(format!(
+                "mem:{}",
+                message.id()
+            ))))
+        }
+    }
+
+    #[tokio::test]
+    async fn channel_router_dispatches_and_reports_missing_routes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let router = ChannelRouter::new().register("in-app", Arc::new(MemoryChannel));
+        assert_eq!(router.route_names(), vec!["in-app"]);
+
+        let msg = NotificationMessage::new(
+            "n-1",
+            "user-1",
+            "Subject",
+            "Body",
+            EpochMs::from_millis(1_700_000_000_000),
+        )?;
+        let res = router.send("in-app", &msg).await?;
+        assert_eq!(res.provider_message_id(), Some("mem:n-1"));
+
+        let missing = router.send("unknown", &msg).await;
+        assert_eq!(
+            missing,
+            Err(NotificationError::ChannelNotFound("unknown".to_owned()))
+        );
+        Ok(())
+    }
+}

@@ -3,18 +3,25 @@ name = "svrkit-notify"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Zero-Tokio multi-channel notification core, bounded templates, HMAC webhook signing, and optional HTTP channel providers for svrkit"
+description = "Zero-Tokio vendor-free notification core, dual-body messages, context-aware templates, channel router, and optional transactional outbox enqueue bridges for svrkit"
 
 [package.metadata.svrkit]
 role = "mechanism"
 pure_default = true
-io_modules = ["providers"]
+io_modules = ["outbox"]
 
 [features]
 default = []
-http = [
-    "dep:svrkit-http-client",
+postgres = [
+    "dep:svrkit-pg",
     "dep:svrkit-runtime",
+    "svrkit-runtime/outbox",
+    "dep:uuid",
+]
+sqlite = [
+    "dep:svrkit-sqlite",
+    "dep:svrkit-runtime",
+    "svrkit-runtime/outbox",
 ]
 
 [dependencies]
@@ -24,12 +31,12 @@ svrkit-core.workspace = true
 svrkit-http.workspace = true
 thiserror.workspace = true
 
-svrkit-http-client = { workspace = true, optional = true }
+svrkit-pg = { workspace = true, optional = true }
 svrkit-runtime = { workspace = true, optional = true }
+svrkit-sqlite = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
-axum.workspace = true
-svrkit-testing.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]

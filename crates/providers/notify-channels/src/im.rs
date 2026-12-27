@@ -1,20 +1,23 @@
-//! IM bot webhook channel provider supporting Slack, Feishu/Lark, WeCom, and DingTalk formats.
+//! IM bot webhook channel provider supporting Slack, Feishu/Lark, WeCom, and DingTalk formats
+//! with HTTP-200 business error code validation and HTTP `429 Retry-After` parsing.
+
+use core::fmt;
 
 use serde_json::{Value, json};
 use svrkit_core::{Clock as _, SecretString, is_valid_visible_token as is_valid_token};
+use svrkit_http::OutboundUrlPolicy;
 use svrkit_http_client::{HttpBaseUrl, HttpClient, RequestOptions};
+use svrkit_notify::{
+    ChannelKind, NotificationChannel, NotificationDeliveryResult, NotificationError,
+    NotificationMessage, NotificationSeverity,
+};
 use svrkit_runtime::EpochClock;
 
-use crate::OutboundUrlPolicy;
-use crate::message::{
-    ChannelKind, NotificationDeliveryResult, NotificationError, NotificationMessage,
-};
-use crate::port::NotificationChannel;
-use crate::providers::map_transport_error;
+use crate::error::post_json_raw_text;
 use crate::signing::{sign_dingtalk_timestamp, sign_feishu_timestamp};
 
 /// Wire format selector for [`ImWebhookChannel`].
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum ImWebhookFormat {
     /// Slack incoming webhook (`{"text": "..."}`).
     Slack,
@@ -53,6 +56,16 @@ pub struct ImWebhookChannel {
     clock: EpochClock,
 }
 
+impl fmt::Debug for ImWebhookChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImWebhookChannel")
+            .field("provider_name", &self.format.provider_name())
+            .field("endpoint_host", &self.endpoint.host())
+            .field("format", &self.format)
+            .finish()
+    }
+}
+
 impl ImWebhookChannel {
     /// Constructs a policy-checked IM webhook channel.
     pub fn new(
@@ -78,25 +91,43 @@ impl ImWebhookChannel {
         self.clock = clock;
         self
     }
+
+    /// Returns the configured IM webhook endpoint.
+    #[must_use]
+    pub const fn endpoint(&self) -> &HttpBaseUrl {
+        &self.endpoint
+    }
+
+    /// Returns the active [`OutboundUrlPolicy`].
+    #[must_use]
+    pub const fn policy(&self) -> &OutboundUrlPolicy {
+        &self.policy
+    }
+
+    /// Returns the configured [`ImWebhookFormat`].
+    #[must_use]
+    pub const fn format(&self) -> &ImWebhookFormat {
+        &self.format
+    }
 }
 
-fn severity_upper(severity: crate::message::NotificationSeverity) -> &'static str {
+fn severity_upper(severity: NotificationSeverity) -> &'static str {
     match severity {
-        crate::message::NotificationSeverity::Info => "INFO",
-        crate::message::NotificationSeverity::Warning => "WARNING",
-        crate::message::NotificationSeverity::Critical => "CRITICAL",
+        NotificationSeverity::Info => "INFO",
+        NotificationSeverity::Warning => "WARNING",
+        NotificationSeverity::Critical => "CRITICAL",
     }
 }
 
 fn format_heading_and_body(message: &NotificationMessage) -> String {
-    if message.subject.is_empty() {
-        message.body.clone()
+    if message.subject().is_empty() {
+        message.text_body().to_owned()
     } else {
         format!(
             "[{}] {}\n{}",
-            severity_upper(message.severity),
-            message.subject,
-            message.body
+            severity_upper(message.severity()),
+            message.subject(),
+            message.text_body()
         )
     }
 }
@@ -309,10 +340,10 @@ impl NotificationChannel for ImWebhookChannel {
                         .with_query_param("timestamp", ts_ms.to_string())
                         .with_query_param("sign", sign);
                 }
-                let title = if message.subject.is_empty() {
+                let title = if message.subject().is_empty() {
                     "Notification"
                 } else {
-                    message.subject.as_str()
+                    message.subject()
                 };
                 json!({
                     "msgtype": "markdown",
@@ -324,11 +355,15 @@ impl NotificationChannel for ImWebhookChannel {
             }
         };
 
-        let response_body = self
-            .transport
-            .post_json_text(&self.endpoint, &payload, &opts)
-            .await
-            .map_err(|err| map_transport_error(self.provider_name(), err))?;
+        let response_body = post_json_raw_text(
+            &self.transport,
+            self.provider_name(),
+            &self.endpoint,
+            &payload,
+            &opts,
+            self.clock.now_secs(),
+        )
+        .await?;
 
         validate_im_http_200_body(&self.format, &response_body)?;
 
@@ -337,12 +372,11 @@ impl NotificationChannel for ImWebhookChannel {
 }
 
 #[cfg(test)]
-#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use std::sync::{Arc, Mutex};
 
     use axum::Json;
-    use axum::http::StatusCode;
+    use axum::http::{HeaderValue, StatusCode, header};
     use axum::routing::post;
     use svrkit_core::EpochMs;
     use svrkit_http_client::HttpClientConfig;
@@ -360,22 +394,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn feishu_channel_attaches_timestamp_and_sign_fields() {
-        let captured: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+    async fn feishu_channel_attaches_timestamp_and_sign_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
         let cap_clone = Arc::clone(&captured);
         let app = axum::Router::new().route(
             "/bot",
-            post(move |Json(body): Json<serde_json::Value>| {
+            post(move |Json(body): Json<Value>| {
                 let cap = Arc::clone(&cap_clone);
                 async move {
-                    *cap.lock().expect("lock") = Some(body);
+                    if let Ok(mut guard) = cap.lock() {
+                        *guard = Some(body);
+                    }
                     (StatusCode::OK, r#"{"code":0}"#)
                 }
             }),
         );
 
         let transport = svrkit_testing::http_client_from_router(HttpClientConfig::default(), app);
-        let endpoint = HttpBaseUrl::parse("https://open.feishu.cn/bot").expect("url");
+        let endpoint = HttpBaseUrl::parse("https://open.feishu.cn/bot")?;
         let policy = OutboundUrlPolicy::default().allow_host("open.feishu.cn");
         let channel = ImWebhookChannel::new(
             transport,
@@ -384,17 +421,29 @@ mod tests {
             ImWebhookFormat::Feishu {
                 signing_secret: Some(SecretString::from_str_value("feishu-sec")),
             },
-        )
-        .expect("channel")
+        )?
         .with_clock(EpochClock::fixed(EpochMs::from_secs(1_700_000_000)));
 
-        let msg = test_message().expect("msg");
-        channel.send(&msg).await.expect("send");
+        let msg = test_message()?;
+        channel.send(&msg).await?;
 
-        let body = captured.lock().expect("lock").clone().expect("body");
-        assert_eq!(body["msg_type"], "text");
-        assert_eq!(body["timestamp"], "1700000000");
-        assert!(body["sign"].as_str().is_some_and(|s| s.len() == 44));
+        let body = captured
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .clone()
+            .ok_or("missing captured body")?;
+        assert_eq!(body.get("msg_type").and_then(Value::as_str), Some("text"));
+        assert_eq!(
+            body.get("timestamp").and_then(Value::as_str),
+            Some("1700000000")
+        );
+        assert!(
+            body.get("sign")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.len() == 44)
+        );
+        assert!(!format!("{channel:?}").contains("feishu-sec"));
+        Ok(())
     }
 
     #[tokio::test]
@@ -451,7 +500,7 @@ mod tests {
             Err(NotificationError::RateLimited { .. })
         ));
 
-        // 2. DingTalk HTTP 200 with non-zero errcode (310000 auth, 130101 rate limit, 400001 permanent)
+        // 2. DingTalk HTTP 200 with non-zero errcode (310000 auth, 130101 rate limit)
         let dt_app = axum::Router::new()
             .route(
                 "/auth",
@@ -500,7 +549,7 @@ mod tests {
             Err(NotificationError::RateLimited { .. })
         ));
 
-        // 3. WeCom HTTP 200 with non-zero errcode (93000 auth, 45009 rate limit, 40058 permanent)
+        // 3. WeCom HTTP 200 with non-zero errcode (93000 auth, 40058 permanent)
         let wecom_app = axum::Router::new()
             .route(
                 "/bad-key",
@@ -575,6 +624,73 @@ mod tests {
             Err(NotificationError::RateLimited { .. })
         ));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn im_channel_parses_http_429_retry_after_delta_and_http_date()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let app = axum::Router::new()
+            .route(
+                "/delta",
+                post(|| async {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(header::RETRY_AFTER, HeaderValue::from_static("37"))],
+                        "slow down secret=hidden",
+                    )
+                }),
+            )
+            .route(
+                "/http-date",
+                post(|| async {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(
+                            header::RETRY_AFTER,
+                            HeaderValue::from_static("Tue, 14 Nov 2023 22:14:20 GMT"),
+                        )],
+                        "slow down",
+                    )
+                }),
+            );
+
+        let transport = svrkit_testing::http_client_from_router(HttpClientConfig::default(), app);
+        let policy = OutboundUrlPolicy::default().allow_host("hooks.slack.com");
+        let fixed_clock = EpochClock::fixed(EpochMs::from_secs(1_700_000_000));
+        let msg = test_message()?;
+
+        let delta_ch = ImWebhookChannel::new(
+            transport.clone(),
+            HttpBaseUrl::parse("https://hooks.slack.com/delta")?,
+            policy.clone(),
+            ImWebhookFormat::Slack,
+        )?
+        .with_clock(fixed_clock.clone());
+        let err = delta_ch.send(&msg).await.err();
+        assert!(matches!(
+            err,
+            Some(NotificationError::RateLimited {
+                retry_after_secs: Some(37),
+                ..
+            })
+        ));
+        assert!(!format!("{err:?}").contains("hidden"));
+
+        let date_ch = ImWebhookChannel::new(
+            transport,
+            HttpBaseUrl::parse("https://hooks.slack.com/http-date")?,
+            policy,
+            ImWebhookFormat::Slack,
+        )?
+        .with_clock(fixed_clock);
+        assert!(matches!(
+            date_ch.send(&msg).await,
+            Err(NotificationError::RateLimited {
+                retry_after_secs: Some(60),
+                ..
+            })
+        ));
         Ok(())
     }
 }

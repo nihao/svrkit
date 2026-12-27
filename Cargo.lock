@@ -2619,15 +2619,33 @@ dependencies = [
 name = "svrkit-notify"
 version = "0.7.0"
 dependencies = [
+ "serde",
+ "serde_json",
+ "svrkit-core",
+ "svrkit-http",
+ "svrkit-pg",
+ "svrkit-runtime",
+ "svrkit-sqlite",
+ "thiserror 2.0.24",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "svrkit-notify-channels"
+version = "0.7.0"
+dependencies = [
  "axum",
+ "bytes",
+ "httpdate",
  "serde",
  "serde_json",
  "svrkit-core",
  "svrkit-http",
  "svrkit-http-client",
+ "svrkit-notify",
  "svrkit-runtime",
  "svrkit-testing",
- "thiserror 2.0.24",
  "tokio",
 ]
 

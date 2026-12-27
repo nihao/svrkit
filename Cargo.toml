@@ -20,6 +20,7 @@ members = [
     "crates/mech/notify",
     "crates/mech/llm",
     "crates/mech/mcp-gateway",
+    "crates/providers/notify-channels",
     "crates/providers/wechat",
     "crates/host/server",
     "crates/host/kit-pg",
@@ -120,6 +121,7 @@ svrkit-ledger = { path = "crates/mech/ledger", version = "0.7.0", default-featur
 svrkit-llm = { path = "crates/mech/llm", version = "0.7.0", default-features = false }
 svrkit-mcp-gateway = { path = "crates/mech/mcp-gateway", version = "0.7.0", default-features = false }
 svrkit-notify = { path = "crates/mech/notify", version = "0.7.0", default-features = false }
+svrkit-notify-channels = { path = "crates/providers/notify-channels", version = "0.7.0" }
 svrkit-object-store = { path = "crates/infra/object-store", version = "0.7.0" }
 svrkit-openapi = { path = "crates/infra/openapi", version = "0.7.0" }
 svrkit-payment = { path = "crates/mech/payment", version = "0.7.0", default-features = false }

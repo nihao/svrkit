@@ -1,4 +1,4 @@
-//! Pure constant-time HMAC-SHA256 IM bot signing helpers.
+//! Pure constant-time HMAC-SHA256 IM bot signing helpers (Feishu/Lark and DingTalk).
 //!
 //! For generic webhook HMAC signing and verification (`t=<unix_secs>,v1=<hex>`), use
 //! `svrkit_http::webhook::{sign_hmac_webhook_payload, verify_hmac_webhook_header}` directly.

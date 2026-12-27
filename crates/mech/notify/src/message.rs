@@ -1,4 +1,4 @@
-//! Validated notification message types and retry-classified delivery errors.
+//! Validated dual-body notification message types and retry-classified delivery errors.
 
 use core::fmt;
 use std::collections::BTreeMap;
@@ -13,8 +13,20 @@ pub const MAX_NOTIFICATION_RECIPIENT_LEN: usize = 320;
 /// Maximum UTF-8 byte length for a notification subject/title.
 pub const MAX_NOTIFICATION_SUBJECT_LEN: usize = 256;
 
-/// Maximum UTF-8 byte length for a notification body (64 KiB).
+/// Maximum UTF-8 byte length for each notification body variant (64 KiB).
 pub const MAX_NOTIFICATION_BODY_BYTES: usize = 64 * 1024;
+
+/// Maximum UTF-8 byte length for a notification deduplication key.
+pub const MAX_DEDUP_KEY_LEN: usize = 160;
+
+/// Maximum number of metadata entries permitted on a [`NotificationMessage`].
+pub const MAX_METADATA_ENTRIES: usize = 32;
+
+/// Maximum UTF-8 byte length for a metadata key.
+pub const MAX_METADATA_KEY_LEN: usize = 64;
+
+/// Maximum UTF-8 byte length for a metadata value.
+pub const MAX_METADATA_VALUE_LEN: usize = 512;
 
 /// Logical delivery channel category.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -67,32 +79,114 @@ impl NotificationSeverity {
     }
 }
 
-/// Validated, protocol-agnostic notification payload.
+/// Borrowed view over a [`NotificationMessage`] body supporting plain-text and dual text+HTML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageBody<'a> {
+    /// Plain-text body only.
+    Text(&'a str),
+    /// Dual body carrying both a plain-text fallback and an HTML representation.
+    TextAndHtml { text: &'a str, html: &'a str },
+}
+
+impl<'a> MessageBody<'a> {
+    /// Always returns the plain-text body (or plain-text fallback when HTML is also present).
+    #[must_use]
+    pub const fn text(self) -> &'a str {
+        match self {
+            Self::Text(text) | Self::TextAndHtml { text, .. } => text,
+        }
+    }
+
+    /// Returns the optional HTML body when present.
+    #[must_use]
+    pub const fn html(self) -> Option<&'a str> {
+        match self {
+            Self::Text(_) => None,
+            Self::TextAndHtml { html, .. } => Some(html),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawNotificationMessage {
+    id: String,
+    #[serde(default)]
+    dedup_key: Option<String>,
+    recipient: String,
+    subject: String,
+    text_body: String,
+    #[serde(default)]
+    html_body: Option<String>,
+    #[serde(default)]
+    severity: NotificationSeverity,
+    #[serde(default)]
+    metadata: BTreeMap<String, String>,
+    created_at: EpochMs,
+}
+
+/// Validated, protocol-agnostic notification payload with 100%-private fields and dual-body
+/// (`text_body` + optional `html_body`) support.
+///
+/// Deserializing via `serde` re-runs full validation so untrusted payloads (such as outbox rows)
+/// can never bypass size, token, or metadata entry-count invariants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawNotificationMessage")]
 pub struct NotificationMessage {
-    pub id: String,
-    pub dedup_key: Option<String>,
-    pub recipient: String,
-    pub subject: String,
-    pub body: String,
-    pub severity: NotificationSeverity,
-    pub metadata: BTreeMap<String, String>,
-    pub created_at: EpochMs,
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dedup_key: Option<String>,
+    recipient: String,
+    subject: String,
+    text_body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    html_body: Option<String>,
+    severity: NotificationSeverity,
+    #[serde(default)]
+    metadata: BTreeMap<String, String>,
+    created_at: EpochMs,
+}
+
+impl TryFrom<RawNotificationMessage> for NotificationMessage {
+    type Error = NotificationError;
+
+    fn try_from(raw: RawNotificationMessage) -> Result<Self, Self::Error> {
+        let mut msg = Self::new(
+            raw.id,
+            raw.recipient,
+            raw.subject,
+            raw.text_body,
+            raw.created_at,
+        )?
+        .with_severity(raw.severity);
+
+        if let Some(dedup_key) = raw.dedup_key {
+            msg = msg.with_dedup_key(dedup_key)?;
+        }
+        if let Some(html_body) = raw.html_body {
+            msg = msg.with_html_body(html_body)?;
+        }
+        for (key, value) in raw.metadata {
+            msg = msg.with_metadata(key, value)?;
+        }
+        Ok(msg)
+    }
 }
 
 impl NotificationMessage {
-    /// Constructs and validates a [`NotificationMessage`].
+    /// Constructs and validates a plain-text [`NotificationMessage`].
+    ///
+    /// Use [`Self::with_html_body`] to attach an HTML body alongside the plain-text fallback.
     pub fn new(
         id: impl Into<String>,
         recipient: impl Into<String>,
         subject: impl Into<String>,
-        body: impl Into<String>,
+        text_body: impl Into<String>,
         created_at: EpochMs,
     ) -> Result<Self, NotificationError> {
         let id = id.into();
         let recipient = recipient.into().trim().to_owned();
         let subject = subject.into().trim().to_owned();
-        let body = body.into();
+        let text_body = text_body.into();
 
         if id.is_empty() || id.len() > MAX_ID_LEN || !is_valid_token(&id) {
             return Err(NotificationError::InvalidMessage(
@@ -114,10 +208,10 @@ impl NotificationMessage {
                 "subject must be <= 256 bytes and contain no control characters".to_owned(),
             ));
         }
-        if body.len() > MAX_NOTIFICATION_BODY_BYTES {
+        if text_body.len() > MAX_NOTIFICATION_BODY_BYTES {
             return Err(NotificationError::InvalidMessage(format!(
-                "body length {} exceeds maximum {MAX_NOTIFICATION_BODY_BYTES} bytes",
-                body.len()
+                "text_body length {} exceeds maximum {MAX_NOTIFICATION_BODY_BYTES} bytes",
+                text_body.len()
             )));
         }
 
@@ -126,21 +220,42 @@ impl NotificationMessage {
             dedup_key: None,
             recipient,
             subject,
-            body,
+            text_body,
+            html_body: None,
             severity: NotificationSeverity::Info,
             metadata: BTreeMap::new(),
             created_at,
         })
     }
 
-    /// Attaches a deduplication/idempotency key forwarded to providers that support it.
+    /// Attaches a non-empty bounded HTML body alongside the plain-text fallback.
+    pub fn with_html_body(
+        mut self,
+        html_body: impl Into<String>,
+    ) -> Result<Self, NotificationError> {
+        let html_body = html_body.into();
+        if html_body.is_empty() {
+            return Err(NotificationError::InvalidMessage(
+                "html_body must not be empty".to_owned(),
+            ));
+        }
+        if html_body.len() > MAX_NOTIFICATION_BODY_BYTES {
+            return Err(NotificationError::InvalidMessage(format!(
+                "html_body length {} exceeds maximum {MAX_NOTIFICATION_BODY_BYTES} bytes",
+                html_body.len()
+            )));
+        }
+        self.html_body = Some(html_body);
+        Ok(self)
+    }
+
+    /// Attaches a deduplication/idempotency key forwarded to providers and transactional outboxes.
     pub fn with_dedup_key(mut self, key: impl Into<String>) -> Result<Self, NotificationError> {
         let key = key.into();
-        if key.is_empty() || key.len() > 160 || !is_valid_token(&key) {
-            return Err(NotificationError::InvalidMessage(
-                "dedup_key must be a non-empty token <= 160 bytes without control characters"
-                    .to_owned(),
-            ));
+        if key.is_empty() || key.len() > MAX_DEDUP_KEY_LEN || !is_valid_token(&key) {
+            return Err(NotificationError::InvalidMessage(format!(
+                "dedup_key must be a non-empty token <= {MAX_DEDUP_KEY_LEN} bytes without control characters"
+            )));
         }
         self.dedup_key = Some(key);
         Ok(self)
@@ -152,7 +267,8 @@ impl NotificationMessage {
         self
     }
 
-    /// Inserts a validated non-control metadata key/value pair.
+    /// Inserts a validated non-control metadata key/value pair, enforcing
+    /// [`MAX_METADATA_ENTRIES`], [`MAX_METADATA_KEY_LEN`], and [`MAX_METADATA_VALUE_LEN`].
     pub fn with_metadata(
         mut self,
         key: impl Into<String>,
@@ -160,25 +276,96 @@ impl NotificationMessage {
     ) -> Result<Self, NotificationError> {
         let key = key.into();
         let value = value.into();
-        if key.is_empty() || key.len() > 64 || !is_valid_token(&key) {
-            return Err(NotificationError::InvalidMessage(
-                "metadata key must be a non-empty token <= 64 bytes".to_owned(),
-            ));
+        if key.is_empty() || key.len() > MAX_METADATA_KEY_LEN || !is_valid_token(&key) {
+            return Err(NotificationError::InvalidMessage(format!(
+                "metadata key must be a non-empty token <= {MAX_METADATA_KEY_LEN} bytes"
+            )));
         }
-        if value.len() > 512 || value.chars().any(char::is_control) {
-            return Err(NotificationError::InvalidMessage(
-                "metadata value must be <= 512 bytes without control characters".to_owned(),
-            ));
+        if value.len() > MAX_METADATA_VALUE_LEN || value.chars().any(char::is_control) {
+            return Err(NotificationError::InvalidMessage(format!(
+                "metadata value must be <= {MAX_METADATA_VALUE_LEN} bytes without control characters"
+            )));
+        }
+        if !self.metadata.contains_key(&key) && self.metadata.len() >= MAX_METADATA_ENTRIES {
+            return Err(NotificationError::InvalidMessage(format!(
+                "metadata entry count exceeds maximum {MAX_METADATA_ENTRIES}"
+            )));
         }
         self.metadata.insert(key, value);
         Ok(self)
+    }
+
+    /// Returns the notification identifier.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Returns the optional deduplication/idempotency key.
+    #[must_use]
+    pub fn dedup_key(&self) -> Option<&str> {
+        self.dedup_key.as_deref()
+    }
+
+    /// Returns the recipient address or logical target identifier.
+    #[must_use]
+    pub fn recipient(&self) -> &str {
+        &self.recipient
+    }
+
+    /// Returns the notification subject/title.
+    #[must_use]
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    /// Returns the plain-text body (always present as the fallback representation).
+    #[must_use]
+    pub fn text_body(&self) -> &str {
+        &self.text_body
+    }
+
+    /// Returns the optional HTML body.
+    #[must_use]
+    pub fn html_body(&self) -> Option<&str> {
+        self.html_body.as_deref()
+    }
+
+    /// Returns a structured [`MessageBody`] view over the plain-text and optional HTML body.
+    #[must_use]
+    pub fn body(&self) -> MessageBody<'_> {
+        match self.html_body.as_deref() {
+            Some(html) => MessageBody::TextAndHtml {
+                text: &self.text_body,
+                html,
+            },
+            None => MessageBody::Text(&self.text_body),
+        }
+    }
+
+    /// Returns the severity classification.
+    #[must_use]
+    pub const fn severity(&self) -> NotificationSeverity {
+        self.severity
+    }
+
+    /// Returns the bounded metadata key/value map.
+    #[must_use]
+    pub const fn metadata(&self) -> &BTreeMap<String, String> {
+        &self.metadata
+    }
+
+    /// Returns the creation timestamp in milliseconds since Unix epoch.
+    #[must_use]
+    pub const fn created_at(&self) -> EpochMs {
+        self.created_at
     }
 }
 
 /// Successful delivery metadata returned by a notification channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationDeliveryResult {
-    pub provider_message_id: Option<String>,
+    provider_message_id: Option<String>,
 }
 
 impl NotificationDeliveryResult {
@@ -187,6 +374,12 @@ impl NotificationDeliveryResult {
         Self {
             provider_message_id,
         }
+    }
+
+    /// Returns the upstream provider's message identifier, if reported.
+    #[must_use]
+    pub fn provider_message_id(&self) -> Option<&str> {
+        self.provider_message_id.as_deref()
     }
 }
 
@@ -257,5 +450,95 @@ impl ClassifyRetry for NotificationError {
             | Self::AuthFailed(_)
             | Self::Permanent(_) => RetryClass::Permanent,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dual_body_and_getters_preserve_text_and_html() -> Result<(), Box<dyn std::error::Error>> {
+        let ts = EpochMs::from_millis(1_700_000_000_000);
+        let plain = NotificationMessage::new("msg-1", "alice@example.com", "Hi", "Hello", ts)?;
+        assert_eq!(plain.id(), "msg-1");
+        assert_eq!(plain.recipient(), "alice@example.com");
+        assert_eq!(plain.subject(), "Hi");
+        assert_eq!(plain.text_body(), "Hello");
+        assert_eq!(plain.html_body(), None);
+        assert_eq!(plain.body(), MessageBody::Text("Hello"));
+        assert_eq!(plain.created_at(), ts);
+
+        let dual = plain.with_html_body("<p>Hello</p>")?;
+        assert_eq!(dual.text_body(), "Hello");
+        assert_eq!(dual.html_body(), Some("<p>Hello</p>"));
+        assert_eq!(
+            dual.body(),
+            MessageBody::TextAndHtml {
+                text: "Hello",
+                html: "<p>Hello</p>",
+            }
+        );
+
+        let json = serde_json::to_string(&dual)?;
+        let decoded: NotificationMessage = serde_json::from_str(&json)?;
+        assert_eq!(decoded, dual);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_empty_or_oversized_html_body() -> Result<(), Box<dyn std::error::Error>> {
+        let ts = EpochMs::from_millis(1_700_000_000_000);
+        let msg = NotificationMessage::new("msg-1", "alice@example.com", "Hi", "Hello", ts)?;
+        assert!(matches!(
+            msg.clone().with_html_body(""),
+            Err(NotificationError::InvalidMessage(_))
+        ));
+        let oversized = "a".repeat(MAX_NOTIFICATION_BODY_BYTES + 1);
+        assert!(matches!(
+            msg.with_html_body(oversized),
+            Err(NotificationError::InvalidMessage(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_enforces_entry_count_and_size_caps() -> Result<(), Box<dyn std::error::Error>> {
+        let ts = EpochMs::from_millis(1_700_000_000_000);
+        let mut msg = NotificationMessage::new("msg-1", "ops", "Alert", "Body", ts)?;
+        for idx in 0..MAX_METADATA_ENTRIES {
+            msg = msg.with_metadata(format!("k{idx}"), format!("v{idx}"))?;
+        }
+        assert_eq!(msg.metadata().len(), MAX_METADATA_ENTRIES);
+
+        // Overwriting an existing key stays within the entry cap.
+        msg = msg.with_metadata("k0", "updated")?;
+        assert_eq!(msg.metadata().len(), MAX_METADATA_ENTRIES);
+        assert_eq!(
+            msg.metadata().get("k0").map(String::as_str),
+            Some("updated")
+        );
+
+        // Inserting a 33rd distinct key fails closed.
+        assert!(matches!(
+            msg.with_metadata("k_overflow", "val"),
+            Err(NotificationError::InvalidMessage(_))
+        ));
+
+        // Deserializing JSON with 33 metadata entries also fails closed.
+        let mut raw_meta = serde_json::Map::new();
+        for idx in 0..=MAX_METADATA_ENTRIES {
+            raw_meta.insert(format!("k{idx}"), serde_json::Value::String("v".to_owned()));
+        }
+        let raw_json = serde_json::json!({
+            "id": "msg-2",
+            "recipient": "ops",
+            "subject": "Alert",
+            "text_body": "Body",
+            "metadata": raw_meta,
+            "created_at": 1_700_000_000_000_i64,
+        });
+        assert!(serde_json::from_value::<NotificationMessage>(raw_json).is_err());
+        Ok(())
     }
 }
