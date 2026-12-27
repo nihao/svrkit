@@ -97,6 +97,18 @@ pub trait ClassifyRetry: Error + Send + Sync + 'static {
     fn retry_class(&self) -> RetryClass;
 }
 
+/// Phase-aware diagnostic & retryability contract for structured error types.
+pub trait SafeDiagnosticError: Error + Send + Sync + 'static {
+    /// Classifies retryability accounting for whether failure occurred before or during commit.
+    fn retry_class(&self, phase: CommitPhase) -> RetryClass;
+}
+
+impl SafeDiagnosticError for ApplicationError {
+    fn retry_class(&self, phase: CommitPhase) -> RetryClass {
+        classify_application_error_in_phase(self, phase)
+    }
+}
+
 impl ClassifyRetry for DataIntegrityError {
     fn retry_class(&self) -> RetryClass {
         RetryClass::Permanent
@@ -310,7 +322,7 @@ fn classify_error_chain_checked(error: &(dyn Error + 'static), phase: CommitPhas
     let mut cur = Some(error);
     while let Some(cause) = cur {
         if let Some(app_err) = cause.downcast_ref::<ApplicationError>() {
-            return classify_application_error_checked(app_err, phase);
+            return <ApplicationError as SafeDiagnosticError>::retry_class(app_err, phase);
         }
         if let Some(io_err) = cause.downcast_ref::<io::Error>() {
             let class = classify_io_kind_in_phase(io_err.kind(), phase);
@@ -403,7 +415,11 @@ mod tests {
                 ))),
             ),
         );
-        assert_eq!(deep.retry_class(), RetryClass::Permanent);
+        assert_eq!(ClassifyRetry::retry_class(&deep), RetryClass::Permanent);
+        assert_eq!(
+            SafeDiagnosticError::retry_class(&deep, CommitPhase::DuringCommit),
+            RetryClass::Permanent
+        );
         assert_eq!(
             classify_error_chain_in_phase(&deep, CommitPhase::DuringCommit),
             RetryClass::Permanent
@@ -478,7 +494,10 @@ mod tests {
         assert!(unknown.retry_class().is_unknown_outcome());
 
         let app_unknown = ApplicationError::internal_with_source(unknown);
-        assert_eq!(app_unknown.retry_class(), RetryClass::UnknownOutcome);
+        assert_eq!(
+            ClassifyRetry::retry_class(&app_unknown),
+            RetryClass::UnknownOutcome
+        );
         assert_eq!(
             classify_error_chain(&app_unknown),
             RetryClass::UnknownOutcome
@@ -486,11 +505,11 @@ mod tests {
 
         // ApplicationError semantic kinds.
         assert_eq!(
-            ApplicationError::rate_limited("RATE", "slow down").retry_class(),
+            ClassifyRetry::retry_class(&ApplicationError::rate_limited("RATE", "slow down")),
             RetryClass::Transient
         );
         assert_eq!(
-            ApplicationError::service_not_ready("not ready").retry_class(),
+            ClassifyRetry::retry_class(&ApplicationError::service_not_ready("not ready")),
             RetryClass::Transient
         );
         for permanent_err in [
@@ -499,18 +518,20 @@ mod tests {
             ApplicationError::unsupported_media_type("BAD_MEDIA", "bad media"),
             ApplicationError::internal("BUG", "boom"),
         ] {
-            assert_eq!(permanent_err.retry_class(), RetryClass::Permanent);
+            assert_eq!(
+                ClassifyRetry::retry_class(&permanent_err),
+                RetryClass::Permanent
+            );
             assert_eq!(
                 classify_error_chain_in_phase(&permanent_err, CommitPhase::DuringCommit),
                 RetryClass::Permanent
             );
         }
         assert_eq!(
-            ApplicationError::internal_with_source(io::Error::new(
+            ClassifyRetry::retry_class(&ApplicationError::internal_with_source(io::Error::new(
                 io::ErrorKind::ConnectionReset,
                 "reset"
-            ))
-            .retry_class(),
+            ))),
             RetryClass::Transient
         );
 

@@ -112,7 +112,7 @@ pub struct SignedTokenCodec {
 }
 
 impl SignedTokenCodec {
-    /// Constructs a new codec with `prefix` (e.g. `"TOK1"`, `"SPT1"`) and non-empty HMAC `secret`.
+    /// Constructs a new codec with `prefix` (e.g. `"TOK1"`, `"SIG1"`) and non-empty HMAC `secret`.
     ///
     /// Uses [`DEFAULT_MAX_TOKEN_PAYLOAD_BYTES`] (`8 KiB`) as the initial payload bound.
     pub fn new(
@@ -343,9 +343,9 @@ mod tests {
     }
 
     #[test]
-    fn spt1_wire_format_interop_roundtrip_and_expiration_boundaries() {
-        let secret = b"synthetic-spt1-signing-secret-key";
-        let codec = SignedTokenCodec::new("SPT1", secret.to_vec()).unwrap();
+    fn tok1_wire_format_interop_roundtrip_and_expiration_boundaries() {
+        let secret = b"synthetic-tok1-signing-secret-key";
+        let codec = SignedTokenCodec::new("TOK1", secret.to_vec()).unwrap();
         let claims = SyntheticPrincipalClaims {
             user_id: "u-org-001".to_owned(),
             certified_club_ids: vec!["club-0001".to_owned()],
@@ -355,9 +355,9 @@ mod tests {
 
         let token = codec.encode(&claims).unwrap();
 
-        // Verify byte-for-byte wire compatibility with `SPT1.<b64url(json)>.<b64url(hmac)>`.
+        // Verify byte-for-byte wire compatibility with `TOK1.<b64url(json)>.<b64url(hmac)>`.
         let payload_b64 = base64url_encode(&serde_json::to_vec(&claims).unwrap());
-        let signing_input = format!("SPT1.{payload_b64}");
+        let signing_input = format!("TOK1.{payload_b64}");
         let expected_mac_b64 = base64url_encode(&hmac_sha256(secret, signing_input.as_bytes()));
         assert_eq!(token, format!("{signing_input}.{expected_mac_b64}"));
 
@@ -415,8 +415,8 @@ mod tests {
     #[test]
     fn prefix_is_bound_into_mac_and_payload_limit_is_enforced_strictly() {
         let secret = b"shared-signing-secret-material";
-        let spt1 = SignedTokenCodec::new("SPT1", secret.to_vec()).unwrap();
-        let spt2 = SignedTokenCodec::new("SPT2", secret.to_vec()).unwrap();
+        let tok1 = SignedTokenCodec::new("TOK1", secret.to_vec()).unwrap();
+        let tok2 = SignedTokenCodec::new("TOK2", secret.to_vec()).unwrap();
 
         let claims = SyntheticPrincipalClaims {
             user_id: "u-bound".to_owned(),
@@ -424,22 +424,22 @@ mod tests {
             managed_venue_ids: Vec::new(),
             exp_epoch_s: 50_000,
         };
-        let token = spt1.encode(&claims).unwrap();
+        let token = tok1.encode(&claims).unwrap();
 
-        // Rewriting the prefix segment without re-signing must fail MAC verification under `SPT2`.
-        let re_prefixed = format!("SPT2{}", &token[4..]);
+        // Rewriting the prefix segment without re-signing must fail MAC verification under `TOK2`.
+        let re_prefixed = format!("TOK2{}", &token[4..]);
         assert_eq!(
-            spt2.decode::<SyntheticPrincipalClaims>(&re_prefixed, 1_000),
+            tok2.decode::<SyntheticPrincipalClaims>(&re_prefixed, 1_000),
             Err(SignedTokenError::InvalidSignature)
         );
 
         // Exact payload byte bound: `exact_len` succeeds, `exact_len - 1` rejects on encode & decode.
         let serialized_len = serde_json::to_vec(&claims).unwrap().len();
-        let exact_codec = SignedTokenCodec::new("SPT1", secret.to_vec())
+        let exact_codec = SignedTokenCodec::new("TOK1", secret.to_vec())
             .unwrap()
             .with_max_payload_bytes(serialized_len)
             .unwrap();
-        let strict_codec = SignedTokenCodec::new("SPT1", secret.to_vec())
+        let strict_codec = SignedTokenCodec::new("TOK1", secret.to_vec())
             .unwrap()
             .with_max_payload_bytes(serialized_len - 1)
             .unwrap();

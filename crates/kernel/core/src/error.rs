@@ -114,7 +114,8 @@ pub enum ErrorExposure {
     /// Internal/server fault that must be fail-closed redacted.
     RedactedInternal,
     /// Persisted [`DataIntegrityError`] anywhere in the error or `.source()` chain. Always fails
-    /// closed with static `corrupt_fact` semantics and can never be downgraded to [`Self::Public`].
+    /// closed with static `DATA_INTEGRITY_VIOLATION` semantics and can never be downgraded to
+    /// [`Self::Public`].
     CorruptFact,
     /// Trusted static readiness fault created via [`ApplicationError::service_not_ready`] or
     /// [`ErrorDefinition::SERVICE_NOT_READY`]. Permits exposing only `SERVICE_NOT_READY` and its
@@ -198,7 +199,11 @@ impl fmt::Display for SafeDiagnostic<'_> {
         }
 
         if let Some(fact) = find_corrupt_fact_in_chain(self.error) {
-            return write!(f, "corrupt_fact({}.{})", fact.entity, fact.field);
+            return write!(
+                f,
+                "data_integrity_violation({}.{})",
+                fact.entity, fact.field
+            );
         }
 
         if let Some(app_err) = self.error.downcast_ref::<ApplicationError>() {
@@ -324,26 +329,40 @@ pub(crate) fn find_corrupt_fact_in_chain<'a>(
 }
 
 /// Reusable static catalog entry describing a standard application error.
+///
+/// Fields are private so trusted internal definitions such as
+/// [`ErrorDefinition::SERVICE_NOT_READY`] cannot be forged by external callers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ErrorDefinition {
-    pub kind: ErrorKind,
-    pub code: &'static str,
-    pub title: &'static str,
+    kind: ErrorKind,
+    code: &'static str,
+    title: &'static str,
+    trusted_service_not_ready: bool,
 }
 
 impl ErrorDefinition {
     /// Trusted static readiness error definition permitted to expose its static title while
     /// bypassing generic internal error redaction.
-    pub const SERVICE_NOT_READY: Self = Self::new(
-        ErrorKind::Unavailable,
-        "SERVICE_NOT_READY",
-        "Service not ready",
-    );
+    pub const SERVICE_NOT_READY: Self = Self::new_trusted_service_not_ready("Service not ready");
 
-    /// Constructs a static [`ErrorDefinition`].
+    const fn new_trusted_service_not_ready(title: &'static str) -> Self {
+        Self {
+            kind: ErrorKind::Unavailable,
+            code: "SERVICE_NOT_READY",
+            title,
+            trusted_service_not_ready: true,
+        }
+    }
+
+    /// Constructs a static [`ErrorDefinition`] for public catalog entries.
     #[must_use]
     pub const fn new(kind: ErrorKind, code: &'static str, title: &'static str) -> Self {
-        Self { kind, code, title }
+        Self {
+            kind,
+            code,
+            title,
+            trusted_service_not_ready: false,
+        }
     }
 
     #[must_use]
@@ -581,7 +600,7 @@ impl ApplicationError {
     /// remain fail-closed [`ErrorExposure::RedactedInternal`].
     #[must_use]
     pub fn from_definition(def: ErrorDefinition) -> Self {
-        let exposure = if def == ErrorDefinition::SERVICE_NOT_READY {
+        let exposure = if def.trusted_service_not_ready {
             InternalExposure::ServiceNotReady
         } else {
             InternalExposure::Redacted
@@ -745,7 +764,7 @@ impl ApplicationError {
     /// is safe to expose publicly while still stripping any `detail`, `hint`, or `source`.
     #[must_use]
     pub fn service_not_ready(title: &'static str) -> Self {
-        let def = ErrorDefinition::new(ErrorKind::Unavailable, "SERVICE_NOT_READY", title);
+        let def = ErrorDefinition::new_trusted_service_not_ready(title);
         let exposure = if !title.trim().is_empty() {
             InternalExposure::ServiceNotReady
         } else {
@@ -777,7 +796,11 @@ impl ApplicationError {
     /// in `.source()`.
     #[must_use]
     pub fn corrupt_fact(fact: DataIntegrityError) -> Self {
-        let def = ErrorDefinition::new(ErrorKind::Internal, "CORRUPT_FACT", "Data integrity error");
+        let def = ErrorDefinition::new(
+            ErrorKind::Internal,
+            "DATA_INTEGRITY_VIOLATION",
+            "Data integrity error",
+        );
         Self {
             inner: Box::new(ApplicationErrorInner {
                 definition: def,
@@ -932,7 +955,9 @@ impl fmt::Display for ApplicationError {
             ErrorExposure::ServiceNotReady => {
                 write!(f, "[{}] {}", self.code(), self.title())
             }
-            ErrorExposure::CorruptFact => f.write_str("[CORRUPT_FACT] Data integrity error"),
+            ErrorExposure::CorruptFact => {
+                f.write_str("[DATA_INTEGRITY_VIOLATION] Data integrity error")
+            }
             ErrorExposure::RedactedInternal => {
                 let kind = self.kind();
                 write!(f, "[{}] {}", kind.default_code(), kind.default_title())
@@ -1019,7 +1044,10 @@ mod tests {
             UnmatchedSecretError,
         );
         let corrupt_diag = format_safe_diagnostic(&corrupt, Some(redactor));
-        assert_eq!(corrupt_diag, "corrupt_fact(orders.payload_json)");
+        assert_eq!(
+            corrupt_diag,
+            "data_integrity_violation(orders.payload_json)"
+        );
         assert!(!corrupt_diag.contains("secret-row"));
         assert!(!corrupt_diag.contains("xyz999"));
 

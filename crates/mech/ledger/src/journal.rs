@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use svrkit_core::id::MAX_ID_LEN;
 use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
-use svrkit_core::{DataIntegrityError, EpochMs, compute_payload_sha256, is_valid_token};
+use svrkit_core::{
+    DataIntegrityError, EpochMs, compute_payload_sha256, is_valid_visible_token as is_valid_token,
+};
 
 /// Canonical table name for persisted ledger accounts.
 pub const LEDGER_ACCOUNTS_TABLE: &str = "ledger_accounts";

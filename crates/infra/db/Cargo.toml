@@ -18,13 +18,13 @@ postgres = [
     "sqlx/postgres",
     "sqlx/tls-rustls-ring",
 ]
-outbox = ["svrkit-core/outbox", "svrkit-runtime/outbox"]
+outbox = ["svrkit-runtime/outbox"]
 money = ["svrkit-core/money"]
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio"], optional = true }
+sqlx = { workspace = true, optional = true }
 svrkit-config.workspace = true
 svrkit-core.workspace = true
 svrkit-runtime = { workspace = true, features = ["tokio"] }
@@ -33,7 +33,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
 
 [lints]
 workspace = true

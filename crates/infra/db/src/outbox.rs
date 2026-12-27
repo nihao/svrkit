@@ -8,16 +8,15 @@
 
 use std::time::Duration;
 
-use svrkit_core::outbox::{
-    OutboxEnqueueOutcome, OutboxFailure, OutboxFailureAction, OutboxJob, OutboxJobSpec,
-    OutboxRetryPolicy, OutboxStatus, OutboxTopic, OutboxValidationError, decide_outbox_failure,
-    sanitize_outbox_error, validate_outbox_dedup_key, validate_outbox_job_id,
-    validate_outbox_owner,
-};
 use svrkit_core::{
     ApplicationError, ClassifyRetry, DataIntegrityError, EpochMs, RetryClass, contains_corrupt_fact,
 };
-use svrkit_runtime::OutboxStore;
+use svrkit_runtime::outbox::{
+    OutboxEnqueueOutcome, OutboxFailure, OutboxFailureAction, OutboxJob, OutboxJobSpec,
+    OutboxRetryPolicy, OutboxStatus, OutboxStore, OutboxTopic, OutboxValidationError,
+    decide_outbox_failure, sanitize_outbox_error, validate_outbox_dedup_key,
+    validate_outbox_job_id, validate_outbox_owner,
+};
 
 use crate::db::{Db, DbTx};
 use crate::error::DbError;
@@ -121,19 +120,19 @@ impl DbOutboxStore {
         now: EpochMs,
     ) -> Result<OutboxEnqueueOutcome, DbOutboxError> {
         validate_outbox_job_id(job_id)?;
-        if let Some(ref key) = spec.dedup_key {
+        if let Some(key) = spec.dedup_key() {
             validate_outbox_dedup_key(key)?;
         }
-        let payload_json = serde_json::to_string(&spec.payload).map_err(|_| {
+        let payload_json = serde_json::to_string(spec.payload()).map_err(|_| {
             DbOutboxError::Corrupt(DataIntegrityError::new(
                 OUTBOX_JOBS_TABLE,
                 "payload_json",
                 "failed to serialize outbox payload JSON",
             ))
         })?;
-        let max_attempts = i64::from(spec.max_attempts.max(1));
+        let max_attempts = i64::from(spec.max_attempts().max(1));
 
-        if let Some(ref dedup_key) = spec.dedup_key {
+        if let Some(dedup_key) = spec.dedup_key() {
             let res = query(
                 "INSERT INTO outbox_jobs (
                     job_id, topic, dedup_key, payload_json, status, attempts, max_attempts,
@@ -143,11 +142,11 @@ impl DbOutboxStore {
                  ON CONFLICT (topic, dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING",
             )
             .bind(job_id)
-            .bind(spec.topic.as_str())
-            .bind(dedup_key.as_str())
+            .bind(spec.topic().as_str())
+            .bind(dedup_key)
             .bind(payload_json)
             .bind(max_attempts)
-            .bind(spec.available_at)
+            .bind(spec.available_at())
             .bind(now)
             .execute(tx)
             .await?;
@@ -155,8 +154,8 @@ impl DbOutboxStore {
             if res.rows_affected() == 0 {
                 let existing: Option<String> =
                     query("SELECT job_id FROM outbox_jobs WHERE topic = $1 AND dedup_key = $2")
-                        .bind(spec.topic.as_str())
-                        .bind(dedup_key.as_str())
+                        .bind(spec.topic().as_str())
+                        .bind(dedup_key)
                         .fetch_optional_scalar(tx)
                         .await?;
                 if let Some(existing_job_id) = existing {
@@ -179,10 +178,10 @@ impl DbOutboxStore {
              ) VALUES ($1, $2, NULL, $3, 'pending', 0, $4, $5, NULL, NULL, NULL, $6, $6)",
         )
         .bind(job_id)
-        .bind(spec.topic.as_str())
+        .bind(spec.topic().as_str())
         .bind(payload_json)
         .bind(max_attempts)
-        .bind(spec.available_at)
+        .bind(spec.available_at())
         .bind(now)
         .execute(tx)
         .await?;
@@ -345,7 +344,7 @@ impl DbOutboxStore {
         .await?;
 
         let Some(row) = row else {
-            return Ok(OutboxFailureAction::DeadLetter);
+            return Ok(OutboxFailureAction::LeaseLost);
         };
         let attempts_raw: i64 = row.try_get("attempts")?;
         let max_attempts_raw: i64 = row.try_get("max_attempts")?;
@@ -414,6 +413,7 @@ impl DbOutboxStore {
                 .execute(tx)
                 .await?;
             }
+            OutboxFailureAction::LeaseLost => {}
         }
         Ok(action)
     }
@@ -599,5 +599,19 @@ impl OutboxStore for DbOutboxPoolStore {
         .await?;
         tx.commit().await?;
         Ok(action)
+    }
+
+    async fn renew_lease(
+        &self,
+        job_id: &str,
+        owner: &str,
+        lease_duration: Duration,
+        now: EpochMs,
+    ) -> Result<bool, Self::Error> {
+        let mut tx = self.db.begin().await?;
+        let renewed =
+            DbOutboxStore::renew_lease(&mut tx, job_id, owner, lease_duration, now).await?;
+        tx.commit().await?;
+        Ok(renewed)
     }
 }

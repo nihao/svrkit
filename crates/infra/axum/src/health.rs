@@ -314,7 +314,7 @@ mod tests {
     #[tokio::test]
     async fn health_routes_serve_live_ready_degraded_and_sanitized_503_problem_json() {
         let lifecycle = Arc::new(Lifecycle::default());
-        let clock = EpochClock::fixed_secs(1_700_000_000);
+        let clock = EpochClock::fixed(svrkit_core::EpochMs::from_secs(1_700_000_000));
         let registry = ReadinessRegistry::with_clock(
             lifecycle.signal(),
             clock.clone(),
@@ -342,7 +342,7 @@ mod tests {
             })
             .expect("register cache");
 
-        let policy = ProblemPolicy::new("urn:example:problem:").with_legacy_error_mirror(true);
+        let policy = ProblemPolicy::new("urn:example:problem:");
         let app = RouterBuilder::new()
             .module(HealthRoutes::new("demo-api", "1.2.3", registry.clone()))
             .with_problem_policy(policy)
@@ -408,7 +408,7 @@ mod tests {
         assert!(!json.to_string().contains("internal-secret"));
 
         // 4. Stale probe via clock advance -> 503 SERVICE_NOT_READY without leaking staleness detail.
-        clock.advance_duration(Duration::from_secs(16));
+        clock.advance(Duration::from_secs(16));
         let (status, _, json) = call_get(&app, "/health/ready", None).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(json["code"], "SERVICE_NOT_READY");

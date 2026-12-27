@@ -261,6 +261,15 @@ pub enum OriginCheckError {
 }
 
 /// Returns `true` for RFC 9110 §9.2.1 safe HTTP methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`).
+/// Returns `true` when `method` is an RFC 9110 §9.2.1 safe HTTP method (`GET`, `HEAD`, `OPTIONS`, `TRACE`).
+#[must_use]
+pub fn is_safe_method(method: &http::Method) -> bool {
+    matches!(
+        *method,
+        http::Method::GET | http::Method::HEAD | http::Method::OPTIONS | http::Method::TRACE
+    )
+}
+
 #[must_use]
 pub fn is_safe_http_method(method: &str) -> bool {
     method.eq_ignore_ascii_case("GET")

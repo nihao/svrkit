@@ -1,4 +1,4 @@
-# `svrkit` (`0.6.0`) 架构设计规范
+# `svrkit` (`0.7.0`) 架构设计规范
 
 本文档定义 `svrkit` `0.6.0` 工作区的四级角色拓扑（`kernel / infra / mech / host`）、依赖与归属规则（`R1–R5`）、架构不变量（`SK-AR-01..08` 与 `G1–G7` 认知结构门禁）、异步端口双轨范式、机制与策略边界、HTTP 请求与服务宿主生命周期、超时/取消与资源所有权语义、真实安全保证及验证边界。
 
@@ -10,7 +10,7 @@
 
 工作区包含 **18 个库子包**，按 `[package.metadata.svrkit].role` 显式声明角色并归入 `crates/{kernel,infra,mech,host}/<pkg>`（分组目录不设 `Cargo.toml`），另于根目录保留门面 `svrkit`（`role = "host"`）与验证器 `xtask`。
 
-| 规则 | 强约束定义（由 [xtask/src/roles.rs](../xtask/src/roles.rs) 机械门禁锁定） |
+| 规则 | 强约束定义（由 [xtask/src/arch.rs](../xtask/src/arch.rs) 机械门禁锁定） |
 | :--- | :--- |
 | **`R1`** | **`kernel` 只依赖 `kernel`**：`svrkit-core`、`svrkit-http`、`svrkit-config`（默认）、`svrkit-runtime`（默认）零 Tokio、零网络 I/O。 |
 | **`R2`** | **`infra` 只依赖 `kernel`（允许 `object-store → http-client` 基础设施组合），禁止依赖任何 `mechanism`**。基础设施包对领域完全无知。 |
@@ -86,7 +86,7 @@ crates/mech/iam/src/
    - **`testing` 特性**：零 I/O 内存参考实现（`Memory*Store`）与后端无关共享契约函数（`testing::contract::run_*`）；
    - **参考 SQL 适配器（`sqlite` / `postgres`）**：事务原语 `Sqlite<Domain>Store` / `Pg<Domain>Store`（接收调用方事务句柄支持跨机制单事务原子提交，提供显式 `schema_ddl(&self)` 与 `migration(version)`）与连接池端口适配器 `Sqlite<Domain>PoolStore` / `Pg<Domain>PoolStore`（与内存参考实现运行同一套共享契约测试）。
 
-### 1.4 关键依赖隔离事实（由 [xtask/src/matrix.rs](../xtask/src/matrix.rs) `cargo tree -e normal` 机械检验）
+### 1.4 关键依赖隔离事实（由 [xtask/src/arch.rs](../xtask/src/arch.rs) `cargo tree -e normal` 机械检验）
 
 1. **零 Tokio 同步子集**：`svrkit --no-default-features`、`svrkit-core`、`svrkit-http`、`svrkit-config --no-default-features`、`svrkit-runtime --no-default-features`、`svrkit-object-store --no-default-features`、`svrkit-openapi --no-default-features`、`svrkit-iam`（含 `access`/`identity`/`password`）、`svrkit-ledger`/`svrkit-payment`/`svrkit-workflow`/`svrkit-notify`/`svrkit-llm`（默认空特性）均不拉入 `tokio`/`axum`/`tower`/`reqwest`/`oauth2`/`rusqlite`/`sqlx`/`rustls`/`tracing-subscriber`；纯 IAM 组合额外禁止 `getrandom`/`rand`。
 2. **宿主与适配器解耦**：除根包 `svrkit` 外，所有子包均禁止 normal 依赖 `svrkit-server`；`svrkit-server` 不依赖 `svrkit-axum`。
@@ -99,22 +99,19 @@ crates/mech/iam/src/
 
 | 编号 / 门禁 | 规则定义 | 类型 | 实际验证入口 |
 | :--- | :--- | :--- | :--- |
-| **`R1–R5` 角色门禁** | 基于 `[package.metadata.svrkit].role` 校验角色 DAG（`R1–R4`）、驱动包 DDL 白名单（`R5`）、持久化机制端口/契约文件覆盖率与 `README.md` 版本号同步。 | 机械门禁 | [xtask/src/roles.rs](../xtask/src/roles.rs) |
-| **`SK-AR-01`** | **无环 DAG 与 Feature 门控**：无环拓扑校验、适配器与 `svrkit-testing` 禁依赖 `svrkit-server`、机制包默认空特性、根包仅 3 个常驻依赖（`core`/`config`/`runtime`）、禁止已移除旧 Feature 别名回流。 | 机械门禁 | [xtask/src/dag.rs](../xtask/src/dag.rs) + [xtask/src/matrix.rs](../xtask/src/matrix.rs) |
-| **`SK-AR-02`** | **纯核与纯协议零副作用（Fail-Closed 元数据驱动）**：所有库包须在 `Cargo.toml` 的 `[package.metadata.svrkit]` 显式声明 `pure = true`、`pure_default = true` + `io_modules` 或 `pure = false` + `pure_modules`；受控纯核生产源码禁止引用异步/I/O/隐式 RNG crate、`std::{fs,net,env}`、`SystemTime`/`Instant`。 | 机械门禁 | [xtask/src/dag.rs](../xtask/src/dag.rs) + [xtask/src/audit/purity.rs](../xtask/src/audit/purity.rs) |
-| **Core 协议纯洁性** | `crates/kernel/core/src/**` 禁止公开任何 HTTP 状态码、RFC 9457 Problem、`IdempotencyMismatchPolicy`、`classify_http_status`、`SQLSTATE`、`WebOrigin` 或 `EntityTag` 符号。 | 机械门禁 | [xtask/src/audit/mod.rs](../xtask/src/audit/mod.rs) |
-| **DB HTTP 隔离** | `crates/infra/db/src/**` 与 `crates/mech/*/src/sql*` 禁止依赖或引用 `svrkit-http`/`svrkit-axum`/`axum` 及 HTTP/Problem 策略符号。 | 机械门禁 | [xtask/src/audit/mod.rs](../xtask/src/audit/mod.rs) |
-| **双端 SQL 占位符审计** | `crates/infra/db/src/**`（除专属驱动模块）与 `crates/mech/*/src/sql*` 禁止 SQLite 专属 `?`/`?N`，要求 `$1..$N` 首次出现严格连续升序，保障 SQLite/PG 位置绑定 100% 等价。 | 机械门禁 | [xtask/src/audit/sql.rs](../xtask/src/audit/sql.rs) |
-| **Prelude 符号预算** | 根 [src/prelude.rs](../src/prelude.rs) 公开导出符号数 `<= 15`，禁止 glob 重导出。 | 机械门禁 | [xtask/src/audit/mod.rs](../xtask/src/audit/mod.rs) |
-| **单文件 SLOC 护栏** | 单个生产 `.rs` 文件去注释/测试后 AST 代码行数 `<= 1400`。 | 机械门禁 | [xtask/src/audit/mod.rs](../xtask/src/audit/mod.rs) + [xtask/src/sloc.rs](../xtask/src/sloc.rs) |
+| **`R1–R7` 角色门禁** | 基于 `[package.metadata.svrkit].role` 校验角色 DAG（`R1–R7`）、驱动包 DDL 白名单（`R5`）、100% `.workspace = true` 依赖集中与 `README.md` 版本号同步。 | 机械门禁 | [xtask/src/arch.rs](../xtask/src/arch.rs) |
+| **`SK-AR-01`** | **无环 DAG 与 Feature 门控**：无环拓扑校验、`host` 套件禁依赖 `provider`、任意子包禁依赖 `svrkit-server`、机制包默认空特性零 Tokio。 | 机械门禁 | [xtask/src/arch.rs](../xtask/src/arch.rs) |
+| **`SK-AR-02`** | **纯核与纯协议零副作用（Fail-Closed 元数据驱动）**：所有库包须在 `Cargo.toml` 的 `[package.metadata.svrkit]` 显式声明 `pure = true`、`pure_default = true` + `io_modules` 或 `pure = false` + `pure_modules`；受控纯核生产源码禁止引用异步/I/O/隐式 RNG crate、`std::{fs,net,env}`、`SystemTime`/`Instant`。 | 机械门禁 | [xtask/src/arch.rs](../xtask/src/arch.rs) + [xtask/src/ast.rs](../xtask/src/ast.rs) |
+| **Core 协议纯洁性** | `crates/kernel/core/src/**` 禁止公开任何 HTTP 状态码、RFC 9457 Problem、`IdempotencyMismatchPolicy`、`classify_http_status`、`SQLSTATE`、`WebOrigin` 或 `EntityTag` 符号。 | 机械门禁 | [xtask/src/ast.rs](../xtask/src/ast.rs) |
+| **DB HTTP 隔离与 PG Hygiene** | `crates/infra/{db,pg,sqlite}/src/**` 禁止 HTTP/Axum/Problem 符号；`crates/infra/pg/src/**` 禁止无 `<schema>.` 限定的裸 SQL 表名。 | 机械门禁 | [xtask/src/ast.rs](../xtask/src/ast.rs) |
+| **单文件 SLOC 护栏** | 单个生产 `.rs` 文件去注释/测试后 AST 代码行数 `<= 1100`。 | 机械门禁 | [xtask/src/ast.rs](../xtask/src/ast.rs) |
 | **`SK-AR-03`** | **数据策略与静态泛型优先**：跨项目差异以值类型建模；热路径中间件（`iam::tower::AuthenticateLayer<A, F>`、`mcp_gateway::McpGatewayLayer<V = ErasedBearerVerifier>`）优先静态泛型单态化，仅在调用方主动擦除类型时退化为 `Arc<dyn ...>`。 | 人工评审 | 公共 API 评审 |
-| **`SK-AR-04`** | **Parse, Don't Validate**：边界数据与领域聚合状态隐藏内部字段并在构造/水合期校验不变量（`EpochMs`/`EpochSecs`/`EpochMicros`、`TypedId`、`IdempotencyKey`、`HttpBaseUrl`、`WebOrigin`、`ObjectKey`、`QualifiedTable`、`AccessSessionRecord::try_new`、`Grant::try_new`、`LedgerAccount`/`LedgerHold`/`PostedJournal`/`PaymentIntent`/`RefundIntent::try_from_persisted`、`ParsedJson`）。 | 机械门禁 + 人工评审 | 边界单测 + API 评审 |
+| **`SK-AR-04`** | **Parse, Don't Validate**：边界数据与领域聚合状态隐藏内部字段并在构造/水合期校验不变量（`EpochMs`/`EpochSecs`/`EpochMicros`、`Id<Tag>`、`SymbolId`、`IdempotencyKey`、`HttpBaseUrl`、`WebOrigin`、`ObjectKey`、`QualifiedTable`、`AccessSessionRecord::try_new`、`Grant::try_new`、`LedgerAccount`/`LedgerHold`/`PostedJournal`/`PaymentIntent`/`RefundIntent::try_from_persisted`、`ParsedJson`）。 | 机械门禁 + 人工评审 | 边界单测 + API 评审 |
 | **`SK-AR-05`** | **薄命令式外壳**：Handler、中间件与 DB 适配器仅编排「加载事实 → 纯决策 → 落副作用」；严禁持 DB 连接或 SQLite 写锁跨 `.await`。 | 人工评审 + 集成测试 | 代码评审 + 并发/取消安全测试 |
-| **`SK-AR-06`** | **指针大小错误与 CorruptFact Fail-Closed**：`size_of::<ApplicationError>() == size_of::<usize>()`；携带 `DataIntegrityError` 的错误强制 `ErrorExposure::CorruptFact`、`RetryClass::Permanent`，对外锁 `500 corrupt_fact` 脱敏且不可降级。 | 机械门禁 | [crates/kernel/core/src/error.rs](../crates/kernel/core/src/error.rs) |
-| **`SK-AR-07`** | **库源码领域中立**：`src/**` 与 `crates/**/src/**` 生产源码禁止下游产品词。 | 机械门禁 | [xtask/src/audit/mod.rs](../xtask/src/audit/mod.rs) |
+| **`SK-AR-06`** | **指针大小错误与 CorruptFact Fail-Closed**：`size_of::<ApplicationError>() == size_of::<usize>()`；携带 `DataIntegrityError` 的错误强制 `ErrorExposure::CorruptFact`、`RetryClass::Permanent`，对外锁 `500 DATA_INTEGRITY_VIOLATION` 脱敏且不可降级。 | 机械门禁 | [crates/kernel/core/src/error.rs](../crates/kernel/core/src/error.rs) |
+| **`SK-AR-07`** | **库源码与文档注释领域中立**：`crates/**/src/**` 生产代码与 `#[doc = "..."]` 注释禁止下游产品词。 | 机械门禁 | [xtask/src/ast.rs](../xtask/src/ast.rs) |
 | **`SK-AR-08`** | **零 Unsafe 与严苛静态门禁**：MSRV Rust `1.101`、`#![forbid(unsafe_code)]`、Clippy `deny` `unwrap_used`/`expect_used`/`indexing_slicing`/`panic`/`async_fn_in_trait`/`await_holding_lock`/`allow_attributes`。 | 机械门禁 | `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` |
-| **`G1–G7` 认知结构门禁** | `G1` 禁 `pub mod pure`；`G2` 全部 `src/lib.rs` 与 `src/**/mod.rs` 纯薄门面（零实现、零内联 `mod tests`）并禁 `<topic>.rs` + `<topic>/` 并存；`G3` 禁跨包同名公开类型；`G4` 根 Features 与 README/`src/lib.rs` 同步；`G5` SQLite/PG Store 方法对称；`G6` 业务错误均实现 `From<E> for ApplicationError`；`G7` 禁 `pure`/`proto`/`protocol` 模块名。 | 机械门禁 | [xtask/src/ergonomics.rs](../xtask/src/ergonomics.rs) |
-| **文档完整性审计** | 校验 `README.md` 与 `docs/**/*.md` 相对链接、`crates/...` 路径与根 `--features` 引用零漂移。 | 机械门禁 | [xtask/src/audit/docs.rs](../xtask/src/audit/docs.rs) |
+| **文档完整性审计** | 校验 `README.md` 与 `docs/**/*.md` 相对链接零漂移。 | 机械门禁 | [xtask/src/arch.rs](../xtask/src/arch.rs) |
 
 ### 2.1 能力归属总览
 
@@ -242,6 +239,6 @@ crates/mech/iam/src/
 
 ## 7. 验证范围与真实保证声明
 
-1. **仓内门禁覆盖范围**：`cargo run --locked -p xtask -- check-arch`（`< 2s` 静态架构回路）与 `cargo run --locked -p xtask -- verify`（[xtask/src/main.rs](../xtask/src/main.rs)）机械验证 `R1–R5` 角色门禁、机制端口/契约覆盖、无环 DAG、Fail-Closed 声明式纯核 AST、协议纯洁性、DB HTTP 隔离、15 符号 Prelude 预算、1400 行单文件 SLOC、产品中立性、`G1–G7` 门禁、Markdown 文档链接/路径/Feature 审计、`cargo tree -e normal` 隔离、`fmt`/`clippy`、全特性测试、doctest、示例与精选 Feature 矩阵；**上述检查仅验证框架自身语义不变量，不代替下游业务仓的端到端验收**。
+1. **仓内门禁覆盖范围**：`cargo run --locked -p xtask -- check-arch`（`< 2s` 静态架构回路）与 `cargo run --locked -p xtask -- verify`（[xtask/src/main.rs](../xtask/src/main.rs)）机械验证 `R1–R7` 角色门禁、100% `.workspace = true`、无环 DAG、Fail-Closed 声明式纯核 AST、协议纯洁性、DB HTTP 隔离与 PG `<schema>.` 卫生、1100 行单文件 SLOC、产品中立性（含文档注释）、Markdown 文档链接、`cargo tree -e normal` 隔离、`fmt`/`clippy`、全特性测试与 doctest；**上述检查仅验证框架自身语义不变量，不代替下游业务仓的端到端验收**。
 2. **未实连外部基础设施**：仓内测试不连接真实 S3 / LLM / OAuth 上游；真实 PostgreSQL 契约测试仅在显式提供一次性 `SVRKIT_TEST_PG_URL` 时执行。
 3. **验证记录归属**：`0.5.0` 与 `0.4.0` 实施计划与验收记录见 [docs/rd-plan.md](rd-plan.md)。

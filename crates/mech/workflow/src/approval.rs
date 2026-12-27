@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use svrkit_core::id::MAX_ID_LEN;
-use svrkit_core::{EpochMs, is_valid_token};
+use svrkit_core::{EpochMs, is_valid_visible_token as is_valid_token};
 
 /// Canonical table name for persisted workflow approval instances.
 pub const WORKFLOW_INSTANCES_TABLE: &str = "workflow_instances";

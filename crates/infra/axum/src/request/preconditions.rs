@@ -1,113 +1,15 @@
-//! Conditional request precondition extractors: [`IfMatchVersion`],
-//! [`IfMatchVersionAllowZero`], and [`PreconditionHeaders`].
+//! Conditional request precondition extractor: [`PreconditionHeaders`].
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, Method, header};
+use axum::http::{Method, header};
 use svrkit_core::ApplicationError;
 use svrkit_http::etag::{
-    ConditionalMethod, IfMatchOutcome, IfMatchVersionError, IfNoneMatchOutcome, InitialVersion,
-    PreconditionError, evaluate_if_match, evaluate_if_none_match, parse_if_match_version_headers,
-    require_if_match,
+    ConditionalMethod, IfMatchOutcome, IfNoneMatchOutcome, PreconditionError, evaluate_if_match,
+    evaluate_if_none_match, require_if_match,
 };
 
 use crate::response::ApiError;
-
-/// Extracts a required strong version `If-Match: "v{N}"` header where `N >= 1`.
-///
-/// - Missing `If-Match` -> `428 PRECONDITION_REQUIRED`
-/// - Malformed, weak, duplicate, or `"v0"` -> `400 INVALID_IF_MATCH`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct IfMatchVersion(pub u64);
-
-impl IfMatchVersion {
-    /// Returns the parsed positive version number.
-    #[must_use]
-    pub const fn version(self) -> u64 {
-        self.0
-    }
-
-    /// Compares the extracted version against `current_version`, returning `412 PRECONDITION_FAILED`
-    /// on mismatch.
-    pub fn verify(self, current_version: u64) -> Result<(), ApiError> {
-        if self.0 == current_version {
-            Ok(())
-        } else {
-            Err(ApiError::new(ApplicationError::precondition_failed(
-                "PRECONDITION_FAILED",
-                "Resource version does not match If-Match header",
-            )))
-        }
-    }
-}
-
-impl<S: Send + Sync> FromRequestParts<S> for IfMatchVersion {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        extract_if_match_version(&parts.headers, InitialVersion::RejectZero).map(Self)
-    }
-}
-
-/// Extracts a required strong version `If-Match: "v{N}"` header permitting `N == 0` (`"v0"`).
-///
-/// - Missing `If-Match` -> `428 PRECONDITION_REQUIRED`
-/// - Malformed, weak, or duplicate -> `400 INVALID_IF_MATCH`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct IfMatchVersionAllowZero(pub u64);
-
-impl IfMatchVersionAllowZero {
-    /// Returns the parsed version number (may be `0`).
-    #[must_use]
-    pub const fn version(self) -> u64 {
-        self.0
-    }
-
-    /// Compares the extracted version against `current_version`, returning `412 PRECONDITION_FAILED`
-    /// on mismatch.
-    pub fn verify(self, current_version: u64) -> Result<(), ApiError> {
-        if self.0 == current_version {
-            Ok(())
-        } else {
-            Err(ApiError::new(ApplicationError::precondition_failed(
-                "PRECONDITION_FAILED",
-                "Resource version does not match If-Match header",
-            )))
-        }
-    }
-}
-
-impl<S: Send + Sync> FromRequestParts<S> for IfMatchVersionAllowZero {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        extract_if_match_version(&parts.headers, InitialVersion::AllowZero).map(Self)
-    }
-}
-
-fn extract_if_match_version(headers: &HeaderMap, initial: InitialVersion) -> Result<u64, ApiError> {
-    let mut values = Vec::new();
-    for raw in headers.get_all(header::IF_MATCH) {
-        let s = raw.to_str().map_err(|_| {
-            ApiError::new(ApplicationError::bad_request(
-                "INVALID_IF_MATCH",
-                "If-Match header is not valid ASCII/UTF-8",
-            ))
-        })?;
-        values.push(s);
-    }
-
-    parse_if_match_version_headers(&values, initial).map_err(|err| match err {
-        IfMatchVersionError::Missing => ApiError::new(ApplicationError::precondition_required(
-            "PRECONDITION_REQUIRED",
-            "If-Match header is required",
-        )),
-        IfMatchVersionError::Malformed | IfMatchVersionError::ZeroNotAllowed => ApiError::new(
-            ApplicationError::bad_request("INVALID_IF_MATCH", "Invalid If-Match header")
-                .with_detail(err.to_string()),
-        ),
-    })
-}
 
 /// Extracts validated UTF-8 `If-Match` and `If-None-Match` header lists for RFC 9110 evaluation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -182,7 +84,7 @@ impl PreconditionHeaders {
         current_etag: Option<&str>,
         method: &Method,
     ) -> Result<IfNoneMatchOutcome, ApiError> {
-        let cond_method = ConditionalMethod::from_method_str(method.as_str());
+        let cond_method = ConditionalMethod::from_method(method);
         evaluate_if_none_match(&self.if_none_match, current_etag, cond_method).map_err(|_| {
             ApiError::new(ApplicationError::bad_request(
                 "INVALID_IF_NONE_MATCH",

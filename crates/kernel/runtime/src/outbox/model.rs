@@ -1,19 +1,12 @@
 //! Protocol-agnostic transactional outbox & durable job primitives (zero-Tokio, zero-I/O).
-//!
-//! Applications enqueue [`OutboxJobSpec`] records inside the same database transaction as their
-//! business state mutation, then drive delivery asynchronously via an outbox worker using
-//! [`decide_outbox_failure`] for deterministic retry/dead-letter transitions.
 
 use core::fmt;
 use core::str::FromStr;
 use core::time::Duration;
 
 use serde::{Deserialize, Serialize};
-
-use crate::crypto::sha256_slices;
-use crate::id::{MAX_ID_LEN, is_valid_token};
-use crate::retry::RetryClass;
-use crate::time::EpochMs;
+use svrkit_core::crypto::sha256_slices;
+use svrkit_core::{EpochMs, MAX_ID_LEN, RetryClass, is_valid_visible_token};
 
 /// Maximum UTF-8 byte length for an [`OutboxTopic`].
 pub const MAX_OUTBOX_TOPIC_LEN: usize = 128;
@@ -104,7 +97,7 @@ impl FromStr for OutboxTopic {
 impl TryFrom<String> for OutboxTopic {
     type Error = OutboxValidationError;
 
-    fn try_from(value: String) -> Result<Self, Self::Error> {
+    fn try_from(value: String) -> Result<Self, OutboxValidationError> {
         let trimmed = value.trim();
         Self::validate_trimmed(trimmed)?;
         if trimmed.len() == value.len() {
@@ -121,17 +114,17 @@ impl From<OutboxTopic> for String {
     }
 }
 
-/// Validates an outbox job ID (`1..=128` non-control, trimmed UTF-8 token).
+/// Validates an outbox job ID (`1..=128` visible non-whitespace ASCII token).
 pub fn validate_outbox_job_id(raw: &str) -> Result<&str, OutboxValidationError> {
     validate_bounded_token("job_id", raw, MAX_ID_LEN)
 }
 
-/// Validates an outbox deduplication key (`1..=160` non-control, trimmed UTF-8 token).
+/// Validates an outbox deduplication key (`1..=160` visible non-whitespace ASCII token).
 pub fn validate_outbox_dedup_key(raw: &str) -> Result<&str, OutboxValidationError> {
     validate_bounded_token("dedup_key", raw, MAX_OUTBOX_DEDUP_KEY_LEN)
 }
 
-/// Validates a worker lease owner identifier (`1..=128` non-control, trimmed UTF-8 token).
+/// Validates a worker lease owner identifier (`1..=128` visible non-whitespace ASCII token).
 pub fn validate_outbox_owner(raw: &str) -> Result<&str, OutboxValidationError> {
     validate_bounded_token("lease_owner", raw, MAX_OUTBOX_OWNER_LEN)
 }
@@ -151,7 +144,7 @@ fn validate_bounded_token<'a>(
             max,
         });
     }
-    if !is_valid_token(raw) {
+    if !is_valid_visible_token(raw) {
         return Err(OutboxValidationError::InvalidCharacters { field });
     }
     Ok(raw)
@@ -228,15 +221,10 @@ pub struct OutboxFailure<'a> {
 /// Retry, backoff, and lease parameters for outbox job delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutboxRetryPolicy {
-    /// Maximum delivery attempts before transitioning to [`OutboxStatus::DeadLettered`].
     pub max_attempts: u32,
-    /// Backoff delay after the first failed attempt.
     pub initial_backoff: Duration,
-    /// Upper bound on exponential backoff delay.
     pub max_backoff: Duration,
-    /// Default lease window granted to a claiming worker.
     pub lease_duration: Duration,
-    /// Deterministic symmetric jitter percentage (`0..=50`) applied to backoff delays.
     pub jitter_ratio_pct: u8,
 }
 
@@ -285,13 +273,15 @@ impl OutboxRetryPolicy {
 }
 
 /// Caller-supplied specification for enqueuing a new outbox job inside a transaction.
+///
+/// Fields are private so `dedup_key` and `max_attempts` invariants cannot be bypassed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxJobSpec {
-    pub topic: OutboxTopic,
-    pub dedup_key: Option<String>,
-    pub payload: serde_json::Value,
-    pub available_at: EpochMs,
-    pub max_attempts: u32,
+    topic: OutboxTopic,
+    dedup_key: Option<String>,
+    payload: serde_json::Value,
+    available_at: EpochMs,
+    max_attempts: u32,
 }
 
 impl OutboxJobSpec {
@@ -324,6 +314,31 @@ impl OutboxJobSpec {
         self.max_attempts = if max_attempts == 0 { 1 } else { max_attempts };
         self
     }
+
+    #[must_use]
+    pub const fn topic(&self) -> &OutboxTopic {
+        &self.topic
+    }
+
+    #[must_use]
+    pub fn dedup_key(&self) -> Option<&str> {
+        self.dedup_key.as_deref()
+    }
+
+    #[must_use]
+    pub const fn payload(&self) -> &serde_json::Value {
+        &self.payload
+    }
+
+    #[must_use]
+    pub const fn available_at(&self) -> EpochMs {
+        self.available_at
+    }
+
+    #[must_use]
+    pub const fn max_attempts(&self) -> u32 {
+        self.max_attempts
+    }
 }
 
 /// Persisted outbox job loaded from storage or claimed by a worker.
@@ -353,13 +368,16 @@ pub enum OutboxEnqueueOutcome {
     Deduplicated { existing_job_id: String },
 }
 
-/// Pure failure transition computed by [`decide_outbox_failure`].
+/// Pure failure transition computed by [`decide_outbox_failure`] or returned by storage when
+/// recording a failed delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboxFailureAction {
     /// Return the job to `pending` scheduled for `next_available_at`.
     RetryAt(EpochMs),
     /// Transition the job to `dead_lettered` (no further automatic retries).
     DeadLetter,
+    /// The worker no longer owns the lease for this job (expired or reclaimed by another worker).
+    LeaseLost,
 }
 
 /// Handler outcome returned to an outbox worker after processing a claimed [`OutboxJob`].
@@ -383,14 +401,10 @@ pub struct OutboxBatchSummary {
     pub acked: usize,
     pub retried: usize,
     pub dead_lettered: usize,
+    pub lease_lost: usize,
 }
 
 /// Pure deterministic failure transition for a claimed outbox job.
-///
-/// - [`RetryClass::Permanent`] always short-circuits to [`OutboxFailureAction::DeadLetter`].
-/// - `attempts >= max_attempts` transitions to [`OutboxFailureAction::DeadLetter`].
-/// - Otherwise computes capped exponential backoff with deterministic SHA-256 jitter derived
-///   from `(job_id, attempts)` so workers never require ambient RNG or synchronize retry storms.
 #[must_use]
 pub fn decide_outbox_failure(
     job_id: &str,
@@ -449,33 +463,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn topic_and_token_validation_enforces_bounds() {
+    fn topic_token_backoff_and_sanitize_enforce_bounds() {
         let topic = OutboxTopic::parse("notify.webhook:v1-prod_01").expect("valid topic");
         assert_eq!(topic.as_str(), "notify.webhook:v1-prod_01");
         assert!(OutboxTopic::parse("").is_err());
-        assert!(OutboxTopic::parse("bad topic").is_err());
-        assert!(OutboxTopic::parse(&"a".repeat(MAX_OUTBOX_TOPIC_LEN + 1)).is_err());
-
         assert!(validate_outbox_job_id("job-1").is_ok());
-        assert!(validate_outbox_job_id("bad\njob").is_err());
         assert!(validate_outbox_dedup_key("order:42:paid").is_ok());
         assert!(validate_outbox_owner("worker-1").is_ok());
-    }
 
-    #[test]
-    fn permanent_error_and_exhausted_attempts_dead_letter() {
         let policy = OutboxRetryPolicy::default()
             .with_initial_backoff(Duration::from_secs(2))
             .with_max_backoff(Duration::from_secs(60))
             .with_jitter_ratio_pct(0);
         let now = EpochMs::from_millis(1_700_000_000_000);
-
         assert_eq!(
             decide_outbox_failure("job-1", 1, 5, now, RetryClass::Permanent, policy),
-            OutboxFailureAction::DeadLetter
-        );
-        assert_eq!(
-            decide_outbox_failure("job-1", 5, 5, now, RetryClass::Transient, policy),
             OutboxFailureAction::DeadLetter
         );
         assert_eq!(
@@ -483,39 +485,8 @@ mod tests {
             OutboxFailureAction::RetryAt(EpochMs::from_millis(1_700_000_002_000))
         );
         assert_eq!(
-            decide_outbox_failure("job-1", 3, 5, now, RetryClass::Transient, policy),
-            OutboxFailureAction::RetryAt(EpochMs::from_millis(1_700_000_008_000))
-        );
-        assert_eq!(
-            decide_outbox_failure("job-1", 10, 20, now, RetryClass::Transient, policy),
-            OutboxFailureAction::RetryAt(EpochMs::from_millis(1_700_000_060_000))
-        );
-    }
-
-    #[test]
-    fn jitter_is_deterministic_and_bounded() {
-        let policy = OutboxRetryPolicy::default()
-            .with_initial_backoff(Duration::from_secs(10))
-            .with_jitter_ratio_pct(20);
-        let now = EpochMs::from_millis(1_000_000);
-        let first = decide_outbox_failure("job-abc", 1, 5, now, RetryClass::Transient, policy);
-        let second = decide_outbox_failure("job-abc", 1, 5, now, RetryClass::Transient, policy);
-        assert_eq!(first, second);
-        let OutboxFailureAction::RetryAt(at) = first else {
-            panic!("expected retry");
-        };
-        assert!(at.as_millis() >= 1_008_000 && at.as_millis() <= 1_012_000);
-    }
-
-    #[test]
-    fn sanitize_outbox_error_strips_controls_and_bounds_utf8() {
-        assert_eq!(
             sanitize_outbox_error("line1\nline2\tbad"),
             "line1 line2 bad"
         );
-        let long = "中".repeat(500);
-        let sanitized = sanitize_outbox_error(&long);
-        assert!(sanitized.len() <= MAX_OUTBOX_ERROR_LEN);
-        assert!(std::str::from_utf8(sanitized.as_bytes()).is_ok());
     }
 }

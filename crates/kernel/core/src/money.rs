@@ -33,6 +33,10 @@ pub enum MoneyError {
     Overflow,
     #[error("invalid allocation parameters: {reason}")]
     InvalidAllocation { reason: &'static str },
+    #[error("decimal scale {scale} exceeds maximum supported scale 28")]
+    InvalidDecimalScale { scale: u32 },
+    #[error("decimal value cannot be represented losslessly at scale {scale}")]
+    DecimalPrecisionLoss { scale: u32 },
 }
 
 impl From<MoneyError> for ApplicationError {
@@ -60,6 +64,14 @@ impl From<MoneyError> for ApplicationError {
             }
             MoneyError::InvalidAllocation { .. } => {
                 Self::validation("INVALID_ALLOCATION", "Invalid allocation parameters")
+                    .with_detail(err.to_string())
+            }
+            MoneyError::InvalidDecimalScale { .. } => {
+                Self::validation("INVALID_DECIMAL_SCALE", "Invalid decimal scale")
+                    .with_detail(err.to_string())
+            }
+            MoneyError::DecimalPrecisionLoss { .. } => {
+                Self::validation("DECIMAL_PRECISION_LOSS", "Decimal precision loss")
                     .with_detail(err.to_string())
             }
         }
@@ -140,6 +152,43 @@ impl MinorAmount {
 
     pub const fn to_non_negative(self) -> Result<NonNegativeMinorAmount, MoneyError> {
         NonNegativeMinorAmount::new(self.0)
+    }
+
+    /// Converts this minor-unit integer losslessly into a [`rust_decimal::Decimal`] with `scale`
+    /// fractional decimal places (for example `scale = 2` turns `1234` into `12.34`).
+    #[cfg(feature = "money-decimal")]
+    pub fn to_decimal(self, scale: u32) -> Result<rust_decimal::Decimal, MoneyError> {
+        const MAX_DECIMAL_SCALE: u32 = 28;
+        if scale > MAX_DECIMAL_SCALE {
+            return Err(MoneyError::InvalidDecimalScale { scale });
+        }
+        rust_decimal::Decimal::try_from_i128_with_scale(i128::from(self.0), scale)
+            .map_err(|_| MoneyError::Overflow)
+    }
+
+    /// Losslessly converts a [`rust_decimal::Decimal`] into minor units at `scale` decimal places.
+    ///
+    /// Rejects scales `> 28`, fractional remainders finer than `10^-scale` (no implicit rounding),
+    /// and values overflowing `i64`.
+    #[cfg(feature = "money-decimal")]
+    pub fn try_from_decimal(dec: rust_decimal::Decimal, scale: u32) -> Result<Self, MoneyError> {
+        const MAX_DECIMAL_SCALE: u32 = 28;
+        if scale > MAX_DECIMAL_SCALE {
+            return Err(MoneyError::InvalidDecimalScale { scale });
+        }
+        let factor_i128 = 10_i128.checked_pow(scale).ok_or(MoneyError::Overflow)?;
+        let factor = rust_decimal::Decimal::try_from_i128_with_scale(factor_i128, 0)
+            .map_err(|_| MoneyError::Overflow)?;
+        let scaled = dec.checked_mul(factor).ok_or(MoneyError::Overflow)?;
+        if !scaled.fract().is_zero() {
+            return Err(MoneyError::DecimalPrecisionLoss { scale });
+        }
+        let divisor = 10_i128
+            .checked_pow(scaled.scale())
+            .ok_or(MoneyError::Overflow)?;
+        let minor_i128 = scaled.mantissa() / divisor;
+        let minor = i64::try_from(minor_i128).map_err(|_| MoneyError::Overflow)?;
+        Ok(Self(minor))
     }
 }
 
@@ -974,5 +1023,50 @@ mod tests {
                 assert!(max - min <= 1);
             }
         }
+    }
+
+    #[cfg(feature = "money-decimal")]
+    #[test]
+    fn money_decimal_lossless_scale_roundtrip_and_rejection() {
+        use rust_decimal::Decimal;
+        use std::str::FromStr;
+
+        let cents = MinorAmount::new(12_345);
+        let dec = cents.to_decimal(2).expect("to_decimal");
+        assert_eq!(dec, Decimal::from_str("123.45").expect("dec"));
+        assert_eq!(MinorAmount::try_from_decimal(dec, 2), Ok(cents));
+
+        let neg = MinorAmount::new(-50);
+        let neg_dec = neg.to_decimal(2).expect("neg to_decimal");
+        assert_eq!(neg_dec, Decimal::from_str("-0.50").expect("neg dec"));
+        assert_eq!(MinorAmount::try_from_decimal(neg_dec, 2), Ok(neg));
+
+        let zero_scale = MinorAmount::new(999);
+        assert_eq!(
+            MinorAmount::try_from_decimal(zero_scale.to_decimal(0).expect("s0"), 0),
+            Ok(zero_scale)
+        );
+
+        // Lossy fractional digit beyond scale rejected.
+        let lossy = Decimal::from_str("12.345").expect("lossy");
+        assert_eq!(
+            MinorAmount::try_from_decimal(lossy, 2),
+            Err(MoneyError::DecimalPrecisionLoss { scale: 2 })
+        );
+        // Invalid scale > 28 rejected.
+        assert_eq!(
+            cents.to_decimal(29),
+            Err(MoneyError::InvalidDecimalScale { scale: 29 })
+        );
+        assert_eq!(
+            MinorAmount::try_from_decimal(dec, 29),
+            Err(MoneyError::InvalidDecimalScale { scale: 29 })
+        );
+        // Overflow beyond i64::MAX rejected.
+        let huge = Decimal::from_str("999999999999999999999").expect("huge");
+        assert_eq!(
+            MinorAmount::try_from_decimal(huge, 2),
+            Err(MoneyError::Overflow)
+        );
     }
 }

@@ -73,7 +73,9 @@ impl Db {
     pub async fn connect_with_clock(config: &DbConfig, clock: EpochClock) -> Result<Self, DbError> {
         let mut issues = ConfigIssues::new();
         config.validate(&mut issues);
-        issues.into_result().map_err(DbError::InvalidConfig)?;
+        issues
+            .into_result()
+            .map_err(|err| DbError::InvalidConfig(err.to_string()))?;
 
         match config.detect_backend()? {
             DbBackend::Sqlite => {

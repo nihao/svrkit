@@ -93,12 +93,32 @@ fn env_parsers_and_config_issues_handle_valid_default_and_error_cases() {
     assert_eq!(issues.issues().len(), 2);
 
     let err = issues.finish::<()>(None).expect_err("aggregated issues");
-    assert!(err.starts_with("invalid server configuration (2 issue(s)):\n- "));
-    assert!(err.contains("DATABASE_URL"));
-    assert!(err.contains("ENABLE_MCP"));
+    assert!(matches!(err, ConfigValidationError::Multiple { .. }));
+    let msg = err.to_string();
+    assert!(msg.starts_with("invalid server configuration (2 issue(s)):\n- "));
+    assert!(msg.contains("DATABASE_URL"));
+    assert!(msg.contains("ENABLE_MCP"));
 
     let ok = ConfigIssues::new().finish(Some(42_u32)).expect("no issues");
     assert_eq!(ok, 42);
+}
+
+#[cfg(feature = "dotenv")]
+#[test]
+fn load_dotenv_from_path_distinguishes_missing_from_malformed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join(".env.absent");
+    assert!(
+        load_dotenv_from_path(&missing)
+            .expect("missing optional .env is Ok(None)")
+            .is_none()
+    );
+
+    let bad = dir.path().join(".env.bad");
+    std::fs::write(&bad, "BROKEN_LINE_NO_EQUALS\nSECRET=\"unterminated\n").expect("write");
+    let err = load_dotenv_from_path(&bad).expect_err("malformed .env must fail closed");
+    assert!(matches!(err, DotenvLoadError::MalformedSyntax { .. }));
+    assert!(!err.to_string().contains("unterminated"));
 }
 
 #[cfg(feature = "toml")]

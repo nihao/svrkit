@@ -87,7 +87,7 @@ pub fn bearer_token_strict(
 /// - Duplicate, non-ASCII, wrong scheme, empty, whitespace-containing, or >4096 byte token
 ///   -> `Err(BearerTokenError)`.
 /// - Accepts any printable non-whitespace ASCII token (`0x21..=0x7e`), including structured
-///   tokens such as `sps1_...` or `SPT1.payload.sig`.
+///   tokens such as `tok_...` or `TOK1.payload.sig`.
 pub fn extract_optional_bearer_str(headers: &HeaderMap) -> Result<Option<&str>, BearerTokenError> {
     let Some(raw) = single_header(headers, header::AUTHORIZATION).map_err(|_| BearerTokenError)?
     else {
@@ -163,16 +163,16 @@ mod tests {
 
         headers.insert(
             header::AUTHORIZATION,
-            HeaderValue::from_static("Bearer SPT1.payload_1-2.sig"),
+            HeaderValue::from_static("Bearer TOK1.payload_1-2.sig"),
         );
-        assert_eq!(bearer_token_raw(&headers).unwrap(), "SPT1.payload_1-2.sig");
+        assert_eq!(bearer_token_raw(&headers).unwrap(), "TOK1.payload_1-2.sig");
         assert_eq!(
             extract_optional_bearer_str(&headers).unwrap(),
-            Some("SPT1.payload_1-2.sig")
+            Some("TOK1.payload_1-2.sig")
         );
         assert_eq!(
             bearer_token_strict(&headers, &["x-assertion"]).unwrap(),
-            "SPT1.payload_1-2.sig"
+            "TOK1.payload_1-2.sig"
         );
 
         headers.insert(

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use svrkit_core::Clock as _;
 use svrkit_runtime::blocking::{BlockingContext, BlockingExecutor};
 use svrkit_runtime::clock::EpochClock;
 
@@ -212,7 +213,7 @@ impl LocalFsStorage {
         max_age: Duration,
     ) -> Result<CleanupReport, StorageError> {
         let root = Arc::clone(&self.root_dir);
-        let now_secs = self.clock.now_secs();
+        let now_secs = self.clock.now_secs().as_secs();
         run_blocking_op(&self.write_executor, move |ctx| {
             cleanup_stale_temp_files_blocking(&root, now_secs, max_age, ctx.cancel_token())
         })
@@ -246,7 +247,7 @@ impl ObjectStorage for LocalFsStorage {
 
         let root = Arc::clone(&self.root_dir);
         let key_owned = key.clone();
-        let now_secs = self.clock.now_secs();
+        let now_secs = self.clock.now_secs().as_secs();
         let expected_sha256 = options.expected_sha256;
         let content_type = options.content_type;
         #[cfg(test)]
@@ -344,7 +345,7 @@ impl ObjectStorage for LocalFsStorage {
 
     async fn check_readiness(&self) -> Result<(), StorageError> {
         let root = Arc::clone(&self.root_dir);
-        let now_secs = self.clock.now_secs();
+        let now_secs = self.clock.now_secs().as_secs();
 
         // Isolated from `write_executor` so bursts of large uploads never starve `/health/ready`.
         run_blocking_op(&self.readiness_executor, move |ctx| {

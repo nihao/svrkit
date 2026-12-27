@@ -577,11 +577,10 @@ mod tests {
     async fn with_health_mismatch_policy_into_api_and_typed_id_path_work() {
         use crate::request::Path;
         use crate::response::{IntoApiResult as _, ReplyWithEtag};
-        use svrkit_core::{IdFormatError, IdempotentExecution, TypedId};
+        use svrkit_core::{IdFormatError, IdempotentExecution, SymbolId};
         use svrkit_http::IdempotencyMismatchPolicy;
 
-        struct ItemTag;
-        type ItemId = TypedId<ItemTag>;
+        type ItemId = SymbolId;
 
         let lifecycle = Lifecycle::default();
         let registry = ReadinessRegistry::new(lifecycle.signal());
@@ -589,14 +588,14 @@ mod tests {
 
         let app = RouterBuilder::new()
             .with_defaults(HttpDefaults::default().with_trace(false))
-            .with_health("orders", "0.6.0", &registry)
+            .with_health("orders", "0.7.0", &registry)
             .with_idempotency_mismatch_policy(IdempotencyMismatchPolicy::Rejected422)
             .route(
                 "/mismatch-422",
                 get(|| async {
                     ReplyWithEtag::<serde_json::Value>::from_idempotent_auto(
                         IdempotentExecution::<()>::Mismatch,
-                        |()| ReplyWithEtag::ok_version(json!({}), 1),
+                        |()| ReplyWithEtag::ok(json!({}), "\"rev-1\""),
                     )
                 }),
             )
@@ -608,7 +607,7 @@ mod tests {
                         get(|| async {
                             ReplyWithEtag::<serde_json::Value>::from_idempotent_auto(
                                 IdempotentExecution::<()>::Mismatch,
-                                |()| ReplyWithEtag::ok_version(json!({}), 1),
+                                |()| ReplyWithEtag::ok(json!({}), "\"rev-1\""),
                             )
                         }),
                     ),

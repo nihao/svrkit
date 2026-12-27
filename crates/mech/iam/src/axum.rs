@@ -32,7 +32,7 @@ use crate::port::{AuditSink, GrantStore};
 use crate::principal::Principal;
 #[cfg(feature = "access")]
 use svrkit_axum::observation::current_correlation_id;
-#[cfg(feature = "access")]
+#[cfg(any(feature = "access", feature = "identity"))]
 use svrkit_core::Clock;
 
 #[cfg(feature = "identity")]
@@ -67,8 +67,6 @@ use ::axum::extract::FromRequestParts;
 use ::axum::http::request::Parts;
 #[cfg(feature = "identity")]
 use ::axum::response::Response;
-#[cfg(feature = "identity")]
-use svrkit_core::EpochMs;
 #[cfg(feature = "identity")]
 use svrkit_http::ProblemPolicy;
 #[cfg(feature = "identity")]
@@ -620,7 +618,7 @@ where
         Box::pin(async move {
             match authenticator.authenticate(req.headers()).await {
                 AuthLookupOutcome::Verified(fact) => {
-                    let now = EpochMs::from_millis(config.clock.now_millis());
+                    let now = config.clock.now_ms();
                     match evaluate_identity(
                         &fact.as_fact(),
                         config.expected_binding.as_binding(),

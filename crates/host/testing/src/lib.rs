@@ -13,6 +13,7 @@
 //! use axum::routing::get;
 //! use serde_json::{Value, json};
 //! use svrkit_axum::observation::ObservedContext;
+//! use svrkit_core::Clock as _;
 //! use svrkit_runtime::clock::EpochClock;
 //! use svrkit_testing::TestContext;
 //!
@@ -30,7 +31,7 @@
 //!         "/time",
 //!         get(|State(state): State<AppState>, Extension(obs): Extension<ObservedContext>| async move {
 //!             Json(json!({
-//!                 "app_ms": state.clock.now_millis(),
+//!                 "app_ms": state.clock.now_ms().as_millis(),
 //!                 "observed_ms": obs.started_at_ms,
 //!             }))
 //!         }),

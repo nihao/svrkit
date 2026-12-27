@@ -127,7 +127,7 @@ impl Server {
     /// shutdown, without requiring a custom build closure or manual
     /// [`svrkit_runtime::TaskSupervisor`].
     pub async fn serve(self, router: axum::Router) -> Result<(), ServerError> {
-        self.run(move |_ctx| async move { Ok(ServerParts::from_router(router)) })
+        self.run(move |ctx| async move { Ok(ServerParts::from_router(router, ctx.lifecycle)) })
             .await
     }
 
@@ -195,8 +195,6 @@ impl Server {
                 return Err(ServerError::Build(err));
             }
         };
-
-        supervisor.attach_lifecycle(Arc::clone(&lifecycle));
 
         let mut before_drain = self.before_drain;
         before_drain.extend(build_before_drain);

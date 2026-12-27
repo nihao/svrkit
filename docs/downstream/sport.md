@@ -108,7 +108,7 @@ impl svrkit::iam::credential::ExpiringClaims for PrincipalClaims {
 
 ## 4. `0.2` → `0.3` 渐进对齐顺序与独立回滚方案
 
-因 `sport` 原始主仓已在消费 `svrkit` 0.2（且无 `crates/platform/{transport,database}`），建议按单个 Feature / 适配面分步对齐 `0.3`，保留现有 `apps/server/tests/*` 全套契约测试作回归护栏，任意一步均可**单 PR 独立回滚**；路由、SQLite 幂等与就绪托管装配可参考仓库示例 [`examples/modular-fcis-api/main.rs`](../../examples/modular-fcis-api/main.rs) 与 [`examples/minimal/main.rs`](../../examples/minimal/main.rs)。
+因 `sport` 原始主仓已在消费 `svrkit` 0.2（且无 `crates/platform/{transport,database}`），建议按单个 Feature / 适配面分步对齐 `0.3`，保留现有 `apps/server/tests/*` 全套契约测试作回归护栏，任意一步均可**单 PR 独立回滚**；路由、SQLite 幂等与就绪托管装配可参考历史示例 `examples/modular-fcis-api/main.rs` 与 `examples/minimal/main.rs`（`0.7.0` 独立示例将在 Stage 5 重构）。
 
 | 阶段 | 对齐目标 | 具体做法 | 独立回滚方式 |
 | :--- | :--- | :--- | :--- |

@@ -1,9 +1,6 @@
 //! Pure, zero-I/O pagination options, listed-object metadata, and S3 `ListObjectsV2` /
 //! error XML parsers (`SK-AR-02`).
 
-use std::str::FromStr;
-
-use jiff::Timestamp;
 use svrkit_core::EpochMs;
 
 use super::{ObjectKey, ObjectPrefix, PresignError};
@@ -206,9 +203,9 @@ pub fn parse_s3_list_objects_v2_xml(xml: &str) -> Result<ListObjectsPage, S3List
                 if trimmed.is_empty() {
                     None
                 } else {
-                    let ts = Timestamp::from_str(trimmed)
-                        .map_err(|_| S3ListXmlError::InvalidLastModified)?;
-                    Some(EpochMs::from_millis(ts.as_millisecond()))
+                    let ms =
+                        parse_rfc3339_ms(trimmed).ok_or(S3ListXmlError::InvalidLastModified)?;
+                    Some(EpochMs::from_millis(ms))
                 }
             }
             None => None,
@@ -310,6 +307,105 @@ fn split_close_tag<'a>(input: &'a str, tag: &str) -> Option<(&'a str, &'a str)> 
         offset = close_start + 2;
     }
     None
+}
+
+/// Pure RFC 3339 timestamp parser (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)`) returning
+/// milliseconds since the UNIX epoch.
+fn parse_rfc3339_ms(s: &str) -> Option<i64> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || !matches!(bytes.get(10), Some(b'T' | b't' | b' '))
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let minute: i64 = s.get(14..16)?.parse().ok()?;
+    let second: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+    {
+        return None;
+    }
+
+    let mut rest = s.get(19..)?;
+    let mut millis: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 {
+            return None;
+        }
+        let frac = after_dot.get(..frac_len)?;
+        let mut scale = 100_i64;
+        for b in frac.bytes().take(3) {
+            millis += i64::from(b - b'0') * scale;
+            scale /= 10;
+        }
+        rest = after_dot.get(frac_len..)?;
+    }
+
+    let offset_secs: i64 = if rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() == 6 && rest.as_bytes().get(3) == Some(&b':') {
+        let sign: i64 = match rest.as_bytes().first()? {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        let off_h: i64 = rest.get(1..3)?.parse().ok()?;
+        let off_m: i64 = rest.get(4..6)?.parse().ok()?;
+        if !(0..=23).contains(&off_h) || !(0..=59).contains(&off_m) {
+            return None;
+        }
+        sign * (off_h * 3600 + off_m * 60)
+    } else {
+        return None;
+    };
+
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?
+        .checked_sub(offset_secs)?;
+    secs.checked_mul(1_000)?.checked_add(millis)
+}
+
+const fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+const fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = month as i64;
+    let d = day as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 fn extract_tag_text<'a>(
@@ -418,11 +514,7 @@ mod tests {
         assert_eq!(page.objects[0].etag.as_deref(), Some("\"etag-1\""));
         assert_eq!(
             page.objects[0].last_modified,
-            Some(EpochMs::from_millis(
-                Timestamp::from_str("2026-01-15T08:30:45.500Z")
-                    .unwrap()
-                    .as_millisecond()
-            ))
+            Some(EpochMs::from_millis(1_768_465_845_500))
         );
         assert_eq!(page.objects[1].key.as_str(), "blobs/aa/bb/file-2.bin");
         assert_eq!(page.objects[1].size, 2048);

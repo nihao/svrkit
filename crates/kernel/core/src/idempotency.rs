@@ -188,7 +188,7 @@ fn validate_idempotency_key_str(
             if value.trim().is_empty() {
                 return Err(IdempotencyKeyError::Empty);
             }
-            if !bytes.iter().all(|b| (0x20..=0x7e).contains(b)) {
+            if value.trim() != value || !bytes.iter().all(|b| (0x20..=0x7e).contains(b)) {
                 return Err(IdempotencyKeyError::InvalidCharacter);
             }
         }
@@ -257,20 +257,15 @@ impl TryFrom<String> for IdempotencyKey {
     type Error = IdempotencyKeyError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        let trimmed = value.trim();
         validate_idempotency_key_str(
-            trimmed,
+            &value,
             IdempotencyPolicy {
                 required: true,
                 max_len: MAX_SAFE_IDEMPOTENCY_KEY_LEN,
                 charset: IdempotencyKeyCharset::PrintableAscii,
             },
         )?;
-        if trimmed.len() == value.len() {
-            Ok(Self(value))
-        } else {
-            Ok(Self(trimmed.to_owned()))
-        }
+        Ok(Self(value))
     }
 }
 
@@ -838,6 +833,16 @@ mod tests {
         );
         assert!(serde_json::from_str::<IdempotencyKey>(r#""""#).is_err());
         assert!(serde_json::from_str::<IdempotencyKey>(r#""   ""#).is_err());
+        assert!(serde_json::from_str::<IdempotencyKey>(r#"" padded""#).is_err());
+        assert!(serde_json::from_str::<IdempotencyKey>(r#""padded ""#).is_err());
+        assert_eq!(
+            IdempotencyKey::try_from(" padded".to_owned()),
+            Err(IdempotencyKeyError::InvalidCharacter)
+        );
+        assert_eq!(
+            IdempotencyKey::try_from("padded ".to_owned()),
+            Err(IdempotencyKeyError::InvalidCharacter)
+        );
         assert!(serde_json::from_str::<IdempotencyKey>(r#""bad\nkey""#).is_err());
         let over_160 = serde_json::to_string(&"a".repeat(161)).unwrap();
         assert!(serde_json::from_str::<IdempotencyKey>(&over_160).is_err());

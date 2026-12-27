@@ -9,6 +9,7 @@ use std::sync::{Arc, Barrier as StdBarrier};
 use std::time::Duration;
 
 use bytes::Bytes;
+use svrkit_core::EpochMs;
 use svrkit_runtime::clock::EpochClock;
 use svrkit_runtime::lifecycle::Lifecycle;
 use svrkit_runtime::readiness::{ProbeSpec, ReadinessRegistry};
@@ -324,7 +325,7 @@ async fn local_fs_rejects_user_controllable_symlinks_in_dir_and_leaf() {
 #[tokio::test]
 async fn local_fs_cleans_up_stale_temp_files_while_preserving_fresh_ones() {
     let tmp = TestTempDir::new("cleanup");
-    let clock = EpochClock::fixed_secs(1_700_000_000);
+    let clock = EpochClock::fixed(EpochMs::from_secs(1_700_000_000));
     let storage = LocalFsStorage::new(LocalFsConfig::new(tmp.path()).with_clock(clock.clone()))
         .expect("init");
 
@@ -352,7 +353,7 @@ async fn local_fs_cleans_up_stale_temp_files_while_preserving_fresh_ones() {
     assert!(fresh_temp.exists());
     assert!(real_obj.exists());
 
-    clock.advance_duration(Duration::from_secs(300));
+    clock.advance(Duration::from_secs(300));
     let report2 = storage
         .cleanup_stale_temp_files(Duration::from_secs(300))
         .await
@@ -419,7 +420,7 @@ async fn local_fs_readiness_probe_integrates_with_runtime_readiness_registry() {
         Arc::new(LocalFsStorage::new(LocalFsConfig::new(tmp.path())).expect("init"));
 
     let lifecycle = Arc::new(Lifecycle::default());
-    let clock = EpochClock::fixed_secs(1_700_000_000);
+    let clock = EpochClock::fixed(EpochMs::from_secs(1_700_000_000));
     let registry = ReadinessRegistry::with_clock(
         lifecycle.signal(),
         clock,

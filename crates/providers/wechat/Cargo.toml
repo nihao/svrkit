@@ -34,11 +34,11 @@ pay-v3 = [
 aes.workspace = true
 bytes = { workspace = true, optional = true }
 cbc.workspace = true
-pkcs8 = { version = "0.10", features = ["pem"], optional = true }
+pkcs8 = { workspace = true, optional = true }
 ring = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-spki = { version = "0.7", features = ["pem"], optional = true }
+spki = { workspace = true, optional = true }
 svrkit-core = { workspace = true, features = ["aead"] }
 svrkit-http = { workspace = true, optional = true }
 svrkit-http-client = { workspace = true, optional = true }

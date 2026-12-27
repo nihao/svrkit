@@ -71,6 +71,9 @@ pub enum ConfigLoadError {
         #[source]
         source: Box<toml::de::Error>,
     },
+    #[cfg(feature = "dotenv")]
+    #[error("failed to load `.env` file: {0}")]
+    Dotenv(#[from] crate::env::DotenvLoadError),
 }
 
 /// Parses a raw TOML string into `T` without environment variable interpolation.
@@ -284,9 +287,12 @@ impl<'a> TomlConfigLoader<'a> {
     }
 
     /// Loads `.env` credentials (if present) and then resolves + interpolates the TOML config.
+    ///
+    /// Missing `.env` is ignored; malformed or unreadable `.env` fails closed with
+    /// [`ConfigLoadError::Dotenv`].
     #[cfg(feature = "dotenv")]
     pub fn load_dotenv_and_env<T: DeserializeOwned>(&self) -> Result<T, ConfigLoadError> {
-        super::load_dotenv();
+        let _ = super::load_dotenv()?;
         self.load_from_env()
     }
 

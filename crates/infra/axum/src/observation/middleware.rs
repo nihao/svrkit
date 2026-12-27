@@ -12,7 +12,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderName, HeaderValue, Method};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use svrkit_core::DiagnosticRedactor;
+use svrkit_core::{Clock as _, DiagnosticRedactor};
 use svrkit_http::ProblemPolicy;
 use svrkit_runtime::clock::EpochClock;
 use tracing::Instrument as _;
@@ -132,7 +132,7 @@ impl Default for ObservationConfig {
     fn default() -> Self {
         let clock = EpochClock::system();
         Self {
-            clock: Arc::new(move || clock.now_millis()),
+            clock: Arc::new(move || clock.now_ms().as_millis()),
             strategy: CorrelationIdStrategy::default(),
             http_trace: false,
             hook: None,
@@ -169,7 +169,7 @@ impl ObservationConfig {
     /// Overrides the wall-clock source using an [`EpochClock`].
     #[must_use]
     pub fn with_clock(self, clock: EpochClock) -> Self {
-        self.with_clock_fn(Arc::new(move || clock.now_millis()))
+        self.with_clock_fn(Arc::new(move || clock.now_ms().as_millis()))
     }
 
     /// Overrides the wall-clock source using a custom millisecond timestamp closure.
@@ -473,7 +473,7 @@ mod tests {
         #[derive(Clone, Debug, PartialEq, Eq)]
         struct TenantTag(String);
 
-        let clock = EpochClock::fixed_millis(1_760_000_000_500);
+        let clock = EpochClock::fixed(svrkit_core::EpochMs::from_millis(1_760_000_000_500));
         let hook = Arc::new(TestHook::default());
 
         let router = Router::new().route(
@@ -565,14 +565,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn observation_strategy_request_id_uuid_or_v7_behaves_correctly() {
-        let clock = EpochClock::fixed_millis(1_760_000_001_000);
+    async fn observation_strategy_canonical_uuid_or_generate_behaves_correctly() {
+        let clock = EpochClock::fixed(svrkit_core::EpochMs::from_millis(1_760_000_001_000));
         let router = Router::new().route("/ping", get(|| async { "pong" }));
         let app = with_observation(
             router,
             ObservationConfig::new()
                 .with_clock(clock)
-                .with_strategy(CorrelationIdStrategy::RequestIdUuidOrV7),
+                .with_strategy(CorrelationIdStrategy::CanonicalUuidOrGenerate),
         );
 
         // Canonical uppercase UUID -> lowercased correlation_id, preserves external request_id

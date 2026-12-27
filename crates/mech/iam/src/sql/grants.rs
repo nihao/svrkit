@@ -1,6 +1,6 @@
 //! Unified SQLite + PostgreSQL persistence for principal authorization snapshots and grants.
 
-use svrkit_core::{DataIntegrityError, EpochMs, is_valid_token};
+use svrkit_core::{DataIntegrityError, EpochMs, is_valid_visible_token as is_valid_token};
 use svrkit_db::{DbRow, DbTx, query};
 
 use crate::access::ValidityWindow;

@@ -13,7 +13,7 @@ use axum::body::Bytes;
 use axum::extract::{FromRequest, Request};
 use axum::http::header;
 use serde::de::DeserializeOwned;
-use svrkit_core::ApplicationError;
+use svrkit_core::{ApplicationError, Clock as _};
 use svrkit_http::{VerifiedWebhookMeta, WebhookHeaders, WebhookVerificationError, WebhookVerifier};
 use svrkit_runtime::clock::EpochClock;
 use tower::{Layer, Service};
@@ -220,7 +220,7 @@ impl<S: Send + Sync> FromRequest<S> for VerifiedWebhook {
             .collect();
 
         let header_view = WebhookHeaders::from_pairs(&headers);
-        let now = config.clock.now();
+        let now = config.clock.now_ms();
         let meta = config
             .verifier
             .verify(&header_view, &raw_body, now)
@@ -275,6 +275,8 @@ fn map_verification_error(err: WebhookVerificationError) -> ApiError {
 #[cfg(test)]
 #[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
+    use std::time::Duration;
+
     use axum::Json;
     use axum::body::Body;
     use axum::http::{Request as HttpRequest, StatusCode};
@@ -309,7 +311,7 @@ mod tests {
                 .with_event_id_header("x-event-id")
                 .with_replay_window(ReplayWindow::from_secs(60)),
         );
-        let clock = EpochClock::fixed_millis(1_700_000_010_000);
+        let clock = EpochClock::fixed(svrkit_core::EpochMs::from_millis(1_700_000_010_000));
         let cfg = WebhookVerifyConfig::new(verifier)
             .with_clock(clock.clone())
             .with_max_body_bytes(64);
@@ -350,7 +352,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
         // Stale timestamp after advancing clock -> 401 WEBHOOK_SIGNATURE_INVALID
-        clock.advance_micros(120_000_000);
+        clock.advance(Duration::from_secs(120));
         let stale_req = HttpRequest::builder()
             .method("POST")
             .uri("/hooks/acme")

@@ -51,6 +51,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "atoi"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -175,6 +181,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "borsh"
+version = "1.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a1f4a482976d8fcdf7c3077aace5d52caadd1a736cd79dbceeb339a934c6706"
+dependencies = [
+ "borsh-derive",
+ "bytes",
+ "cfg_aliases",
+]
+
+[[package]]
+name = "borsh-derive"
+version = "1.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1a69e8200f49ed7aa75b19107fae0a78aaf87356cb2383f959e4933a22f44c5"
+dependencies = [
+ "once_cell",
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -216,6 +246,12 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "cfg_aliases"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "chrono"
@@ -599,13 +635,25 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "r-efi 5.3.0",
+ "wasip2",
+]
+
+[[package]]
+name = "getrandom"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
 dependencies = [
  "cfg-if",
  "libc",
- "r-efi",
+ "r-efi 7.2.0",
 ]
 
 [[package]]
@@ -1173,7 +1221,7 @@ dependencies = [
  "chrono",
  "getrandom 0.2.17",
  "http",
- "rand",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -1230,7 +1278,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "346f04948ba92c43e8469c1ee6736c7563d71012b17d40745260fe106aac2166"
 dependencies = [
  "base64ct",
- "rand_core",
+ "rand_core 0.6.4",
  "subtle",
 ]
 
@@ -1311,6 +1359,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "proc-macro-crate"
+version = "3.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
+dependencies = [
+ "toml_edit 0.25.21+spec-1.1.0",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1330,6 +1387,12 @@ dependencies = [
 
 [[package]]
 name = "r-efi"
+version = "5.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
+
+[[package]]
+name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
@@ -1341,8 +1404,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
 dependencies = [
  "libc",
- "rand_chacha",
- "rand_core",
+ "rand_chacha 0.3.1",
+ "rand_core 0.6.4",
+]
+
+[[package]]
+name = "rand"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
+dependencies = [
+ "rand_chacha 0.9.0",
+ "rand_core 0.9.5",
 ]
 
 [[package]]
@@ -1352,7 +1425,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6c10a63a0fa32252be49d21e7709d4d4baf8d231c2dbce1eaa8141b9b127d88"
 dependencies = [
  "ppv-lite86",
- "rand_core",
+ "rand_core 0.6.4",
+]
+
+[[package]]
+name = "rand_chacha"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3022b5f1df60f26e1ffddd6c66e8aa15de382ae63b3a0c1bfc0e4d3e3f325cb"
+dependencies = [
+ "ppv-lite86",
+ "rand_core 0.9.5",
 ]
 
 [[package]]
@@ -1362,6 +1445,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
 dependencies = [
  "getrandom 0.2.17",
+]
+
+[[package]]
+name = "rand_core"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
+dependencies = [
+ "getrandom 0.3.4",
 ]
 
 [[package]]
@@ -1467,6 +1559,23 @@ dependencies = [
  "tracing",
  "unicode-general-category",
  "unicode-normalization",
+]
+
+[[package]]
+name = "rust_decimal"
+version = "1.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7653272e75dcac41dc199fbea6f5797633994fafd339943c06c9af16bf29cd3a"
+dependencies = [
+ "arrayvec",
+ "borsh",
+ "bytes",
+ "num-traits",
+ "rand 0.8.8",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1956,7 +2065,7 @@ dependencies = [
  "md-5",
  "memchr",
  "once_cell",
- "rand",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "sha2",
@@ -2016,40 +2125,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
-name = "svrkit"
-version = "0.6.1"
-dependencies = [
- "axum",
- "serde",
- "serde_json",
- "svrkit-axum",
- "svrkit-config",
- "svrkit-core",
- "svrkit-db",
- "svrkit-http",
- "svrkit-http-client",
- "svrkit-iam",
- "svrkit-ledger",
- "svrkit-llm",
- "svrkit-mcp-gateway",
- "svrkit-notify",
- "svrkit-object-store",
- "svrkit-openapi",
- "svrkit-payment",
- "svrkit-runtime",
- "svrkit-server",
- "svrkit-testing",
- "svrkit-wechat",
- "svrkit-workflow",
- "tempfile",
- "thiserror 2.0.24",
- "tokio",
- "tower",
-]
-
-[[package]]
 name = "svrkit-axum"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2071,23 +2148,25 @@ dependencies = [
 
 [[package]]
 name = "svrkit-config"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "dotenvy",
  "serde",
  "serde_json",
  "svrkit-core",
+ "tempfile",
  "thiserror 2.0.24",
  "toml",
 ]
 
 [[package]]
 name = "svrkit-core"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "hmac",
  "ring",
+ "rust_decimal",
  "schemars",
  "secrecy",
  "serde",
@@ -2096,11 +2175,12 @@ dependencies = [
  "subtle",
  "thiserror 2.0.24",
  "utoipa",
+ "uuid",
 ]
 
 [[package]]
 name = "svrkit-db"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2116,8 +2196,9 @@ dependencies = [
 
 [[package]]
 name = "svrkit-http"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
+ "http",
  "percent-encoding",
  "schemars",
  "serde",
@@ -2130,7 +2211,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-http-client"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2153,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-iam"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "argon2",
  "axum",
@@ -2174,7 +2255,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-ledger"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2187,7 +2268,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-llm"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2204,7 +2285,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-mcp-gateway"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2223,7 +2304,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-notify"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "axum",
  "serde",
@@ -2238,15 +2319,14 @@ dependencies = [
 
 [[package]]
 name = "svrkit-object-store"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "bytes",
- "jiff",
- "percent-encoding",
  "reqwest",
  "serde",
  "svrkit-config",
  "svrkit-core",
+ "svrkit-http",
  "svrkit-http-client",
  "svrkit-runtime",
  "thiserror 2.0.24",
@@ -2255,7 +2335,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-openapi"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "axum",
  "http-body-util",
@@ -2271,7 +2351,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-payment"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2284,8 +2364,9 @@ dependencies = [
 
 [[package]]
 name = "svrkit-runtime"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
+ "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -2300,7 +2381,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-server"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "axum",
  "serde",
@@ -2314,7 +2395,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-testing"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2334,7 +2415,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-wechat"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "aes",
  "bytes",
@@ -2355,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-workflow"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2555,8 +2636,8 @@ checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
 dependencies = [
  "serde",
  "serde_spanned",
- "toml_datetime",
- "toml_edit",
+ "toml_datetime 0.6.11",
+ "toml_edit 0.22.27",
 ]
 
 [[package]]
@@ -2569,6 +2650,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml_datetime"
+version = "1.1.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "toml_edit"
 version = "0.22.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2577,9 +2667,30 @@ dependencies = [
  "indexmap",
  "serde",
  "serde_spanned",
- "toml_datetime",
+ "toml_datetime 0.6.11",
  "toml_write",
- "winnow",
+ "winnow 0.7.15",
+]
+
+[[package]]
+name = "toml_edit"
+version = "0.25.21+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
+dependencies = [
+ "indexmap",
+ "toml_datetime 1.1.3+spec-1.1.0",
+ "toml_parser",
+ "winnow 1.0.5",
+]
+
+[[package]]
+name = "toml_parser"
+version = "1.1.7+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
+dependencies = [
+ "winnow 1.0.5",
 ]
 
 [[package]]
@@ -2803,8 +2914,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 dependencies = [
  "getrandom 0.4.4",
- "js-sys",
- "wasm-bindgen",
+ "serde_core",
 ]
 
 [[package]]
@@ -2851,6 +2961,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
+name = "wasip2"
+version = "1.0.4+wasi-0.2.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
 name = "wasite"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2864,6 +2983,7 @@ checksum = "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c"
 dependencies = [
  "cfg-if",
  "rustversion",
+ "serde",
  "wasm-bindgen-macro",
  "wasm-bindgen-shared",
 ]
@@ -3190,6 +3310,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "winnow"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "wit-bindgen"
+version = "0.57.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
 name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3197,7 +3332,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "proc-macro2",
  "quote",

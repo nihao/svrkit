@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use svrkit_core::{
-    ApplicationError, DataIntegrityError, DiagnosticRedactor, ErrorKind, IdFormatError,
+    ApplicationError, Clock as _, DataIntegrityError, DiagnosticRedactor, ErrorKind, IdFormatError,
     IdempotencyKeyError, ValidationErrors, format_safe_diagnostic,
 };
 use svrkit_http::{
@@ -346,7 +346,9 @@ impl IntoResponse for ApiError {
             current_observed_context()
                 .map(|ctx| trace_ids_from_observed_context(&ctx))
                 .unwrap_or_else(|| {
-                    TraceIds::new(generate_correlation_id(EpochClock::system().now_millis()))
+                    TraceIds::new(generate_correlation_id(
+                        EpochClock::system().now_ms().as_millis(),
+                    ))
                 })
         });
         self.into_response_with(&policy, &trace_ids)
@@ -462,7 +464,6 @@ mod tests {
     #[tokio::test]
     async fn api_error_renders_explicit_and_fail_closed_5xx_with_observation_and_no_store() {
         let policy = ProblemPolicy::new("urn:acme:problem:")
-            .with_legacy_error_mirror(true)
             .with_include_request_id(true)
             .with_fallback_5xx_title("Safe server error");
         let trace = TraceIds::new("corr-err-1").with_external_request_id("req-ext-1");
@@ -519,8 +520,6 @@ mod tests {
         assert_eq!(json["correlationId"], "corr-err-1");
         assert_eq!(json["requestId"], "req-ext-1");
         assert!(json.get("detail").is_none());
-        assert_eq!(json["error"]["code"], "internal_error");
-        assert_eq!(json["error"]["message"], "Safe server error");
     }
 
     #[tokio::test]
@@ -607,8 +606,11 @@ mod tests {
             serde_json::from_slice(&to_bytes(resp_corrupt.into_body(), 4096).await.unwrap())
                 .unwrap();
         assert_eq!(json_corrupt["status"], 500);
-        assert_eq!(json_corrupt["code"], "corrupt_fact");
-        assert_eq!(json_corrupt["type"], "urn:acme:problem:corrupt_fact");
+        assert_eq!(json_corrupt["code"], "DATA_INTEGRITY_VIOLATION");
+        assert_eq!(
+            json_corrupt["type"],
+            "urn:acme:problem:data_integrity_violation"
+        );
         assert!(!json_corrupt.to_string().contains("secret=-1"));
     }
 }

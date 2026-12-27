@@ -7,7 +7,9 @@ use std::borrow::Cow;
 use serde::de::DeserializeOwned;
 #[cfg(feature = "money")]
 use svrkit_core::money::{CurrencyCode, MinorAmount, NonNegativeMinorAmount};
-use svrkit_core::{DataIntegrityError, EpochMicros, EpochMs, EpochSecs, IdempotencyKey, TypedId};
+use svrkit_core::{
+    DataIntegrityError, EpochMicros, EpochMs, EpochSecs, Id, IdempotencyKey, SymbolId,
+};
 
 use crate::backend::DbExecResult;
 use crate::db::DbTx;
@@ -170,25 +172,49 @@ impl<'q, T: IntoDbValue<'q> + DbNullValue> IntoDbValue<'q> for Option<T> {
     }
 }
 
-impl<Tag: ?Sized> DbNullValue for TypedId<Tag> {
+impl<Tag: ?Sized> DbNullValue for Id<Tag> {
     fn db_null<'q>() -> DbValue<'q> {
         DbValue::Text(None)
     }
 }
 
-impl<'q, Tag: ?Sized> IntoDbValue<'q> for TypedId<Tag> {
+impl<'q, Tag: ?Sized> IntoDbValue<'q> for Id<Tag> {
+    fn into_db_value(self) -> DbValue<'q> {
+        DbValue::Text(Some(Cow::Owned(self.to_string())))
+    }
+}
+
+impl<Tag: ?Sized> DbNullValue for &Id<Tag> {
+    fn db_null<'q>() -> DbValue<'q> {
+        DbValue::Text(None)
+    }
+}
+
+impl<'q, Tag: ?Sized> IntoDbValue<'q> for &'q Id<Tag> {
+    fn into_db_value(self) -> DbValue<'q> {
+        DbValue::Text(Some(Cow::Owned(self.to_string())))
+    }
+}
+
+impl DbNullValue for SymbolId {
+    fn db_null<'q>() -> DbValue<'q> {
+        DbValue::Text(None)
+    }
+}
+
+impl<'q> IntoDbValue<'q> for SymbolId {
     fn into_db_value(self) -> DbValue<'q> {
         DbValue::Text(Some(Cow::Owned(self.into_inner())))
     }
 }
 
-impl<Tag: ?Sized> DbNullValue for &TypedId<Tag> {
+impl DbNullValue for &SymbolId {
     fn db_null<'q>() -> DbValue<'q> {
         DbValue::Text(None)
     }
 }
 
-impl<'q, Tag: ?Sized> IntoDbValue<'q> for &'q TypedId<Tag> {
+impl<'q> IntoDbValue<'q> for &'q SymbolId {
     fn into_db_value(self) -> DbValue<'q> {
         DbValue::Text(Some(Cow::Borrowed(self.as_str())))
     }
@@ -513,7 +539,21 @@ fn map_column_decode_error(column: &'static str, err: sqlx::Error) -> DbError {
     }
 }
 
-impl<Tag: ?Sized> FromDbColumn for TypedId<Tag> {
+impl<Tag: ?Sized> FromDbColumn for Id<Tag> {
+    fn from_column_name(row: &DbRow, column: &'static str) -> Result<Self, DbError> {
+        let raw = String::from_column_name(row, column)?;
+        Self::parse(&raw)
+            .map_err(|err| DbError::Corrupt(DataIntegrityError::decode("db_row", column, err)))
+    }
+
+    fn from_column_index(row: &DbRow, index: usize) -> Result<Self, DbError> {
+        let raw = String::from_column_index(row, index)?;
+        Self::parse(&raw)
+            .map_err(|err| DbError::Corrupt(DataIntegrityError::decode("db_row", "id", err)))
+    }
+}
+
+impl FromDbColumn for SymbolId {
     fn from_column_name(row: &DbRow, column: &'static str) -> Result<Self, DbError> {
         let raw = String::from_column_name(row, column)?;
         Self::try_from(raw)
@@ -619,7 +659,7 @@ pub trait FromDbRow: Sized {
 }
 
 /// Orphan-rule-compliant `sqlx` bridge wrapper for any `TEXT`-backed strong type
-/// (`TypedId<Tag>`, `IdempotencyKey`, `CurrencyCode`) when using `#[derive(sqlx::FromRow)]` on
+/// (`Id<Tag>`, `SymbolId`, `IdempotencyKey`, `CurrencyCode`) when using `#[derive(sqlx::FromRow)]` on
 /// backend escape hatches.
 ///
 /// Validation failures during `sqlx::Decode` return a boxed [`DataIntegrityError`] so

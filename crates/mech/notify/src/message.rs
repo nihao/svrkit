@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use svrkit_core::id::MAX_ID_LEN;
-use svrkit_core::{ClassifyRetry, EpochMs, RetryClass, is_valid_token};
+use svrkit_core::{ClassifyRetry, EpochMs, RetryClass, is_valid_visible_token as is_valid_token};
 
 /// Maximum UTF-8 byte length for a notification recipient address or target identifier.
 pub const MAX_NOTIFICATION_RECIPIENT_LEN: usize = 320;

@@ -9,7 +9,7 @@ use std::time::Duration;
 use axum::http::request::Parts;
 use axum::http::{HeaderName, HeaderValue, header};
 use axum::response::Response;
-use svrkit_core::ApplicationError;
+use svrkit_core::{ApplicationError, Clock as _};
 use svrkit_runtime::clock::EpochClock;
 use tower::{Layer, Service};
 
@@ -35,7 +35,7 @@ pub struct RateLimitConfig {
     pub max_keys: usize,
     /// Duration after which an untouched bucket may be evicted before LRU eviction.
     pub idle_evict_after: Duration,
-    /// Clock used to compute token refills (supports deterministic [`EpochClock::fixed_millis`]).
+    /// Clock used to compute token refills (supports deterministic [`EpochClock::fixed`]).
     pub clock: EpochClock,
     /// Whether to attach `X-RateLimit-Limit` and `X-RateLimit-Remaining` headers on allowed
     /// responses.
@@ -306,7 +306,7 @@ impl RateLimiter {
     /// Evaluates admission for `key` at the current clock timestamp in strictly $O(1)$ time.
     #[must_use]
     pub fn check_key(&self, key: &str) -> RateLimitDecision {
-        let now_micros = self.config.clock.now_micros();
+        let now_micros = self.config.clock.now_micros().as_micros();
         let burst_f = f64::from(self.config.burst);
         let idle_micros =
             i64::try_from(self.config.idle_evict_after.as_micros()).unwrap_or(i64::MAX);
@@ -506,7 +506,7 @@ mod tests {
 
     #[test]
     fn token_bucket_enforces_burst_refill_retry_after_and_bounded_key_eviction() {
-        let clock = EpochClock::fixed_secs(1_700_000_000);
+        let clock = EpochClock::fixed(svrkit_core::EpochMs::from_secs(1_700_000_000));
         let limiter = RateLimiter::new(
             RateLimitConfig::new(2, 0.5)
                 .with_max_keys(3)
@@ -538,7 +538,7 @@ mod tests {
         );
 
         // Advance 2 seconds at 0.5 tokens/sec -> 1 token refilled.
-        clock.advance_duration(Duration::from_secs(2));
+        clock.advance(Duration::from_secs(2));
         assert_eq!(
             limiter.check_key("k1"),
             RateLimitDecision::Allowed {
@@ -556,7 +556,7 @@ mod tests {
 
     #[test]
     fn high_cardinality_flood_stays_o1_bounded_and_preserves_hot_keys() {
-        let clock = EpochClock::fixed_secs(1_700_000_000);
+        let clock = EpochClock::fixed(svrkit_core::EpochMs::from_secs(1_700_000_000));
         let limiter = RateLimiter::new(
             RateLimitConfig::new(2, 0.1)
                 .with_max_keys(DEFAULT_RATE_LIMIT_MAX_KEYS)
@@ -593,7 +593,7 @@ mod tests {
         ));
 
         // Advance past idle eviction threshold: opportunistic head eviction shrinks idle keys.
-        clock.advance_duration(Duration::from_secs(301));
+        clock.advance(Duration::from_secs(301));
         let _ = limiter.check_key("fresh-after-idle");
         assert!(limiter.tracked_keys() < DEFAULT_RATE_LIMIT_MAX_KEYS);
     }

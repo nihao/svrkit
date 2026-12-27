@@ -6,6 +6,7 @@
 
 use std::fmt::Write as _;
 
+use http::HeaderMap;
 use svrkit_core::crypto::{constant_time_eq, hex_lower, hmac_sha256_slices};
 use svrkit_core::{EpochMs, EpochSecs, SecretString};
 
@@ -38,59 +39,117 @@ pub enum WebhookVerificationError {
     VerificationFailed(&'static str),
 }
 
-/// ASCII case-insensitive multi-header view over inbound HTTP headers.
+#[derive(Debug, Clone, Copy)]
+enum WebhookHeadersInner<'a> {
+    Pairs(&'a [(String, String)]),
+    HeaderMap(&'a HeaderMap),
+}
+
+/// ASCII case-insensitive multi-header view over inbound HTTP headers (backed by either owned
+/// `(name, value)` pairs or a borrowed [`http::HeaderMap`]).
 #[derive(Debug, Clone, Copy)]
 pub struct WebhookHeaders<'a> {
-    pairs: &'a [(String, String)],
+    inner: WebhookHeadersInner<'a>,
 }
 
 impl<'a> WebhookHeaders<'a> {
+    /// Creates a view over a slice of `(name, value)` pairs.
     #[must_use]
     pub const fn from_pairs(pairs: &'a [(String, String)]) -> Self {
-        Self { pairs }
+        Self {
+            inner: WebhookHeadersInner::Pairs(pairs),
+        }
     }
 
-    /// Returns the first header value matching `name` (ASCII case-insensitive).
+    /// Creates a zero-allocation view over an [`http::HeaderMap`].
+    #[must_use]
+    pub const fn from_header_map(headers: &'a HeaderMap) -> Self {
+        Self {
+            inner: WebhookHeadersInner::HeaderMap(headers),
+        }
+    }
+
+    /// Returns the first UTF-8 header value matching `name` (ASCII case-insensitive).
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&'a str> {
-        self.pairs
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        match self.inner {
+            WebhookHeadersInner::Pairs(pairs) => pairs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str()),
+            WebhookHeadersInner::HeaderMap(map) => map.get(name).and_then(|v| v.to_str().ok()),
+        }
     }
 
-    /// Returns all header values matching `name` (ASCII case-insensitive) in arrival order.
+    /// Returns all UTF-8 header values matching `name` (ASCII case-insensitive) in arrival order.
     #[must_use]
     pub fn get_all(&self, name: &str) -> Vec<&'a str> {
-        self.pairs
-            .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-            .collect()
+        match self.inner {
+            WebhookHeadersInner::Pairs(pairs) => pairs
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+                .collect(),
+            WebhookHeadersInner::HeaderMap(map) => map
+                .get_all(name)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect(),
+        }
     }
 
-    /// Requires exactly one non-empty header matching `name`, rejecting missing or duplicate
-    /// headers fail-closed.
+    /// Requires exactly one non-empty UTF-8 header matching `name`, rejecting missing, non-UTF-8,
+    /// or duplicate headers fail-closed.
     pub fn require_single(&self, name: &'static str) -> Result<&'a str, WebhookVerificationError> {
-        let mut found: Option<&'a str> = None;
-        for (k, v) in self.pairs {
-            if k.eq_ignore_ascii_case(name) {
-                if found.is_some() {
-                    return Err(WebhookVerificationError::DuplicateHeader { header: name });
+        match self.inner {
+            WebhookHeadersInner::Pairs(pairs) => {
+                let mut found: Option<&'a str> = None;
+                for (k, v) in pairs {
+                    if k.eq_ignore_ascii_case(name) {
+                        if found.is_some() {
+                            return Err(WebhookVerificationError::DuplicateHeader { header: name });
+                        }
+                        found = Some(v.as_str());
+                    }
                 }
-                found = Some(v.as_str());
+                match found {
+                    Some(v) if !v.trim().is_empty() => Ok(v),
+                    Some(_) => Err(WebhookVerificationError::MalformedHeader { header: name }),
+                    None => Err(WebhookVerificationError::MissingHeader { header: name }),
+                }
+            }
+            WebhookHeadersInner::HeaderMap(map) => {
+                let mut found: Option<&'a str> = None;
+                for val in map.get_all(name) {
+                    if found.is_some() {
+                        return Err(WebhookVerificationError::DuplicateHeader { header: name });
+                    }
+                    let text = val
+                        .to_str()
+                        .map_err(|_| WebhookVerificationError::MalformedHeader { header: name })?;
+                    found = Some(text);
+                }
+                match found {
+                    Some(v) if !v.trim().is_empty() => Ok(v),
+                    Some(_) => Err(WebhookVerificationError::MalformedHeader { header: name }),
+                    None => Err(WebhookVerificationError::MissingHeader { header: name }),
+                }
             }
         }
-        match found {
-            Some(v) if !v.trim().is_empty() => Ok(v),
-            Some(_) => Err(WebhookVerificationError::MalformedHeader { header: name }),
-            None => Err(WebhookVerificationError::MissingHeader { header: name }),
-        }
     }
 
-    /// Iterates over all `(name, value)` header pairs.
-    pub fn iter(&self) -> impl Iterator<Item = (&'a str, &'a str)> {
-        self.pairs.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    /// Iterates over all valid UTF-8 `(name, value)` header pairs.
+    pub fn iter(&self) -> Vec<(&'a str, &'a str)> {
+        match self.inner {
+            WebhookHeadersInner::Pairs(pairs) => pairs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect(),
+            WebhookHeadersInner::HeaderMap(map) => map
+                .iter()
+                .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s)))
+                .collect(),
+        }
     }
 }
 

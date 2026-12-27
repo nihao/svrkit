@@ -1,7 +1,7 @@
 //! IM bot webhook channel provider supporting Slack, Feishu/Lark, WeCom, and DingTalk formats.
 
 use serde_json::{Value, json};
-use svrkit_core::{SecretString, is_valid_token};
+use svrkit_core::{Clock as _, SecretString, is_valid_visible_token as is_valid_token};
 use svrkit_http_client::{HttpBaseUrl, JsonTransport, RequestOptions};
 use svrkit_runtime::EpochClock;
 
@@ -292,7 +292,7 @@ impl NotificationChannel for ImWebhookChannel {
                     "content": { "text": text }
                 });
                 if let Some(secret) = signing_secret {
-                    let ts = self.clock.now().to_secs().as_secs();
+                    let ts = self.clock.now_secs().as_secs();
                     let sign = sign_feishu_timestamp(secret, ts);
                     if let Some(map) = obj.as_object_mut() {
                         map.insert("timestamp".to_owned(), json!(ts.to_string()));
@@ -303,7 +303,7 @@ impl NotificationChannel for ImWebhookChannel {
             }
             ImWebhookFormat::DingTalk { signing_secret } => {
                 if let Some(secret) = signing_secret {
-                    let ts_ms = self.clock.now().as_millis();
+                    let ts_ms = self.clock.now_ms().as_millis();
                     let sign = sign_dingtalk_timestamp(secret, ts_ms);
                     opts = opts
                         .with_query_param("timestamp", ts_ms.to_string())
@@ -386,7 +386,7 @@ mod tests {
             },
         )
         .expect("channel")
-        .with_clock(EpochClock::fixed_secs(1_700_000_000));
+        .with_clock(EpochClock::fixed(EpochMs::from_secs(1_700_000_000)));
 
         let msg = test_message().expect("msg");
         channel.send(&msg).await.expect("send");

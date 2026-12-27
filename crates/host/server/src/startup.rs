@@ -52,6 +52,11 @@ impl StartupContext {
             readiness,
         }
     }
+    /// Creates a [`TaskSupervisor`] already bound to this context's [`Lifecycle`].
+    #[must_use]
+    pub fn supervisor<E: 'static>(&self) -> TaskSupervisor<E> {
+        TaskSupervisor::new(Arc::clone(&self.lifecycle))
+    }
 }
 
 /// Output of an application build callback passed to [`crate::Server::run`],
@@ -86,11 +91,11 @@ impl<E: 'static> ServerParts<E> {
         }
     }
 
-    /// Creates a [`ServerParts`] from an Axum [`axum::Router`] with an empty [`TaskSupervisor`],
-    /// suitable for applications that do not spawn custom background tasks.
+    /// Creates a [`ServerParts`] from an Axum [`axum::Router`] and a shared [`Lifecycle`] with an
+    /// empty [`TaskSupervisor`], suitable for applications that do not spawn custom background tasks.
     #[must_use]
-    pub fn from_router(router: axum::Router) -> Self {
-        Self::new(router, TaskSupervisor::new())
+    pub fn from_router(router: axum::Router, lifecycle: Arc<Lifecycle>) -> Self {
+        Self::new(router, TaskSupervisor::new(lifecycle))
     }
 
     /// Appends an async hook executed immediately once shutdown begins (signal or critical task

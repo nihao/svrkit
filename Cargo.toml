@@ -24,23 +24,39 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.101"
 
 [workspace.dependencies]
 aes = "0.9"
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
 axum = "0.8"
+base64 = "0.22"
 bytes = "1"
 cbc = { version = "0.2", features = ["alloc"] }
 dotenvy = "0.15"
+futures-core = "0.3"
+hmac = "0.12"
 http = "1"
+http-body = "1"
 http-body-util = "0.1"
+httpdate = "1"
+jiff = { version = "1.1", default-features = false }
+oauth2 = { version = "5", default-features = false }
 percent-encoding = "2"
+pin-project-lite = "0.2"
+pkcs8 = { version = "0.10", features = ["pem"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+proptest = "1.12"
+quick-xml = "0.42"
+quote = "1"
 reqwest = { version = "0.13", default-features = false, features = [
     "rustls-no-provider",
 ] }
 ring = "0.17"
+rmcp = { version = "3.10", default-features = false }
+rust_decimal = { version = "1.43", default-features = false, features = ["serde", "std"] }
 rustls = { version = "0.23.43", default-features = false, features = [
     "ring",
     "logging",
@@ -51,6 +67,12 @@ schemars = "0.8"
 secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+spki = { version = "0.7", features = ["pem"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio"] }
+subtle = "2"
+syn = { version = "2", features = ["full", "visit", "visit-mut"] }
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = [
     "io-util",
@@ -61,34 +83,44 @@ tokio = { version = "1", features = [
     "time",
     "net",
 ] }
+tokio-util = { version = "0.7", default-features = false }
 toml = "0.8"
 tower = "0.5"
 tower-http = { version = "0.6", features = [
     "cors",
 ] }
 tracing = "0.1"
+tracing-core = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "std",
+    "fmt",
+    "env-filter",
+    "json",
+] }
+url = "2"
 utoipa = "6"
+uuid = { version = "1", default-features = false, features = ["serde"] }
 webpki-roots = "1"
 
-svrkit-axum = { path = "crates/infra/axum", version = "0.6.1" }
-svrkit-config = { path = "crates/kernel/config", version = "0.6.1" }
-svrkit-core = { path = "crates/kernel/core", version = "0.6.1" }
-svrkit-db = { path = "crates/infra/db", version = "0.6.1", default-features = false }
-svrkit-http = { path = "crates/kernel/http", version = "0.6.1" }
-svrkit-http-client = { path = "crates/infra/http-client", version = "0.6.1" }
-svrkit-iam = { path = "crates/mech/iam", version = "0.6.1", default-features = false }
-svrkit-ledger = { path = "crates/mech/ledger", version = "0.6.1", default-features = false }
-svrkit-llm = { path = "crates/mech/llm", version = "0.6.1", default-features = false }
-svrkit-mcp-gateway = { path = "crates/mech/mcp-gateway", version = "0.6.1", default-features = false }
-svrkit-notify = { path = "crates/mech/notify", version = "0.6.1", default-features = false }
-svrkit-object-store = { path = "crates/infra/object-store", version = "0.6.1" }
-svrkit-openapi = { path = "crates/infra/openapi", version = "0.6.1" }
-svrkit-payment = { path = "crates/mech/payment", version = "0.6.1", default-features = false }
-svrkit-runtime = { path = "crates/kernel/runtime", version = "0.6.1", default-features = false }
-svrkit-server = { path = "crates/host/server", version = "0.6.1" }
-svrkit-testing = { path = "crates/host/testing", version = "0.6.1" }
-svrkit-wechat = { path = "crates/providers/wechat", version = "0.6.1", default-features = false }
-svrkit-workflow = { path = "crates/mech/workflow", version = "0.6.1", default-features = false }
+svrkit-axum = { path = "crates/infra/axum", version = "0.7.0" }
+svrkit-config = { path = "crates/kernel/config", version = "0.7.0" }
+svrkit-core = { path = "crates/kernel/core", version = "0.7.0" }
+svrkit-db = { path = "crates/infra/db", version = "0.7.0", default-features = false }
+svrkit-http = { path = "crates/kernel/http", version = "0.7.0" }
+svrkit-http-client = { path = "crates/infra/http-client", version = "0.7.0" }
+svrkit-iam = { path = "crates/mech/iam", version = "0.7.0", default-features = false }
+svrkit-ledger = { path = "crates/mech/ledger", version = "0.7.0", default-features = false }
+svrkit-llm = { path = "crates/mech/llm", version = "0.7.0", default-features = false }
+svrkit-mcp-gateway = { path = "crates/mech/mcp-gateway", version = "0.7.0", default-features = false }
+svrkit-notify = { path = "crates/mech/notify", version = "0.7.0", default-features = false }
+svrkit-object-store = { path = "crates/infra/object-store", version = "0.7.0" }
+svrkit-openapi = { path = "crates/infra/openapi", version = "0.7.0" }
+svrkit-payment = { path = "crates/mech/payment", version = "0.7.0", default-features = false }
+svrkit-runtime = { path = "crates/kernel/runtime", version = "0.7.0", default-features = false }
+svrkit-server = { path = "crates/host/server", version = "0.7.0" }
+svrkit-testing = { path = "crates/host/testing", version = "0.7.0" }
+svrkit-wechat = { path = "crates/providers/wechat", version = "0.7.0", default-features = false }
+svrkit-workflow = { path = "crates/mech/workflow", version = "0.7.0", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -117,138 +149,6 @@ dbg_macro = "deny"
 todo = "deny"
 panic = "deny"
 unimplemented = "deny"
-
-[package]
-name = "svrkit"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-description = "Safe, lightweight Rust HTTP server foundation kit"
-
-[package.metadata.svrkit]
-role = "host"
-pure = false
-
-[features]
-default = ["server"]
-aead = ["svrkit-core/aead"]
-runtime = ["svrkit-runtime/tokio", "svrkit-iam?/runtime"]
-money = ["svrkit-core/money", "svrkit-db?/money"]
-outbox = [
-    "runtime",
-    "svrkit-core/outbox",
-    "svrkit-runtime/outbox",
-    "svrkit-db?/outbox",
-]
-http = ["dep:svrkit-http"]
-iam-access = ["dep:svrkit-iam", "svrkit-iam/access"]
-iam-identity = ["dep:svrkit-iam", "svrkit-iam/identity"]
-iam = ["iam-access", "iam-identity"]
-iam-password = ["dep:svrkit-iam", "svrkit-iam/password"]
-axum = ["http", "runtime", "dep:svrkit-axum", "svrkit-iam?/axum"]
-server = ["axum", "dep:svrkit-server"]
-telemetry = ["svrkit-runtime/telemetry"]
-rustls-ring = ["svrkit-runtime/rustls-ring"]
-s3-presign = ["dep:svrkit-object-store"]
-object-store = ["s3-presign", "svrkit-object-store/backend"]
-http-client = ["dep:svrkit-http-client"]
-http-client-router = ["http-client", "svrkit-http-client/router"]
-http-client-oidc = ["http-client", "svrkit-http-client/oidc"]
-llm = ["http-client", "dep:svrkit-llm", "svrkit-llm/http-client"]
-openapi = ["dep:svrkit-openapi"]
-openapi-export = ["openapi", "svrkit-openapi/fs"]
-openapi-axum = ["openapi", "svrkit-openapi/axum"]
-openapi-utoipa = [
-    "openapi",
-    "svrkit-openapi/utoipa",
-    "svrkit-core/utoipa",
-    "svrkit-http?/utoipa",
-]
-openapi-schemars = [
-    "openapi",
-    "svrkit-openapi/schemars",
-    "svrkit-core/schemars",
-    "svrkit-http?/schemars",
-]
-openapi-scalar = ["openapi-axum", "svrkit-openapi/scalar"]
-sqlite = [
-    "dep:svrkit-db",
-    "svrkit-db/sqlite",
-    "svrkit-iam?/sqlite",
-    "svrkit-workflow?/sqlite",
-    "svrkit-ledger?/sqlite",
-    "svrkit-payment?/sqlite",
-    "svrkit-testing?/sqlite",
-]
-postgres = [
-    "dep:svrkit-db",
-    "svrkit-db/postgres",
-    "svrkit-iam?/postgres",
-    "svrkit-workflow?/postgres",
-    "svrkit-ledger?/postgres",
-    "svrkit-payment?/postgres",
-]
-mcp-gateway = ["axum", "dep:svrkit-mcp-gateway", "svrkit-mcp-gateway/axum"]
-ledger = ["money", "dep:svrkit-ledger"]
-notify = ["dep:svrkit-notify"]
-notify-http = ["notify", "http-client", "svrkit-notify/http"]
-payment = ["money", "dep:svrkit-payment"]
-wechat = ["dep:svrkit-wechat"]
-wechat-miniapp = ["wechat", "http-client", "svrkit-wechat/miniapp"]
-wechat-pay-v3 = ["wechat", "payment", "http-client", "svrkit-wechat/pay-v3"]
-workflow = ["dep:svrkit-workflow"]
-dotenv = ["svrkit-config/dotenv"]
-toml = ["svrkit-config/toml"]
-testing = ["axum", "dep:svrkit-testing"]
-
-[dependencies]
-svrkit-config.workspace = true
-svrkit-core.workspace = true
-svrkit-runtime.workspace = true
-
-svrkit-axum = { workspace = true, optional = true }
-svrkit-db = { workspace = true, optional = true }
-svrkit-http = { workspace = true, optional = true }
-svrkit-http-client = { workspace = true, optional = true }
-svrkit-iam = { workspace = true, optional = true }
-svrkit-ledger = { workspace = true, optional = true }
-svrkit-llm = { workspace = true, optional = true }
-svrkit-mcp-gateway = { workspace = true, optional = true }
-svrkit-notify = { workspace = true, optional = true }
-svrkit-object-store = { workspace = true, optional = true }
-svrkit-openapi = { workspace = true, optional = true }
-svrkit-payment = { workspace = true, optional = true }
-svrkit-server = { workspace = true, optional = true }
-svrkit-testing = { workspace = true, optional = true }
-svrkit-wechat = { workspace = true, optional = true }
-svrkit-workflow = { workspace = true, optional = true }
-
-[dev-dependencies]
-axum.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-tempfile = "3"
-thiserror.workspace = true
-tokio.workspace = true
-tower = { workspace = true, features = ["util"] }
-
-[[example]]
-name = "minimal"
-path = "examples/minimal/main.rs"
-required-features = ["server", "toml"]
-
-[[example]]
-name = "modular-fcis-api"
-path = "examples/modular-fcis-api/main.rs"
-required-features = ["server", "sqlite"]
-
-[[example]]
-name = "streaming-sse"
-path = "examples/streaming-sse/main.rs"
-required-features = ["server"]
-
-[lints]
-workspace = true
 
 [profile.dev.package.syn]
 opt-level = 2

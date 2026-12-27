@@ -19,6 +19,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use http_body::{Body as HttpBody, Frame};
 use serde::Serialize;
+use svrkit_core::{Clock as _, EpochMs};
 pub use svrkit_http::sse::SseFrame;
 use svrkit_runtime::cancel::{CancelOnDrop, CancellationToken};
 use svrkit_runtime::clock::EpochClock;
@@ -56,7 +57,7 @@ pub struct ManualSseClock {
 impl fmt::Debug for ManualSseClock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ManualSseClock")
-            .field("now_millis", &self.clock.now_millis())
+            .field("now_millis", &self.clock.now_ms().as_millis())
             .finish()
     }
 }
@@ -74,7 +75,7 @@ impl ManualSseClock {
     /// Creates a manual clock initialized to `initial_ms` milliseconds since UNIX epoch.
     #[must_use]
     pub fn fixed_millis(initial_ms: i64) -> Self {
-        Self::new(EpochClock::fixed_millis(initial_ms))
+        Self::new(EpochClock::fixed(EpochMs::from_millis(initial_ms)))
     }
 
     /// Returns the underlying [`EpochClock`].
@@ -86,12 +87,12 @@ impl ManualSseClock {
     /// Returns the current clock timestamp in milliseconds.
     #[must_use]
     pub fn now_millis(&self) -> i64 {
-        self.clock.now_millis()
+        self.clock.now_ms().as_millis()
     }
 
     /// Advances the clock by `delta` and wakes all SSE streams awaiting heartbeat/timeout deadlines.
     pub fn advance(&self, delta: Duration) {
-        let _ = self.clock.advance_duration(delta);
+        let _ = self.clock.advance(delta);
         self.notify.notify_waiters();
     }
 }

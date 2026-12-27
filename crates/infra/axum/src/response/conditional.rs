@@ -9,9 +9,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use svrkit_core::{ApplicationError, IdempotentExecution};
 use svrkit_http::disposition::format_content_disposition_attachment;
-use svrkit_http::etag::{
-    ConditionalMethod, IfNoneMatchOutcome, evaluate_if_none_match, format_version_etag,
-};
+use svrkit_http::etag::{ConditionalMethod, IfNoneMatchOutcome, evaluate_if_none_match};
 use svrkit_http::idempotency::IdempotencyMismatchPolicy;
 
 use crate::response::ApiError;
@@ -75,18 +73,6 @@ impl<T> ReplyWithEtag<T> {
     #[must_use]
     pub fn created(body: T, etag: impl Into<String>) -> Self {
         Self::new(StatusCode::CREATED, body, etag)
-    }
-
-    /// Creates a `200 OK` JSON response carrying strong version ETag `"v{version}"`.
-    #[must_use]
-    pub fn ok_version(body: T, version: u64) -> Self {
-        Self::ok(body, format_version_etag(version))
-    }
-
-    /// Creates a `201 Created` JSON response carrying strong version ETag `"v{version}"`.
-    #[must_use]
-    pub fn created_version(body: T, version: u64) -> Self {
-        Self::created(body, format_version_etag(version))
     }
 
     /// Attaches a `Location` header (typically on `201 Created` responses).
@@ -475,7 +461,7 @@ mod tests {
 
     #[tokio::test]
     async fn reply_with_etag_sets_status_headers_and_body() {
-        let resp = ReplyWithEtag::created_version(serde_json::json!({"id": "ord-1"}), 3)
+        let resp = ReplyWithEtag::created(serde_json::json!({"id": "ord-1"}), "\"rev-3\"")
             .with_location("/v1/orders/ord-1")
             .with_idempotency_replayed(true)
             .into_response();
@@ -483,7 +469,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
         assert_eq!(
             resp.headers().get(header::ETAG),
-            Some(&HeaderValue::from_static("\"v3\""))
+            Some(&HeaderValue::from_static("\"rev-3\""))
         );
         assert_eq!(
             resp.headers().get(header::LOCATION),

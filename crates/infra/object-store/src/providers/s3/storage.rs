@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{self, StatusCode};
-use svrkit_core::SecretString;
+use svrkit_core::{Clock as _, SecretString};
 use svrkit_http_client::{
     BoundedReadError, HardenedClientConfig, build_hardened_reqwest_client,
     read_bounded_response_bytes,
@@ -341,7 +341,7 @@ impl S3Storage {
             query_params,
             extra_headers,
             payload,
-            now_unix_secs: self.config.clock.now_epoch_secs(),
+            now_unix_secs: self.config.clock.now_secs(),
         })?;
 
         let req_method = match method {

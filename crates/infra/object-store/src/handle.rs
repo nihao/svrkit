@@ -405,7 +405,9 @@ impl ObjectStore {
     ) -> Result<Self, StorageError> {
         let mut issues = ConfigIssues::new();
         presign.validate(&mut issues);
-        issues.into_result().map_err(StorageError::InvalidConfig)?;
+        issues
+            .into_result()
+            .map_err(|err| StorageError::InvalidConfig(err.to_string()))?;
         Ok(Self::LocalFs {
             storage: Arc::new(storage),
             presign: Some(Arc::new(presign)),
@@ -422,7 +424,9 @@ impl ObjectStore {
     pub fn from_config(config: &ObjectStoreConfig) -> Result<Self, StorageError> {
         let mut issues = ConfigIssues::new();
         config.validate(&mut issues);
-        issues.into_result().map_err(StorageError::InvalidConfig)?;
+        issues
+            .into_result()
+            .map_err(|err| StorageError::InvalidConfig(err.to_string()))?;
 
         match config {
             ObjectStoreConfig::LocalFs {

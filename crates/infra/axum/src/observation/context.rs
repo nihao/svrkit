@@ -205,7 +205,7 @@ pub enum CorrelationIdStrategy {
     /// Reads valid `x-request-id` as `external_request_id`; uses it lowercased as `correlation_id`
     /// only when [`is_canonical_uuid`] holds, else generates UUIDv7. `request_id` uses
     /// `external_request_id` if present, else `correlation_id`.
-    RequestIdUuidOrV7,
+    CanonicalUuidOrGenerate,
 }
 
 impl CorrelationIdStrategy {
@@ -218,7 +218,7 @@ impl CorrelationIdStrategy {
             Self::PreferCorrelationThenRequestId => extract_sanitized_header(headers, &corr_header)
                 .or_else(|| external_request_id.clone())
                 .unwrap_or_else(|| generate_correlation_id(started_at_ms)),
-            Self::RequestIdUuidOrV7 => external_request_id
+            Self::CanonicalUuidOrGenerate => external_request_id
                 .as_deref()
                 .and_then(parse_canonical_uuid)
                 .map_or_else(

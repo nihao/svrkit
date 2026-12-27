@@ -5,8 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use percent_encoding::percent_decode_str;
-use svrkit_core::SecretString;
+use svrkit_core::{EpochMs, SecretString};
 use svrkit_runtime::clock::EpochClock;
 use svrkit_runtime::lifecycle::Lifecycle;
 use svrkit_runtime::readiness::{ProbeSpec, ReadinessRegistry};
@@ -94,12 +93,34 @@ async fn spawn_mock_s3() -> MockS3Server {
     }
 }
 
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn parse_query_params(query: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let dk = percent_decode_str(k).decode_utf8_lossy().into_owned();
-        let dv = percent_decode_str(v).decode_utf8_lossy().into_owned();
+        let dk = percent_decode_utf8(k);
+        let dv = percent_decode_utf8(v);
         map.insert(dk, dv);
     }
     map
@@ -418,7 +439,7 @@ fn build_test_s3(endpoint: &str) -> S3Storage {
         S3StorageConfig::new(endpoint, MOCK_BUCKET, MOCK_REGION, MOCK_AK, MOCK_SK)
             .with_addressing_style(S3AddressingStyle::PathStyle)
             .with_no_proxy(true)
-            .with_clock(EpochClock::fixed_secs(1_700_000_000)),
+            .with_clock(EpochClock::fixed(EpochMs::from_secs(1_700_000_000))),
     )
     .expect("build S3Storage without global rustls CryptoProvider")
 }
@@ -435,7 +456,7 @@ fn s3_config_uses_secret_string_accepts_str_string_secret_and_redacts_debug() {
     .with_session_token("TEMP_SESSION_TOKEN_SECRET")
     .with_addressing_style(S3AddressingStyle::PathStyle)
     .with_no_proxy(true)
-    .with_clock(EpochClock::fixed_secs(1_700_000_000));
+    .with_clock(EpochClock::fixed(EpochMs::from_secs(1_700_000_000)));
 
     assert_eq!(cfg.access_key_id.expose_secret(), MOCK_AK);
     assert_eq!(cfg.secret_access_key.expose_secret(), MOCK_SK);
@@ -751,7 +772,7 @@ async fn s3_rejects_redirects_enforces_concurrency_and_integrates_readiness() {
     let lifecycle = Arc::new(Lifecycle::default());
     let registry = ReadinessRegistry::with_clock(
         lifecycle.signal(),
-        EpochClock::fixed_secs(1_700_000_000),
+        EpochClock::fixed(EpochMs::from_secs(1_700_000_000)),
         Duration::from_secs(5),
         Duration::from_secs(15),
     );

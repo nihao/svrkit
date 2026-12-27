@@ -525,7 +525,7 @@ mod identity_and_middleware_tests {
 
     #[tokio::test]
     async fn identity_auth_layer_enforces_binding_clock_revocation_and_fail_closed_statuses() {
-        let clock = EpochClock::fixed_millis(20_000);
+        let clock = EpochClock::fixed(EpochMs::from_millis(20_000));
         let problem_policy = ProblemPolicy::new("urn:test:problem:");
         let concealed_config = IdentityAuthConfig::new(expected_binding())
             .with_clock(clock.clone())
@@ -657,7 +657,7 @@ mod identity_and_middleware_tests {
         }
 
         // 6. Advance controllable clock to effective_expires_at (40_000 ms) -> SESSION_EXPIRED!
-        assert!(clock.set_micros(40_000 * 1_000));
+        assert!(clock.set(EpochMs::from_millis(40_000)));
 
         let resp_exp_concealed = app_concealed
             .oneshot(
@@ -719,7 +719,7 @@ mod builtin_authenticators_and_require_access_tests {
 
     #[tokio::test]
     async fn opaque_session_and_signed_token_authenticators_and_require_access_work_end_to_end() {
-        let clock = EpochClock::fixed_millis(20_000);
+        let clock = EpochClock::fixed(EpochMs::from_millis(20_000));
         let binding = OwnedIdentityBinding::new("https://id.example", "orders-api", "prod");
         let store = Arc::new(MemoryIamStore::new());
         let pid = PrincipalId::parse("user-e2e-1").expect("pid");

@@ -243,9 +243,9 @@ pub async fn create_order_handler(
 
 ### 3.4 仓库内可运行示例
 
-- 完整 `3+1` 切片 + SQLite 幂等 + `If-Match` 乐观锁 + 游标分页：[`examples/modular-fcis-api/main.rs`](../examples/modular-fcis-api/main.rs)（[`model.rs`](../examples/modular-fcis-api/model.rs)、[`commands.rs`](../examples/modular-fcis-api/commands.rs)、[`queries.rs`](../examples/modular-fcis-api/queries.rs)）
-- 配置加载 + `/health/live` & `/health/ready` + `Server` 托管就绪与优雅停机：[`examples/minimal/main.rs`](../examples/minimal/main.rs)
-- 有界 SSE + `BlockingExecutor` 协作取消 + `with_before_drain` 排空：[`examples/streaming-sse/main.rs`](../examples/streaming-sse/main.rs)
+- 完整 `3+1` 切片 + SQLite 幂等 + `If-Match` 乐观锁 + 游标分页：参考历史 `examples/modular-fcis-api/`（`0.7.0` 独立示例将于 Stage 5 交付）
+- 配置加载 + `/health/live` & `/health/ready` + `Server` 托管就绪与优雅停机：参考历史 `examples/minimal/`
+- 有界 SSE + `BlockingExecutor` 协作取消 + `with_before_drain` 排空：参考历史 `examples/streaming-sse/`
 
 ---
 

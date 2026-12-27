@@ -12,7 +12,9 @@ io_modules = ["gateway", "jsonrpc", "metadata"]
 
 [features]
 default = []
+rmcp = ["dep:rmcp"]
 axum = [
+    "rmcp",
     "dep:axum",
     "dep:http-body",
     "dep:http-body-util",
@@ -22,9 +24,9 @@ axum = [
 
 [dependencies]
 axum = { workspace = true, optional = true }
-http-body = { version = "1", optional = true }
+http-body = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
-rmcp = { version = "3.10", default-features = false }
+rmcp = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 svrkit-axum = { workspace = true, optional = true }

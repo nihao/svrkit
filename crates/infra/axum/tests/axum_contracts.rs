@@ -26,8 +26,8 @@ use svrkit_axum::observation::{
     ResponseMetaSlot, current_correlation_id,
 };
 use svrkit_axum::request::{
-    ExtractedIdempotencyKey, IdempotencyPolicyLayer, IfMatchVersion, IfMatchVersionAllowZero, Json,
-    OptionalIdempotencyKey, ParsedJson, Path, PreconditionHeaders, Query, RequiredIdempotencyKey,
+    ExtractedIdempotencyKey, IdempotencyPolicyLayer, Json, OptionalIdempotencyKey, ParsedJson,
+    Path, PreconditionHeaders, Query, RequiredIdempotencyKey,
 };
 use svrkit_axum::response::{
     ApiError, ManualSseClock, ProblemObservation, ReplyWithEtag, SequencedSseHub, SseBackpressure,
@@ -42,10 +42,11 @@ use svrkit_axum::security::{
     reject_conflicting_credentials, set_host_cookie_header, with_origin_guard,
 };
 use svrkit_axum::stack::HttpDefaults;
-use svrkit_core::{ApplicationError, DataIntegrityError, IdempotencyPolicy, ValidationErrors};
+use svrkit_core::{
+    ApplicationError, DataIntegrityError, EpochMs, IdempotencyPolicy, ValidationErrors,
+};
 use svrkit_http::{
     HostCookieAttributes, OriginTlsPolicy, ProblemPolicy, SameSite, format_sha256_etag,
-    format_version_etag,
 };
 use svrkit_runtime::cancel::CancellationToken;
 use svrkit_runtime::clock::EpochClock;
@@ -138,7 +139,6 @@ impl ObservationHook for RecordingProblemHook {
 async fn extractors_parsed_json_and_problem_policy_preserve_exact_http_semantics() {
     let hook = Arc::new(RecordingProblemHook::default());
     let policy = ProblemPolicy::new("urn:example:problem:")
-        .with_legacy_error_mirror(true)
         .with_include_request_id(true)
         .with_fallback_5xx_title("Unexpected server failure");
 
@@ -147,9 +147,9 @@ async fn extractors_parsed_json_and_problem_policy_preserve_exact_http_semantics
             "/orders",
             post(|parsed: ParsedJson<RawOrder, DomainOrder>| async move {
                 let order = parsed.into_inner();
-                ReplyWithEtag::created_version(
+                ReplyWithEtag::created(
                     serde_json::json!({ "sku": order.sku, "qty": order.qty }),
-                    1,
+                    "\"rev-1\"",
                 )
                 .with_location("/orders/1")
             }),
@@ -207,7 +207,7 @@ async fn extractors_parsed_json_and_problem_policy_preserve_exact_http_semantics
     );
     let j415 = body_json(r415).await;
     assert_eq!(j415["code"], "UNSUPPORTED_MEDIA_TYPE");
-    assert_eq!(j415["error"]["code"], "unsupported_media_type");
+    assert!(j415.get("error").is_none());
 
     // 400 Invalid JSON syntax
     let r400_json = app
@@ -329,7 +329,7 @@ async fn extractors_parsed_json_and_problem_policy_preserve_exact_http_semantics
         Some(&HeaderValue::from_static("no-store"))
     );
     let j500 = body_json(r500).await;
-    assert_eq!(j500["code"], "corrupt_fact");
+    assert_eq!(j500["code"], "DATA_INTEGRITY_VIOLATION");
     assert!(!j500.to_string().contains("secret-value"));
 
     {
@@ -361,7 +361,7 @@ async fn extractors_parsed_json_and_problem_policy_preserve_exact_http_semantics
     assert_eq!(r201.status(), StatusCode::CREATED);
     assert_eq!(
         r201.headers().get(header::ETAG),
-        Some(&HeaderValue::from_static("\"v1\""))
+        Some(&HeaderValue::from_static("\"rev-1\""))
     );
 }
 
@@ -370,17 +370,6 @@ async fn extractors_parsed_json_and_problem_policy_preserve_exact_http_semantics
 #[tokio::test]
 async fn preconditions_and_policy_idempotency_extractors_enforce_428_412_and_400() {
     let app = RouterBuilder::new()
-        .route(
-            "/strict-version",
-            post(|ver: IfMatchVersion| async move {
-                ver.verify(5)?;
-                Ok::<String, ApiError>(format!("v={}", ver.version()))
-            }),
-        )
-        .route(
-            "/allow-zero",
-            post(|ver: IfMatchVersionAllowZero| async move { format!("v={}", ver.version()) }),
-        )
         .route(
             "/precond",
             post(|pre: PreconditionHeaders| async move {
@@ -420,7 +409,7 @@ async fn preconditions_and_policy_idempotency_extractors_enforce_428_412_and_400
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/strict-version")
+                .uri("/precond")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -428,43 +417,29 @@ async fn preconditions_and_policy_idempotency_extractors_enforce_428_412_and_400
         .unwrap();
     assert_problem_json(&missing, StatusCode::PRECONDITION_REQUIRED);
 
-    // Zero rejected on IfMatchVersion -> 400; accepted on IfMatchVersionAllowZero -> 200
-    let zero_bad = app
+    // Malformed If-Match -> 400
+    let malformed = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/strict-version")
-                .header(header::IF_MATCH, format_version_etag(0))
+                .uri("/precond")
+                .header(header::IF_MATCH, "not-a-quoted-etag")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_problem_json(&zero_bad, StatusCode::BAD_REQUEST);
+    assert_problem_json(&malformed, StatusCode::BAD_REQUEST);
 
-    let zero_ok = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/allow-zero")
-                .header(header::IF_MATCH, format_version_etag(0))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(zero_ok.status(), StatusCode::OK);
-
-    // Version mismatch -> 412
+    // ETag mismatch -> 412
     let mismatch = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/strict-version")
-                .header(header::IF_MATCH, format_version_etag(4))
+                .uri("/precond")
+                .header(header::IF_MATCH, "\"other-etag\"")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1069,7 +1044,7 @@ async fn route_groups_64kib_vs_10mib_single_span_fallbacks_cors_and_metrics() {
 
 #[tokio::test]
 async fn rate_limiter_and_security_headers_layer_work_end_to_end() {
-    let clock = EpochClock::fixed_secs(1_760_000_000);
+    let clock = EpochClock::fixed(EpochMs::from_secs(1_760_000_000));
     let limiter = RateLimiter::new(
         RateLimitConfig::new(2, 1.0)
             .with_max_keys(4)
@@ -1161,7 +1136,7 @@ async fn rate_limiter_and_security_headers_layer_work_end_to_end() {
     assert_eq!(other_ok.status(), StatusCode::OK);
 
     // Advance clock 1 second -> client-a refilled
-    clock.advance_duration(Duration::from_secs(1));
+    clock.advance(Duration::from_secs(1));
     let refilled = app
         .oneshot(
             Request::builder()
@@ -2268,7 +2243,6 @@ async fn conditional_cookie_304_length_and_problem_policy_on_security_responses(
     let etag = format_sha256_etag("0123456789abcdef");
 
     let custom_policy = ProblemPolicy::new("urn:example:security-problem:")
-        .with_legacy_error_mirror(true)
         .with_fallback_5xx_title("Custom safe 5xx");
 
     let origin_cfg =
@@ -2349,7 +2323,7 @@ async fn conditional_cookie_304_length_and_problem_policy_on_security_responses(
         j_origin["type"],
         "urn:example:security-problem:origin_not_allowed"
     );
-    assert_eq!(j_origin["error"]["code"], "origin_not_allowed");
+    assert!(j_origin.get("error").is_none());
     assert_eq!(j_origin["code"], obs.code);
     assert_eq!(j_origin["title"], obs.title);
 

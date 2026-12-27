@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use svrkit_core::{EpochMs, SecretString};
+use svrkit_core::{Clock as _, EpochMs, SecretString};
 use svrkit_http::{OutboundUrlError, WebhookHeaders};
 use svrkit_http_client::{
     HttpBaseUrl, HttpMethod, JsonTransport, RawHttpResponse, RequestOptions, TransportError,
@@ -158,7 +158,7 @@ impl WechatPayGateway {
             None => Vec::new(),
         };
 
-        let now_ms = self.clock.now();
+        let now_ms = self.clock.now_ms();
         let ts_secs = now_ms.as_millis() / 1_000;
         let nonce = random_nonce_hex(16).map_err(crypto_to_gateway_error)?;
         let method_str = http_method_str(method);
@@ -195,7 +195,7 @@ impl WechatPayGateway {
 
         if response.is_success() {
             if self.config.verify_response_signatures {
-                self.verify_response_signature(&response, self.clock.now(), is_mutating)?;
+                self.verify_response_signature(&response, self.clock.now_ms(), is_mutating)?;
             }
             return Ok(response);
         }
@@ -293,7 +293,7 @@ impl PaymentGateway for WechatPayGateway {
                 detail: "WeChat JSAPI create_charge returned unparseable JSON".to_owned(),
             })?;
 
-        let ts_secs = self.clock.now().as_millis() / 1_000;
+        let ts_secs = self.clock.now_secs().as_secs();
         let nonce = random_nonce_hex(16).map_err(crypto_to_gateway_error)?;
         let sdk_payload = self.signer.build_miniprogram_pay_payload(
             &self.config.app_id,
@@ -348,9 +348,11 @@ impl PaymentGateway for WechatPayGateway {
                     .to_owned(),
             });
         }
-        transaction_to_snapshot(&tx, self.clock.now()).map_err(|detail| GatewayError::Transient {
-            code: "WECHAT_INVALID_TRADE_STATE",
-            detail,
+        transaction_to_snapshot(&tx, self.clock.now_ms()).map_err(|detail| {
+            GatewayError::Transient {
+                code: "WECHAT_INVALID_TRADE_STATE",
+                detail,
+            }
         })
     }
 
@@ -436,7 +438,7 @@ impl PaymentGateway for WechatPayGateway {
                     .to_owned(),
             });
         }
-        refund_to_snapshot(&rf, self.clock.now()).map_err(|detail| GatewayError::Transient {
+        refund_to_snapshot(&rf, self.clock.now_ms()).map_err(|detail| GatewayError::Transient {
             code: "WECHAT_INVALID_REFUND_STATE",
             detail,
         })

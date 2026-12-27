@@ -1,5 +1,5 @@
-//! Pure, zero-I/O runtime environment boundary, secret-only `.env` policy validators, and
-//! typed environment-variable parsers (`SK-AR-02`).
+//! Pure, zero-I/O runtime environment boundary, `dotenvy`-backed secret-only `.env` policy
+//! validators, and typed environment-variable parsers (`SK-AR-02`).
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -22,7 +22,15 @@ pub enum RuntimeEnv {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("invalid runtime environment `{raw}`; expected `development`, `test`, or `production`")]
 pub struct RuntimeEnvParseError {
-    pub raw: String,
+    raw: String,
+}
+
+impl RuntimeEnvParseError {
+    /// Returns the unrecognized raw environment value.
+    #[must_use]
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
 }
 
 impl RuntimeEnv {
@@ -99,10 +107,10 @@ impl<'de> Deserialize<'de> for RuntimeEnv {
 /// Error variants intentionally omit raw values so secret material can never leak into logs.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SecretTemplateError {
-    #[error("malformed dotenv entry on line {line_number} (expected `KEY=VALUE`)")]
-    MalformedLine { line_number: usize },
-    #[error("invalid environment variable name `{key}` on line {line_number}")]
-    InvalidKey { line_number: usize, key: String },
+    #[error("malformed dotenv entry (expected `KEY=VALUE`)")]
+    MalformedLine,
+    #[error("invalid environment variable name `{key}`")]
+    InvalidKey { key: String },
     #[error("duplicate environment variable `{key}`")]
     DuplicateKey { key: String },
     #[error("secret placeholder `{key}=` in `.env.example` must be empty")]
@@ -115,43 +123,20 @@ pub enum SecretTemplateError {
     MissingSecretKey { key: String },
 }
 
-/// Parses `KEY=VALUE` entries from `.env` / `.env.example` text, ignoring blank lines and `#`
-/// comments and stripping optional `export ` prefixes and matching outer quotes.
+/// Parses `KEY=VALUE` entries from `.env` / `.env.example` text using `dotenvy::from_read_iter`
+/// and validates every key as an ASCII identifier.
 pub fn parse_dotenv_entries(
     raw_dotenv: &str,
 ) -> Result<Vec<(String, String)>, SecretTemplateError> {
     let mut entries = Vec::new();
-    for (idx, raw_line) in raw_dotenv.lines().enumerate() {
-        let line_number = idx + 1;
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
+    for item in dotenvy::from_read_iter(raw_dotenv.as_bytes()) {
+        let (key, val) = item.map_err(|_| SecretTemplateError::MalformedLine)?;
+        if key.is_empty() || parse_ascii_identifier_len(&key) != key.len() {
+            return Err(SecretTemplateError::InvalidKey { key });
         }
-        let body = trimmed
-            .strip_prefix("export ")
-            .map(str::trim_start)
-            .unwrap_or(trimmed);
-        let Some((raw_key, raw_val)) = body.split_once('=') else {
-            return Err(SecretTemplateError::MalformedLine { line_number });
-        };
-        let key = raw_key.trim();
-        if key.is_empty() || parse_ascii_identifier_len(key) != key.len() {
-            return Err(SecretTemplateError::InvalidKey {
-                line_number,
-                key: key.to_owned(),
-            });
-        }
-        let val = unquote_dotenv_value(raw_val.trim());
-        entries.push((key.to_owned(), val.to_owned()));
+        entries.push((key, val));
     }
     Ok(entries)
-}
-
-fn unquote_dotenv_value(val: &str) -> &str {
-    val.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .unwrap_or(val)
 }
 
 /// Enforces the secret-only `.env.example` contract:
@@ -226,8 +211,10 @@ pub enum EnvError {
         #[source]
         source: std::num::ParseIntError,
     },
-    #[error("invalid boolean value `{raw}` for {name}; expected true or false")]
-    InvalidBool { name: &'static str, raw: String },
+    #[error("{name} must be greater than zero")]
+    MustBePositive { name: &'static str },
+    #[error("invalid boolean value for {name}; expected true or false")]
+    InvalidBool { name: &'static str },
 }
 
 pub(crate) fn parse_optional_trimmed(raw: Option<String>) -> Option<String> {
@@ -260,15 +247,15 @@ pub(crate) fn parse_positive_u32_option(
     name: &'static str,
     default: u32,
     value: Option<String>,
-) -> Result<u32, String> {
+) -> Result<u32, EnvError> {
     let parsed = match value {
         None => default,
         Some(text) => text
             .parse::<u32>()
-            .map_err(|err| format!("{name} must be a positive integer: {err}"))?,
+            .map_err(|source| EnvError::InvalidInteger { name, source })?,
     };
     if parsed == 0 {
-        return Err(format!("{name} must be positive"));
+        return Err(EnvError::MustBePositive { name });
     }
     Ok(parsed)
 }
@@ -294,7 +281,7 @@ pub(crate) fn parse_bool_option(
             {
                 Ok(false)
             } else {
-                Err(EnvError::InvalidBool { name, raw: text })
+                Err(EnvError::InvalidBool { name })
             }
         }
     }
@@ -332,7 +319,7 @@ mod tests {
         assert_eq!(RuntimeEnv::Production.to_string(), "production");
 
         let err = "prodction".parse::<RuntimeEnv>().expect_err("typo");
-        assert_eq!(err.raw, "prodction");
+        assert_eq!(err.raw(), "prodction");
     }
 
     #[test]
@@ -391,6 +378,10 @@ WEAPP_APP_SECRET=''
             SecretTemplateError::UnexpectedNonSecretKey {
                 key: "RUST_LOG".into()
             }
+        );
+        assert_eq!(
+            parse_dotenv_entries("MALFORMED LINE WITHOUT EQUALS\n"),
+            Err(SecretTemplateError::MalformedLine)
         );
     }
 }

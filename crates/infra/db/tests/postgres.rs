@@ -7,14 +7,14 @@
 #![expect(clippy::expect_used, reason = "PostgreSQL integration test assertions")]
 
 use svrkit_core::{
-    EpochMs, IdempotencyKey, IdempotencyReceipt, IdempotencyScope, IdempotentExecution,
-    compute_payload_sha256_bytes, define_id_type,
+    EpochMs, IdempotencyKey, IdempotencyReceipt, IdempotencyScope, IdempotentExecution, SymbolId,
+    compute_payload_sha256_bytes,
 };
 use svrkit_db::{
     Db, DbConfig, DbError, DbIdempotencyStore, DbRow, FromDbRow, Migration, PgPoolConfig, query,
 };
 
-define_id_type!(pub PgItemId, PgItemTag);
+type PgItemId = SymbolId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PgItem {
@@ -158,8 +158,8 @@ async fn pg_after_release_evicts_tainted_search_path_connection() {
 #[ignore = "requires SVRKIT_TEST_PG_URL pointing to a disposable PostgreSQL database"]
 async fn pg_outbox_skip_locked_lifecycle() {
     use std::time::Duration;
-    use svrkit_core::outbox::{OutboxEnqueueOutcome, OutboxJobSpec, OutboxTopic};
     use svrkit_db::{DbOutboxStore, outbox_jobs_migration};
+    use svrkit_runtime::outbox::{OutboxEnqueueOutcome, OutboxJobSpec, OutboxTopic};
 
     let url = pg_test_url();
     let schema = format!("svrkit_outbox_test_{}", std::process::id());

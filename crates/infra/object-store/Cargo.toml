@@ -24,9 +24,8 @@ backend = [
 ]
 
 [dependencies]
-jiff = { version = "1.1", default-features = false }
-percent-encoding.workspace = true
 svrkit-core.workspace = true
+svrkit-http.workspace = true
 thiserror.workspace = true
 
 bytes = { workspace = true, optional = true }

@@ -10,6 +10,7 @@ use axum::Router;
 use svrkit_axum::middleware::{HttpMetricsCollector, HttpMetricsSnapshot};
 use svrkit_axum::observation::{ObservationConfig, ObservationHook};
 use svrkit_axum::routing::RouterBuilder;
+use svrkit_core::{Clock as _, EpochMs};
 use svrkit_runtime::clock::EpochClock;
 use svrkit_runtime::{
     DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, Lifecycle, ReadinessRegistry,
@@ -47,7 +48,7 @@ impl TestContext {
     /// `initial_ms` milliseconds since UNIX epoch.
     #[must_use]
     pub fn new(initial_ms: i64) -> Self {
-        Self::with_clock(EpochClock::fixed_millis(initial_ms))
+        Self::with_clock(EpochClock::fixed(EpochMs::from_millis(initial_ms)))
     }
 
     /// Creates a [`TestContext`] backed by a live system [`EpochClock`].
@@ -134,25 +135,25 @@ impl TestContext {
     /// Returns the current clock timestamp in milliseconds since UNIX epoch.
     #[must_use]
     pub fn now_millis(&self) -> i64 {
-        self.clock.now_millis()
+        self.clock.now_ms().as_millis()
     }
 
     /// Returns the current clock timestamp in whole seconds since UNIX epoch.
     #[must_use]
     pub fn now_secs(&self) -> i64 {
-        self.clock.now_secs()
+        self.clock.now_secs().as_secs()
     }
 
     /// Advances the shared fixed [`EpochClock`] by `delta`.
     pub fn advance_clock(&self, delta: Duration) {
-        let _ = self.clock.advance_duration(delta);
+        let _ = self.clock.advance(delta);
     }
 
     /// Sets the shared fixed [`EpochClock`] to `millis` milliseconds since UNIX epoch.
     ///
     /// Returns `true` for fixed clocks, or `false` for non-fixed clocks.
     pub fn set_clock_millis(&self, millis: i64) -> bool {
-        self.clock.set_micros(millis.saturating_mul(1_000))
+        self.clock.set(EpochMs::from_millis(millis))
     }
 
     /// Returns the shared [`Lifecycle`] coordinator.

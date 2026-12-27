@@ -35,8 +35,7 @@ async fn server_runs_and_drains_gracefully_with_supervised_tasks_and_empty_readi
 
                     let readiness = ctx.readiness.clone();
                     let shutdown = ctx.shutdown.clone();
-                    let mut supervisor =
-                        TaskSupervisor::<String>::with_lifecycle(Arc::clone(&ctx.lifecycle));
+                    let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&ctx.lifecycle));
                     supervisor.spawn_critical("worker", async move {
                         shutdown.cancelled().await;
                         worker_exited_clone.store(true, Ordering::Release);
@@ -93,8 +92,7 @@ async fn server_runs_after_drain_before_supervisor_join_all() {
                     let events_worker = Arc::clone(&events_for_build);
                     let hook_done_worker = Arc::clone(&hook_done_for_build);
 
-                    let mut supervisor =
-                        TaskSupervisor::<String>::with_lifecycle(Arc::clone(&ctx.lifecycle));
+                    let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&ctx.lifecycle));
                     supervisor.spawn_critical("worker", async move {
                         shutdown.cancelled().await;
                         // Wait until the after_drain hook signals completion, proving
@@ -169,7 +167,7 @@ async fn server_auto_refreshes_once_on_startup_propagates_custom_interval_and_ma
                     let _ = reg_tx.send(ctx.readiness.clone());
 
                     let router = Router::new().route("/ping", get(|| async { "pong" }));
-                    Ok::<_, String>(ServerParts::from_router(router))
+                    Ok::<_, String>(ServerParts::from_router(router, ctx.lifecycle))
                 },
             )
             .await
@@ -264,8 +262,7 @@ async fn slow_startup_probe_aborts_promptly_when_shutdown_triggers() {
                         .expect("register slow probe");
 
                     let shutdown = ctx.shutdown.clone();
-                    let mut supervisor =
-                        TaskSupervisor::<String>::with_lifecycle(Arc::clone(&ctx.lifecycle));
+                    let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&ctx.lifecycle));
                     supervisor.spawn_critical("bg-worker", async move {
                         shutdown.cancelled().await;
                         worker_flag.store(true, Ordering::Release);
@@ -391,8 +388,7 @@ async fn early_exit_during_slow_startup_probe_aborts_probe_and_reports_root_caus
                         })
                         .expect("register probe");
 
-                    let mut supervisor =
-                        TaskSupervisor::<String>::with_lifecycle(Arc::clone(&ctx.lifecycle));
+                    let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&ctx.lifecycle));
                     supervisor.spawn_critical("startup-crasher", async move {
                         let _ = crash_rx.await;
                         Err("startup worker crashed".to_owned())

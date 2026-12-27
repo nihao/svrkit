@@ -122,7 +122,7 @@ pub fn tproject_mcp_error_policy() -> McpErrorPolicy {
 
 ## 4. 渐进替换顺序与独立回滚方案
 
-推荐按「从外围独立适配器向核心 HTTP/DB 骨架推进」的顺序分 6 步落地，每步保持对外模块路径稳定、支持单 PR 回滚；SSE 排空、阻塞舱壁与 `Server` 启动编排可参考 [`examples/streaming-sse/main.rs`](../../examples/streaming-sse/main.rs) 与 [`examples/minimal/main.rs`](../../examples/minimal/main.rs)。
+推荐按「从外围独立适配器向核心 HTTP/DB 骨架推进」的顺序分 6 步落地，每步保持对外模块路径稳定、支持单 PR 回滚；SSE 排空、阻塞舱壁与 `Server` 启动编排可参考历史示例 `examples/streaming-sse/main.rs` 与 `examples/minimal/main.rs`（`0.7.0` 独立示例将在 Stage 5 重构）。
 
 | 阶段 | 替换目标 | 具体做法 | 独立回滚方式 |
 | :--- | :--- | :--- | :--- |

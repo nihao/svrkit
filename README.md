@@ -1,4 +1,4 @@
-# `svrkit` (`0.6.1`)
+# `svrkit` (`0.7.0`)
 
 安全、轻量、可渐进组合的 Rust HTTP 服务端基础套件（Edition 2024，MSRV `1.101`，`#![forbid(unsafe_code)]`）。
 
@@ -43,7 +43,7 @@
 +-----------------------------------------------------------------------------+
 ```
 
-完整依赖 DAG、`R1–R5` 角色门禁与安全边界见 [docs/architecture.md](docs/architecture.md)、[Cargo.toml](Cargo.toml) 与 [xtask/src/roles.rs](xtask/src/roles.rs)。
+完整依赖 DAG、`R1–R7` 角色门禁与安全边界见 [docs/architecture.md](docs/architecture.md)、[Cargo.toml](Cargo.toml) 与 [xtask/src/arch.rs](xtask/src/arch.rs)。
 
 ---
 
@@ -94,7 +94,7 @@
 
 > **按需隔离提示**：上表各可选 Feature 的独立依赖与零 Tokio 边界均以关闭默认特性（`default-features = false`）为前提；未关闭时会自动启用 `default = ["server"]`。
 >
-> 根包 [src/prelude.rs](src/prelude.rs) 严格受 `<= 15` 符号预算门禁约束，按激活 Feature 条件导出高频原语，且禁止 glob 重导出；其余能力通过 `svrkit::<module>::*`（见 [src/lib.rs](src/lib.rs)）访问。
+> `0.7.0` 起工作区采用纯虚拟 Workspace（Pure Virtual Workspace），下游直接按需引入 `svrkit-*` 子包，不再维护根门面 `svrkit` 或 `prelude`。
 
 ---
 
@@ -307,20 +307,9 @@ fn main() {}
 
 ## 示例与验证命令
 
-### 内置示例
+### 示例说明
 
-仓库提供三个示例（[examples/minimal/main.rs](examples/minimal/main.rs)、[examples/modular-fcis-api/main.rs](examples/modular-fcis-api/main.rs)、[examples/streaming-sse/main.rs](examples/streaming-sse/main.rs)）：
-
-```bash
-cargo run --example minimal --features server,toml
-cargo run --example modular-fcis-api --features server,sqlite
-cargo run --example streaming-sse --features server
-
-# 运行示例测试（开启 testing）
-cargo test --example minimal --features server,toml,testing
-cargo test --example modular-fcis-api --features server,sqlite,testing
-cargo test --example streaming-sse --features server,testing
-```
+`0.7.0` 独立示例将在 Stage 5 基于纯虚拟工作区与 `svrkit-kit-*` 组合包重构落地。
 
 ### 架构门禁与测试矩阵
 

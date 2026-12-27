@@ -41,7 +41,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
@@ -133,6 +133,29 @@ pub enum BlockingError {
     Closed,
     #[error("blocking task panicked")]
     Panicked,
+}
+
+/// Error returned when [`BlockingExecutor::drain`] times out before all in-flight blocking
+/// closures finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("blocking executor drain timed out after {timeout:?} with {in_flight} in-flight task(s)")]
+pub struct BlockingDrainTimeout {
+    timeout: Duration,
+    in_flight: usize,
+}
+
+impl BlockingDrainTimeout {
+    /// Configured drain timeout budget that elapsed.
+    #[must_use]
+    pub const fn timeout(self) -> Duration {
+        self.timeout
+    }
+
+    /// Number of blocking closures still running when the drain budget expired.
+    #[must_use]
+    pub const fn in_flight(self) -> usize {
+        self.in_flight
+    }
 }
 
 /// Cooperative cancellation and deadline handle passed into blocking closures.
@@ -290,6 +313,7 @@ impl Drop for AtomicCounterGuard {
 pub struct BlockingExecutor {
     permits: Arc<Semaphore>,
     metrics: Arc<BlockingMetrics>,
+    draining: Arc<AtomicBool>,
     max_concurrency: usize,
     default_acquire_timeout: Option<Duration>,
 }
@@ -318,6 +342,7 @@ impl BlockingExecutor {
         Self {
             permits: Arc::new(Semaphore::new(max_concurrency)),
             metrics: Arc::new(BlockingMetrics::default()),
+            draining: Arc::new(AtomicBool::new(false)),
             max_concurrency,
             default_acquire_timeout: config.default_acquire_timeout,
         }
@@ -357,7 +382,40 @@ impl BlockingExecutor {
 
     /// Closes the executor, rejecting new and queued admissions with [`BlockingError::Closed`].
     pub fn close(&self) {
+        self.draining.store(true, Ordering::Release);
         self.permits.close();
+    }
+
+    /// Stops accepting new submissions and waits up to `timeout` for all currently in-flight
+    /// blocking closures to finish and release their permits, then closes the executor.
+    pub async fn drain(&self, timeout: Duration) -> Result<(), BlockingDrainTimeout> {
+        self.draining.store(true, Ordering::Release);
+        let max_permits = u32::try_from(self.max_concurrency).unwrap_or(u32::MAX);
+        let wait = crate::clamp_timer_duration(timeout);
+        let outcome = tokio::time::timeout(wait, self.permits.acquire_many(max_permits)).await;
+        match outcome {
+            Ok(Ok(all_permits)) => {
+                drop(all_permits);
+                self.permits.close();
+                Ok(())
+            }
+            Ok(Err(_)) => {
+                // Already closed: confirm no in-flight tasks remain.
+                let in_flight = self.metrics.in_flight.load(Ordering::Acquire);
+                if in_flight == 0 {
+                    Ok(())
+                } else {
+                    Err(BlockingDrainTimeout { timeout, in_flight })
+                }
+            }
+            Err(_) => {
+                self.permits.close();
+                Err(BlockingDrainTimeout {
+                    timeout,
+                    in_flight: self.metrics.in_flight.load(Ordering::Acquire),
+                })
+            }
+        }
     }
 
     /// Runs `work` on Tokio's blocking pool using the executor's default admission settings.
@@ -379,6 +437,9 @@ impl BlockingExecutor {
         F: FnOnce(&BlockingContext) -> T + Send + 'static,
         T: Send + 'static,
     {
+        if self.draining.load(Ordering::Acquire) {
+            return Err(BlockingError::Closed);
+        }
         if options
             .cancel
             .as_ref()
@@ -427,6 +488,9 @@ impl BlockingExecutor {
         F: FnOnce(&BlockingContext) -> T + Send + 'static,
         T: Send + 'static,
     {
+        if self.draining.load(Ordering::Acquire) {
+            return Err(BlockingError::Closed);
+        }
         if options
             .cancel
             .as_ref()
@@ -1147,5 +1211,57 @@ mod tests {
             .await
             .expect("try_run_with extreme deadline must clamp cleanly");
         assert_eq!(out_try, 9);
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_in_flight_work_and_times_out_when_stuck() {
+        let executor = BlockingExecutor::new(2);
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let exec_c = executor.clone();
+        let handle = tokio::spawn(async move {
+            exec_c
+                .run(move |_| {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                    42_u32
+                })
+                .await
+        });
+
+        started_rx.await.expect("started");
+        let exec_d = executor.clone();
+        let drain_task = tokio::spawn(async move { exec_d.drain(Duration::from_secs(2)).await });
+        tokio::task::yield_now().await;
+
+        // New submissions rejected while draining.
+        assert_eq!(executor.try_run(|_| 1_u8).await, Err(BlockingError::Closed));
+        release_tx.send(()).expect("release");
+
+        assert_eq!(handle.await.expect("join"), Ok(42));
+        assert_eq!(drain_task.await.expect("drain join"), Ok(()));
+
+        // Stuck worker times out drain cleanly.
+        let stuck_exec = BlockingExecutor::new(1);
+        let (s2_tx, s2_rx) = oneshot::channel::<()>();
+        let (r2_tx, r2_rx) = std::sync::mpsc::channel::<()>();
+        let se_c = stuck_exec.clone();
+        let h2 = tokio::spawn(async move {
+            se_c.run(move |_| {
+                let _ = s2_tx.send(());
+                let _ = r2_rx.recv();
+            })
+            .await
+        });
+        s2_rx.await.expect("started 2");
+        let err = stuck_exec
+            .drain(Duration::from_millis(20))
+            .await
+            .expect_err("must time out");
+        assert_eq!(err.in_flight(), 1);
+        assert_eq!(err.timeout(), Duration::from_millis(20));
+        let _ = r2_tx.send(());
+        let _ = h2.await;
     }
 }

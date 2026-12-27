@@ -12,11 +12,11 @@ io_modules = ["env", "loader"]
 
 [features]
 default = []
-dotenv = ["dep:dotenvy"]
+dotenv = []
 toml = ["dep:toml"]
 
 [dependencies]
-dotenvy = { workspace = true, optional = true }
+dotenvy.workspace = true
 serde.workspace = true
 svrkit-core.workspace = true
 thiserror.workspace = true
@@ -24,6 +24,7 @@ toml = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

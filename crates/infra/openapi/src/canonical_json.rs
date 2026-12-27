@@ -3,85 +3,14 @@
 
 use std::collections::BTreeSet;
 
-use serde::ser::{SerializeMap, SerializeSeq};
-use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
-
-/// Wrapper that serializes any [`serde_json::Value`] with recursively lexicographically sorted
-/// object keys, even when Cargo feature unification enables `serde_json/preserve_order`.
-#[derive(Debug, Clone, Copy)]
-pub struct CanonicalJson<'a>(pub &'a Value);
-
-impl Serialize for CanonicalJson<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match self.0 {
-            Value::Null => serializer.serialize_unit(),
-            Value::Bool(b) => serializer.serialize_bool(*b),
-            Value::Number(n) => n.serialize(serializer),
-            Value::String(s) => serializer.serialize_str(s),
-            Value::Array(items) => {
-                let mut seq = serializer.serialize_seq(Some(items.len()))?;
-                for item in items {
-                    seq.serialize_element(&Self(item))?;
-                }
-                seq.end()
-            }
-            Value::Object(map) => {
-                let mut ser_map = serializer.serialize_map(Some(map.len()))?;
-                if map.keys().is_sorted() {
-                    for (key, val) in map {
-                        ser_map.serialize_entry(key, &Self(val))?;
-                    }
-                } else {
-                    let mut entries: Vec<(&str, &Value)> =
-                        map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                    entries.sort_unstable_by_key(|(a, _)| *a);
-                    for (key, val) in entries {
-                        ser_map.serialize_entry(key, &Self(val))?;
-                    }
-                }
-                ser_map.end()
-            }
-        }
-    }
-}
-
-/// Serializes `value` into deterministic compact canonical JSON with recursively sorted keys.
-pub fn to_canonical_json(value: &Value) -> Result<String, serde_json::Error> {
-    serde_json::to_string(&CanonicalJson(value))
-}
-
-/// Serializes `value` into deterministic pretty-printed canonical JSON with recursively sorted keys.
-pub fn to_canonical_json_pretty(value: &Value) -> Result<String, serde_json::Error> {
-    serde_json::to_string_pretty(&CanonicalJson(value))
-}
+pub use svrkit_core::canonical_json::{
+    CanonicalJson, canonicalize_value, to_canonical_json, to_canonical_json_pretty,
+};
 
 /// Computes the deterministic lowercase SHA-256 hex digest of `value`'s compact canonical JSON.
 pub fn canonical_openapi_sha256(value: &Value) -> Result<String, serde_json::Error> {
-    let canonical = to_canonical_json(value)?;
-    Ok(svrkit_core::crypto::sha256_hex(canonical.as_bytes()))
-}
-
-/// Rebuilds `value` with every nested JSON object inserted in sorted key order.
-#[must_use]
-pub fn canonicalize_value(value: &Value) -> Value {
-    match value {
-        Value::Array(items) => Value::Array(items.iter().map(canonicalize_value).collect()),
-        Value::Object(map) => {
-            let mut entries: Vec<(&str, &Value)> =
-                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            entries.sort_unstable_by_key(|(a, _)| *a);
-            let mut out = Map::with_capacity(entries.len());
-            for (k, v) in entries {
-                out.insert(k.to_owned(), canonicalize_value(v));
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
+    svrkit_core::canonical_json_sha256(value)
 }
 
 /// Returns `true` when `existing` is absent or differs byte-for-byte from `expected_canonical`.

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use svrkit_core::crypto::constant_time_eq;
-use svrkit_core::{EpochSecs, SecretString};
+use svrkit_core::{Clock as _, EpochSecs, SecretString};
 use svrkit_runtime::EpochClock;
 use tokio::sync::{Mutex, RwLock};
 
@@ -85,7 +85,7 @@ impl SingleflightTokenCache {
     }
 
     fn is_fresh(&self, entry: &CachedToken) -> bool {
-        let now_secs = self.inner.clock.now_secs();
+        let now_secs = self.inner.clock.now_secs().as_secs();
         let refresh_at = entry
             .expires_at
             .as_secs()
@@ -124,7 +124,7 @@ impl SingleflightTokenCache {
 
         let fetched = fetch().await?;
         let ttl_secs = i64::try_from(fetched.expires_in.as_secs()).unwrap_or(i64::MAX);
-        let now_secs = self.inner.clock.now_secs();
+        let now_secs = self.inner.clock.now_secs().as_secs();
         let expires_at = EpochSecs::from_secs(now_secs.saturating_add(ttl_secs));
         let token = fetched.token;
 
@@ -205,7 +205,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Advance within margin (expires at +300s, margin 60s -> refresh at +240s).
-        clock.advance_micros(241_000_000);
+        clock.advance(Duration::from_secs(241));
         let refreshed = cache
             .get_or_refresh(|| async {
                 calls.fetch_add(1, Ordering::SeqCst);

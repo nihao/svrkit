@@ -13,4 +13,4 @@ pub use idempotency::{
     current_idempotency_mismatch_policy, extract_idempotency_key,
 };
 pub use pagination::{CursorQuery, CursorRequest, NumberedQuery, NumberedRequest};
-pub use preconditions::{IfMatchVersion, IfMatchVersionAllowZero, PreconditionHeaders};
+pub use preconditions::PreconditionHeaders;

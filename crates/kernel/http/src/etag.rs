@@ -2,6 +2,7 @@
 
 use core::fmt;
 
+use http::Method;
 use thiserror::Error;
 
 /// Error returned when parsing an RFC 9110 `entity-tag` or conditional header list fails.
@@ -9,26 +10,6 @@ use thiserror::Error;
 pub enum EtagError {
     #[error("entity-tag or precondition header is malformed")]
     Malformed,
-}
-
-/// Error returned when parsing an `If-Match` optimistic-concurrency version header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum IfMatchVersionError {
-    #[error("If-Match header is required")]
-    Missing,
-    #[error("If-Match header is malformed or does not contain a strong version ETag")]
-    Malformed,
-    #[error("If-Match version 0 is not permitted for this operation")]
-    ZeroNotAllowed,
-}
-
-/// Policy controlling whether version `0` (`"v0"`) is accepted by [`parse_if_match_version`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum InitialVersion {
-    /// Rejects `"v0"` (versions must be `>= 1`).
-    RejectZero,
-    /// Accepts `"v0"` (e.g. initial creation / unversioned resource baseline).
-    AllowZero,
 }
 
 /// High-level precondition evaluation error for `If-Match` enforcement.
@@ -168,6 +149,16 @@ pub enum ConditionalMethod {
 }
 
 impl ConditionalMethod {
+    /// Classifies an [`http::Method`] according to RFC 9110 §13.1.2.
+    #[must_use]
+    pub fn from_method(method: &Method) -> Self {
+        if *method == Method::GET || *method == Method::HEAD {
+            Self::GetOrHead
+        } else {
+            Self::Other
+        }
+    }
+
     /// Classifies an HTTP method string according to RFC 9110 §13.1.2.
     #[must_use]
     pub fn from_method_str(method: &str) -> Self {
@@ -199,12 +190,6 @@ pub enum IfNoneMatchOutcome {
     NotModified,
     /// Matched on a non-`GET`/`HEAD` method; respond with `412 Precondition Failed`.
     PreconditionFailed,
-}
-
-/// Formats a strong version entity-tag as `"v{version}"`.
-#[must_use]
-pub fn format_version_etag(version: u64) -> String {
-    format!("\"v{version}\"")
 }
 
 /// Formats a strong SHA-256 content entity-tag as `"sha256:{hex}"` (lowercased, trimmed).
@@ -299,56 +284,6 @@ where
     }
 
     Ok(Some(EntityTagCondition::Tags(tags)))
-}
-
-/// Parses a single strong version `If-Match` value (`"v{N}"`) according to `initial`.
-///
-/// Rejects weak tags (`W/"v1"`), wildcards (`*`), lists, non-numeric or leading-zero versions
-/// (`"v01"`), and `"v0"` when `initial == InitialVersion::RejectZero`.
-pub fn parse_if_match_version(
-    raw: &str,
-    initial: InitialVersion,
-) -> Result<u64, IfMatchVersionError> {
-    let tag = EntityTag::parse(raw).map_err(|_| IfMatchVersionError::Malformed)?;
-    if tag.is_weak() {
-        return Err(IfMatchVersionError::Malformed);
-    }
-    let digits = tag
-        .opaque()
-        .strip_prefix('v')
-        .ok_or(IfMatchVersionError::Malformed)?;
-    if digits.is_empty()
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-        || (digits.len() > 1 && digits.starts_with('0'))
-    {
-        return Err(IfMatchVersionError::Malformed);
-    }
-    let version = digits
-        .parse::<u64>()
-        .map_err(|_| IfMatchVersionError::Malformed)?;
-    if version == 0 && initial == InitialVersion::RejectZero {
-        return Err(IfMatchVersionError::ZeroNotAllowed);
-    }
-    Ok(version)
-}
-
-/// Parses a sequence of `If-Match` header values expecting exactly one strong version ETag.
-pub fn parse_if_match_version_headers<I, S>(
-    header_values: I,
-    initial: InitialVersion,
-) -> Result<u64, IfMatchVersionError>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut iter = header_values.into_iter();
-    let Some(first) = iter.next() else {
-        return Err(IfMatchVersionError::Missing);
-    };
-    if iter.next().is_some() {
-        return Err(IfMatchVersionError::Malformed);
-    }
-    parse_if_match_version(first.as_ref(), initial)
 }
 
 /// Evaluates `If-Match` header values against `current_etag` using RFC 9110 §13.1.1 **strong
@@ -510,8 +445,6 @@ mod tests {
 
     #[test]
     fn formatting_and_parsing_strong_weak_and_commas_in_quotes() {
-        assert_eq!(format_version_etag(0), "\"v0\"");
-        assert_eq!(format_version_etag(42), "\"v42\"");
         assert_eq!(
             format_sha256_etag("  ABCDEF0123  "),
             "\"sha256:abcdef0123\""
@@ -620,45 +553,6 @@ mod tests {
         assert_eq!(
             parse_entity_tag_condition([oversized.as_str()]),
             Err(EtagError::Malformed)
-        );
-    }
-
-    #[test]
-    fn if_match_version_parsing_enforces_initial_version_policy() {
-        assert_eq!(
-            parse_if_match_version("\"v1\"", InitialVersion::RejectZero),
-            Ok(1)
-        );
-        assert_eq!(
-            parse_if_match_version(" \"v99\" ", InitialVersion::RejectZero),
-            Ok(99)
-        );
-        assert_eq!(
-            parse_if_match_version("\"v0\"", InitialVersion::RejectZero),
-            Err(IfMatchVersionError::ZeroNotAllowed)
-        );
-        assert_eq!(
-            parse_if_match_version("\"v0\"", InitialVersion::AllowZero),
-            Ok(0)
-        );
-
-        for bad in [
-            "W/\"v1\"", "*", "\"v01\"", "\"v\"", "\"v-1\"", "\"1\"", "v1",
-        ] {
-            assert_eq!(
-                parse_if_match_version(bad, InitialVersion::AllowZero),
-                Err(IfMatchVersionError::Malformed),
-                "expected malformed for {bad}"
-            );
-        }
-
-        assert_eq!(
-            parse_if_match_version_headers::<[&str; 0], &str>([], InitialVersion::RejectZero),
-            Err(IfMatchVersionError::Missing)
-        );
-        assert_eq!(
-            parse_if_match_version_headers(["\"v1\"", "\"v2\""], InitialVersion::RejectZero),
-            Err(IfMatchVersionError::Malformed)
         );
     }
 

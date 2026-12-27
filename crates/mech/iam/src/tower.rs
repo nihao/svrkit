@@ -23,7 +23,7 @@ use std::task::{Context, Poll};
 #[cfg(feature = "identity")]
 use http::{Extensions, HeaderMap, Request};
 #[cfg(feature = "identity")]
-use svrkit_core::EpochMs;
+use svrkit_core::{Clock as _, EpochMs};
 #[cfg(feature = "identity")]
 use svrkit_runtime::clock::EpochClock;
 #[cfg(feature = "identity")]
@@ -343,7 +343,7 @@ where
             return AuthLookupOutcome::Unauthenticated;
         };
         let digest = hash_opaque_token(raw_token);
-        let now = EpochMs::from_millis(self.clock.now_millis());
+        let now = self.clock.now_ms();
         match self
             .store
             .verify_access_token_hash(
@@ -454,7 +454,7 @@ impl IdentityAuthenticator for SignedTokenAuthenticator {
         let Some(raw_token) = extract_token(headers, &self.strategy) else {
             return AuthLookupOutcome::Unauthenticated;
         };
-        let now_secs = svrkit_core::EpochSecs::from_secs(self.clock.now_secs());
+        let now_secs = self.clock.now_secs();
         let Ok(claims) = self
             .codec
             .decode_at::<SignedTokenClaims>(raw_token, now_secs)
@@ -590,7 +590,7 @@ where
         Box::pin(async move {
             match authenticator.authenticate(req.headers()).await {
                 AuthLookupOutcome::Verified(fact) => {
-                    let now = EpochMs::from_millis(clock.now_millis());
+                    let now = clock.now_ms();
                     match evaluate_identity(&fact.as_fact(), expected_binding.as_binding(), now) {
                         Ok(verified) => {
                             req.extensions_mut().insert(verified);
@@ -665,7 +665,7 @@ mod tests {
         let layer = AuthenticateLayer::new(
             StaticTestAuth,
             OwnedIdentityBinding::new("https://idp.test", "api", "prod"),
-            EpochClock::fixed_millis(200),
+            EpochClock::fixed(EpochMs::from_millis(200)),
             |rej: AuthRejection, _ext: &Extensions| match rej {
                 AuthRejection::Unauthenticated | AuthRejection::IdentityRejected(_) => {
                     StatusCode::UNAUTHORIZED

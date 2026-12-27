@@ -26,6 +26,7 @@
 
 #[cfg(feature = "axum")]
 pub mod gateway;
+#[cfg(feature = "rmcp")]
 pub mod jsonrpc;
 pub mod metadata;
 pub mod policy;
@@ -36,6 +37,7 @@ pub use gateway::{
     DynBearerVerifier, ErasedBearerVerifier, McpConfigError, McpGatewayConfig, McpGatewayLayer,
     McpGatewayService, VerifiedBearerPrincipal, with_mcp_gateway, with_mcp_gateway_verifier,
 };
+#[cfg(feature = "rmcp")]
 pub use jsonrpc::{
     DEFAULT_INTERNAL_JSONRPC_MESSAGE, ErrorCode, ErrorData, map_application_error_to_jsonrpc,
     map_application_error_to_jsonrpc_with_policy,

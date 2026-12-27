@@ -12,7 +12,7 @@ use serde_json::Value;
 use svrkit_axum::headers::{HEADER_CORRELATION_ID, HEADER_IDEMPOTENCY_KEY, HEADER_REQUEST_ID};
 use svrkit_axum::middleware::{HttpMetricsCollector, HttpMetricsSnapshot};
 use svrkit_axum::security::{CsrfError, CsrfPolicy, DEFAULT_CSRF_HEADER, derive_csrf_token};
-use svrkit_http::etag::format_version_etag;
+use svrkit_core::{Clock as _, EpochMs};
 use svrkit_runtime::clock::EpochClock;
 use tower::ServiceExt as _;
 
@@ -57,7 +57,7 @@ impl TestClient {
     pub fn with_clock(router: Router, initial_ms: i64) -> Self {
         Self {
             router,
-            clock: EpochClock::fixed_millis(initial_ms),
+            clock: EpochClock::fixed(EpochMs::from_millis(initial_ms)),
             metrics: None,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             csrf: None,
@@ -135,7 +135,7 @@ impl TestClient {
 
     /// Advances this client's fixed [`EpochClock`] by `delta`.
     pub fn advance_clock(&self, delta: Duration) {
-        let _ = self.clock.advance_duration(delta);
+        let _ = self.clock.advance(delta);
     }
 
     /// Returns the shared [`HttpMetricsCollector`] when this client was created via
@@ -195,7 +195,7 @@ impl TestClient {
         let status = response.status();
         let headers = response.headers().clone();
         if let Some(jar) = jar {
-            jar.store_from_headers_at(&headers, self.clock.now_secs());
+            jar.store_from_headers_at(&headers, self.clock.now_secs().as_secs());
         }
         let body = collect_body_bounded(response.into_body(), max_bytes).await?;
         Ok(TestResponse::new(status, headers, body))
@@ -216,7 +216,7 @@ impl TestClient {
         let status = response.status();
         let headers = response.headers().clone();
         if let Some(jar) = jar {
-            jar.store_from_headers_at(&headers, self.clock.now_secs());
+            jar.store_from_headers_at(&headers, self.clock.now_secs().as_secs());
         }
         TestStreamResponse::new(status, headers, response.into_body(), max_bytes)
     }
@@ -417,22 +417,10 @@ impl<'a> TestRequestBuilder<'a> {
         self.header(header::IF_MATCH, etag)
     }
 
-    /// Sets `If-Match: "v{version}"` using RFC 9110 strong version ETag formatting.
-    #[must_use]
-    pub fn if_match_version(self, version: u64) -> Self {
-        self.if_match(&format_version_etag(version))
-    }
-
     /// Sets `If-None-Match: <etag>`.
     #[must_use]
     pub fn if_none_match(self, etag: &str) -> Self {
         self.header(header::IF_NONE_MATCH, etag)
-    }
-
-    /// Sets `If-None-Match: "v{version}"`.
-    #[must_use]
-    pub fn if_none_match_version(self, version: u64) -> Self {
-        self.if_none_match(&format_version_etag(version))
     }
 
     /// Sets `Last-Event-ID: <id>` for SSE replay/resumption testing.
@@ -512,7 +500,7 @@ impl<'a> TestRequestBuilder<'a> {
     #[must_use]
     pub fn with_csrf_from_jar(mut self, cookie_name: &str) -> Self {
         let jar = self.active_cookie_jar();
-        let val = jar.and_then(|j| j.get_at(cookie_name, self.client.clock.now_secs()));
+        let val = jar.and_then(|j| j.get_at(cookie_name, self.client.clock.now_secs().as_secs()));
         match val {
             Some(cookie_val) => self.with_csrf(&cookie_val),
             None => {
@@ -653,7 +641,9 @@ impl<'a> TestRequestBuilder<'a> {
 
         let mut merged_cookies: Vec<(String, String)> = Vec::new();
         if let Some(jar) = jar {
-            for (k, v) in jar.matching_pairs(&self.uri, Some(self.client.clock.now_secs())) {
+            for (k, v) in
+                jar.matching_pairs(&self.uri, Some(self.client.clock.now_secs().as_secs()))
+            {
                 if !self.cookies.iter().any(|(ek, _)| ek == &k) {
                     merged_cookies.push((k, v));
                 }

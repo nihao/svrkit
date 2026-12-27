@@ -13,8 +13,8 @@ mod sqlite_tests {
     use serde::{Deserialize, Serialize};
     use svrkit_core::{
         ApplicationError, ClassifyRetry as _, EpochMs, ErrorExposure, IdempotencyKey,
-        IdempotencyReceipt, IdempotencyScope, IdempotentExecution, RetryClass,
-        compute_payload_sha256_bytes, define_id_type,
+        IdempotencyReceipt, IdempotencyScope, IdempotentExecution, RetryClass, SymbolId,
+        compute_payload_sha256_bytes,
     };
 
     use crate::{
@@ -22,7 +22,7 @@ mod sqlite_tests {
         Migration, SqlitePoolConfig, query,
     };
 
-    define_id_type!(pub DemoItemId, DemoItemTag);
+    type DemoItemId = SymbolId;
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     struct DemoItem {
@@ -272,7 +272,7 @@ mod sqlite_tests {
     #[cfg(feature = "outbox")]
     #[tokio::test]
     async fn sqlite_outbox_lifecycle_and_cancellation_safety() {
-        use svrkit_core::outbox::{
+        use svrkit_runtime::outbox::{
             OutboxDispatchOutcome, OutboxEnqueueOutcome, OutboxJobSpec, OutboxTopic,
         };
         use svrkit_runtime::{EpochClock, OutboxStore as _, OutboxWorker, OutboxWorkerConfig};
@@ -322,7 +322,7 @@ mod sqlite_tests {
         let worker = OutboxWorker::new(
             pool_store,
             |_job| async { OutboxDispatchOutcome::Ack },
-            EpochClock::fixed_millis(now.as_millis() + 60_000),
+            EpochClock::fixed(EpochMs::from_millis(now.as_millis() + 60_000)),
             OutboxWorkerConfig::new("w-1").expect("cfg"),
         );
         let summary = worker.run_once().await.expect("run_once");

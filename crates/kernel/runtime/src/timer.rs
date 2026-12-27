@@ -19,14 +19,45 @@ pub const fn clamp_timer_duration(duration: std::time::Duration) -> std::time::D
 }
 
 /// Computes `start + duration` safely without panicking on [`std::time::Duration::MAX`] or
-/// platform `Instant` overflow.
+/// returning an already-expired `start` on platform `Instant` overflow.
+///
+/// Clamps `duration` to [`MAX_TIMER_DURATION`] first; if the underlying platform `Instant` is
+/// still too close to its maximum representable value, saturates upward by halving the remaining
+/// offset until `checked_add` succeeds.
 #[cfg(feature = "tokio")]
 #[must_use]
 pub fn checked_deadline(
     start: tokio::time::Instant,
     duration: std::time::Duration,
 ) -> tokio::time::Instant {
+    let clamped = clamp_timer_duration(duration);
+    if let Some(deadline) = start.checked_add(clamped) {
+        return deadline;
+    }
+    let mut step = MAX_TIMER_DURATION;
+    while !step.is_zero() {
+        if let Some(deadline) = start.checked_add(step) {
+            return deadline;
+        }
+        step /= 2;
+    }
     start
-        .checked_add(clamp_timer_duration(duration))
-        .unwrap_or(start)
+}
+
+#[cfg(all(test, feature = "tokio"))]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn checked_deadline_clamps_max_duration_without_expiring_immediately() {
+        let now = tokio::time::Instant::now();
+        let deadline = checked_deadline(now, Duration::MAX);
+        assert!(
+            deadline > now,
+            "Duration::MAX must clamp to a future deadline, not already-expired `now`"
+        );
+        assert_eq!(deadline.saturating_duration_since(now), MAX_TIMER_DURATION);
+    }
 }

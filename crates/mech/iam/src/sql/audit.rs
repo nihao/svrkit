@@ -1,6 +1,6 @@
 //! Unified SQLite + PostgreSQL append-only authorization audit event persistence.
 
-use svrkit_core::{DataIntegrityError, EpochMs, is_valid_token};
+use svrkit_core::{DataIntegrityError, EpochMs, is_valid_visible_token as is_valid_token};
 use svrkit_db::{DbRow, DbTx, query};
 
 use crate::PrincipalSource;

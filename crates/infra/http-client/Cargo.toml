@@ -19,7 +19,7 @@ router = ["dep:axum", "dep:http-body-util", "dep:tower"]
 axum = { workspace = true, optional = true }
 bytes.workspace = true
 http-body-util = { workspace = true, optional = true }
-oauth2 = { version = "5", default-features = false, optional = true }
+oauth2 = { workspace = true, optional = true }
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
@@ -30,11 +30,11 @@ svrkit-runtime = { workspace = true, features = ["tokio"] }
 thiserror.workspace = true
 tokio.workspace = true
 tower = { workspace = true, optional = true, features = ["util"] }
-url = "2"
+url.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
-futures-core = "0.3"
+futures-core.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

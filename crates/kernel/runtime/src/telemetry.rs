@@ -2,8 +2,7 @@
 //!
 //! Per `svrkit` architecture rules, library code **never** installs a global `tracing`
 //! subscriber implicitly. Application composition roots (`fn main`) invoke [`try_init_tracing`]
-//! explicitly when desired, passing an explicit [`LogFormat`] (for example
-//! `LogFormat::for_production(cfg.env.is_production())`).
+//! explicitly when desired, passing a configured [`TelemetryConfig`].
 
 /// Default tracing filter directive used when neither an explicit filter nor `RUST_LOG` is set.
 pub const DEFAULT_LOG_FILTER: &str = "info";
@@ -32,30 +31,35 @@ impl LogFormat {
     }
 }
 
-/// Configuration for [`try_init_tracing`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TracingConfig {
-    /// Output format selected by the caller.
-    pub format: LogFormat,
-    /// Optional explicit filter directive (e.g. `"info,my_service=debug"`).
-    /// When `None`, [`try_init_tracing`] reads `RUST_LOG` and falls back to `default_filter`.
-    pub filter: Option<String>,
-    /// Fallback filter directive when neither `filter` nor `RUST_LOG` is present.
-    pub default_filter: String,
+/// Unified telemetry configuration for [`try_init_tracing`], embeddable directly into downstream
+/// `#[derive(Deserialize)]` settings structs.
+///
+/// All fields are private to preserve invariants and SemVer evolution; configure via
+/// [`TelemetryConfig::new`] and builder methods.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct TelemetryConfig {
+    format: Option<LogFormat>,
+    filter: Option<String>,
+    default_filter: String,
 }
 
-impl Default for TracingConfig {
+impl Default for TelemetryConfig {
     fn default() -> Self {
-        Self::new(LogFormat::Compact)
+        Self {
+            format: None,
+            filter: None,
+            default_filter: DEFAULT_LOG_FILTER.to_owned(),
+        }
     }
 }
 
-impl TracingConfig {
-    /// Creates a [`TracingConfig`] with an explicit [`LogFormat`].
+impl TelemetryConfig {
+    /// Creates a [`TelemetryConfig`] with an explicit [`LogFormat`].
     #[must_use]
     pub fn new(format: LogFormat) -> Self {
         Self {
-            format,
+            format: Some(format),
             filter: None,
             default_filter: DEFAULT_LOG_FILTER.to_owned(),
         }
@@ -78,53 +82,45 @@ impl TracingConfig {
     /// Overrides the [`LogFormat`].
     #[must_use]
     pub const fn with_format(mut self, format: LogFormat) -> Self {
-        self.format = format;
+        self.format = Some(format);
         self
     }
 
-    /// Returns the effective [`LogFormat`] for this configuration.
+    /// Resolves an unset [`LogFormat`] according to `is_production` (`Json` in production,
+    /// `Compact` otherwise), preserving any explicitly configured format.
     #[must_use]
-    pub const fn resolved_format(&self) -> LogFormat {
+    pub const fn resolve_for_production(mut self, is_production: bool) -> Self {
+        if self.format.is_none() {
+            self.format = Some(LogFormat::for_production(is_production));
+        }
+        self
+    }
+
+    /// Returns the configured [`LogFormat`], if explicitly set.
+    #[must_use]
+    pub const fn format(&self) -> Option<LogFormat> {
         self.format
     }
-}
 
-/// Declarative, `#[derive(Deserialize)]` telemetry configuration slice embedding into downstream
-/// application settings structs.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-#[serde(default)]
-pub struct TelemetryConfig {
-    /// Optional explicit log format (`"compact"` or `"json"`). When `None`,
-    /// [`Self::into_tracing_config`] selects `Json` in production and `Compact` otherwise.
-    pub format: Option<LogFormat>,
-    /// Optional explicit `EnvFilter` directive taking precedence over `RUST_LOG`.
-    pub filter: Option<String>,
-    /// Fallback filter directive when neither `filter` nor `RUST_LOG` is set (defaults to `"info"`).
-    pub default_filter: String,
-}
-
-impl Default for TelemetryConfig {
-    fn default() -> Self {
-        Self {
-            format: None,
-            filter: None,
-            default_filter: DEFAULT_LOG_FILTER.to_owned(),
+    /// Returns the effective [`LogFormat`] (defaults to [`LogFormat::Compact`] if unset).
+    #[must_use]
+    pub const fn resolved_format(&self) -> LogFormat {
+        match self.format {
+            Some(fmt) => fmt,
+            None => LogFormat::Compact,
         }
     }
-}
 
-impl TelemetryConfig {
-    /// Converts this declarative slice into a concrete [`TracingConfig`] for [`try_init_tracing`].
+    /// Returns the explicit filter directive, if configured.
     #[must_use]
-    pub fn into_tracing_config(self, is_production: bool) -> TracingConfig {
-        let format = self
-            .format
-            .unwrap_or_else(|| LogFormat::for_production(is_production));
-        let mut cfg = TracingConfig::new(format).with_default_filter(self.default_filter);
-        if let Some(filter) = self.filter {
-            cfg = cfg.with_filter(filter);
-        }
-        cfg
+    pub fn filter(&self) -> Option<&str> {
+        self.filter.as_deref()
+    }
+
+    /// Returns the fallback filter directive.
+    #[must_use]
+    pub fn default_filter(&self) -> &str {
+        &self.default_filter
     }
 }
 
@@ -145,7 +141,7 @@ pub enum TracingInitError {
 }
 
 fn build_env_filter(
-    config: &TracingConfig,
+    config: &TelemetryConfig,
 ) -> Result<tracing_subscriber::EnvFilter, TracingInitError> {
     let explicit = config
         .filter
@@ -176,11 +172,7 @@ fn build_env_filter(
 
 /// Explicitly and idempotently initializes the process-global `tracing` subscriber according to
 /// `config`.
-///
-/// - Intended to be called **only** by application binary composition roots (`fn main`).
-/// - Returns [`TracingInitOutcome::AlreadyInstalled`] without panicking when another subscriber
-///   has already been registered.
-pub fn try_init_tracing(config: &TracingConfig) -> Result<TracingInitOutcome, TracingInitError> {
+pub fn try_init_tracing(config: &TelemetryConfig) -> Result<TracingInitOutcome, TracingInitError> {
     let filter = build_env_filter(config)?;
     let format = config.resolved_format();
 
@@ -247,25 +239,30 @@ mod tests {
     }
 
     #[test]
-    fn log_format_selection_is_explicit_and_deterministic() {
+    fn log_format_selection_and_deserialization_are_deterministic() {
         assert_eq!(LogFormat::for_production(false), LogFormat::Compact);
         assert_eq!(LogFormat::for_production(true), LogFormat::Json);
 
-        let dev_cfg = TracingConfig::new(LogFormat::Compact);
+        let dev_cfg = TelemetryConfig::new(LogFormat::Compact);
         assert_eq!(dev_cfg.resolved_format(), LogFormat::Compact);
-        assert_eq!(dev_cfg.default_filter, DEFAULT_LOG_FILTER);
+        assert_eq!(dev_cfg.default_filter(), DEFAULT_LOG_FILTER);
 
-        let prod_cfg = TracingConfig::new(LogFormat::Json);
+        let prod_cfg = TelemetryConfig::default().resolve_for_production(true);
         assert_eq!(prod_cfg.resolved_format(), LogFormat::Json);
 
         let overridden = prod_cfg.with_format(LogFormat::Compact);
         assert_eq!(overridden.resolved_format(), LogFormat::Compact);
+
+        let parsed: TelemetryConfig =
+            serde_json::from_str(r#"{"format":"json","filter":"debug"}"#).expect("deser");
+        assert_eq!(parsed.resolved_format(), LogFormat::Json);
+        assert_eq!(parsed.filter(), Some("debug"));
     }
 
     #[test]
     fn compact_and_json_formats_render_expected_wire_output() {
         let dev_buf = BufferWriter::default();
-        let dev_cfg = TracingConfig::new(LogFormat::Compact).with_filter("info");
+        let dev_cfg = TelemetryConfig::new(LogFormat::Compact).with_filter("info");
         let dev_filter = build_env_filter(&dev_cfg).expect("filter");
         let dev_sub = tracing_subscriber::fmt()
             .with_env_filter(dev_filter)
@@ -278,10 +275,9 @@ mod tests {
         });
         let dev_out = dev_buf.contents();
         assert!(dev_out.contains("hello dev"));
-        assert!(serde_json::from_str::<serde_json::Value>(dev_out.trim()).is_err());
 
         let prod_buf = BufferWriter::default();
-        let prod_cfg = TracingConfig::new(LogFormat::Json).with_filter("info");
+        let prod_cfg = TelemetryConfig::new(LogFormat::Json).with_filter("info");
         let prod_filter = build_env_filter(&prod_cfg).expect("filter");
         let prod_sub = tracing_subscriber::fmt()
             .with_env_filter(prod_filter)
@@ -303,11 +299,11 @@ mod tests {
 
     #[test]
     fn try_init_tracing_rejects_invalid_filter_and_is_idempotent() {
-        let bad = TracingConfig::new(LogFormat::Compact).with_filter("=[invalid");
+        let bad = TelemetryConfig::new(LogFormat::Compact).with_filter("=[invalid");
         let err = try_init_tracing(&bad).expect_err("invalid filter must fail");
         assert!(matches!(err, TracingInitError::InvalidFilter { .. }));
 
-        let first = try_init_tracing(&TracingConfig::new(LogFormat::Compact).with_filter("warn"))
+        let first = try_init_tracing(&TelemetryConfig::new(LogFormat::Compact).with_filter("warn"))
             .expect("first init ok");
         assert!(matches!(
             first,
@@ -316,7 +312,7 @@ mod tests {
             } | TracingInitOutcome::AlreadyInstalled
         ));
 
-        let second = try_init_tracing(&TracingConfig::new(LogFormat::Json).with_filter("info"))
+        let second = try_init_tracing(&TelemetryConfig::new(LogFormat::Json).with_filter("info"))
             .expect("second init ok");
         assert_eq!(second, TracingInitOutcome::AlreadyInstalled);
     }

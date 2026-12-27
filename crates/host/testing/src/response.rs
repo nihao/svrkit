@@ -12,6 +12,7 @@ use svrkit_axum::headers::{
 };
 use svrkit_axum::response::conditional::HEADER_IDEMPOTENCY_REPLAYED;
 use svrkit_http::ProblemDetails;
+use svrkit_http::sse::SseDecodeError;
 
 use crate::sse::{
     SseFrame, SseIncrementalParser, SseItem, SseParseError, SseReadLimits, parse_sse_frames,
@@ -93,6 +94,18 @@ pub enum TestStreamError {
     BodyRead(#[source] axum::Error),
     #[error("SSE stream contained invalid UTF-8: {0}")]
     InvalidUtf8(#[from] std::str::Utf8Error),
+}
+
+impl From<SseDecodeError> for TestStreamError {
+    fn from(err: SseDecodeError) -> Self {
+        match err {
+            SseDecodeError::InvalidUtf8(utf8) => Self::InvalidUtf8(utf8),
+            SseDecodeError::EventTooLarge { max_bytes } => Self::ByteLimitExceeded {
+                limit: max_bytes,
+                received: max_bytes.saturating_add(1),
+            },
+        }
+    }
 }
 
 pub(crate) async fn collect_body_bounded(
@@ -346,7 +359,7 @@ impl TestStreamResponse {
             body,
             bytes_read: 0,
             max_bytes,
-            parser: SseIncrementalParser::new(),
+            parser: SseIncrementalParser::with_max_event_bytes(max_bytes),
             eof: false,
         }
     }

@@ -217,14 +217,6 @@ impl SseDecoder {
         }
     }
 
-    /// Creates a decoder without a per-event byte bound (`usize::MAX`).
-    ///
-    /// Use only when the caller enforces an outer cumulative byte bound on the stream.
-    #[must_use]
-    pub const fn unbounded() -> Self {
-        Self::with_max_event_bytes(usize::MAX)
-    }
-
     /// Returns the configured per-event maximum buffered byte bound.
     #[must_use]
     pub const fn max_event_bytes(&self) -> usize {

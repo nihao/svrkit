@@ -92,13 +92,15 @@ pub fn parse_basic_auth_str(
     }
 }
 
-/// Validates a trimmed printable ASCII header token (`1..=max_len`, bytes `0x20..=0x7e`).
+/// Validates a trimmed visible non-whitespace ASCII header token (`1..=max_len`, bytes `0x21..=0x7e`).
+///
+/// Embedded spaces (`0x20`), control characters, and non-ASCII bytes are strictly rejected.
 #[must_use]
 pub fn valid_ascii_header_token(raw: &str, max_len: usize) -> Option<&str> {
     let trimmed = raw.trim();
     (!trimmed.is_empty()
         && trimmed.len() <= max_len
-        && trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b)))
+        && trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b)))
     .then_some(trimmed)
 }
 
@@ -111,8 +113,8 @@ mod tests {
     #[test]
     fn bearer_parser_unifies_visible_ascii_bounds_and_rejects_malformed() {
         assert_eq!(
-            parse_bearer_authorization("Bearer SPT1.payload_1-2.sig"),
-            Ok("SPT1.payload_1-2.sig")
+            parse_bearer_authorization("Bearer TOK1.payload_1-2.sig"),
+            Ok("TOK1.payload_1-2.sig")
         );
         assert_eq!(
             parse_bearer_authorization("bearer   tok:v1/abc+def=  "),
@@ -149,6 +151,7 @@ mod tests {
         assert_eq!(decode_basic_component("bad%ZZ"), Err(BasicAuthError));
 
         assert_eq!(valid_ascii_header_token("  req-123  ", 16), Some("req-123"));
+        assert_eq!(valid_ascii_header_token("req 123", 16), None);
         assert_eq!(valid_ascii_header_token("   ", 16), None);
         assert_eq!(valid_ascii_header_token("12345", 4), None);
         assert_eq!(valid_ascii_header_token("bad\x07bell", 16), None);

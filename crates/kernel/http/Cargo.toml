@@ -15,13 +15,14 @@ utoipa = ["dep:utoipa", "svrkit-core/utoipa"]
 schemars = ["dep:schemars", "svrkit-core/schemars"]
 
 [dependencies]
+http.workspace = true
 percent-encoding.workspace = true
 schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 svrkit-core.workspace = true
 thiserror.workspace = true
-url = "2"
+url.workspace = true
 utoipa = { workspace = true, optional = true }
 
 [lints]

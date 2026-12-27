@@ -3,34 +3,36 @@ name = "svrkit-runtime"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Clock, cooperative cancellation, lifecycle, readiness, and task supervision for svrkit"
+description = "Clock, cooperative cancellation, lifecycle, readiness, outbox worker, and task supervision for svrkit"
 
 [package.metadata.svrkit]
 role = "kernel"
 pure = false
-pure_modules = ["readiness/state"]
+pure_modules = ["readiness/state", "outbox/model"]
 
 [features]
 default = []
-tokio = ["dep:tokio", "dep:tokio-util", "dep:tracing"]
-outbox = ["tokio", "svrkit-core/outbox"]
+tokio = ["dep:ring", "dep:tokio", "dep:tokio-util", "dep:tracing"]
+outbox = ["tokio", "dep:serde_json"]
 telemetry = ["dep:tracing", "dep:tracing-subscriber"]
 rustls-ring = ["dep:rustls"]
 
 [dependencies]
+ring = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
 svrkit-core.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
-tokio-util = { version = "0.7", default-features = false, optional = true }
+tokio-util = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "json"], optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-tracing-core = "0.1"
+tracing-core.workspace = true
 
 [lints]
 workspace = true

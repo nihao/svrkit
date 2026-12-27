@@ -5,6 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use svrkit_core::{DiagnosticRedactor, SafeDiagnostic};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
@@ -12,13 +13,26 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use crate::lifecycle::{Lifecycle, ShutdownSignal};
 use crate::timer::{MAX_TIMER_DURATION, checked_deadline, clamp_timer_duration};
 
-/// Error returned when a supervised background task fails or panics.
+/// Error returned when one or more supervised background tasks fail or panic.
 #[derive(Debug, thiserror::Error)]
 pub enum TaskSupervisionError<E = String> {
     #[error("supervised background task failed: {0}")]
     Task(E),
     #[error("supervised background task panicked or was cancelled: {0}")]
     Join(#[from] tokio::task::JoinError),
+    #[error("multiple ({count}) supervised background tasks failed", count = .0.len())]
+    Multiple(Vec<TaskSupervisionError<E>>),
+}
+
+impl<E> TaskSupervisionError<E> {
+    /// Returns the number of aggregated task failures represented by this error.
+    #[must_use]
+    pub fn failure_count(&self) -> usize {
+        match self {
+            Self::Task(_) | Self::Join(_) => 1,
+            Self::Multiple(errors) => errors.len(),
+        }
+    }
 }
 
 /// Failure handling policy for [`TaskSupervisor::spawn_one_shot_with_policy`].
@@ -220,47 +234,43 @@ fn deterministic_jitter(name: &str, max_jitter: Duration, seed: u64) -> Duration
     Duration::new(secs, subsec_nanos).min(max_jitter)
 }
 
-/// Supervises background tasks using a [`JoinSet`] with early-exit notification and
-/// automatic abort-on-drop semantics.
+/// Supervises background tasks using a [`JoinSet`] bound to a shared [`Lifecycle`] from birth,
+/// with early-exit notification, failure aggregation, and automatic abort-on-drop semantics.
 #[derive(Debug)]
 pub struct TaskSupervisor<E: 'static = String> {
     tasks: JoinSet<Result<(), E>>,
     exited_tx: Arc<watch::Sender<bool>>,
     exited_rx: watch::Receiver<bool>,
-    lifecycle: Option<Arc<Lifecycle>>,
-}
-
-impl<E: 'static> Default for TaskSupervisor<E> {
-    fn default() -> Self {
-        Self::new()
-    }
+    lifecycle: Arc<Lifecycle>,
+    diagnostic_redactor: Option<DiagnosticRedactor>,
 }
 
 impl<E: 'static> TaskSupervisor<E> {
-    /// Creates an empty [`TaskSupervisor`].
+    /// Creates an empty [`TaskSupervisor`] bound to `lifecycle` from birth so every spawned task
+    /// shares shutdown escalation consistently.
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(lifecycle: Arc<Lifecycle>) -> Self {
         let (exited_tx, exited_rx) = watch::channel(false);
         Self {
             tasks: JoinSet::new(),
             exited_tx: Arc::new(exited_tx),
             exited_rx,
-            lifecycle: None,
+            lifecycle,
+            diagnostic_redactor: None,
         }
     }
 
-    /// Creates an empty [`TaskSupervisor`] linked to `lifecycle` so critical task failures
-    /// or panics also trigger [`Lifecycle::begin_shutdown`].
+    /// Attaches an optional [`DiagnosticRedactor`] for structured failure logging.
     #[must_use]
-    pub fn with_lifecycle(lifecycle: Arc<Lifecycle>) -> Self {
-        let mut supervisor = Self::new();
-        supervisor.lifecycle = Some(lifecycle);
-        supervisor
+    pub const fn with_diagnostic_redactor(mut self, redactor: DiagnosticRedactor) -> Self {
+        self.diagnostic_redactor = Some(redactor);
+        self
     }
 
-    /// Links `lifecycle` to this supervisor for critical task shutdown escalation.
-    pub fn attach_lifecycle(&mut self, lifecycle: Arc<Lifecycle>) {
-        self.lifecycle = Some(lifecycle);
+    /// Returns the bound [`Lifecycle`].
+    #[must_use]
+    pub const fn lifecycle(&self) -> &Arc<Lifecycle> {
+        &self.lifecycle
     }
 
     /// Returns `true` if no tasks are currently tracked.
@@ -296,16 +306,14 @@ struct TaskExitGuard {
     kind: &'static str,
     escalate_on_failure: bool,
     exited_tx: Arc<watch::Sender<bool>>,
-    lifecycle: Option<Arc<Lifecycle>>,
+    lifecycle: Arc<Lifecycle>,
     completed: bool,
 }
 
 impl TaskExitGuard {
     fn trigger_escalation(&self) {
         if self.escalate_on_failure {
-            if let Some(lifecycle) = &self.lifecycle {
-                lifecycle.begin_shutdown();
-            }
+            self.lifecycle.begin_shutdown();
             let _ = self.exited_tx.send(true);
         }
     }
@@ -344,10 +352,7 @@ impl<E: Send + 'static> TaskSupervisor<E> {
             };
             let result = future.await;
             guard.completed = true;
-            let shutting_down = guard
-                .lifecycle
-                .as_ref()
-                .is_some_and(|l| l.signal().is_shutting_down());
+            let shutting_down = guard.lifecycle.signal().is_shutting_down();
 
             match &result {
                 Ok(()) if shutting_down => {
@@ -361,7 +366,11 @@ impl<E: Send + 'static> TaskSupervisor<E> {
                     guard.trigger_escalation();
                 }
                 Err(_) => {
-                    tracing::error!(task = %guard.name, "critical supervised task failed");
+                    tracing::error!(
+                        task = %guard.name,
+                        error = svrkit_core::error::DEFAULT_SAFE_DIAGNOSTIC_FALLBACK,
+                        "critical supervised task failed"
+                    );
                     guard.trigger_escalation();
                 }
             }
@@ -410,7 +419,11 @@ impl<E: Send + 'static> TaskSupervisor<E> {
                     Ok(())
                 }
                 Err(err) => {
-                    tracing::error!(task = %guard.name, "one-shot supervised task failed");
+                    tracing::error!(
+                        task = %guard.name,
+                        error = svrkit_core::error::DEFAULT_SAFE_DIAGNOSTIC_FALLBACK,
+                        "one-shot supervised task failed"
+                    );
                     guard.trigger_escalation();
                     match policy {
                         OneShotFailurePolicy::TriggerEarlyExit => Err(err),
@@ -464,27 +477,33 @@ impl<E: Send + 'static> TaskSupervisor<E> {
         });
     }
 
-    /// Waits for all supervised tasks to complete, returning the first task or join error if any.
+    /// Waits for all supervised tasks to complete, aggregating every task or join error instead
+    /// of silently dropping secondary failures.
     pub async fn join_all(&mut self) -> Result<(), TaskSupervisionError<E>> {
-        let mut first_error: Option<TaskSupervisionError<E>> = None;
+        let mut errors: Vec<TaskSupervisionError<E>> = Vec::new();
         while let Some(joined) = self.tasks.join_next().await {
             match joined {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
-                    if first_error.is_none() {
-                        first_error = Some(TaskSupervisionError::Task(err));
-                    }
+                    errors.push(TaskSupervisionError::Task(err));
                 }
                 Err(join_err) => {
-                    if first_error.is_none() {
-                        first_error = Some(TaskSupervisionError::Join(join_err));
-                    }
+                    let diag = SafeDiagnostic::new(&join_err, self.diagnostic_redactor);
+                    tracing::error!(error = %diag, "supervised background task join error");
+                    errors.push(TaskSupervisionError::Join(join_err));
                 }
             }
         }
-        match first_error {
-            Some(err) => Err(err),
-            None => Ok(()),
+        match errors.len() {
+            0 => Ok(()),
+            1 => {
+                if let Some(single) = errors.into_iter().next() {
+                    Err(single)
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err(TaskSupervisionError::Multiple(errors)),
         }
     }
 }
@@ -506,8 +525,7 @@ mod tests {
     #[tokio::test]
     async fn spawn_critical_notifies_early_exit_and_propagates_errors() {
         let lifecycle = Arc::new(Lifecycle::default());
-        let mut supervisor = TaskSupervisor::<String>::new();
-        supervisor.attach_lifecycle(Arc::clone(&lifecycle));
+        let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&lifecycle));
         assert!(supervisor.is_empty());
 
         let early = supervisor.early_exit();
@@ -532,7 +550,7 @@ mod tests {
     #[tokio::test]
     async fn spawn_one_shot_ok_does_not_trigger_early_exit_while_err_and_panic_do() {
         let lifecycle = Arc::new(Lifecycle::default());
-        let mut supervisor = TaskSupervisor::<String>::with_lifecycle(Arc::clone(&lifecycle));
+        let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&lifecycle));
         let early = supervisor.early_exit();
         tokio::pin!(early);
 
@@ -575,7 +593,7 @@ mod tests {
 
         // Failing one-shot triggers early_exit + shutdown + join_all error.
         let lifecycle2 = Arc::new(Lifecycle::default());
-        let mut supervisor2 = TaskSupervisor::<String>::with_lifecycle(Arc::clone(&lifecycle2));
+        let mut supervisor2 = TaskSupervisor::<String>::new(Arc::clone(&lifecycle2));
         let early2 = supervisor2.early_exit();
         supervisor2.spawn_one_shot("migration", async { Err("schema mismatch".to_owned()) });
         early2.await;
@@ -585,7 +603,7 @@ mod tests {
 
         // Panicking one-shot triggers early_exit + shutdown + join_all JoinError.
         let lifecycle3 = Arc::new(Lifecycle::default());
-        let mut supervisor3 = TaskSupervisor::<String>::with_lifecycle(Arc::clone(&lifecycle3));
+        let mut supervisor3 = TaskSupervisor::<String>::new(Arc::clone(&lifecycle3));
         let early3 = supervisor3.early_exit();
         supervisor3.spawn_one_shot("panicking-migration", async {
             panic!("one-shot boom");
@@ -602,7 +620,7 @@ mod tests {
     #[tokio::test]
     async fn spawn_critical_reports_panic_and_unexpected_exit_promptly() {
         let lifecycle = Arc::new(Lifecycle::default());
-        let mut supervisor = TaskSupervisor::<String>::with_lifecycle(Arc::clone(&lifecycle));
+        let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&lifecycle));
         let early = supervisor.early_exit();
         let peer_shutdown = lifecycle.signal();
 
@@ -636,7 +654,7 @@ mod tests {
     #[tokio::test]
     async fn spawn_critical_premature_ok_triggers_early_exit_but_shutdown_ok_does_not() {
         let lifecycle = Arc::new(Lifecycle::default());
-        let mut supervisor = TaskSupervisor::<String>::with_lifecycle(Arc::clone(&lifecycle));
+        let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&lifecycle));
         let early = supervisor.early_exit();
 
         supervisor.spawn_critical("premature", async { Ok(()) });
@@ -646,7 +664,7 @@ mod tests {
 
         // Exiting Ok(()) after lifecycle shutdown must NOT trigger early_exit.
         let lifecycle2 = Arc::new(Lifecycle::default());
-        let mut supervisor2 = TaskSupervisor::<String>::with_lifecycle(Arc::clone(&lifecycle2));
+        let mut supervisor2 = TaskSupervisor::<String>::new(Arc::clone(&lifecycle2));
         let early2 = supervisor2.early_exit();
         tokio::pin!(early2);
 
@@ -677,7 +695,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn periodic_task_respects_initial_jitter_skip_non_overlap_and_shutdown() {
         let lifecycle = Arc::new(Lifecycle::default());
-        let mut supervisor = TaskSupervisor::<String>::with_lifecycle(Arc::clone(&lifecycle));
+        let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&lifecycle));
 
         let ticks = Arc::new(AtomicUsize::new(0));
         let active = Arc::new(AtomicUsize::new(0));
@@ -778,7 +796,7 @@ mod tests {
     async fn periodic_task_supports_continue_on_error_cancel_in_flight_and_panic_escalation() {
         // 1. stop_on_error(false) + run_immediately(false) continues after Err and cancels in-flight on shutdown.
         let lifecycle = Arc::new(Lifecycle::default());
-        let mut supervisor = TaskSupervisor::<String>::with_lifecycle(Arc::clone(&lifecycle));
+        let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&lifecycle));
         let count = Arc::new(AtomicUsize::new(0));
         let count_c = Arc::clone(&count);
         let (in_flight_tx, in_flight_rx) = oneshot::channel::<()>();
@@ -827,7 +845,7 @@ mod tests {
 
         // 2. Panic inside periodic job triggers early_exit + lifecycle shutdown immediately.
         let lifecycle2 = Arc::new(Lifecycle::default());
-        let mut supervisor2 = TaskSupervisor::<String>::with_lifecycle(Arc::clone(&lifecycle2));
+        let mut supervisor2 = TaskSupervisor::<String>::new(Arc::clone(&lifecycle2));
         let early2 = supervisor2.early_exit();
         supervisor2.spawn_periodic(
             PeriodicTask::new("panicking-job", Duration::from_secs(5)),
@@ -850,7 +868,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn periodic_task_propagates_error_and_triggers_early_exit() {
         let lifecycle = Arc::new(Lifecycle::default());
-        let mut supervisor = TaskSupervisor::<String>::with_lifecycle(Arc::clone(&lifecycle));
+        let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&lifecycle));
         let early = supervisor.early_exit();
 
         let count = Arc::new(AtomicUsize::new(0));
@@ -884,7 +902,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn periodic_task_clamps_zero_and_extreme_durations_without_panicking() {
         let lifecycle = Arc::new(Lifecycle::default());
-        let mut supervisor = TaskSupervisor::<String>::with_lifecycle(Arc::clone(&lifecycle));
+        let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&lifecycle));
 
         let zero_task = PeriodicTask::new("zero-interval", Duration::ZERO)
             .with_run_immediately(false)
@@ -905,5 +923,16 @@ mod tests {
             .join_all()
             .await
             .expect("extreme periodic task exits cleanly on shutdown");
+    }
+
+    #[tokio::test]
+    async fn join_all_aggregates_all_task_failures() {
+        let lifecycle = Arc::new(Lifecycle::default());
+        let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&lifecycle));
+        supervisor.spawn_one_shot("fail-1", async { Err("err-1".to_owned()) });
+        supervisor.spawn_one_shot("fail-2", async { Err("err-2".to_owned()) });
+        let err = supervisor.join_all().await.expect_err("multiple errors");
+        assert_eq!(err.failure_count(), 2);
+        assert!(matches!(err, TaskSupervisionError::Multiple(ref errs) if errs.len() == 2));
     }
 }

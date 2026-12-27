@@ -1,7 +1,7 @@
 //! Generic HMAC-SHA256 signed JSON webhook channel provider.
 
 use serde::Serialize;
-use svrkit_core::SecretString;
+use svrkit_core::{Clock as _, SecretString};
 use svrkit_http::webhook::sign_hmac_webhook_payload;
 use svrkit_http_client::{HttpBaseUrl, JsonTransport, RequestOptions};
 use svrkit_runtime::EpochClock;
@@ -135,7 +135,7 @@ impl NotificationChannel for WebhookChannel {
             opts = opts.with_header("idempotency-key", key.clone());
         }
         if let Some(ref secret) = self.config.signing_secret {
-            let now_secs = self.config.clock.now().to_secs();
+            let now_secs = self.config.clock.now_secs();
             let sig = sign_hmac_webhook_payload(secret, now_secs, &payload_bytes);
             opts = opts
                 .with_header("x-webhook-timestamp", now_secs.as_secs().to_string())
@@ -223,7 +223,7 @@ mod tests {
         let cfg = WebhookChannelConfig::new(url, policy)
             .expect("cfg")
             .with_signing_secret(secret.clone())
-            .with_clock(EpochClock::fixed_secs(1_700_000_000));
+            .with_clock(EpochClock::fixed(EpochMs::from_secs(1_700_000_000)));
 
         let channel = WebhookChannel::new(transport, cfg);
         let msg = NotificationMessage::new(

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Config-first settings management, AST-level `${ENV}` interpolation, secret redaction,
-//! secret-only `.env` policy guardrails, and aggregated startup validation.
+//! `dotenvy`-backed secret-only `.env` policy guardrails, and aggregated startup validation.
 
 mod env;
 mod env_policy;
@@ -12,10 +12,10 @@ mod validation;
 #[cfg(test)]
 mod tests;
 
-#[cfg(feature = "dotenv")]
-pub use env::load_dotenv;
 #[cfg(feature = "toml")]
 pub(crate) use env::os_env_lookup;
+#[cfg(feature = "dotenv")]
+pub use env::{DotenvLoadError, load_dotenv, load_dotenv_from_path};
 pub use env::{
     parse_bool_env, parse_optional_env, parse_optional_u64, parse_positive_u32, parse_required_env,
 };
@@ -31,7 +31,8 @@ pub use loader::{
 pub use svrkit_core::secret::{Secret, SecretString, deserialize_optional_secret};
 pub use template::{ConfigTemplateError, expand_env_template, try_expand_env_template};
 pub use validation::{
-    ConfigIssues, require_host_port, require_http_url, require_http_url_normalized,
-    require_non_empty, require_non_empty_trimmed, require_non_zero_duration_ms,
-    require_optional_non_zero_duration_ms, require_positive_u32, require_positive_u64,
+    ConfigIssues, ConfigValidationError, require_host_port, require_http_url,
+    require_http_url_normalized, require_non_empty, require_non_empty_trimmed,
+    require_non_zero_duration_ms, require_optional_non_zero_duration_ms, require_positive_u32,
+    require_positive_u64,
 };

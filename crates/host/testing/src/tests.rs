@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use svrkit_axum::headers::{HEADER_IDEMPOTENCY_KEY, cookie_value, extract_optional_bearer_str};
 use svrkit_axum::health::{HealthRoutes, health_router, liveness_router};
 use svrkit_axum::observation::{ObservationConfig, ObservedContext};
-use svrkit_axum::request::IfMatchVersion;
+use svrkit_axum::request::PreconditionHeaders;
 use svrkit_axum::response::{
     ApiError, ManualSseClock, ReplyWithEtag, SequencedSseHub, SseClock, SseConfig, SseFrame,
     conditional_immutable_response, spawn_sequenced_sse_response, spawn_sse_response,
@@ -24,8 +24,8 @@ use svrkit_axum::security::{
     DEFAULT_CSRF_HEADER, clear_host_cookie_header, set_host_cookie_header,
 };
 use svrkit_axum::stack::HttpDefaults;
-use svrkit_core::ApplicationError;
-use svrkit_http::{HostCookieAttributes, ProblemPolicy, format_version_etag};
+use svrkit_core::{ApplicationError, Clock as _};
+use svrkit_http::{HostCookieAttributes, ProblemPolicy};
 use svrkit_iam::{ExpiringClaims, SignedTokenCodec, SignedTokenError};
 use svrkit_runtime::clock::EpochClock;
 
@@ -123,9 +123,9 @@ async fn rich_test_client_supports_clock_builders_and_json_responses() {
         .build();
 
     let client = TestClient::with_clock(app, 1_760_000_000_000);
-    assert_eq!(client.clock().now_millis(), 1_760_000_000_000);
+    assert_eq!(client.clock().now_ms().as_millis(), 1_760_000_000_000);
     client.advance_clock(Duration::from_secs(5));
-    assert_eq!(client.clock().now_millis(), 1_760_000_005_000);
+    assert_eq!(client.clock().now_ms().as_millis(), 1_760_000_005_000);
 
     let live = client
         .get("/health/live")
@@ -227,7 +227,7 @@ async fn test_context_synchronizes_business_clock_observation_readiness_stalenes
                                     "Bearer token required",
                                 ))
                             })?;
-                        let now_secs = state.clock.now_secs();
+                        let now_secs = state.clock.now_secs().as_secs();
                         let claims = state
                             .codec
                             .decode::<AccessClaims>(bearer, now_secs)
@@ -245,7 +245,7 @@ async fn test_context_synchronizes_business_clock_observation_readiness_stalenes
                             })?;
                         Ok::<_, ApiError>(Json(json!({
                             "sub": claims.sub,
-                            "business_ms": state.clock.now_millis(),
+                            "business_ms": state.clock.now_ms().as_millis(),
                             "observed_started_at_ms": obs.started_at_ms,
                             "now_secs": now_secs,
                         })))
@@ -339,30 +339,32 @@ async fn all_http_verbs_headers_etag_idempotency_and_conditional_requests() {
     let client = ctx.build_stateless_app(|_ctx, app| {
         app.route(
             "/items",
-            get(|| async { ReplyWithEtag::ok_version(json!({"list": true}), 1) })
+            get(|| async { ReplyWithEtag::ok(json!({"list": true}), "\"rev-1\"") })
                 .post(|headers: HeaderMap, Json(body): Json<Value>| async move {
                     let replayed = headers
                         .get(HEADER_IDEMPOTENCY_KEY)
                         .and_then(|v| v.to_str().ok())
                         == Some("idem-replay");
-                    ReplyWithEtag::created_version(body, 2)
+                    ReplyWithEtag::created(body, "\"rev-2\"")
                         .with_location("/items/2")
                         .with_idempotency_replayed(replayed)
                 })
                 .put(
-                    |IfMatchVersion(v): IfMatchVersion, Json(body): Json<Value>| async move {
-                        ReplyWithEtag::ok_version(
-                            json!({"method": "PUT", "prev": v, "body": body}),
-                            v + 1,
-                        )
+                    |pre: PreconditionHeaders, Json(body): Json<Value>| async move {
+                        pre.require_if_match(Some("\"rev-2\""))?;
+                        Ok::<_, ApiError>(ReplyWithEtag::ok(
+                            json!({"method": "PUT", "body": body}),
+                            "\"rev-3\"",
+                        ))
                     },
                 )
                 .patch(
-                    |IfMatchVersion(v): IfMatchVersion, Json(body): Json<Value>| async move {
-                        ReplyWithEtag::ok_version(
-                            json!({"method": "PATCH", "prev": v, "body": body}),
-                            v + 1,
-                        )
+                    |pre: PreconditionHeaders, Json(body): Json<Value>| async move {
+                        pre.require_if_match(Some("\"rev-3\""))?;
+                        Ok::<_, ApiError>(ReplyWithEtag::ok(
+                            json!({"method": "PATCH", "body": body}),
+                            "\"rev-4\"",
+                        ))
                     },
                 )
                 .delete(|| async { (StatusCode::NO_CONTENT, ()) })
@@ -386,7 +388,7 @@ async fn all_http_verbs_headers_etag_idempotency_and_conditional_requests() {
                         conditional_immutable_response(
                             &method,
                             &headers,
-                            &format_version_etag(7),
+                            "\"blob-7\"",
                             "text/plain",
                             Some(5),
                             None,
@@ -407,7 +409,7 @@ async fn all_http_verbs_headers_etag_idempotency_and_conditional_requests() {
                         conditional_immutable_response(
                             &method,
                             &headers,
-                            &format_version_etag(7),
+                            "\"blob-7\"",
                             "text/plain",
                             Some(5),
                             None,
@@ -426,7 +428,7 @@ async fn all_http_verbs_headers_etag_idempotency_and_conditional_requests() {
     // GET + ETag
     let g = client.get("/items").request_id("req-get-1").send().await;
     g.assert_status(StatusCode::OK);
-    assert_eq!(g.etag(), Some("\"v1\""));
+    assert_eq!(g.etag(), Some("\"rev-1\""));
     assert_eq!(g.request_id(), Some("req-get-1"));
     assert!(!g.is_idempotency_replayed());
 
@@ -438,7 +440,7 @@ async fn all_http_verbs_headers_etag_idempotency_and_conditional_requests() {
         .send()
         .await;
     p_fresh.assert_status(StatusCode::CREATED);
-    assert_eq!(p_fresh.etag(), Some("\"v2\""));
+    assert_eq!(p_fresh.etag(), Some("\"rev-2\""));
     assert!(!p_fresh.is_idempotency_replayed());
 
     let p_replay = client
@@ -450,15 +452,15 @@ async fn all_http_verbs_headers_etag_idempotency_and_conditional_requests() {
     p_replay.assert_status(StatusCode::CREATED);
     assert!(p_replay.is_idempotency_replayed());
 
-    // PUT JSON + If-Match version
+    // PUT JSON + If-Match
     let put_ok = client
         .put_json("/items", &json!({"name": "beta"}))
         .expect("json")
-        .if_match_version(2)
+        .if_match("\"rev-2\"")
         .send()
         .await;
     put_ok.assert_status(StatusCode::OK);
-    assert_eq!(put_ok.etag(), Some("\"v3\""));
+    assert_eq!(put_ok.etag(), Some("\"rev-3\""));
 
     // PATCH JSON + missing If-Match -> 428 Problem
     let patch_missing = client
@@ -468,15 +470,15 @@ async fn all_http_verbs_headers_etag_idempotency_and_conditional_requests() {
         .await;
     patch_missing.assert_problem(StatusCode::PRECONDITION_REQUIRED, "PRECONDITION_REQUIRED");
 
-    // PATCH JSON + If-Match version
+    // PATCH JSON + If-Match
     let patch_ok = client
         .patch_json("/items", &json!({"name": "gamma"}))
         .expect("json")
-        .if_match_version(3)
+        .if_match("\"rev-3\"")
         .send()
         .await;
     patch_ok.assert_status(StatusCode::OK);
-    assert_eq!(patch_ok.etag(), Some("\"v4\""));
+    assert_eq!(patch_ok.etag(), Some("\"rev-4\""));
 
     // DELETE & OPTIONS
     client
@@ -491,15 +493,19 @@ async fn all_http_verbs_headers_etag_idempotency_and_conditional_requests() {
     // HEAD & GET with If-None-Match (304 skips read)
     let h = client.head("/blob").send().await;
     h.assert_status(StatusCode::OK);
-    assert_eq!(h.etag(), Some("\"v7\""));
+    assert_eq!(h.etag(), Some("\"blob-7\""));
     assert!(h.bytes().is_empty());
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 
-    let r304 = client.get("/blob").if_none_match("W/\"v7\"").send().await;
+    let r304 = client
+        .get("/blob")
+        .if_none_match("W/\"blob-7\"")
+        .send()
+        .await;
     r304.assert_status(StatusCode::NOT_MODIFIED);
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 
-    let r200 = client.get("/blob").if_none_match("\"v6\"").send().await;
+    let r200 = client.get("/blob").if_none_match("\"blob-6\"").send().await;
     r200.assert_status(StatusCode::OK);
     assert_eq!(r200.text().expect("utf8"), "hello");
     assert_eq!(reads.load(Ordering::SeqCst), 1);
@@ -1131,7 +1137,7 @@ async fn test_context_build_app_async_and_cookie_jar_host_expires_rules() {
                 .merge_stateless(health_router("async-svc", "0.3.0", ctx.readiness().clone()))
                 .route(
                     "/ts",
-                    get(move || async move { clock.now_millis().to_string() }),
+                    get(move || async move { clock.now_ms().as_millis().to_string() }),
                 );
             ((), app)
         })

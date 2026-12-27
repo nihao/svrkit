@@ -83,7 +83,7 @@ async fn active_direct_sse_drains_cleanly_via_before_drain_without_drain_timeout
                 async move {
                     let _ = stop_rx.await;
                 },
-                move |_ctx| async move {
+                move |ctx| async move {
                     let router = Router::new().route(
                         "/events",
                         get(move || {
@@ -100,11 +100,13 @@ async fn active_direct_sse_drains_cleanly_via_before_drain_without_drain_timeout
                         }),
                     );
 
-                    Ok::<_, String>(ServerParts::from_router(router).with_before_drain(
-                        move || async move {
-                            sse_shutdown_for_hook.cancel();
-                        },
-                    ))
+                    Ok::<_, String>(
+                        ServerParts::from_router(router, ctx.lifecycle).with_before_drain(
+                            move || async move {
+                                sse_shutdown_for_hook.cancel();
+                            },
+                        ),
+                    )
                 },
             )
             .await
@@ -160,7 +162,7 @@ async fn active_sequenced_sse_hub_drains_cleanly_via_before_drain_and_times_out_
                 async move {
                     let _ = stop_rx.await;
                 },
-                move |_ctx| async move {
+                move |ctx| async move {
                     let router = Router::new().route(
                         "/stream",
                         get(move || {
@@ -172,11 +174,13 @@ async fn active_sequenced_sse_hub_drains_cleanly_via_before_drain_and_times_out_
                             }
                         }),
                     );
-                    Ok::<_, String>(ServerParts::from_router(router).with_before_drain(
-                        move || async move {
-                            hub_hook.close();
-                        },
-                    ))
+                    Ok::<_, String>(
+                        ServerParts::from_router(router, ctx.lifecycle).with_before_drain(
+                            move || async move {
+                                hub_hook.close();
+                            },
+                        ),
+                    )
                 },
             )
             .await
@@ -226,7 +230,7 @@ async fn active_sequenced_sse_hub_drains_cleanly_via_before_drain_and_times_out_
                 async move {
                     let _ = stop2_rx.await;
                 },
-                move |_ctx| async move {
+                move |ctx| async move {
                     let router = Router::new().route(
                         "/stream",
                         get(move || {
@@ -238,7 +242,7 @@ async fn active_sequenced_sse_hub_drains_cleanly_via_before_drain_and_times_out_
                             }
                         }),
                     );
-                    Ok::<_, String>(ServerParts::from_router(router))
+                    Ok::<_, String>(ServerParts::from_router(router, ctx.lifecycle))
                 },
             )
             .await
@@ -332,8 +336,7 @@ async fn dual_phase_hooks_preserve_order_single_execution_and_immediate_not_read
                         })
                         .expect("register db");
 
-                    let mut supervisor =
-                        TaskSupervisor::<String>::with_lifecycle(Arc::clone(&ctx.lifecycle));
+                    let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&ctx.lifecycle));
                     let worker_shutdown = ctx.shutdown.clone();
                     let events_worker = Arc::clone(&events_build);
                     let after_done_worker = Arc::clone(&after_done_build);
@@ -452,8 +455,7 @@ async fn hung_before_drain_hook_times_out_within_budget_and_still_cleans_up_task
                 },
                 move |ctx| async move {
                     let shutdown = ctx.shutdown.clone();
-                    let mut supervisor =
-                        TaskSupervisor::<String>::with_lifecycle(Arc::clone(&ctx.lifecycle));
+                    let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&ctx.lifecycle));
                     supervisor.spawn_critical("clean-worker", async move {
                         shutdown.cancelled().await;
                         worker_exited_build.store(true, Ordering::Release);
@@ -518,8 +520,8 @@ async fn hung_after_drain_and_hung_worker_timeout_within_cleanup_budget_and_abor
                 async move {
                     let _ = stop_rx.await;
                 },
-                move |_ctx| async move {
-                    let mut supervisor = TaskSupervisor::<String>::new();
+                move |ctx| async move {
+                    let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&ctx.lifecycle));
                     supervisor.spawn_critical("hung-worker-after-drain", async move {
                         let _guard = AbortGuard(aborted_worker);
                         std::future::pending().await
@@ -572,8 +574,8 @@ async fn hung_after_drain_and_hung_worker_timeout_within_cleanup_budget_and_abor
                 async move {
                     let _ = stop2_rx.await;
                 },
-                move |_ctx| async move {
-                    let mut supervisor = TaskSupervisor::<String>::new();
+                move |ctx| async move {
+                    let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&ctx.lifecycle));
                     supervisor.spawn_critical("hung-worker", async move {
                         let _guard = AbortGuard(aborted2_worker);
                         std::future::pending().await
@@ -623,8 +625,7 @@ async fn critical_task_panic_and_error_trigger_immediate_shutdown_drain_sse_and_
                 listener,
                 std::future::pending::<()>(),
                 move |ctx| async move {
-                    let mut supervisor =
-                        TaskSupervisor::<String>::with_lifecycle(Arc::clone(&ctx.lifecycle));
+                    let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&ctx.lifecycle));
                     supervisor.spawn_critical("panicking-worker", async move {
                         let _ = crash_rx.await;
                         panic!("critical worker exploded");
@@ -696,8 +697,7 @@ async fn critical_task_panic_and_error_trigger_immediate_shutdown_drain_sse_and_
                 listener2,
                 std::future::pending::<()>(),
                 move |ctx| async move {
-                    let mut supervisor =
-                        TaskSupervisor::<String>::with_lifecycle(Arc::clone(&ctx.lifecycle));
+                    let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&ctx.lifecycle));
                     supervisor.spawn_critical("fatal-worker", async move {
                         let _ = crash2_rx.await;
                         Err("fatal upstream loss".to_owned())
@@ -783,7 +783,7 @@ async fn real_loopback_health_routes_use_startup_context_readiness_with_auto_ref
                         .module(HealthRoutes::new("orders-api", "2.4.1", ctx.readiness))
                         .with_observation(ObservationConfig::new())
                         .build();
-                    Ok::<_, String>(ServerParts::from_router(router))
+                    Ok::<_, String>(ServerParts::from_router(router, ctx.lifecycle))
                 },
             )
             .await
@@ -901,8 +901,7 @@ async fn slow_in_flight_periodic_probe_and_long_worker_do_not_block_shutdown_or_
                         .expect("register probe");
 
                     let shutdown = ctx.shutdown.clone();
-                    let mut supervisor =
-                        TaskSupervisor::<String>::with_lifecycle(Arc::clone(&ctx.lifecycle));
+                    let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&ctx.lifecycle));
                     supervisor.spawn_critical("long-worker", async move {
                         shutdown.cancelled().await;
                         worker_exited_build.store(true, Ordering::Release);

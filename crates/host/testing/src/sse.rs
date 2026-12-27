@@ -11,6 +11,17 @@ pub use svrkit_http::sse::{SseFrame, SseItem};
 pub enum SseParseError {
     #[error("SSE response body is not valid UTF-8: {0}")]
     InvalidUtf8(#[from] std::str::Utf8Error),
+    #[error("SSE event exceeded maximum size of {max_bytes} bytes")]
+    EventTooLarge { max_bytes: usize },
+}
+
+impl From<SseDecodeError> for SseParseError {
+    fn from(err: SseDecodeError) -> Self {
+        match err {
+            SseDecodeError::InvalidUtf8(utf8) => Self::InvalidUtf8(utf8),
+            SseDecodeError::EventTooLarge { max_bytes } => Self::EventTooLarge { max_bytes },
+        }
+    }
 }
 
 /// Bounds enforced when incrementally reading SSE frames or items from
@@ -84,42 +95,31 @@ impl Default for SseIncrementalParser {
 
 impl SseIncrementalParser {
     pub(crate) fn new() -> Self {
+        Self::with_max_event_bytes(crate::response::DEFAULT_MAX_RESPONSE_BYTES)
+    }
+
+    pub(crate) fn with_max_event_bytes(max_bytes: usize) -> Self {
         Self {
-            // Outer response/stream byte limits are enforced by `TestResponse`/`TestStreamResponse`.
-            decoder: SseDecoder::unbounded(),
+            decoder: SseDecoder::with_max_event_bytes(max_bytes),
             ready: VecDeque::new(),
         }
     }
 
     /// Feeds raw bytes into the parser, extracting all complete lines and dispatching completed
     /// frames into the internal queue.
-    pub(crate) fn push_bytes(&mut self, chunk: &[u8]) -> Result<(), std::str::Utf8Error> {
-        match self.decoder.push_bytes(chunk) {
-            Ok(items) => {
-                self.ready.extend(items);
-                Ok(())
-            }
-            Err(SseDecodeError::InvalidUtf8(err)) => Err(err),
-            Err(SseDecodeError::EventTooLarge { .. }) => {
-                unreachable!("unbounded SseDecoder never emits EventTooLarge")
-            }
-        }
+    pub(crate) fn push_bytes(&mut self, chunk: &[u8]) -> Result<(), SseDecodeError> {
+        let items = self.decoder.push_bytes(chunk)?;
+        self.ready.extend(items);
+        Ok(())
     }
 
     /// Signals EOF on the underlying stream, flushing any trailing line without waiting for more
     /// bytes. Per WHATWG SSE, an unterminated event block without a trailing blank line is not
     /// dispatched.
-    pub(crate) fn finish(&mut self) -> Result<(), std::str::Utf8Error> {
-        match self.decoder.finish() {
-            Ok(items) => {
-                self.ready.extend(items);
-                Ok(())
-            }
-            Err(SseDecodeError::InvalidUtf8(err)) => Err(err),
-            Err(SseDecodeError::EventTooLarge { .. }) => {
-                unreachable!("unbounded SseDecoder never emits EventTooLarge")
-            }
-        }
+    pub(crate) fn finish(&mut self) -> Result<(), SseDecodeError> {
+        let items = self.decoder.finish()?;
+        self.ready.extend(items);
+        Ok(())
     }
 
     pub(crate) fn pop_item(&mut self) -> Option<SseItem> {
@@ -129,7 +129,9 @@ impl SseIncrementalParser {
 
 /// Parses all [`SseItem`]s (dispatched event frames and comment lines) from raw SSE response bytes.
 pub fn parse_sse_items(bytes: &[u8]) -> Result<Vec<SseItem>, SseParseError> {
-    let mut parser = SseIncrementalParser::new();
+    let mut parser = SseIncrementalParser::with_max_event_bytes(
+        bytes.len().max(crate::response::DEFAULT_MAX_RESPONSE_BYTES),
+    );
     parser.push_bytes(bytes)?;
     parser.finish()?;
     let mut items = Vec::new();

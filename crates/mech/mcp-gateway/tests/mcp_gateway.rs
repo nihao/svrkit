@@ -1495,9 +1495,7 @@ async fn bearer_verifier_5xx_faults_project_sanitized_rfc9457_with_audit_and_ali
             }
         });
 
-    let aliased_policy = ProblemPolicy::new("urn:compat:problem:")
-        .with_legacy_error_mirror(true)
-        .with_aliases(COMPAT_ALIASES);
+    let aliased_policy = ProblemPolicy::new("urn:compat:problem:").with_aliases(COMPAT_ALIASES);
 
     for (token, expected_status, expected_kind, _, _, _) in cases {
         let mut req = Request::builder()
@@ -1537,8 +1535,7 @@ async fn bearer_verifier_5xx_faults_project_sanitized_rfc9457_with_audit_and_ali
         assert_eq!(body["code"], "service_fault");
         assert_eq!(body["title"], "Service temporarily unavailable");
         assert_eq!(body["type"], "urn:compat:problem:service_fault");
-        assert_eq!(body["error"]["code"], "service_fault");
-        assert_eq!(body["error"]["message"], "Service temporarily unavailable");
+        assert!(body.get("error").is_none());
         assert!(body.get("detail").is_none());
     }
 
