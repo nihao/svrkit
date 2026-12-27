@@ -205,13 +205,11 @@ mod tests {
                 }),
             );
 
-        let client = http_client_from_router(
-            HttpClientConfig::default()
-                .with_first_byte_timeout(Duration::MAX)
-                .with_chunk_idle_timeout(Duration::MAX)
-                .with_total_wall_timeout(Duration::MAX),
-            app,
-        );
+        let mut client_cfg = HttpClientConfig::default();
+        client_cfg.first_byte_timeout = Duration::MAX;
+        client_cfg.chunk_idle_timeout = Duration::MAX;
+        client_cfg.total_wall_timeout = Duration::MAX;
+        let client = http_client_from_router(client_cfg, app);
 
         let item_url = HttpBaseUrl::parse("https://svc.internal/item/1").expect("url");
         let put_v: Value = client

@@ -123,13 +123,13 @@ fn hardened_config_from_http_config(
     same_origin_only: bool,
 ) -> HardenedClientConfig {
     let mut cfg = HardenedClientConfig::new()
-        .with_no_proxy(config.no_proxy())
-        .with_max_redirects(config.max_redirects())
+        .with_no_proxy(config.no_proxy)
+        .with_max_redirects(config.max_redirects)
         .with_same_origin_redirects_only(same_origin_only);
-    if let Some(policy) = config.outbound_policy() {
+    if let Some(policy) = config.outbound_policy.as_ref() {
         cfg = cfg.with_outbound_policy(policy.clone());
     }
-    for pem in config.root_ca_pems() {
+    for pem in &config.root_ca_pems {
         cfg = cfg.with_root_ca_pem(pem.clone());
     }
     cfg
@@ -370,7 +370,7 @@ impl HttpClient {
         if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
             return Err(TransportError::Cancelled);
         }
-        if let Some(policy) = self.config.outbound_policy()
+        if let Some(policy) = self.config.outbound_policy.as_ref()
             && let Err(err) = policy.check_url(url.as_str())
         {
             return Err(TransportError::from_outbound_policy_error(&err));
@@ -378,16 +378,16 @@ impl HttpClient {
 
         let first_byte_timeout = options
             .first_byte_timeout
-            .unwrap_or_else(|| self.config.first_byte_timeout());
+            .unwrap_or(self.config.first_byte_timeout);
         let chunk_idle_timeout = options
             .chunk_idle_timeout
-            .unwrap_or_else(|| self.config.chunk_idle_timeout());
+            .unwrap_or(self.config.chunk_idle_timeout);
         let total_wall_timeout = options
             .total_wall_timeout
-            .unwrap_or_else(|| self.config.total_wall_timeout());
+            .unwrap_or(self.config.total_wall_timeout);
         let max_response_bytes = options
             .max_response_bytes
-            .unwrap_or_else(|| self.config.max_response_bytes());
+            .unwrap_or(self.config.max_response_bytes);
 
         let started_at = tokio::time::Instant::now();
         let wall_deadline = svrkit_core::runtime::checked_deadline(started_at, total_wall_timeout);
@@ -477,7 +477,7 @@ impl HttpClient {
                 same_origin_client,
             } => {
                 let effective_client =
-                    if self.config.max_redirects() > 0 && options.has_custom_credential_headers() {
+                    if self.config.max_redirects > 0 && options.has_custom_credential_headers() {
                         if let Some(existing) = same_origin_client.get() {
                             existing
                         } else {

@@ -130,7 +130,7 @@ xtask                      (xtask)                               → 无工作�
 响应完成（至多 1 个 http.request Span，许可与取消守卫由 RAII Drop 闭合）
 ```
 
-### 3.2 `svrkit-server` `hyper-util` 硬化与四阶段 LIFO 停机（[crates/host/server/src/server.rs](../crates/server/src/server.rs)）
+### 3.2 `svrkit-server` `hyper-util` 硬化与四阶段 LIFO 停机（[crates/host/server/src/server.rs](../crates/web/src/server/host.rs)）
 
 `svrkit-server` 直接基于 `hyper` 1 + `hyper-util` `auto::Builder` 接管连接层防护，不依赖 `svrkit-axum`：
 - **HTTP/1.1 Slowloris 防护**：强制配置 `http1_header_read_timeout`（默认 `10s`）与有界 `http1_max_buf_size`（默认 `64 KiB`）；

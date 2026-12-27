@@ -1,21 +1,21 @@
 //! Pre-allocated [`TestContext`] sharing a single advanceable [`EpochClock`], [`Lifecycle`],
 //! [`ShutdownSignal`], [`ReadinessRegistry`], and [`HttpMetricsCollector`] across application
-//! state, [`ObservationConfig`], and [`TestClient`].
+//! state, [`RequestContextConfig`], and [`TestClient`].
 
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use svrkit_axum::middleware::{HttpMetricsCollector, HttpMetricsSnapshot};
-use svrkit_axum::observation::{ObservationConfig, ObservationHook};
-use svrkit_axum::routing::{HttpPolicyConfig, RouterPolicyExt as _};
 use svrkit_core::runtime::clock::EpochClock;
 use svrkit_core::runtime::{
     DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, Lifecycle, ReadinessRegistry,
     ShutdownSignal,
 };
 use svrkit_core::{Clock as _, EpochMs, EpochSecs};
+use svrkit_web::layer::{HttpMetricsCollector, HttpMetricsSnapshot};
+use svrkit_web::layer::{RequestContextConfig, RequestContextHook};
+use svrkit_web::routing::{HttpPolicyConfig, RouterPolicyExt as _};
 
 use crate::client::TestClient;
 use crate::cookies::CookieJar;
@@ -24,12 +24,12 @@ use crate::response::DEFAULT_MAX_RESPONSE_BYTES;
 
 /// Pre-application test context allocating a single shared [`EpochClock`], [`Lifecycle`],
 /// [`ShutdownSignal`], [`ReadinessRegistry`], and [`HttpMetricsCollector`] **before** `AppState`
-/// and [`ObservationConfig`] are constructed.
+/// and [`RequestContextConfig`] are constructed.
 ///
 /// Calling [`TestContext::advance_clock`] advances the exact same clock seen by business handlers,
-/// `ObservationConfig` (`RequestContext::started_at`), [`ReadinessRegistry`] staleness checks,
+/// `RequestContextConfig` (`RequestContext::started_at`), [`ReadinessRegistry`] staleness checks,
 /// cookie `Max-Age` expiration, and token/session expiry checks. Using
-/// [`TestContext::http_policy`] / [`TestContext::build_app`] wires [`ObservationConfig`] exactly
+/// [`TestContext::http_policy`] / [`TestContext::build_app`] wires [`RequestContextConfig`] exactly
 /// once to prevent double observation layers.
 #[derive(Debug)]
 pub struct TestContext {
@@ -198,13 +198,13 @@ impl TestContext {
         self.metrics.snapshot()
     }
 
-    /// Builds an [`ObservationConfig`] pre-wired with this context's shared [`EpochClock`] and
+    /// Builds an [`RequestContextConfig`] pre-wired with this context's shared [`EpochClock`] and
     /// [`HttpMetricsCollector`] hook.
     #[must_use]
-    pub fn observation_config(&self) -> ObservationConfig {
-        ObservationConfig::new()
+    pub fn observation_config(&self) -> RequestContextConfig {
+        RequestContextConfig::new()
             .with_clock(self.clock.clone())
-            .with_hook(Arc::clone(&self.metrics) as Arc<dyn ObservationHook>)
+            .with_hook(Arc::clone(&self.metrics) as Arc<dyn RequestContextHook>)
     }
 
     /// Builds an [`HttpPolicyConfig`] pre-configured with [`TestContext::observation_config`],
@@ -243,7 +243,7 @@ impl TestContext {
     }
 
     /// Builds a stateless [`Router`] application wired with this context's shared
-    /// [`HttpPolicyConfig`] and [`ObservationConfig`].
+    /// [`HttpPolicyConfig`] and [`RequestContextConfig`].
     #[must_use]
     pub fn build_stateless_app<F>(&self, build: F) -> TestClient
     where
@@ -259,7 +259,7 @@ impl TestContext {
     #[must_use]
     pub fn build_router<F>(&self, build: F) -> TestClient
     where
-        F: FnOnce(&Self, ObservationConfig) -> Router,
+        F: FnOnce(&Self, RequestContextConfig) -> Router,
     {
         let router = build(self, self.observation_config());
         self.client_for_router(router)

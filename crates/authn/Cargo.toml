@@ -3,20 +3,19 @@ name = "svrkit-authn"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Zero-I/O credential codecs, Argon2id password hashing, opaque session refresh rotation, and HTTP authentication adapters for svrkit"
+description = "Zero-I/O credential codecs, Argon2id password hashing, opaque session refresh rotation, and svrkit-web Authenticator implementations"
 
 [package.metadata.svrkit]
 role = "capability"
 pure_default = true
-io_modules = ["axum", "password_service", "tower"]
+io_modules = ["password_service", "web"]
 
 [features]
 default = []
 identity = []
 password = ["dep:argon2"]
 runtime = ["svrkit-core/rt"]
-tower = ["identity", "dep:http", "dep:tower", "dep:svrkit-http", "dep:svrkit-tower", "runtime"]
-axum = ["tower", "dep:axum", "dep:svrkit-axum"]
+web = ["identity", "runtime", "dep:axum", "dep:http", "dep:svrkit-web"]
 
 [dependencies]
 argon2 = { workspace = true, optional = true }
@@ -24,12 +23,9 @@ axum = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-svrkit-axum = { workspace = true, optional = true }
 svrkit-core.workspace = true
-svrkit-http = { workspace = true, optional = true }
-svrkit-tower = { workspace = true, optional = true }
+svrkit-web = { workspace = true, optional = true }
 thiserror.workspace = true
-tower = { workspace = true, optional = true }
 uuid.workspace = true
 
 [dev-dependencies]

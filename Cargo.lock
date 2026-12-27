@@ -1077,13 +1077,10 @@ dependencies = [
  "serde_json",
  "sqlx",
  "svrkit-authn",
- "svrkit-axum",
  "svrkit-core",
  "svrkit-db",
- "svrkit-http",
- "svrkit-server",
  "svrkit-testing",
- "svrkit-tower",
+ "svrkit-web",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2272,36 +2269,11 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
- "svrkit-axum",
  "svrkit-core",
- "svrkit-http",
- "svrkit-tower",
+ "svrkit-web",
  "thiserror 2.0.24",
  "tokio",
  "tower",
- "uuid",
-]
-
-[[package]]
-name = "svrkit-axum"
-version = "0.8.0"
-dependencies = [
- "axum",
- "bytes",
- "http-body",
- "http-body-util",
- "pin-project-lite",
- "serde",
- "serde_json",
- "svrkit-core",
- "svrkit-http",
- "svrkit-tower",
- "thiserror 2.0.24",
- "tokio",
- "tower",
- "tower-http",
- "tracing",
- "tracing-core",
  "uuid",
 ]
 
@@ -2348,21 +2320,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "svrkit-http"
-version = "0.8.0"
-dependencies = [
- "http",
- "percent-encoding",
- "schemars",
- "serde",
- "serde_json",
- "svrkit-core",
- "thiserror 2.0.24",
- "url",
- "utoipa",
-]
-
-[[package]]
 name = "svrkit-http-client"
 version = "0.8.0"
 dependencies = [
@@ -2374,7 +2331,6 @@ dependencies = [
  "serde",
  "serde_json",
  "svrkit-core",
- "svrkit-http",
  "thiserror 2.0.24",
  "tokio",
  "url",
@@ -2388,12 +2344,12 @@ dependencies = [
  "bytes",
  "futures-core",
  "http",
+ "percent-encoding",
  "quick-xml",
  "serde",
  "serde_json",
  "sha2",
  "svrkit-core",
- "svrkit-http",
  "svrkit-http-client",
  "thiserror 2.0.24",
  "tokio",
@@ -2416,24 +2372,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "svrkit-server"
-version = "0.8.0"
-dependencies = [
- "axum",
- "http",
- "hyper",
- "hyper-util",
- "serde",
- "serde_json",
- "svrkit-axum",
- "svrkit-core",
- "thiserror 2.0.24",
- "tokio",
- "tower",
- "tracing",
-]
-
-[[package]]
 name = "svrkit-testing"
 version = "0.8.0"
 dependencies = [
@@ -2446,29 +2384,33 @@ dependencies = [
  "serde",
  "serde_json",
  "svrkit-authn",
- "svrkit-axum",
  "svrkit-core",
  "svrkit-db",
- "svrkit-http",
  "svrkit-http-client",
+ "svrkit-web",
  "thiserror 2.0.24",
  "tokio",
  "tower",
 ]
 
 [[package]]
-name = "svrkit-tower"
+name = "svrkit-web"
 version = "0.8.0"
 dependencies = [
+ "axum",
  "bytes",
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
+ "percent-encoding",
  "pin-project-lite",
  "proptest",
+ "schemars",
+ "serde",
  "serde_json",
  "svrkit-core",
- "svrkit-http",
  "thiserror 2.0.24",
  "tokio",
  "tower",
@@ -2476,6 +2418,7 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-subscriber",
+ "utoipa",
  "uuid",
 ]
 

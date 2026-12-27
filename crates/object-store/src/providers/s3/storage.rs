@@ -304,21 +304,17 @@ impl S3Storage {
     /// `rustls` (`ring` + `webpki-roots`), redirects disabled, `no_proxy` honored, and optional
     /// [`OutboundUrlPolicy`] enforcement.
     pub fn new(config: S3StorageConfig) -> Result<Self, StorageError> {
-        let mut http_cfg = HttpClientConfig::new()
-            .with_no_proxy(config.no_proxy)
-            .with_max_redirects(0)
-            .with_first_byte_timeout(config.request_timeout)
-            .with_chunk_idle_timeout(config.request_timeout)
-            .with_total_wall_timeout(config.request_timeout)
-            .with_max_response_bytes(
-                config
-                    .max_object_bytes
-                    .max(DEFAULT_MAX_LIST_RESPONSE_BYTES)
-                    .max(MAX_ERROR_BODY_BYTES),
-            );
-        if let Some(policy) = config.outbound_policy.clone() {
-            http_cfg = http_cfg.with_outbound_policy(policy);
-        }
+        let mut http_cfg = HttpClientConfig::new();
+        http_cfg.no_proxy = config.no_proxy;
+        http_cfg.max_redirects = 0;
+        http_cfg.first_byte_timeout = config.request_timeout;
+        http_cfg.chunk_idle_timeout = config.request_timeout;
+        http_cfg.total_wall_timeout = config.request_timeout;
+        http_cfg.max_response_bytes = config
+            .max_object_bytes
+            .max(DEFAULT_MAX_LIST_RESPONSE_BYTES)
+            .max(MAX_ERROR_BODY_BYTES);
+        http_cfg.outbound_policy = config.outbound_policy.clone();
         let client = HttpClient::new(http_cfg).map_err(|err| {
             StorageError::InvalidConfig(format!("HTTP/TLS client build error: {err}"))
         })?;

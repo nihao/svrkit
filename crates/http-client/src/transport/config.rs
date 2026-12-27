@@ -3,9 +3,9 @@
 use std::fmt;
 use std::time::Duration;
 
+use crate::outbound::{OutboundUrlError, OutboundUrlPolicy};
 use svrkit_core::runtime::cancel::CancellationToken;
 use svrkit_core::{ApplicationError, ErrorKind, SecretString};
-use svrkit_http::{OutboundUrlError, OutboundUrlPolicy};
 
 use crate::url::HttpBaseUrlError;
 
@@ -20,22 +20,21 @@ pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Default maximum HTTP redirects followed automatically (`0`, disabled).
 pub const DEFAULT_MAX_REDIRECTS: usize = 0;
 
-/// Encapsulated configuration for [`super::HttpClient`].
+/// Configuration for [`super::HttpClient`].
 ///
-/// Secure defaults:
-/// - `no_proxy = true` so ambient `HTTP_PROXY`/`HTTPS_PROXY` environment variables cannot
-///   silently hijack server egress unless explicitly opted in.
-/// - `max_redirects = 0` (redirects disabled unless explicitly bounded).
+/// Flat option bag: construct via [`Self::default`] (secure defaults: `no_proxy = true`,
+/// `max_redirects = 0`) and mutate fields directly.
+#[non_exhaustive]
 #[derive(Clone, PartialEq, Eq)]
 pub struct HttpClientConfig {
-    first_byte_timeout: Duration,
-    chunk_idle_timeout: Duration,
-    total_wall_timeout: Duration,
-    max_response_bytes: usize,
-    no_proxy: bool,
-    max_redirects: usize,
-    outbound_policy: Option<OutboundUrlPolicy>,
-    root_ca_pems: Vec<Vec<u8>>,
+    pub first_byte_timeout: Duration,
+    pub chunk_idle_timeout: Duration,
+    pub total_wall_timeout: Duration,
+    pub max_response_bytes: usize,
+    pub no_proxy: bool,
+    pub max_redirects: usize,
+    pub outbound_policy: Option<OutboundUrlPolicy>,
+    pub root_ca_pems: Vec<Vec<u8>>,
 }
 
 impl fmt::Debug for HttpClientConfig {
@@ -74,114 +73,6 @@ impl HttpClientConfig {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Sets the timeout waiting for response status and headers (first byte).
-    #[must_use]
-    pub const fn with_first_byte_timeout(mut self, timeout: Duration) -> Self {
-        self.first_byte_timeout = timeout;
-        self
-    }
-
-    /// Sets the idle timeout between consecutive response body chunks.
-    #[must_use]
-    pub const fn with_chunk_idle_timeout(mut self, timeout: Duration) -> Self {
-        self.chunk_idle_timeout = timeout;
-        self
-    }
-
-    /// Sets the end-to-end wall timeout across request dispatch and the entire response stream.
-    #[must_use]
-    pub const fn with_total_wall_timeout(mut self, timeout: Duration) -> Self {
-        self.total_wall_timeout = timeout;
-        self
-    }
-
-    /// Sets the maximum allowed response body bytes.
-    #[must_use]
-    pub const fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
-        self.max_response_bytes = max_bytes;
-        self
-    }
-
-    /// Controls whether system/environment HTTP proxy discovery is disabled (default: `true`).
-    #[must_use]
-    pub const fn with_no_proxy(mut self, no_proxy: bool) -> Self {
-        self.no_proxy = no_proxy;
-        self
-    }
-
-    /// Configures a bounded maximum number of HTTP redirects to follow (default: `0`, disabled).
-    ///
-    /// When `max_redirects > 0`, every hop is re-validated through [`OutboundUrlPolicy`],
-    /// `https -> http` downgrades are blocked, and cross-origin redirects never leak credentials.
-    #[must_use]
-    pub const fn with_max_redirects(mut self, max_redirects: usize) -> Self {
-        self.max_redirects = max_redirects;
-        self
-    }
-
-    /// Attaches an [`OutboundUrlPolicy`] enforced on every outbound request, redirect hop, and
-    /// post-DNS resolved socket IP prior to network I/O.
-    #[must_use]
-    pub fn with_outbound_policy(mut self, policy: OutboundUrlPolicy) -> Self {
-        self.outbound_policy = Some(policy);
-        self
-    }
-
-    /// Appends a PEM-encoded custom root CA certificate trusted in addition to `webpki-roots`.
-    #[must_use]
-    pub fn with_root_ca_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
-        self.root_ca_pems.push(pem.into());
-        self
-    }
-
-    /// Returns the first-byte timeout.
-    #[must_use]
-    pub const fn first_byte_timeout(&self) -> Duration {
-        self.first_byte_timeout
-    }
-
-    /// Returns the chunk idle timeout.
-    #[must_use]
-    pub const fn chunk_idle_timeout(&self) -> Duration {
-        self.chunk_idle_timeout
-    }
-
-    /// Returns the total end-to-end wall timeout.
-    #[must_use]
-    pub const fn total_wall_timeout(&self) -> Duration {
-        self.total_wall_timeout
-    }
-
-    /// Returns the maximum allowed response body size in bytes.
-    #[must_use]
-    pub const fn max_response_bytes(&self) -> usize {
-        self.max_response_bytes
-    }
-
-    /// Returns whether ambient proxy environment variables are ignored.
-    #[must_use]
-    pub const fn no_proxy(&self) -> bool {
-        self.no_proxy
-    }
-
-    /// Returns the maximum number of HTTP redirects followed (`0` means disabled).
-    #[must_use]
-    pub const fn max_redirects(&self) -> usize {
-        self.max_redirects
-    }
-
-    /// Returns the configured [`OutboundUrlPolicy`], if any.
-    #[must_use]
-    pub const fn outbound_policy(&self) -> Option<&OutboundUrlPolicy> {
-        self.outbound_policy.as_ref()
-    }
-
-    /// Returns the configured custom root CA PEM bundles.
-    #[must_use]
-    pub fn root_ca_pems(&self) -> &[Vec<u8>] {
-        &self.root_ca_pems
     }
 }
 

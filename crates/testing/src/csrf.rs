@@ -4,7 +4,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use axum::http::HeaderName;
-use svrkit_axum::security::{CsrfPolicy, DEFAULT_CSRF_HEADER, derive_csrf_token};
+use svrkit_web::layer::DEFAULT_CSRF_HEADER;
+use svrkit_web::protocol::{CsrfPolicy, derive_csrf_token};
 
 type CustomDeriver = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 

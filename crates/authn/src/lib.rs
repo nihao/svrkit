@@ -1,22 +1,20 @@
 #![forbid(unsafe_code)]
 //! Zero-I/O authentication primitives ([`principal`], [`credential`], `identity`) and optional
-//! password-hashing and Tower/Axum authentication adapters for `svrkit`.
+//! Argon2id password-hashing and first-class `svrkit-web` [`web`] authenticators.
 //!
 //! All pure modules operate strictly on caller-supplied facts and explicit [`EpochMs`] timestamps
 //! with zero implicit clocks, randomness, HTTP, or database coupling.
 //!
 //! [`EpochMs`]: svrkit_core::EpochMs
 
-#[cfg(feature = "axum")]
-pub mod axum;
 pub mod credential;
 #[cfg(feature = "identity")]
 pub mod identity;
 #[cfg(all(feature = "password", feature = "runtime"))]
 pub mod password_service;
 pub mod principal;
-#[cfg(feature = "tower")]
-pub mod tower;
+#[cfg(feature = "web")]
+pub mod web;
 
 #[cfg(feature = "password")]
 pub use credential::password;

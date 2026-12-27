@@ -1,10 +1,10 @@
-//! WHATWG Server-Sent Events (SSE) incremental parser helpers backed by [`svrkit_http::sse`].
+//! WHATWG Server-Sent Events (SSE) incremental parser helpers backed by [`svrkit_web::protocol::sse`].
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use svrkit_http::sse::{SseDecodeError, SseDecoder};
-pub use svrkit_http::sse::{SseFrame, SseItem};
+use svrkit_web::protocol::sse::{SseDecodeError, SseDecoder};
+pub use svrkit_web::protocol::sse::{SseFrame, SseItem};
 
 /// Error returned when parsing SSE frames from collected response bytes fails.
 #[derive(Debug, thiserror::Error)]
@@ -80,7 +80,7 @@ impl SseReadLimits {
 }
 
 /// Incremental WHATWG Server-Sent Events parser operating on raw byte chunks, delegating to
-/// [`svrkit_http::sse::SseDecoder`].
+/// [`svrkit_web::protocol::sse::SseDecoder`].
 #[derive(Debug)]
 pub(crate) struct SseIncrementalParser {
     decoder: SseDecoder,

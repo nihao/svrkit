@@ -1,26 +1,20 @@
 #![forbid(unsafe_code)]
-//! Lightweight single-node SQLite service built directly on `svrkit-db`, `svrkit-server`,
-//! `svrkit-axum`, and `svrkit-authn` (zero `*ServiceApp` / `*TxContext` / custom Error boilerplate).
+//! Lightweight single-node SQLite service built on the 0.8.0 four-crate foundation
+//! (`svrkit-core` + `svrkit-web` + `svrkit-db` + `svrkit-authn`).
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use axum::extract::{Extension, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use svrkit_authn::SignedTokenCodec;
-use svrkit_authn::axum::{
-    AuthenticatedPrincipal, IdentityAuthConfig, SignedTokenAuthenticator, TokenExtractionStrategy,
-    with_identity_auth,
-};
 use svrkit_authn::identity::OwnedIdentityBinding;
-use svrkit_axum::headers::HEADER_IDEMPOTENCY_KEY;
-use svrkit_axum::observation::{RequestContext, RequestContextConfig};
-use svrkit_axum::{ApiError, HttpPolicyConfig, Reply, RouterPolicyExt as _};
-use svrkit_core::runtime::EpochClock;
+use svrkit_authn::web::{AuthenticatedPrincipal, AuthnConfig, SignedTokenAuthenticator};
+use svrkit_core::runtime::{EpochClock, ReadinessRegistry};
 use svrkit_core::{
     ApplicationError, IdempotencyPolicy, IdempotencyPrincipal, IdempotencyReceipt,
     IdempotentExecution, IdempotentTxConfig, NamespacedMigration,
@@ -34,8 +28,11 @@ use svrkit_db::{
     OutboxDispatchOutcome, OutboxJob, OutboxJobSpec, OutboxTopic, OutboxWakeup, OutboxWorker,
     OutboxWorkerConfig,
 };
-use svrkit_http::ProblemPolicy;
-use svrkit_server::{BoxError, RuntimeScope, Server, ServerConfig, ServerParts};
+use svrkit_web::{
+    ApiError, BoxError, HttpPolicyConfig, IdempotencyMismatchPolicy, ProblemPolicy, Reply,
+    RequestContext, RequestContextConfig, RequiredIdempotencyKey, RouterPolicyExt as _,
+    RuntimeScope, Server, ServerConfig, ServerParts,
+};
 
 const TOKEN_ISSUER: &str = "https://auth.edge.local";
 const TOKEN_AUDIENCE: &str = "lightweight-sqlite-service";
@@ -78,8 +75,8 @@ fn tasks_migration() -> NamespacedMigration {
 async fn create_task(
     State(state): State<TaskState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    RequiredIdempotencyKey(idem_key): RequiredIdempotencyKey,
     req_ctx: Option<Extension<RequestContext>>,
-    headers: HeaderMap,
     Json(cmd): Json<CreateTaskRequest>,
 ) -> Result<Reply<CreateTaskResponse>, ApiError> {
     if cmd.title.trim().is_empty() || !(1..=5).contains(&cmd.priority) {
@@ -89,14 +86,6 @@ async fn create_task(
         ));
     }
 
-    let raw_key = headers
-        .get(HEADER_IDEMPOTENCY_KEY)
-        .and_then(|v| v.to_str().ok());
-    let idem_key = IdempotencyPolicy::REQUIRED_160_SAFE
-        .parse_optional_key(raw_key)
-        .map_err(ApplicationError::from)?;
-    let corr_id = req_ctx.as_ref().map(|c| c.correlation_id());
-
     let mut tx_cfg = IdempotentTxConfig::default();
     tx_cfg.ttl = Duration::from_secs(600);
     let tx_req = IdempotentTxRequest::new(
@@ -104,19 +93,18 @@ async fn create_task(
         "tasks.create",
         &cmd,
     )
-    .with_idempotency_key(idem_key.as_ref())
-    .with_correlation_id(corr_id)
+    .with_idempotency_key(Some(&idem_key))
+    .with_correlation_id(req_ctx.as_ref().map(|c| c.correlation_id()))
     .with_config(tx_cfg);
 
-    let owner_id = principal.id().as_str().to_owned();
-    let title = cmd.title.clone();
-    let priority = cmd.priority;
-
-    // Zero hand-written aggregate Error enum: ApplicationError preserves SQLITE_BUSY retry class!
+    let (owner_id, title, priority) = (
+        principal.id().as_str().to_owned(),
+        cmd.title.clone(),
+        cmd.priority,
+    );
     let exec = idempotent_write_tx(&state.pool, &tx_req, async move |tx| {
         let now = tx.clock().now_ms();
         let task_id = tx.id_generator().next_uuid_v7(now).to_string();
-
         sqlx::query(
             "INSERT INTO tasks (task_id, owner_id, title, priority, created_at_ms) \
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -152,21 +140,15 @@ async fn create_task(
     })
     .await?;
 
-    let (receipt, replayed) = match exec {
-        IdempotentExecution::Executed(receipt) => {
-            state.wakeup.notify();
-            (receipt, false)
-        }
-        IdempotentExecution::Replayed(receipt) => (receipt, true),
-        IdempotentExecution::Mismatch => {
-            return Err(ApiError::unprocessable(
-                "IDEMPOTENCY_CONFLICT",
-                "Idempotency-Key was previously used with a different request payload",
-            ));
-        }
-    };
-    let status = StatusCode::from_u16(receipt.code).unwrap_or(StatusCode::CREATED);
-    Ok(Reply::new(status, receipt.payload).with_idempotency_replayed(replayed))
+    if matches!(exec, IdempotentExecution::Executed(_)) {
+        state.wakeup.notify();
+    }
+    Reply::from_idempotent(exec, IdempotencyMismatchPolicy::Rejected422, |receipt| {
+        Reply::new(
+            StatusCode::from_u16(receipt.code).unwrap_or(StatusCode::CREATED),
+            receipt.payload,
+        )
+    })
 }
 
 async fn task_stats(
@@ -189,31 +171,26 @@ fn build_router(
     state: TaskState,
     codec: SignedTokenCodec,
     clock: EpochClock,
-    readiness: &svrkit_core::runtime::ReadinessRegistry,
+    readiness: &ReadinessRegistry,
 ) -> Router {
-    let auth =
-        SignedTokenAuthenticator::new(codec, clock.clone(), TokenExtractionStrategy::bearer_only());
-    let auth_cfg = IdentityAuthConfig::new(OwnedIdentityBinding::new(TOKEN_ISSUER, TOKEN_AUDIENCE))
-        .with_clock(clock.clone())
-        .with_problem_policy(ProblemPolicy::new(PROBLEM_BASE_URI));
+    let mut auth_cfg = AuthnConfig::new(OwnedIdentityBinding::new(TOKEN_ISSUER, TOKEN_AUDIENCE));
+    auth_cfg.clock = clock.clone();
+    auth_cfg.problem_policy = Some(ProblemPolicy::new(PROBLEM_BASE_URI));
 
-    let protected = with_identity_auth(
-        Router::<TaskState>::new()
-            .route("/v1/tasks", post(create_task))
-            .route("/v1/tasks/stats", get(task_stats)),
-        auth,
-        auth_cfg,
-    );
-
-    protected
+    Router::<TaskState>::new()
+        .route("/v1/tasks", post(create_task))
+        .route("/v1/tasks/stats", get(task_stats))
+        .with_auth(SignedTokenAuthenticator::new(codec, auth_cfg))
         .with_state(state)
         .with_health_routes("lightweight-sqlite-service", "0.8.0", readiness)
         .with_http_policy(
-            HttpPolicyConfig::default().with_request_context(Some(
-                RequestContextConfig::new()
-                    .with_clock(clock)
-                    .with_problem_policy(ProblemPolicy::new(PROBLEM_BASE_URI)),
-            )),
+            HttpPolicyConfig::default()
+                .with_idempotency_policy(IdempotencyPolicy::REQUIRED_160_SAFE)
+                .with_request_context(Some(
+                    RequestContextConfig::new()
+                        .with_clock(clock)
+                        .with_problem_policy(ProblemPolicy::new(PROBLEM_BASE_URI)),
+                )),
         )
 }
 
@@ -240,16 +217,11 @@ async fn assemble_service(
     )
     .await?;
 
-    let codec = SignedTokenCodec::new("SQL1", secret)?;
     let wakeup = OutboxWakeup::new();
     let worker = OutboxWorker::new(
         SqliteOutboxStore::new(pool.clone()),
         |job: OutboxJob| async move {
-            tracing::info!(
-                job_id = %job.id,
-                topic = %job.topic.as_str(),
-                "processed outbox task"
-            );
+            tracing::info!(job_id = %job.id, topic = %job.topic.as_str(), "processed outbox task");
             OutboxDispatchOutcome::Ack
         },
         clock.clone(),
@@ -266,6 +238,7 @@ async fn assemble_service(
         },
     );
 
+    let codec = SignedTokenCodec::new("SQL1", secret)?;
     let router = build_router(TaskState { pool, wakeup }, codec, clock, &rt.readiness);
     Ok(ServerParts::new(router, supervisor))
 }
@@ -279,14 +252,10 @@ async fn main() -> Result<(), BoxError> {
     let secret = std::env::var("TOKEN_SIGNING_SECRET")
         .unwrap_or_else(|_| "dev-only-32-byte-sqlite-secret!!".to_owned());
 
-    let clock = EpochClock::system();
-    let server_cfg = ServerConfig::new(bind.to_string());
-    let server = Server::from_config(&server_cfg)?.init_tracing()?;
-
-    tracing::info!(%bind, "starting lightweight-sqlite-service");
+    let server = Server::from_config(&ServerConfig::new(bind.to_string()))?.init_tracing()?;
     server
         .run(move |rt: RuntimeScope| async move {
-            assemble_service(&rt, db_uri, secret.into_bytes(), clock).await
+            assemble_service(&rt, db_uri, secret.into_bytes(), EpochClock::system()).await
         })
         .await?;
     Ok(())
@@ -299,7 +268,7 @@ mod tests {
     use axum::http::StatusCode;
     use serde_json::Value;
     use svrkit_authn::PrincipalKind;
-    use svrkit_authn::axum::SignedTokenClaims;
+    use svrkit_authn::web::SignedTokenClaims;
     use svrkit_core::{DeterministicIdGenerator, EpochMs, EpochSecs};
     use svrkit_db::OutboxStatus;
     use svrkit_testing::TestClient;
@@ -423,7 +392,7 @@ mod tests {
             .idempotency_key("task-key-1")
             .send()
             .await
-            .check_problem(StatusCode::UNPROCESSABLE_ENTITY, "IDEMPOTENCY_CONFLICT")?;
+            .check_problem(StatusCode::UNPROCESSABLE_ENTITY, "IDEMPOTENCY_KEY_REUSED")?;
 
         let r_bob = client
             .post_json("/v1/tasks", &task_cmd)?

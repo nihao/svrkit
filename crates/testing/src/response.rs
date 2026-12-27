@@ -7,12 +7,12 @@ use axum::http::{HeaderMap, StatusCode, header};
 use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt as _;
 use serde::de::DeserializeOwned;
-use svrkit_axum::headers::{
+use svrkit_web::extract::{
     HEADER_CORRELATION_ID, HEADER_REQUEST_ID, PROBLEM_JSON_CONTENT_TYPE, content_type,
 };
-use svrkit_axum::response::conditional::HEADER_IDEMPOTENCY_REPLAYED;
-use svrkit_http::ProblemDetails;
-use svrkit_http::sse::SseDecodeError;
+use svrkit_web::protocol::ProblemDetails;
+use svrkit_web::protocol::sse::SseDecodeError;
+use svrkit_web::response::conditional::HEADER_IDEMPOTENCY_REPLAYED;
 
 use crate::sse::{
     SseFrame, SseIncrementalParser, SseItem, SseParseError, SseReadLimits, parse_sse_frames,

@@ -1,0 +1,667 @@
+//! First-class `svrkit-web` [`Authenticator`] implementations for `svrkit-authn`:
+//! - [`SignedTokenAuthenticator`]: zero-allocation (`std::future::Ready`) HMAC-SHA256 signed
+//!   token authenticator implementing [`svrkit_web::Authenticator`] directly.
+//! - [`OpaqueSessionAuthenticator`]: opaque bearer/cookie session authenticator backed by
+//!   [`OpaqueSessionLoader`] implementing [`svrkit_web::Authenticator`] directly.
+//! - [`AuthenticatedPrincipal`]: Axum extractor pulling [`Principal`] directly from
+//!   [`AuthClaims<VerifiedIdentity>`].
+
+use std::borrow::Cow;
+use std::fmt;
+use std::future::{Future, Ready, ready};
+use std::ops::Deref;
+use std::sync::Arc;
+
+use axum::extract::FromRequestParts;
+use http::HeaderMap;
+use http::request::Parts;
+use svrkit_core::runtime::EpochClock;
+use svrkit_core::{ApplicationError, BoxFuture, Clock as _, EpochMs, EpochSecs};
+use svrkit_web::extract::{AuthClaims, Authenticator};
+use svrkit_web::protocol::ProblemPolicy;
+use svrkit_web::protocol::auth_header::parse_bearer_authorization;
+use svrkit_web::response::ApiError;
+
+use crate::credential::{ExpiringClaims, SignedTokenCodec, SignedTokenError, hash_opaque_token};
+use crate::identity::{
+    AccessSessionRecord, IdentityFact, IdentityRejectReason, OwnedIdentityBinding,
+    SessionRejectReason, VerifiedIdentity, evaluate_identity,
+};
+use crate::principal::{Principal, PrincipalKind, PrincipalSource};
+
+/// Controls whether authentication (`401`) failure responses conceal granular sub-reasons behind
+/// generic error codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthnErrorPolicy {
+    conceal_auth_details: bool,
+}
+
+impl Default for AuthnErrorPolicy {
+    fn default() -> Self {
+        Self::concealed()
+    }
+}
+
+impl AuthnErrorPolicy {
+    /// Fail-closed default policy concealing `401` sub-reasons.
+    #[must_use]
+    pub const fn concealed() -> Self {
+        Self {
+            conceal_auth_details: true,
+        }
+    }
+
+    /// Detailed policy emitting each rejection's `reason_code()` on `401` responses.
+    #[must_use]
+    pub const fn detailed() -> Self {
+        Self {
+            conceal_auth_details: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn conceals_auth_details(self) -> bool {
+        self.conceal_auth_details
+    }
+}
+
+/// Maps an [`IdentityRejectReason`] into a `401` [`ApplicationError`] under `policy`.
+#[must_use]
+pub fn identity_reject_to_error(
+    reason: IdentityRejectReason,
+    policy: AuthnErrorPolicy,
+) -> ApplicationError {
+    if policy.conceal_auth_details {
+        ApplicationError::unauthenticated("UNAUTHENTICATED", "Authentication required")
+    } else {
+        ApplicationError::unauthenticated(reason.reason_code(), reason.to_string())
+    }
+}
+
+/// Maps an [`IdentityRejectReason`] into a `401` [`ApiError`] carrying `Cache-Control: no-store`.
+#[must_use]
+pub fn identity_reject_to_api_error(
+    reason: IdentityRejectReason,
+    policy: AuthnErrorPolicy,
+) -> ApiError {
+    ApiError::new(identity_reject_to_error(reason, policy)).with_no_store()
+}
+
+/// Strategy describing where an authenticator extracts raw credentials from HTTP request headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenExtractionStrategy {
+    /// Extract only from `Authorization: Bearer <token>`.
+    BearerOnly,
+    /// Extract only from the named cookie.
+    CookieOnly { cookie_name: Cow<'static, str> },
+    /// Check `Authorization: Bearer <token>` first; if absent, fall back to the named cookie.
+    BearerOrCookie { cookie_name: Cow<'static, str> },
+}
+
+impl TokenExtractionStrategy {
+    #[must_use]
+    pub const fn bearer_only() -> Self {
+        Self::BearerOnly
+    }
+
+    #[must_use]
+    pub fn cookie_only(cookie_name: impl Into<Cow<'static, str>>) -> Self {
+        Self::CookieOnly {
+            cookie_name: cookie_name.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn bearer_or_cookie(cookie_name: impl Into<Cow<'static, str>>) -> Self {
+        Self::BearerOrCookie {
+            cookie_name: cookie_name.into(),
+        }
+    }
+}
+
+/// Dual-class configuration shared by [`SignedTokenAuthenticator`] and
+/// [`OpaqueSessionAuthenticator`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct AuthnConfig {
+    /// Expected RFC 7519/8707 `(issuer, audience)` binding.
+    pub expected_binding: OwnedIdentityBinding,
+    /// Clock used to evaluate expiration and validity timestamps.
+    pub clock: EpochClock,
+    /// Extraction strategy (`BearerOnly` by default).
+    pub strategy: TokenExtractionStrategy,
+    /// Controls whether `401` sub-reasons are concealed (`concealed` by default).
+    pub error_policy: AuthnErrorPolicy,
+    /// Optional explicit [`ProblemPolicy`] applied to auth rejection responses.
+    pub problem_policy: Option<ProblemPolicy>,
+}
+
+impl Default for AuthnConfig {
+    fn default() -> Self {
+        Self {
+            expected_binding: OwnedIdentityBinding::new("", ""),
+            clock: EpochClock::system(),
+            strategy: TokenExtractionStrategy::BearerOnly,
+            error_policy: AuthnErrorPolicy::concealed(),
+            problem_policy: None,
+        }
+    }
+}
+
+impl AuthnConfig {
+    /// Creates an [`AuthnConfig`] bound to `expected_binding` with fail-closed defaults.
+    #[must_use]
+    pub fn new(expected_binding: OwnedIdentityBinding) -> Self {
+        Self {
+            expected_binding,
+            ..Self::default()
+        }
+    }
+}
+
+fn apply_problem_policy(mut err: ApiError, policy: Option<&ProblemPolicy>) -> ApiError {
+    if let Some(pp) = policy {
+        err = err.with_policy(pp.clone());
+    }
+    err.with_no_store()
+}
+
+fn extract_cookie_token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
+    let mut found: Option<&'a str> = None;
+    for value in headers.get_all(http::header::COOKIE) {
+        let Ok(raw) = value.to_str() else {
+            return None;
+        };
+        for pair in raw.split(';') {
+            let trimmed = pair.trim();
+            let Some((name, val)) = trimmed.split_once('=') else {
+                continue;
+            };
+            if name.trim() == cookie_name {
+                if found.is_some() {
+                    return None;
+                }
+                let token = val.trim();
+                if token.is_empty() {
+                    return None;
+                }
+                found = Some(token);
+            }
+        }
+    }
+    found
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(http::header::AUTHORIZATION).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let raw = first.to_str().ok()?;
+    parse_bearer_authorization(raw).ok()
+}
+
+fn extract_token<'a>(
+    headers: &'a HeaderMap,
+    strategy: &TokenExtractionStrategy,
+) -> Option<&'a str> {
+    match strategy {
+        TokenExtractionStrategy::BearerOnly => extract_bearer_token(headers),
+        TokenExtractionStrategy::CookieOnly { cookie_name } => {
+            extract_cookie_token(headers, cookie_name)
+        }
+        TokenExtractionStrategy::BearerOrCookie { cookie_name } => {
+            if headers.contains_key(http::header::AUTHORIZATION) {
+                extract_bearer_token(headers)
+            } else {
+                extract_cookie_token(headers, cookie_name)
+            }
+        }
+    }
+}
+
+/// Owned upstream-verified identity and session snapshot returned by [`OpaqueSessionLoader`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedIdentityFact {
+    session: Option<AccessSessionRecord>,
+    binding: OwnedIdentityBinding,
+    principal_kind: PrincipalKind,
+    source: PrincipalSource,
+    revocation_watermark: Option<EpochMs>,
+}
+
+impl OwnedIdentityFact {
+    #[must_use]
+    pub const fn new(
+        session: Option<AccessSessionRecord>,
+        binding: OwnedIdentityBinding,
+        principal_kind: PrincipalKind,
+        source: PrincipalSource,
+    ) -> Self {
+        Self {
+            session,
+            binding,
+            principal_kind,
+            source,
+            revocation_watermark: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_revocation_watermark(
+        mut self,
+        revocation_watermark: Option<EpochMs>,
+    ) -> Self {
+        self.revocation_watermark = revocation_watermark;
+        self
+    }
+
+    #[must_use]
+    pub fn as_fact(&self) -> IdentityFact<'_> {
+        IdentityFact::new(
+            self.session.as_ref(),
+            self.binding.as_binding(),
+            self.principal_kind,
+            self.source,
+        )
+        .with_revocation_watermark(self.revocation_watermark)
+    }
+}
+
+/// Infrastructure error returned by [`OpaqueSessionLoader::load_access_session`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthLookupError {
+    /// Backing store is temporarily unavailable (`503`).
+    ServiceUnavailable,
+    /// Unexpected internal or data integrity failure (`500`).
+    Internal,
+}
+
+/// Read-only session lookup port used by [`OpaqueSessionAuthenticator`].
+pub trait OpaqueSessionLoader: Send + Sync + 'static {
+    /// Loads the authoritative [`OwnedIdentityFact`] for `access_token_hash`, or `Ok(None)` if
+    /// unrecognized.
+    fn load_access_session(
+        &self,
+        access_token_hash: String,
+    ) -> BoxFuture<'static, Result<Option<OwnedIdentityFact>, AuthLookupError>>;
+}
+
+/// Standard RFC 7519 JSON claims payload verified by [`SignedTokenAuthenticator`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SignedTokenClaims {
+    sub: String,
+    sid: String,
+    kind: PrincipalKind,
+    iss: String,
+    aud: String,
+    iat_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nbf_secs: Option<i64>,
+    exp_secs: i64,
+}
+
+impl SignedTokenClaims {
+    /// Constructs [`SignedTokenClaims`] bound to RFC 7519 `(iss, aud)`.
+    #[must_use]
+    pub fn new(
+        sub: impl Into<String>,
+        sid: impl Into<String>,
+        kind: PrincipalKind,
+        iss: impl Into<String>,
+        aud: impl Into<String>,
+        iat_ms: EpochMs,
+        exp_secs: EpochSecs,
+    ) -> Self {
+        Self {
+            sub: sub.into(),
+            sid: sid.into(),
+            kind,
+            iss: iss.into(),
+            aud: aud.into(),
+            iat_ms: iat_ms.as_millis(),
+            nbf_secs: None,
+            exp_secs: exp_secs.as_secs(),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_not_before(mut self, nbf_secs: EpochSecs) -> Self {
+        self.nbf_secs = Some(nbf_secs.as_secs());
+        self
+    }
+
+    #[must_use]
+    pub fn subject(&self) -> &str {
+        &self.sub
+    }
+
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        &self.sid
+    }
+
+    #[must_use]
+    pub const fn principal_kind(&self) -> PrincipalKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub fn issuer(&self) -> &str {
+        &self.iss
+    }
+
+    #[must_use]
+    pub fn audience(&self) -> &str {
+        &self.aud
+    }
+
+    #[must_use]
+    pub const fn issued_at(&self) -> EpochMs {
+        EpochMs::from_millis(self.iat_ms)
+    }
+
+    #[must_use]
+    pub const fn expires_at_secs(&self) -> EpochSecs {
+        EpochSecs::from_secs(self.exp_secs)
+    }
+}
+
+impl ExpiringClaims for SignedTokenClaims {
+    fn exp_epoch_secs(&self) -> i64 {
+        self.exp_secs
+    }
+
+    fn nbf_epoch_secs(&self) -> Option<i64> {
+        self.nbf_secs
+    }
+}
+
+/// Zero-allocation stateless HMAC-SHA256 [`Authenticator`] verifying [`SignedTokenClaims`] via
+/// [`SignedTokenCodec`] and evaluating RFC 7519/8707 `(issuer, audience)` binding.
+#[derive(Clone)]
+pub struct SignedTokenAuthenticator {
+    codec: SignedTokenCodec,
+    config: AuthnConfig,
+}
+
+impl fmt::Debug for SignedTokenAuthenticator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignedTokenAuthenticator")
+            .field("strategy", &self.config.strategy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SignedTokenAuthenticator {
+    /// Creates a [`SignedTokenAuthenticator`] configured by `config`.
+    #[must_use]
+    pub const fn new(codec: SignedTokenCodec, config: AuthnConfig) -> Self {
+        Self { codec, config }
+    }
+
+    fn verify_sync(&self, headers: &HeaderMap) -> Result<VerifiedIdentity, ApiError> {
+        let pp = self.config.problem_policy.as_ref();
+        let Some(raw_token) = extract_token(headers, &self.config.strategy) else {
+            return Err(apply_problem_policy(
+                ApiError::unauthenticated("UNAUTHENTICATED", "Authentication required"),
+                pp,
+            ));
+        };
+        let now = self.config.clock.now_ms();
+        let claims: SignedTokenClaims = match self.codec.decode_at(raw_token, now.to_secs()) {
+            Ok(c) => c,
+            Err(SignedTokenError::Expired) => {
+                return Err(apply_problem_policy(
+                    identity_reject_to_api_error(
+                        IdentityRejectReason::Session(SessionRejectReason::Expired),
+                        self.config.error_policy,
+                    ),
+                    pp,
+                ));
+            }
+            Err(_) => {
+                return Err(apply_problem_policy(
+                    ApiError::unauthenticated("UNAUTHENTICATED", "Authentication required"),
+                    pp,
+                ));
+            }
+        };
+
+        let expires_at_ms = EpochMs::from_millis(claims.exp_secs.saturating_mul(1_000));
+        let Ok(session) = AccessSessionRecord::try_new(
+            claims.sid,
+            claims.sub,
+            EpochMs::from_millis(claims.iat_ms),
+            expires_at_ms,
+        ) else {
+            return Err(apply_problem_policy(
+                ApiError::unauthenticated("UNAUTHENTICATED", "Authentication required"),
+                pp,
+            ));
+        };
+
+        let fact = OwnedIdentityFact::new(
+            Some(session),
+            OwnedIdentityBinding::new(claims.iss, claims.aud),
+            claims.kind,
+            PrincipalSource::SignedToken,
+        );
+        evaluate_identity(
+            &fact.as_fact(),
+            self.config.expected_binding.as_binding(),
+            now,
+        )
+        .map_err(|reason| {
+            apply_problem_policy(
+                identity_reject_to_api_error(reason, self.config.error_policy),
+                pp,
+            )
+        })
+    }
+}
+
+impl Authenticator for SignedTokenAuthenticator {
+    type Claims = VerifiedIdentity;
+    type Future = Ready<Result<VerifiedIdentity, ApiError>>;
+
+    fn authenticate(&self, parts: &Parts) -> Self::Future {
+        ready(self.verify_sync(&parts.headers))
+    }
+
+    fn subject_id(claims: &Self::Claims) -> Option<&str> {
+        Some(claims.principal().id().as_str())
+    }
+}
+
+/// First-class [`Authenticator`] extracting an opaque bearer/cookie token, hashing it via SHA-256,
+/// loading authoritative state from `L: OpaqueSessionLoader`, and evaluating `(issuer, audience)`.
+#[derive(Clone)]
+pub struct OpaqueSessionAuthenticator<L> {
+    loader: Arc<L>,
+    config: AuthnConfig,
+}
+
+impl<L> fmt::Debug for OpaqueSessionAuthenticator<L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpaqueSessionAuthenticator")
+            .field("strategy", &self.config.strategy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<L: OpaqueSessionLoader> OpaqueSessionAuthenticator<L> {
+    #[must_use]
+    pub fn new(loader: L, config: AuthnConfig) -> Self {
+        Self {
+            loader: Arc::new(loader),
+            config,
+        }
+    }
+}
+
+impl<L: OpaqueSessionLoader> Authenticator for OpaqueSessionAuthenticator<L> {
+    type Claims = VerifiedIdentity;
+    type Future = BoxFuture<'static, Result<VerifiedIdentity, ApiError>>;
+
+    fn authenticate(&self, parts: &Parts) -> Self::Future {
+        let Some(raw_token) = extract_token(&parts.headers, &self.config.strategy) else {
+            let err = apply_problem_policy(
+                ApiError::unauthenticated("UNAUTHENTICATED", "Authentication required"),
+                self.config.problem_policy.as_ref(),
+            );
+            return Box::pin(ready(Err(err)));
+        };
+        let digest = hash_opaque_token(raw_token);
+        let loader = Arc::clone(&self.loader);
+        let config = self.config.clone();
+
+        Box::pin(async move {
+            let pp = config.problem_policy.as_ref();
+            let now = config.clock.now_ms();
+            match loader.load_access_session(digest).await {
+                Ok(Some(fact)) => {
+                    evaluate_identity(&fact.as_fact(), config.expected_binding.as_binding(), now)
+                        .map_err(|reason| {
+                            apply_problem_policy(
+                                identity_reject_to_api_error(reason, config.error_policy),
+                                pp,
+                            )
+                        })
+                }
+                Ok(None) => Err(apply_problem_policy(
+                    identity_reject_to_api_error(
+                        IdentityRejectReason::Session(SessionRejectReason::Unrecognized),
+                        config.error_policy,
+                    ),
+                    pp,
+                )),
+                Err(AuthLookupError::ServiceUnavailable) => Err(apply_problem_policy(
+                    ApiError::new(ApplicationError::service_not_ready(
+                        "Authentication service unavailable",
+                    )),
+                    pp,
+                )),
+                Err(AuthLookupError::Internal) => Err(apply_problem_policy(
+                    ApiError::internal("INTERNAL_ERROR", "Internal Server Error"),
+                    pp,
+                )),
+            }
+        })
+    }
+
+    fn subject_id(claims: &Self::Claims) -> Option<&str> {
+        Some(claims.principal().id().as_str())
+    }
+}
+
+/// Axum request extractor retrieving an authenticated [`Principal`] populated by
+/// `RouterPolicyExt::with_auth` (`AuthClaims<VerifiedIdentity>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedPrincipal(pub Principal);
+
+impl AuthenticatedPrincipal {
+    #[must_use]
+    pub fn into_inner(self) -> Principal {
+        self.0
+    }
+}
+
+impl Deref for AuthenticatedPrincipal {
+    type Target = Principal;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<S> FromRequestParts<S> for AuthenticatedPrincipal
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        let res = parts
+            .extensions
+            .get::<AuthClaims<VerifiedIdentity>>()
+            .map(|claims| Self(claims.principal().clone()))
+            .ok_or_else(|| {
+                let mut err =
+                    ApiError::unauthenticated("UNAUTHENTICATED", "Authentication required")
+                        .with_no_store();
+                if let Some(policy) = parts.extensions.get::<ProblemPolicy>() {
+                    err = err.with_policy(policy.clone());
+                }
+                err
+            });
+        ready(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use axum::routing::get;
+    use svrkit_web::{HttpPolicyConfig, RouterPolicyExt as _};
+    use tower::ServiceExt as _;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn signed_token_authenticator_integrates_directly_with_router_with_auth()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = EpochMs::from_millis(1_760_000_000_000);
+        let codec = SignedTokenCodec::new("K1", b"authn-web-signing-key-32-bytes!!".to_vec())?;
+        let mut cfg = AuthnConfig::new(OwnedIdentityBinding::new(
+            "https://idp.test",
+            "https://api.test",
+        ));
+        cfg.clock = EpochClock::fixed(now);
+
+        let auth = SignedTokenAuthenticator::new(codec.clone(), cfg);
+        let app = Router::new()
+            .route(
+                "/whoami",
+                get(
+                    |AuthenticatedPrincipal(p): AuthenticatedPrincipal| async move {
+                        p.id().as_str().to_owned()
+                    },
+                ),
+            )
+            .with_auth(auth)
+            .with_http_policy(HttpPolicyConfig::default().with_trace(false));
+
+        let unauth = app
+            .clone()
+            .oneshot(Request::builder().uri("/whoami").body(Body::empty())?)
+            .await?;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let token = codec.encode(&SignedTokenClaims::new(
+            "user-99",
+            "sess-99",
+            PrincipalKind::User,
+            "https://idp.test",
+            "https://api.test",
+            now,
+            EpochSecs::from_secs(now.to_secs().as_secs() + 600),
+        ))?;
+        let ok = app
+            .oneshot(
+                Request::builder()
+                    .uri("/whoami")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(ok.status(), StatusCode::OK);
+        Ok(())
+    }
+}

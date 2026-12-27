@@ -8,7 +8,7 @@ description = "Outbound bounded HTTP/JSON client, DNS-rebinding & redirect guard
 [package.metadata.svrkit]
 role = "capability"
 pure = false
-pure_modules = ["retry"]
+pure_modules = ["outbound", "retry", "url"]
 
 [features]
 default = []
@@ -23,7 +23,6 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 svrkit-core = { workspace = true, features = ["rt"] }
-svrkit-http.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true

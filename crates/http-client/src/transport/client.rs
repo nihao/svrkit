@@ -12,11 +12,11 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use crate::outbound::{OutboundUrlError, OutboundUrlPolicy};
 use bytes::Bytes;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
-use svrkit_http::{OutboundUrlError, OutboundUrlPolicy};
 
 use super::config::{TransportError, TransportFailureKind};
 

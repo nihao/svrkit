@@ -18,9 +18,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use crate::outbound::{OutboundUrlError, OutboundUrlPolicy};
 use oauth2::{AsyncHttpClient, HttpRequest, HttpResponse};
 use svrkit_core::{ApplicationError, ErrorKind};
-use svrkit_http::{OutboundUrlError, OutboundUrlPolicy};
 use url::Url;
 
 use crate::transport::TransportFailureKind;

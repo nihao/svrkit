@@ -7,13 +7,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use crate::outbound::OutboundUrlPolicy;
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde_json::{Value, json};
 use svrkit_core::runtime::cancel::CancellationToken;
 use svrkit_core::{ApplicationError, BoxFuture, ErrorKind, SecretString};
-use svrkit_http::OutboundUrlPolicy;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc};
@@ -67,10 +67,10 @@ where
 #[test]
 fn client_defaults_disable_proxy_and_redirects_and_redact_debug() {
     let cfg = HttpClientConfig::default();
-    assert!(cfg.no_proxy());
-    assert_eq!(cfg.max_redirects(), 0);
-    assert!(cfg.outbound_policy().is_none());
-    assert!(cfg.root_ca_pems().is_empty());
+    assert!(cfg.no_proxy);
+    assert_eq!(cfg.max_redirects, 0);
+    assert!(cfg.outbound_policy.is_none());
+    assert!(cfg.root_ca_pems.is_empty());
 
     let client =
         HttpClient::new(cfg).expect("reqwest client builds cleanly without global CryptoProvider");
@@ -94,7 +94,9 @@ fn client_defaults_disable_proxy_and_redirects_and_redact_debug() {
 
 #[test]
 fn invalid_root_ca_pem_returns_tls_config_error() {
-    let cfg = HttpClientConfig::default().with_root_ca_pem(b"not-a-valid-pem-certificate".to_vec());
+    let mut cfg = HttpClientConfig::default();
+    cfg.root_ca_pems
+        .push(b"not-a-valid-pem-certificate".to_vec());
     let err = HttpClient::new(cfg).expect_err("invalid PEM must fail");
     assert_eq!(err, TransportError::TlsConfig);
 }
@@ -188,11 +190,12 @@ async fn dns_rebinding_hostname_resolving_to_loopback_or_imds_is_blocked_before_
         .with_require_https(false)
         .allow_host("rebind.public.example");
 
-    let client_loopback = HttpClient::with_dns_resolver(
-        HttpClientConfig::default().with_outbound_policy(strict_policy.clone()),
-        StaticDnsResolver(vec![addr]),
-    )
-    .expect("client");
+    let cfg_loopback = HttpClientConfig {
+        outbound_policy: Some(strict_policy.clone()),
+        ..HttpClientConfig::default()
+    };
+    let client_loopback =
+        HttpClient::with_dns_resolver(cfg_loopback, StaticDnsResolver(vec![addr])).expect("client");
 
     let url = HttpBaseUrl::parse(&format!(
         "http://rebind.public.example:{}/secret",
@@ -212,8 +215,12 @@ async fn dns_rebinding_hostname_resolving_to_loopback_or_imds_is_blocked_before_
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 
     // DNS rebinding to cloud metadata IMDS 169.254.169.254 is blocked before connect.
+    let cfg_imds = HttpClientConfig {
+        outbound_policy: Some(strict_policy),
+        ..HttpClientConfig::default()
+    };
     let client_imds = HttpClient::with_dns_resolver(
-        HttpClientConfig::default().with_outbound_policy(strict_policy),
+        cfg_imds,
         StaticDnsResolver(vec![SocketAddr::new(
             IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
             80,
@@ -238,11 +245,12 @@ async fn dns_rebinding_hostname_resolving_to_loopback_or_imds_is_blocked_before_
         .with_require_https(false)
         .with_deny_private_and_loopback(false)
         .allow_host("rebind.public.example");
-    let client_allowed = HttpClient::with_dns_resolver(
-        HttpClientConfig::default().with_outbound_policy(relaxed_policy),
-        StaticDnsResolver(vec![addr]),
-    )
-    .expect("allowed client");
+    let cfg_allowed = HttpClientConfig {
+        outbound_policy: Some(relaxed_policy),
+        ..HttpClientConfig::default()
+    };
+    let client_allowed = HttpClient::with_dns_resolver(cfg_allowed, StaticDnsResolver(vec![addr]))
+        .expect("allowed client");
     let body = client_allowed
         .get_text(&url, &RequestOptions::new())
         .await
@@ -334,12 +342,12 @@ async fn bounded_redirects_block_imds_unapproved_hosts_and_protect_credentials_c
         .with_require_https(false)
         .with_deny_private_and_loopback(false)
         .allow_host("127.0.0.1");
-    let client = HttpClient::new(
-        HttpClientConfig::default()
-            .with_max_redirects(3)
-            .with_outbound_policy(policy),
-    )
-    .expect("client");
+    let redirect_cfg = HttpClientConfig {
+        max_redirects: 3,
+        outbound_policy: Some(policy),
+        ..HttpClientConfig::default()
+    };
+    let client = HttpClient::new(redirect_cfg).expect("client");
 
     // Hop 0: 302 -> http://169.254.169.254/latest/meta-data must be blocked before connecting!
     let start_url = HttpBaseUrl::parse(&format!("http://{addr1}/imds")).expect("url");
@@ -516,12 +524,14 @@ async fn exchange_supports_streaming_timeouts_cancellation_and_outbound_policy()
         },
     );
 
-    let cfg = HttpClientConfig::default()
-        .with_first_byte_timeout(Duration::from_secs(2))
-        .with_chunk_idle_timeout(Duration::from_secs(3))
-        .with_total_wall_timeout(Duration::from_secs(5))
-        .with_max_response_bytes(1024)
-        .with_outbound_policy(OutboundUrlPolicy::new().allow_host("api.allowed.example"));
+    let cfg = HttpClientConfig {
+        first_byte_timeout: Duration::from_secs(2),
+        chunk_idle_timeout: Duration::from_secs(3),
+        total_wall_timeout: Duration::from_secs(5),
+        max_response_bytes: 1024,
+        outbound_policy: Some(OutboundUrlPolicy::new().allow_host("api.allowed.example")),
+        ..HttpClientConfig::default()
+    };
     let client = HttpClient::from_exchange(cfg, exchange);
 
     // 1. OutboundUrlPolicy rejects unapproved host without invoking exchange.

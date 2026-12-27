@@ -12,21 +12,21 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use svrkit_authn::{ExpiringClaims, SignedTokenCodec, SignedTokenError};
-use svrkit_axum::headers::{HEADER_IDEMPOTENCY_KEY, cookie_value, extract_optional_bearer_str};
-use svrkit_axum::health::{HealthRoutes, health_router, liveness_router};
-use svrkit_axum::observation::{ObservationConfig, RequestContext};
-use svrkit_axum::request::PreconditionHeaders;
-use svrkit_axum::response::{
-    ApiError, ManualSseClock, ReplyWithEtag, SequencedSseHub, SseClock, SseConfig, SseFrame,
-    conditional_immutable_response, spawn_sequenced_sse_response, spawn_sse_response,
-};
-use svrkit_axum::routing::{HttpPolicyConfig, RouterPolicyExt as _};
-use svrkit_axum::security::{
-    DEFAULT_CSRF_HEADER, clear_host_cookie_header, set_host_cookie_header,
-};
 use svrkit_core::runtime::clock::EpochClock;
 use svrkit_core::{ApplicationError, Clock as _, EpochMs, EpochSecs};
-use svrkit_http::{HostCookieAttributes, ProblemPolicy};
+use svrkit_web::extract::PreconditionHeaders;
+use svrkit_web::extract::{HEADER_IDEMPOTENCY_KEY, cookie_value, extract_optional_bearer_str};
+use svrkit_web::extract::{clear_host_cookie_header, set_host_cookie_header};
+use svrkit_web::layer::DEFAULT_CSRF_HEADER;
+use svrkit_web::layer::{RequestContext, RequestContextConfig};
+use svrkit_web::protocol::SseFrame;
+use svrkit_web::protocol::{HostCookieAttributes, ProblemPolicy};
+use svrkit_web::response::{
+    ApiError, ManualSseClock, ReplyWithEtag, SequencedSseHub, SseClock, SseConfig,
+    conditional_immutable_response, spawn_sequenced_sse_response, spawn_sse_response,
+};
+use svrkit_web::routing::{HealthRoutes, health_router, liveness_router};
+use svrkit_web::routing::{HttpPolicyConfig, RouterPolicyExt as _};
 
 use super::*;
 
@@ -119,7 +119,7 @@ async fn rich_test_client_supports_clock_builders_and_json_responses() {
         )
         .merge(liveness_router("echo-svc", "0.3.0"))
         .with_http_policy(
-            HttpPolicyConfig::default().with_request_context(Some(ObservationConfig::new())),
+            HttpPolicyConfig::default().with_request_context(Some(RequestContextConfig::new())),
         );
 
     let client = TestClient::with_clock(app, EpochMs::from_millis(1_760_000_000_000));
@@ -693,8 +693,8 @@ async fn csrf_explicit_header_and_custom_policy_strategy_work_without_auth_featu
 
 #[tokio::test]
 async fn csrf_auth_policy_strategy_and_cookie_jar_pass_csrf_origin_guard_end_to_end() {
-    use svrkit_axum::security::{CsrfOriginGuardConfig, CsrfPolicy, with_csrf_origin_guard};
-    use svrkit_http::OriginTlsPolicy;
+    use svrkit_web::layer::{CsrfOriginGuardConfig, CsrfOriginGuardLayer};
+    use svrkit_web::protocol::{CsrfPolicy, OriginTlsPolicy};
 
     const SESSION_COOKIE_VAL: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -716,10 +716,9 @@ async fn csrf_auth_policy_strategy_and_cookie_jar_pass_csrf_origin_guard_end_to_
         );
 
     let client = ctx.build_router(|_ctx, obs| {
-        let guarded = with_csrf_origin_guard(
-            Router::new().route("/mutate", post(|| async { (StatusCode::OK, "mutated") })),
-            guard_cfg,
-        );
+        let guarded = Router::new()
+            .route("/mutate", post(|| async { (StatusCode::OK, "mutated") }))
+            .layer(CsrfOriginGuardLayer::new(guard_cfg));
         let login = Router::new().route(
             "/login",
             post(|| async {
@@ -1275,8 +1274,8 @@ async fn invalid_headers_are_never_silently_dropped() {
 fn run_cancel_matrix_verifies_raii_permits_and_hooks_across_all_suspension_points()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Mutex;
-    use svrkit_axum::middleware::admission::ConcurrencyBudget;
-    use svrkit_axum::observation::{
+    use svrkit_web::layer::ConcurrencyBudget;
+    use svrkit_web::layer::{
         RequestCompletion, RequestContextConfig, RequestContextHook, RequestOutcome,
     };
     use tower::ServiceExt as _;
