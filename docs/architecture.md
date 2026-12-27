@@ -226,7 +226,7 @@ crates/mech/iam/src/
 
 - **`svrkit-http::url::HttpBaseUrl` & `svrkit-http-client`**：`HttpBaseUrl::parse` 仅校验基础 URL 语法卫生，不构成 SSRF 防护；必须配合 `HttpClientConfig::with_outbound_policy(OutboundUrlPolicy)`（同步强制 DNS 解析后 Socket IP 复核防 DNS-Rebinding、逐跳重定向策略复核与防 `https -> http` 降级，默认 `no_proxy = true`、禁重定向）或出口层白名单。
 - **`svrkit-http-client/oidc`（根 `http-client-oidc`）**：[crates/infra/http-client/src/oidc.rs](../crates/infra/http-client/src/oidc.rs) 提供有界 `OidcHttpClient` 实现 `oauth2` 5 `AsyncHttpClient` 供上游 `openidconnect` 使用，**绝非 IdP**，且零 `svrkit-iam` 依赖。
-- **`svrkit-object-store`**：默认 `s3-presign` 为零 Tokio 显式时间戳 SigV4 纯核；`object-store` 启用 `LocalFsStorage`（原子临时文件 RAII 清理）与 `S3Storage`。
+- **`svrkit-object-store`**：默认空特性为零 Tokio 显式时间戳 SigV4 与键原语纯核；正交特性 `local-fs`（零 `reqwest`/`http-client` 依赖、Unix `O_NOFOLLOW`、单趟 SHA-256、持久化 `content_type` 侧车与目录剪枝分页）与 `s3`（经硬化 `svrkit_http_client::HttpClient` 与 `quick-xml` 路由）按需组合。
 - **`svrkit-mcp-gateway`**：[crates/mech/mcp-gateway/src/gateway.rs](../crates/mech/mcp-gateway/src/gateway.rs) 强制 `Host`/`:authority`、`Origin`、禁 `Cookie`、`64 KiB` 体限（含 chunked）、`Cache-Control: no-store` 与 `rmcp::ErrorData` Fail-Closed 脱敏；默认 `McpGatewayLayer::new(config)` 支持动态 `BearerAuthPolicy`（`Arc<dyn DynBearerVerifier>`），亦可通过 `McpGatewayLayer::with_verifier` / `with_mcp_gateway_verifier` 静态分发具体 `BearerVerifier` 消除热路径虚表与 `Box::pin`。
 
 ### 6.5 IAM 不可变不变量与密码哈希边界（[crates/mech/iam/src/lib.rs](../crates/mech/iam/src/lib.rs)）

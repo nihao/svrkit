@@ -527,3 +527,212 @@ async fn local_fs_concurrent_atomic_puts_and_oversize_get_limits() {
         Err(StorageError::ObjectTooLarge { max_bytes: 32 })
     ));
 }
+
+#[tokio::test]
+async fn local_fs_persists_content_type_prunes_empty_shards_and_readiness_is_read_only() {
+    let tmp = TestTempDir::new("meta-shard-ro");
+    let storage = LocalFsStorage::new(LocalFsConfig::new(tmp.path())).expect("init");
+
+    // Read-only readiness check must not leave or create files in root.
+    storage.check_readiness().await.expect("ready");
+    let entries_after_probe: Vec<_> = fs::read_dir(storage.root_dir())
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(entries_after_probe.is_empty());
+
+    // Persist content_type via companion sidecar and verify both get() and head() return it.
+    let key = ObjectKey::parse("blobs/aa/bb/doc.pdf").unwrap();
+    let payload = Bytes::from_static(b"%PDF-1.7");
+    let meta = storage
+        .put(
+            &key,
+            payload.clone(),
+            PutOptions::new().with_content_type("application/pdf"),
+        )
+        .await
+        .expect("put with content_type");
+    assert_eq!(meta.content_type.as_deref(), Some("application/pdf"));
+
+    let head = storage.head(&key).await.expect("head");
+    assert_eq!(head.content_type.as_deref(), Some("application/pdf"));
+    assert_eq!(head.size, payload.len() as u64);
+
+    let got = storage.get(&key, None).await.expect("get");
+    assert_eq!(got.meta.content_type.as_deref(), Some("application/pdf"));
+    assert_eq!(got.bytes, payload);
+
+    // Sidecar must never leak into prefix listings.
+    let listed = storage
+        .list_prefix(&ListObjectsOptions::new())
+        .await
+        .expect("list");
+    assert_eq!(listed.objects.len(), 1);
+    assert_eq!(listed.objects[0].key, key);
+    assert_eq!(listed.skipped_invalid_keys, 0);
+
+    // Overwriting with content_type: None clears old persisted content_type.
+    storage
+        .put(&key, Bytes::from_static(b"plain"), PutOptions::new())
+        .await
+        .expect("overwrite without ct");
+    assert_eq!(storage.head(&key).await.expect("head2").content_type, None);
+    assert_eq!(
+        storage
+            .get(&key, None)
+            .await
+            .expect("get2")
+            .meta
+            .content_type,
+        None
+    );
+
+    // Deleting removes the object, sidecar, and all empty intermediate shard directories
+    // while keeping root_dir intact.
+    storage
+        .put(
+            &key,
+            Bytes::from_static(b"with-ct"),
+            PutOptions::new().with_content_type("text/plain"),
+        )
+        .await
+        .expect("put again");
+    storage.delete(&key).await.expect("delete");
+    assert!(storage.root_dir().exists());
+    assert!(!storage.root_dir().join("blobs").exists());
+}
+
+#[tokio::test]
+async fn local_fs_lexicographic_dir_pruning_cursor_and_tolerant_external_keys() {
+    let tmp = TestTempDir::new("lex-cursor");
+    let storage = LocalFsStorage::new(LocalFsConfig::new(tmp.path())).expect("init");
+
+    // Deliberately interleave files and directories whose ASCII order around '/' (0x2F)
+    // requires `"a-file" < "a.txt" < "a/1.bin" < "a/2.bin" < "a0.bin" < "b/1.bin"`.
+    let expected_order = ["a-file", "a.txt", "a/1.bin", "a/2.bin", "a0.bin", "b/1.bin"];
+    for k in expected_order.iter().rev() {
+        storage
+            .put(
+                &ObjectKey::parse(k).unwrap(),
+                Bytes::from_static(b"x"),
+                PutOptions::new(),
+            )
+            .await
+            .expect("put");
+    }
+
+    // Plant an external unparseable filename (space in name) that must be skipped gracefully.
+    fs::write(storage.root_dir().join("a/bad external file.txt"), b"ext").unwrap();
+
+    // Paginate 2 keys at a time across the entire set.
+    let mut collected = Vec::new();
+    let mut skipped_total = 0_usize;
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut opts = ListObjectsOptions::new().with_max_keys(2);
+        if let Some(tok) = cursor.take() {
+            opts = opts.with_continuation_token(tok);
+        }
+        let page = storage.list_prefix(&opts).await.expect("page");
+        skipped_total += page.skipped_invalid_keys;
+        for obj in page.objects {
+            collected.push(obj.key.as_str().to_owned());
+        }
+        if page.is_truncated {
+            cursor = page.next_continuation_token;
+            assert!(cursor.is_some());
+        } else {
+            assert!(page.next_continuation_token.is_none());
+            break;
+        }
+    }
+
+    let expected_vec: Vec<String> = expected_order.iter().map(|s| (*s).to_owned()).collect();
+    assert_eq!(collected, expected_vec);
+    assert_eq!(skipped_total, 1);
+}
+
+#[tokio::test]
+async fn local_fs_streaming_put_and_get_enforce_bounds_sha256_and_cancel_safety() {
+    use crate::byte_stream_from_chunks;
+
+    let tmp = TestTempDir::new("streaming");
+    let storage = LocalFsStorage::new(
+        LocalFsConfig::new(tmp.path())
+            .with_max_object_bytes(1024)
+            .with_concurrency(StorageConcurrency::new(2, 2)),
+    )
+    .expect("init");
+
+    let key = ObjectKey::parse("streams/report.txt").unwrap();
+    let full = b"chunk-one-and-chunk-two-and-chunk-three";
+    let expected_digest = Sha256Digest::of_bytes(full);
+
+    let meta = storage
+        .put_stream(
+            &key,
+            byte_stream_from_chunks([
+                Ok(Bytes::from_static(b"chunk-one-")),
+                Ok(Bytes::from_static(b"and-chunk-two-")),
+                Ok(Bytes::from_static(b"and-chunk-three")),
+            ]),
+            PutOptions::new()
+                .with_content_type("text/plain")
+                .with_expected_sha256(expected_digest),
+        )
+        .await
+        .expect("put_stream");
+    assert_eq!(meta.size, full.len() as u64);
+    assert_eq!(meta.sha256, Some(expected_digest));
+    assert_eq!(meta.content_type.as_deref(), Some("text/plain"));
+
+    let stream = storage.get_stream(&key).await.expect("get_stream");
+    assert_eq!(stream.meta().content_type.as_deref(), Some("text/plain"));
+    assert_eq!(stream.meta().size, full.len() as u64);
+    let collected = stream
+        .collect_bytes(Some(expected_digest))
+        .await
+        .expect("collect_bytes");
+    assert_eq!(collected.bytes.as_ref(), full);
+
+    // Oversize stream fails closed without committing.
+    let big_key = ObjectKey::parse("streams/too-big.bin").unwrap();
+    let err = storage
+        .put_stream(
+            &big_key,
+            byte_stream_from_chunks([
+                Ok(Bytes::from(vec![b'a'; 600])),
+                Ok(Bytes::from(vec![b'b'; 600])),
+            ]),
+            PutOptions::new(),
+        )
+        .await
+        .expect_err("must reject oversize stream");
+    assert!(matches!(
+        err,
+        StorageError::ObjectTooLarge { max_bytes: 1024 }
+    ));
+    assert!(matches!(
+        storage.head(&big_key).await,
+        Err(StorageError::NotFound)
+    ));
+
+    // Mid-stream error aborts without committing or leaving temp files.
+    let err_key = ObjectKey::parse("streams/aborted.bin").unwrap();
+    let err = storage
+        .put_stream(
+            &err_key,
+            byte_stream_from_chunks([
+                Ok(Bytes::from_static(b"partial")),
+                Err(StorageError::Transport("upstream dropped".into())),
+            ]),
+            PutOptions::new(),
+        )
+        .await
+        .expect_err("must fail on stream error");
+    assert!(matches!(err, StorageError::Transport(_)));
+    assert!(matches!(
+        storage.head(&err_key).await,
+        Err(StorageError::NotFound)
+    ));
+}

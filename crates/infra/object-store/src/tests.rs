@@ -92,7 +92,9 @@ fn presign_put_produces_deterministic_aws_sigv4_query() {
     assert_eq!(url1, url2);
 
     let raw = url1.expose_url();
-    assert!(raw.starts_with("https://oss.example.com/sessions/sess-100/highlights/hl-0001.mp4?"));
+    assert!(raw.starts_with(
+        "https://oss.example.com/media-bucket/sessions/sess-100/highlights/hl-0001.mp4?"
+    ));
     assert!(raw.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
     assert!(
         raw.contains("X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20240229%2Fauto%2Fs3%2Faws4_request")
@@ -789,5 +791,54 @@ fn presign_preserves_encoded_query_sort_duplicate_headers_and_session_token() {
         &X-Amz-Security-Token=oej5cie4uctureturdtuc5dctd\
         &X-Amz-SignedHeaders=host\
         &X-Amz-Signature=bf77b83a7135594046c90a7e7e10cf1a4c8f8ecc1d541d0f42bea6b7670870c7"
+    );
+}
+
+#[test]
+fn auto_addressing_regression_minio_loopback_aws_and_r2() {
+    let presign = |endpoint: &str, bucket: &str| {
+        presign_url_unix(&PresignRequestUnixParams {
+            method: SigV4Method::Get,
+            endpoint_base_url: endpoint,
+            bucket,
+            object_key: "blobs/item.bin",
+            region: "us-east-1",
+            access_key_id: AWS_AK,
+            secret_access_key: AWS_SK,
+            session_token: None,
+            addressing_style: S3AddressingStyle::Auto,
+            content_type: None,
+            extra_headers: &[],
+            extra_query_params: &[],
+            expires_in_secs: 300,
+            now_unix_secs: AWS_2013_05_24_TS,
+        })
+        .expect("presign")
+        .into_url()
+    };
+
+    assert!(
+        presign("https://minio.internal:9000", "uploads")
+            .starts_with("https://minio.internal:9000/uploads/blobs/item.bin?")
+    );
+    assert!(
+        presign("http://127.0.0.1:9000", "uploads")
+            .starts_with("http://127.0.0.1:9000/uploads/blobs/item.bin?")
+    );
+    assert!(
+        presign("https://uploads.s3.us-east-1.amazonaws.com", "uploads")
+            .starts_with("https://uploads.s3.us-east-1.amazonaws.com/blobs/item.bin?")
+    );
+    assert!(
+        presign("https://s3.us-east-1.amazonaws.com", "uploads")
+            .starts_with("https://s3.us-east-1.amazonaws.com/uploads/blobs/item.bin?")
+    );
+    assert!(
+        presign("https://acct.r2.cloudflarestorage.com", "uploads")
+            .starts_with("https://acct.r2.cloudflarestorage.com/uploads/blobs/item.bin?")
+    );
+    assert!(
+        presign("https://uploads.acct.r2.cloudflarestorage.com", "uploads")
+            .starts_with("https://uploads.acct.r2.cloudflarestorage.com/blobs/item.bin?")
     );
 }

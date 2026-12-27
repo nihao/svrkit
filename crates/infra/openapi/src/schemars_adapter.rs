@@ -1,6 +1,6 @@
 //! Real `schemars` 0.8 schema normalization helpers targeting OpenAPI 3.1 (JSON Schema 2020-12).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use schemars::r#gen::{SchemaGenerator, SchemaSettings};
@@ -70,8 +70,10 @@ pub fn normalize_schema_for<T: JsonSchema>()
 ///
 /// Transformations performed:
 /// - Strips Draft-07 / OAS 3.0 `$schema` keywords
-/// - Extracts top-level `definitions` / `$defs` into `bundle.definitions`
-/// - Rewrites `#/definitions/...` and `#/$defs/...` references to `#/components/schemas/...`
+/// - Recursively traverses the entire schema tree to extract and hoist ALL top-level and nested
+///   `definitions` / `$defs` maps into `bundle.definitions`
+/// - Rewrites `#/definitions/...`, `#/$defs/...`, and nested `#/.../$defs/...` /
+///   `#/.../definitions/...` references to `#/components/schemas/...`
 /// - Converts OAS 3.0 `nullable: true` into OpenAPI 3.1 nullable `type` arrays or `anyOf`
 /// - Converts Draft-07 tuple `items: [...]` (+ `additionalItems`) into JSON Schema 2020-12 `prefixItems`
 /// - Canonicalizes all nested object key ordering deterministically
@@ -79,34 +81,37 @@ pub fn normalize_root_schema(
     root: &RootSchema,
 ) -> Result<NormalizedSchemarsBundle, SchemarsNormalizeError> {
     let mut root_val = serde_json::to_value(root)?;
-    let Some(root_obj) = root_val.as_object_mut() else {
+    let Some(root_obj) = root_val.as_object() else {
         return Err(SchemarsNormalizeError::RootNotObject);
     };
 
-    root_obj.remove("$schema");
     let root_name = root_obj
         .get("title")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(ToOwned::to_owned);
 
-    let mut definitions = BTreeMap::new();
-    for def_key in ["definitions", "$defs"] {
-        if let Some(Value::Object(defs)) = root_obj.remove(def_key) {
-            for (name, mut schema) in defs {
-                normalize_schema_value(&mut schema);
-                let canonical = canonicalize_value(&schema);
-                if let Some(existing) = definitions.get(&name)
-                    && to_canonical_json(existing)? != to_canonical_json(&canonical)?
-                {
-                    return Err(SchemarsNormalizeError::ConflictingSchema { name });
-                }
-                definitions.insert(name, canonical);
-            }
+    // Phase 1: Recursively extract ALL top-level and nested `definitions` / `$defs` maps first.
+    let mut raw_defs: Vec<(String, Value)> = Vec::new();
+    hoist_nested_definitions(&mut root_val, &mut raw_defs);
+
+    let hoisted_names: BTreeSet<String> = raw_defs.iter().map(|(n, _)| n.clone()).collect();
+
+    // Phase 2: Normalize every hoisted definition and rewrite all `$ref` pointers.
+    let mut definitions: BTreeMap<String, Value> = BTreeMap::new();
+    for (name, mut schema) in raw_defs {
+        normalize_schema_value(&mut schema, &hoisted_names);
+        let canonical = canonicalize_value(&schema);
+        if let Some(existing) = definitions.get(&name)
+            && to_canonical_json(existing)? != to_canonical_json(&canonical)?
+        {
+            return Err(SchemarsNormalizeError::ConflictingSchema { name });
         }
+        definitions.insert(name, canonical);
     }
 
-    normalize_schema_value(&mut root_val);
+    // Phase 3: Normalize the root schema itself after all nested defs are hoisted.
+    normalize_schema_value(&mut root_val, &hoisted_names);
     let root_schema = canonicalize_value(&root_val);
 
     Ok(NormalizedSchemarsBundle {
@@ -210,11 +215,83 @@ pub fn insert_normalized_schemas(
     Ok(())
 }
 
-fn normalize_schema_value(value: &mut Value) {
+/// Recursively extracts ALL `definitions` and `$defs` maps anywhere inside a schema tree
+/// (including nested sub-schemas under `properties`, `items`, `allOf`/`anyOf`/`oneOf`, or
+/// definitions inside definitions), leaving raw literal keywords untouched.
+fn hoist_nested_definitions(value: &mut Value, out: &mut Vec<(String, Value)>) {
     match value {
         Value::Array(items) => {
             for item in items {
-                normalize_schema_value(item);
+                hoist_nested_definitions(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for def_key in ["definitions", "$defs"] {
+                if let Some(Value::Object(defs)) = map.remove(def_key) {
+                    for (name, mut sub_schema) in defs {
+                        hoist_nested_definitions(&mut sub_schema, out);
+                        out.push((name, sub_schema));
+                    }
+                }
+            }
+
+            for (key, child) in map.iter_mut() {
+                if matches!(
+                    key.as_str(),
+                    "example" | "examples" | "const" | "default" | "enum"
+                ) {
+                    continue;
+                }
+                if matches!(
+                    key.as_str(),
+                    "properties" | "patternProperties" | "dependentSchemas"
+                ) {
+                    if let Value::Object(inner) = child {
+                        for prop_schema in inner.values_mut() {
+                            hoist_nested_definitions(prop_schema, out);
+                        }
+                    }
+                    continue;
+                }
+                hoist_nested_definitions(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_definition_ref(ref_str: &mut String, hoisted_names: &BTreeSet<String>) {
+    if !ref_str.starts_with("#/") {
+        return;
+    }
+
+    // Check the rightmost `/$defs/` or `/definitions/` segment first so nested pointers such as
+    // `#/definitions/Wrapper/definitions/DeepItem` or `#/properties/payload/$defs/NestedLeaf`
+    // rewrite cleanly to `#/components/schemas/<HoistedName>`.
+    let mut best: Option<(usize, &str)> = None;
+    for marker in ["/$defs/", "/definitions/"] {
+        if let Some(pos) = ref_str.rfind(marker)
+            && let Some(tail) = ref_str.get(pos + marker.len()..)
+            && !tail.is_empty()
+            && best.is_none_or(|(best_pos, _)| pos > best_pos)
+        {
+            best = Some((pos, tail));
+        }
+    }
+
+    if let Some((pos, tail)) = best {
+        let top_name = tail.split('/').next().unwrap_or("");
+        if pos == 1 || hoisted_names.contains(top_name) {
+            *ref_str = format!("#/components/schemas/{tail}");
+        }
+    }
+}
+
+fn normalize_schema_value(value: &mut Value, hoisted_names: &BTreeSet<String>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                normalize_schema_value(item, hoisted_names);
             }
         }
         Value::Object(map) => {
@@ -222,11 +299,7 @@ fn normalize_schema_value(value: &mut Value) {
 
             // Rewrite local definition pointers to OpenAPI 3.1 component schema pointers.
             if let Some(Value::String(ref_str)) = map.get_mut("$ref") {
-                if let Some(rest) = ref_str.strip_prefix("#/definitions/") {
-                    *ref_str = format!("#/components/schemas/{rest}");
-                } else if let Some(rest) = ref_str.strip_prefix("#/$defs/") {
-                    *ref_str = format!("#/components/schemas/{rest}");
-                }
+                rewrite_definition_ref(ref_str, hoisted_names);
             }
 
             // Convert Draft-07 tuple `items: [...]` + `additionalItems` -> 2020-12 `prefixItems`.
@@ -241,7 +314,10 @@ fn normalize_schema_value(value: &mut Value) {
 
             // Normalize children first (handling keyed maps like `properties` cleanly).
             for (key, child) in map.iter_mut() {
-                if matches!(key.as_str(), "example" | "const" | "default" | "enum") {
+                if matches!(
+                    key.as_str(),
+                    "example" | "examples" | "const" | "default" | "enum"
+                ) {
                     continue;
                 }
                 if matches!(
@@ -250,12 +326,12 @@ fn normalize_schema_value(value: &mut Value) {
                 ) {
                     if let Value::Object(inner) = child {
                         for prop_schema in inner.values_mut() {
-                            normalize_schema_value(prop_schema);
+                            normalize_schema_value(prop_schema, hoisted_names);
                         }
                     }
                     continue;
                 }
-                normalize_schema_value(child);
+                normalize_schema_value(child, hoisted_names);
             }
 
             // Convert OAS 3.0 `nullable: true` -> OpenAPI 3.1 JSON Schema 2020-12 nullability.

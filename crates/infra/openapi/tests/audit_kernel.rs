@@ -967,3 +967,216 @@ fn semantic_module_exports_match_root_reexports() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn example_object_value_dollar_ref_is_not_treated_as_openapi_reference() {
+    let doc = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Examples API", "version": "1.0.0" },
+        "components": {
+            "examples": {
+                "SharedJsonSchemaExample": {
+                    "summary": "Embedded JSON Schema payload with external $ref literal",
+                    "value": {
+                        "$ref": "https://example.com/external",
+                        "nested": [{ "$ref": "#/components/schemas/NotARealTarget" }]
+                    }
+                }
+            }
+        },
+        "paths": {
+            "/schemas": {
+                "get": {
+                    "operationId": "getSchemaExample",
+                    "responses": {
+                        "200": {
+                            "description": "ok",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "examples": [
+                                            { "$ref": "https://example.com/external" }
+                                        ]
+                                    },
+                                    "examples": {
+                                        "inlineSchemaPayload": {
+                                            "summary": "JSON Schema sample",
+                                            "value": { "$ref": "https://example.com/external" }
+                                        },
+                                        "sharedRef": {
+                                            "$ref": "#/components/examples/SharedJsonSchemaExample"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    audit_openapi_31(&doc)
+        .expect("$ref inside ExampleObject.value or JSON Schema examples[] must not fail audit");
+
+    // Real dangling ReferenceObject under `examples.<name>.$ref` must still be caught!
+    let mut broken = doc;
+    broken["paths"]["/schemas"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]
+        ["brokenRef"] = json!({ "$ref": "#/components/examples/DoesNotExist" });
+    let err = audit_openapi_31(&broken).expect_err("dangling example $ref must still fail");
+    assert!(err.issues().iter().any(|i| matches!(
+        i,
+        OpenApiAuditIssue::DanglingRef { reference, .. }
+            if reference == "#/components/examples/DoesNotExist"
+    )));
+}
+
+#[test]
+fn security_closure_resolves_path_item_refs_detects_cycles_and_audits_oas32_query_and_additional_ops()
+ {
+    // 1. PathItem `$ref` into `#/components/pathItems/...`, plus OAS 3.2 `query` & `additionalOperations`.
+    let doc = json!({
+        "openapi": "3.2.0",
+        "info": { "title": "OAS 3.2 Sec API", "version": "1.0.0" },
+        "security": [{ "bearerAuth": [] }],
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": { "type": "http", "scheme": "bearer" }
+            },
+            "pathItems": {
+                "SharedLeaf": {
+                    "get": {
+                        "operationId": "sharedPublicGet",
+                        "security": [],
+                        "responses": { "200": { "description": "ok" } }
+                    },
+                    "query": {
+                        "operationId": "sharedPublicQuery",
+                        "security": [],
+                        "responses": { "200": { "description": "ok" } }
+                    },
+                    "additionalOperations": {
+                        "PROPFIND": {
+                            "operationId": "sharedPublicPropfind",
+                            "security": [],
+                            "responses": { "207": { "description": "multi-status" } }
+                        },
+                        "LOCK": {
+                            "operationId": "sharedProtectedLock",
+                            "responses": { "200": { "description": "locked" } }
+                        }
+                    }
+                },
+                "SharedAlias": {
+                    "$ref": "#/components/pathItems/SharedLeaf"
+                }
+            }
+        },
+        "paths": {
+            "/dav": {
+                "$ref": "#/components/pathItems/SharedAlias"
+            }
+        }
+    });
+
+    // Without allowlist: GET, QUERY, and PROPFIND behind PathItem $ref must ALL be caught!
+    let err = audit_security_closure(&doc, &[]).expect_err("unprotected ops behind $ref must fail");
+    assert!(
+        err.issues()
+            .contains(&SecurityAuditIssue::UnprotectedOperation {
+                path: "/dav".to_owned(),
+                method: OpenApiHttpMethod::Get,
+                reason: AnonymousAccessReason::ExplicitEmptySecurity,
+            })
+    );
+    assert!(
+        err.issues()
+            .contains(&SecurityAuditIssue::UnprotectedOperation {
+                path: "/dav".to_owned(),
+                method: OpenApiHttpMethod::Query,
+                reason: AnonymousAccessReason::ExplicitEmptySecurity,
+            })
+    );
+    assert!(
+        err.issues()
+            .contains(&SecurityAuditIssue::UnprotectedAdditionalOperation {
+                path: "/dav".to_owned(),
+                method: "PROPFIND".to_owned(),
+                reason: AnonymousAccessReason::ExplicitEmptySecurity,
+            })
+    );
+
+    // With exact allowlist covering GET, QUERY, and PROPFIND: passes!
+    let allowlist = [
+        PublicOpenApiPath::new("GET", "/dav").expect("valid"),
+        PublicOpenApiPath::new("QUERY", "/dav").expect("valid"),
+        PublicOpenApiPath::additional("PROPFIND", "/dav").expect("valid"),
+    ];
+    audit_security_closure(&doc, &allowlist)
+        .expect("allowlisted PathItem $ref + QUERY + additionalOperations must pass");
+
+    // Allowlisting protected `LOCK` or nonexistent `PURGE` fails as redundant!
+    let redundant = [
+        PublicOpenApiPath::new("GET", "/dav").expect("valid"),
+        PublicOpenApiPath::new("QUERY", "/dav").expect("valid"),
+        PublicOpenApiPath::additional("PROPFIND", "/dav").expect("valid"),
+        PublicOpenApiPath::additional("LOCK", "/dav").expect("valid"),
+        PublicOpenApiPath::additional("PURGE", "/dav").expect("valid"),
+    ];
+    let err = audit_security_closure(&doc, &redundant).expect_err("redundant entries must fail");
+    assert!(
+        err.issues()
+            .contains(&SecurityAuditIssue::PublicAdditionalPathIsProtected {
+                path: "/dav".to_owned(),
+                method: "LOCK".to_owned(),
+            })
+    );
+    assert!(
+        err.issues()
+            .contains(&SecurityAuditIssue::PublicAdditionalPathNotFound {
+                path: "/dav".to_owned(),
+                method: "PURGE".to_owned(),
+            })
+    );
+
+    // 2. Cyclic PathItem `$ref` fails closed instead of looping forever.
+    let cyclic = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Cyclic", "version": "1.0.0" },
+        "components": {
+            "pathItems": {
+                "A": { "$ref": "#/components/pathItems/B" },
+                "B": { "$ref": "#/components/pathItems/A" }
+            }
+        },
+        "paths": {
+            "/loop": { "$ref": "#/components/pathItems/A" }
+        }
+    });
+    let cyclic_err =
+        audit_security_closure(&cyclic, &[]).expect_err("cyclic pathItem $ref must fail closed");
+    assert!(cyclic_err.issues().iter().any(|i| matches!(
+        i,
+        SecurityAuditIssue::InvalidPathItemRef { path, reason }
+            if path == "/loop" && reason.contains("cyclic")
+    )));
+}
+
+#[test]
+fn openapi_audit_policy_getters_reflect_builder_configuration() {
+    let policy = OpenApiAuditPolicy::strict()
+        .with_kebab_case_exempt_path("/.well-known/jwks.json")
+        .with_orphan_schema_check(false)
+        .with_allow_external_refs(true)
+        .with_forbid_untyped_object_schemas(true);
+    assert!(policy.require_kebab_case_paths());
+    assert!(
+        policy
+            .kebab_case_exempt_paths()
+            .contains("/.well-known/jwks.json")
+    );
+    assert!(!policy.check_orphan_schemas());
+    assert!(policy.allow_external_refs());
+    assert!(policy.forbid_untyped_object_schemas());
+}

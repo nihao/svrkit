@@ -1,9 +1,10 @@
-//! Optional Axum Scalar API Reference UI routes (zero dependency on `svrkit-server`).
+//! Optional offline CSP-safe Axum Scalar API Reference UI routes (zero public CDN default,
+//! zero inline `<script>` execution, zero dependency on `svrkit-server`).
 
 use axum::Router;
 use axum::body::Bytes;
 use axum::http::StatusCode;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
+use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderValue};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use serde_json::{Map, Value};
@@ -15,8 +16,8 @@ use crate::axum_route::{
 use crate::canonical_json::to_canonical_json;
 use crate::model::{OpenApiAuditError, OpenApiAuditPolicy};
 
-/// Default Scalar browser bundle CDN URL.
-pub const DEFAULT_SCALAR_CDN_URL: &str = "https://cdn.jsdelivr.net/npm/@scalar/api-reference";
+/// Default self-hosted root-relative path for the Scalar browser bundle (offline, CSP `script-src 'self'`).
+pub const DEFAULT_SCALAR_SCRIPT_URL: &str = "/_openapi/scalar.js";
 
 /// Default HTML document title for Scalar API Reference pages.
 pub const DEFAULT_SCALAR_TITLE: &str = "API Reference";
@@ -24,7 +25,7 @@ pub const DEFAULT_SCALAR_TITLE: &str = "API Reference";
 /// Configuration or route mounting error for Scalar UI endpoints.
 #[derive(Debug, Error)]
 pub enum ScalarConfigError {
-    /// Provided URL or mount path is empty or contains invalid characters.
+    /// Provided URL or mount path is empty, unsafe, or contains invalid characters.
     #[error("invalid Scalar {field} `{value}`: {reason}")]
     InvalidSetting {
         field: &'static str,
@@ -45,25 +46,31 @@ pub enum ScalarConfigError {
     Serialize(#[from] serde_json::Error),
 }
 
-/// Data configuration for mounting a Scalar API Reference UI endpoint.
+/// Encapsulated configuration for mounting a CSP-safe Scalar API Reference UI endpoint.
+///
+/// Defaults to [`DEFAULT_SCALAR_SCRIPT_URL`] (`/_openapi/scalar.js`) with zero external CDN
+/// dependency and zero inline `<script>` execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScalarConfig {
     title: String,
     spec_url: String,
-    cdn_url: String,
+    script_url: String,
     theme: Option<String>,
     custom_configuration: Option<Value>,
 }
 
 impl ScalarConfig {
     /// Creates a validated [`ScalarConfig`] pointing at `spec_url` (for example `"/openapi.json"`).
+    ///
+    /// `spec_url` must be a safe root-relative path starting with `/` (never `//`) or an explicit
+    /// `https://` URL.
     pub fn new(spec_url: impl AsRef<str>) -> Result<Self, ScalarConfigError> {
         let raw = spec_url.as_ref();
         validate_safe_url_or_path("spec_url", raw)?;
         Ok(Self {
             title: DEFAULT_SCALAR_TITLE.to_owned(),
             spec_url: raw.to_owned(),
-            cdn_url: DEFAULT_SCALAR_CDN_URL.to_owned(),
+            script_url: DEFAULT_SCALAR_SCRIPT_URL.to_owned(),
             theme: None,
             custom_configuration: None,
         })
@@ -76,11 +83,15 @@ impl ScalarConfig {
         self
     }
 
-    /// Overrides the Scalar JavaScript bundle URL (e.g. for self-hosted assets).
-    pub fn with_cdn_url(mut self, cdn_url: impl AsRef<str>) -> Result<Self, ScalarConfigError> {
-        let raw = cdn_url.as_ref();
-        validate_safe_url_or_path("cdn_url", raw)?;
-        self.cdn_url = raw.to_owned();
+    /// Overrides the Scalar JavaScript bundle URL (must be a safe root-relative path starting with
+    /// `/` — never `//` — or an explicit `https://` URL).
+    pub fn with_script_url(
+        mut self,
+        script_url: impl AsRef<str>,
+    ) -> Result<Self, ScalarConfigError> {
+        let raw = script_url.as_ref();
+        validate_safe_url_or_path("script_url", raw)?;
+        self.script_url = raw.to_owned();
         Ok(self)
     }
 
@@ -114,15 +125,26 @@ impl ScalarConfig {
 
     /// Returns the configured Scalar script URL.
     #[must_use]
-    pub fn cdn_url(&self) -> &str {
-        &self.cdn_url
+    pub fn script_url(&self) -> &str {
+        &self.script_url
+    }
+
+    /// Returns the optional Scalar theme name.
+    #[must_use]
+    pub fn theme(&self) -> Option<&str> {
+        self.theme.as_deref()
+    }
+
+    /// Returns the optional custom Scalar configuration JSON object.
+    #[must_use]
+    pub const fn configuration(&self) -> Option<&Value> {
+        self.custom_configuration.as_ref()
     }
 }
 
-/// Renders a self-contained HTML5 page that mounts Scalar API Reference for `config`.
-///
-/// Escapes HTML entities in title/attributes and escapes `</` sequences inside inline JSON so
-/// untrusted configuration strings cannot break out of `<script>` tags.
+/// Renders a CSP-compliant HTML5 page (`script-src 'self'`, zero inline `<script>` execution)
+/// that mounts Scalar API Reference using declarative `data-url` and `data-configuration`
+/// attributes on a single external `<script src="...">` tag.
 pub fn render_scalar_html(config: &ScalarConfig) -> Result<String, ScalarConfigError> {
     let mut scalar_opts = match &config.custom_configuration {
         Some(Value::Object(map)) => map.clone(),
@@ -135,9 +157,9 @@ pub fn render_scalar_html(config: &ScalarConfig) -> Result<String, ScalarConfigE
     }
 
     let opts_json = to_canonical_json(&Value::Object(scalar_opts))?;
-    let safe_opts_json = escape_inline_script_json(&opts_json);
+    let safe_opts_attr = escape_html(&opts_json);
     let safe_title = escape_html(&config.title);
-    let safe_cdn = escape_html(&config.cdn_url);
+    let safe_script_url = escape_html(&config.script_url);
     let safe_spec_url = escape_html(&config.spec_url);
 
     Ok(format!(
@@ -149,18 +171,14 @@ pub fn render_scalar_html(config: &ScalarConfig) -> Result<String, ScalarConfigE
   <title>{safe_title}</title>
 </head>
 <body>
-  <script id="api-reference" data-url="{safe_spec_url}"></script>
-  <script>
-    document.getElementById('api-reference').dataset.configuration = JSON.stringify({safe_opts_json});
-  </script>
-  <script src="{safe_cdn}"></script>
+  <script id="api-reference" data-url="{safe_spec_url}" data-configuration="{safe_opts_attr}" src="{safe_script_url}"></script>
 </body>
 </html>
 "#
     ))
 }
 
-/// Creates an Axum [`Router`] serving only the Scalar UI HTML page at `docs_path`.
+/// Creates an Axum [`Router`] serving only the CSP-compliant Scalar UI HTML page at `docs_path`.
 ///
 /// Generic over application state `S` so it merges directly into stateful or stateless Axum routers
 /// without depending on `svrkit-server`.
@@ -172,12 +190,14 @@ where
     S: Clone + Send + Sync + 'static,
 {
     validate_route_path("docs_path", docs_path)?;
+    let csp = build_csp_header(&config);
     let html = Bytes::from(render_scalar_html(&config)?);
     Ok(Router::new().route(
         docs_path,
         get(move || {
             let html = html.clone();
-            async move { html_response(html) }
+            let csp = csp.clone();
+            async move { html_response(html, csp) }
         }),
     ))
 }
@@ -185,7 +205,7 @@ where
 /// Creates an Axum [`Router`] serving BOTH:
 /// - `GET {spec_path}` returning deterministic canonical OpenAPI JSON (`application/json`),
 ///   audited once at assembly time with [`crate::audit_openapi_31`]
-/// - `GET {docs_path}` returning the Scalar UI HTML page (`text/html`)
+/// - `GET {docs_path}` returning the CSP-compliant Scalar UI HTML page (`text/html`)
 pub fn scalar_docs_router<S>(
     docs_path: &str,
     spec_path: &str,
@@ -239,7 +259,35 @@ where
     Ok(ui_router.merge(spec_router))
 }
 
-fn html_response(body: Bytes) -> impl IntoResponse {
+fn build_csp_header(config: &ScalarConfig) -> HeaderValue {
+    let script_src = match extract_https_origin(&config.script_url) {
+        Some(origin) => format!("'self' {origin}"),
+        None => "'self'".to_owned(),
+    };
+    let connect_src = match extract_https_origin(&config.spec_url) {
+        Some(origin) => format!("'self' {origin}"),
+        None => "'self'".to_owned(),
+    };
+    let raw = format!(
+        "default-src 'self'; script-src {script_src}; connect-src {connect_src}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    );
+    HeaderValue::from_str(&raw).unwrap_or_else(|_| {
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        )
+    })
+}
+
+fn extract_https_origin(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!("https://{authority}"))
+}
+
+fn html_response(body: Bytes, csp: HeaderValue) -> impl IntoResponse {
     (
         StatusCode::OK,
         [
@@ -249,6 +297,7 @@ fn html_response(body: Bytes) -> impl IntoResponse {
             ),
             (CACHE_CONTROL, HeaderValue::from_static("no-store")),
             (HEADER_NOSNIFF, HeaderValue::from_static("nosniff")),
+            (CONTENT_SECURITY_POLICY, csp),
         ],
         body,
     )
@@ -262,22 +311,59 @@ fn validate_route_path(field: &'static str, path: &str) -> Result<(), ScalarConf
     })
 }
 
+/// Strictly allows ONLY:
+/// - Safe root-relative paths starting with `/` (never protocol-relative `//` or `/\`)
+/// - Explicit `https://` URLs with a valid non-empty authority (no userinfo)
+///
+/// Unconditionally rejects `javascript:`, `data:`, `vbscript:`, `http:`, protocol-relative `//`,
+/// control characters, whitespace, backslashes, quotes (`"`, `'`, `` ` ``), and `<`/`>` injection.
 fn validate_safe_url_or_path(field: &'static str, value: &str) -> Result<(), ScalarConfigError> {
-    if value.trim().is_empty() {
-        return Err(ScalarConfigError::InvalidSetting {
-            field,
-            value: value.to_owned(),
-            reason: "value must not be empty",
-        });
+    let reject = |reason: &'static str| ScalarConfigError::InvalidSetting {
+        field,
+        value: value.to_owned(),
+        reason,
+    };
+
+    if value.is_empty() || value.trim() != value {
+        return Err(reject(
+            "value must be non-empty without surrounding whitespace",
+        ));
     }
-    if value.chars().any(char::is_control) {
-        return Err(ScalarConfigError::InvalidSetting {
-            field,
-            value: value.to_owned(),
-            reason: "value must not contain control characters",
-        });
+    if value.chars().any(|c| {
+        c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '\\')
+    }) {
+        return Err(reject(
+            "value must not contain control, whitespace, quote, angle-bracket, or backslash characters",
+        ));
     }
-    Ok(())
+
+    if let Some(rest) = value.strip_prefix('/') {
+        if rest.starts_with('/') {
+            return Err(reject("protocol-relative `//` URLs are forbidden"));
+        }
+        return Ok(());
+    }
+
+    if let Some(rest) = value.strip_prefix("https://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() {
+            return Err(reject("https:// URL must contain a non-empty host"));
+        }
+        if authority.contains('@') {
+            return Err(reject("https:// URL must not contain userinfo"));
+        }
+        if !authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+        {
+            return Err(reject("https:// URL contains invalid host characters"));
+        }
+        return Ok(());
+    }
+
+    Err(reject(
+        "value must be a root-relative path starting with `/` (not `//`) or an explicit `https://` URL",
+    ))
 }
 
 fn escape_html(raw: &str) -> String {
@@ -293,10 +379,4 @@ fn escape_html(raw: &str) -> String {
         }
     }
     out
-}
-
-fn escape_inline_script_json(raw: &str) -> String {
-    raw.replace("</", "<\\/")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
 }

@@ -1,14 +1,24 @@
-//! Asynchronous [`ObjectStorage`] boundary, shared metadata/error types, content-addressed
-//! SHA-256 helpers, and [`svrkit_runtime::ReadinessRegistry`] probe integration.
+//! Asynchronous [`ObjectStorage`] boundary, bounded streaming primitives (`ObjectByteStream`,
+//! `BoxByteStream`), shared metadata/error types, single-pass content-addressed SHA-256 helpers,
+//! and [`svrkit_runtime::ReadinessRegistry`] probe integration.
 
+use std::fmt;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures_core::Stream;
+use sha2::{Digest as _, Sha256};
 use svrkit_core::BoxFuture;
 use svrkit_runtime::readiness::{ProbeSpec, ReadinessRegistrationError, ReadinessRegistry};
+#[cfg(feature = "s3")]
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
+#[cfg(feature = "local-fs")]
+use tokio::sync::mpsc;
 
 use crate::key::{ObjectKey, Sha256Digest, content_addressed_key_for_digest};
 use crate::list::{ListObjectsOptions, ListObjectsPage};
@@ -25,13 +35,14 @@ pub const DEFAULT_MAX_RANGE_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_CONCURRENT_READS: usize = 32;
 pub const DEFAULT_MAX_CONCURRENT_WRITES: usize = 16;
 
-/// Concurrency bulkhead limits for [`crate::LocalFsStorage`] and [`crate::S3Storage`].
+/// Default streaming chunk size (`64 KiB`).
+pub(crate) const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Concurrency bulkhead limits for storage providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageConcurrency {
-    /// Maximum concurrent read operations (`get`, `get_range`, `head`).
-    pub max_concurrent_reads: usize,
-    /// Maximum concurrent write operations (`put`, `delete`, temp cleanup).
-    pub max_concurrent_writes: usize,
+    max_concurrent_reads: usize,
+    max_concurrent_writes: usize,
 }
 
 impl Default for StorageConcurrency {
@@ -53,18 +64,31 @@ impl StorageConcurrency {
         }
     }
 
+    /// Maximum concurrent read operations (`get`, `get_stream`, `get_range`, `head`, `list_prefix`).
+    #[must_use]
+    pub const fn max_concurrent_reads(&self) -> usize {
+        self.max_concurrent_reads
+    }
+
+    /// Maximum concurrent write operations (`put`, `put_stream`, `delete`, temp cleanup).
+    #[must_use]
+    pub const fn max_concurrent_writes(&self) -> usize {
+        self.max_concurrent_writes
+    }
+
     pub(crate) fn clamped(self) -> Self {
         Self::new(self.max_concurrent_reads, self.max_concurrent_writes)
     }
 }
 
-/// Options supplied to [`ObjectStorage::put`].
+/// Options supplied to [`ObjectStorage::put`] and [`ObjectStorage::put_stream`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PutOptions {
-    /// Optional MIME `Content-Type` header stored on remote backends.
-    pub content_type: Option<String>,
-    /// Optional expected SHA-256 digest verified before committing the write.
-    pub expected_sha256: Option<Sha256Digest>,
+    content_type: Option<String>,
+    expected_sha256: Option<Sha256Digest>,
+    /// Internal-only precomputed digest set exclusively by [`put_content_addressed`] so backends
+    /// do not hash the same immutable [`Bytes`] payload twice.
+    precomputed_sha256: Option<Sha256Digest>,
 }
 
 impl PutOptions {
@@ -74,7 +98,7 @@ impl PutOptions {
         Self::default()
     }
 
-    /// Sets the `Content-Type` metadata for the object.
+    /// Sets the `Content-Type` metadata stored alongside the object.
     #[must_use]
     pub fn with_content_type(mut self, content_type: impl Into<String>) -> Self {
         self.content_type = Some(content_type.into());
@@ -86,6 +110,31 @@ impl PutOptions {
     pub const fn with_expected_sha256(mut self, digest: Sha256Digest) -> Self {
         self.expected_sha256 = Some(digest);
         self
+    }
+
+    /// Returns the configured MIME `Content-Type`, if any.
+    #[must_use]
+    pub fn content_type(&self) -> Option<&str> {
+        self.content_type.as_deref()
+    }
+
+    /// Returns the expected SHA-256 digest, if configured.
+    #[must_use]
+    pub const fn expected_sha256(&self) -> Option<Sha256Digest> {
+        self.expected_sha256
+    }
+
+    pub(crate) const fn with_precomputed_sha256(mut self, digest: Sha256Digest) -> Self {
+        self.precomputed_sha256 = Some(digest);
+        self
+    }
+
+    pub(crate) fn into_parts(self) -> (Option<String>, Option<Sha256Digest>, Option<Sha256Digest>) {
+        (
+            self.content_type,
+            self.expected_sha256,
+            self.precomputed_sha256,
+        )
     }
 }
 
@@ -111,6 +160,250 @@ pub struct RangeRead {
     pub bytes: Bytes,
     pub range: ByteRange,
     pub total_len: u64,
+}
+
+/// Boxed asynchronous input byte stream accepted by [`ObjectStorage::put_stream`].
+pub type BoxByteStream<'a> = Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send + 'a>>;
+
+/// Wraps an iterator of byte chunks into a [`BoxByteStream`] for [`ObjectStorage::put_stream`].
+pub fn byte_stream_from_chunks<I>(chunks: I) -> BoxByteStream<'static>
+where
+    I: IntoIterator<Item = Result<Bytes, StorageError>>,
+    I::IntoIter: Send + Unpin + 'static,
+{
+    struct IterStream<T>(T);
+
+    impl<T> Stream for IterStream<T>
+    where
+        T: Iterator<Item = Result<Bytes, StorageError>> + Unpin + Send,
+    {
+        type Item = Result<Bytes, StorageError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.0.next())
+        }
+    }
+
+    Box::pin(IterStream(chunks.into_iter()))
+}
+
+#[cfg(feature = "local-fs")]
+pub(crate) struct AbortHandleOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+#[cfg(feature = "local-fs")]
+impl AbortHandleOnDrop {
+    pub(crate) const fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+}
+
+#[cfg(feature = "local-fs")]
+impl Drop for AbortHandleOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+enum ObjectByteStreamInner {
+    #[cfg(feature = "local-fs")]
+    Channel {
+        rx: mpsc::Receiver<Result<Bytes, StorageError>>,
+        _driver: AbortHandleOnDrop,
+    },
+    #[cfg(feature = "s3")]
+    Chunked {
+        data: Bytes,
+        offset: usize,
+        _permit: Option<OwnedSemaphorePermit>,
+    },
+}
+
+/// Bounded, cancel-safe asynchronous object byte stream returned by [`ObjectStorage::get_stream`].
+///
+/// Holds the underlying backend concurrency permit (RAII) until EOF or drop.
+pub struct ObjectByteStream {
+    meta: ObjectMeta,
+    inner: ObjectByteStreamInner,
+    finished: bool,
+}
+
+impl fmt::Debug for ObjectByteStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObjectByteStream")
+            .field("meta", &self.meta)
+            .field("finished", &self.finished)
+            .finish()
+    }
+}
+
+impl ObjectByteStream {
+    #[cfg(feature = "local-fs")]
+    pub(crate) fn from_channel(
+        meta: ObjectMeta,
+        rx: mpsc::Receiver<Result<Bytes, StorageError>>,
+        driver: tokio::task::JoinHandle<()>,
+    ) -> Self {
+        Self {
+            meta,
+            inner: ObjectByteStreamInner::Channel {
+                rx,
+                _driver: AbortHandleOnDrop::new(driver),
+            },
+            finished: false,
+        }
+    }
+
+    #[cfg(feature = "s3")]
+    pub(crate) fn from_chunked_bytes(
+        meta: ObjectMeta,
+        data: Bytes,
+        permit: OwnedSemaphorePermit,
+    ) -> Self {
+        Self {
+            meta,
+            inner: ObjectByteStreamInner::Chunked {
+                data,
+                offset: 0,
+                _permit: Some(permit),
+            },
+            finished: false,
+        }
+    }
+
+    /// Returns object metadata discovered when opening the stream.
+    #[must_use]
+    pub const fn meta(&self) -> &ObjectMeta {
+        &self.meta
+    }
+
+    /// Reads the next chunk from the stream, returning `Ok(None)` at EOF.
+    pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, StorageError> {
+        if self.finished {
+            return Ok(None);
+        }
+        match &mut self.inner {
+            #[cfg(feature = "local-fs")]
+            ObjectByteStreamInner::Channel { rx, .. } => match rx.recv().await {
+                Some(Ok(chunk)) => Ok(Some(chunk)),
+                Some(Err(err)) => {
+                    self.finished = true;
+                    Err(err)
+                }
+                None => {
+                    self.finished = true;
+                    Ok(None)
+                }
+            },
+            #[cfg(feature = "s3")]
+            ObjectByteStreamInner::Chunked {
+                data,
+                offset,
+                _permit,
+            } => {
+                if *offset >= data.len() {
+                    self.finished = true;
+                    *_permit = None;
+                    return Ok(None);
+                }
+                let end = (*offset).saturating_add(STREAM_CHUNK_BYTES).min(data.len());
+                let slice = data.slice(*offset..end);
+                *offset = end;
+                if *offset >= data.len() {
+                    self.finished = true;
+                    *_permit = None;
+                }
+                Ok(Some(slice))
+            }
+        }
+    }
+
+    /// Drains the stream into [`ObjectData`], computing SHA-256 in a single incremental pass and
+    /// verifying `expected_sha256` if provided.
+    pub async fn collect_bytes(
+        mut self,
+        expected_sha256: Option<Sha256Digest>,
+    ) -> Result<ObjectData, StorageError> {
+        let mut hasher = Sha256::new();
+        let cap = usize::try_from(self.meta.size).unwrap_or(0).min(64 * 1024);
+        let mut buf = Vec::with_capacity(cap);
+
+        while let Some(chunk) = self.next_chunk().await? {
+            hasher.update(&chunk);
+            buf.extend_from_slice(&chunk);
+        }
+
+        let digest_bytes: [u8; 32] = hasher.finalize().into();
+        let actual_sha256 = Sha256Digest::from_bytes(digest_bytes);
+        if let Some(expected) = expected_sha256
+            && actual_sha256 != expected
+        {
+            return Err(StorageError::DigestMismatch {
+                expected,
+                actual: actual_sha256,
+            });
+        }
+
+        let size = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        let etag = self.meta.etag.or_else(|| Some(actual_sha256.to_hex()));
+        Ok(ObjectData {
+            bytes: Bytes::from(buf),
+            meta: ObjectMeta {
+                size,
+                sha256: Some(actual_sha256),
+                content_type: self.meta.content_type,
+                etag,
+            },
+        })
+    }
+}
+
+impl Stream for ObjectByteStream {
+    type Item = Result<Bytes, StorageError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.finished {
+            return Poll::Ready(None);
+        }
+        let _ = cx;
+        match &mut this.inner {
+            #[cfg(feature = "local-fs")]
+            ObjectByteStreamInner::Channel { rx, .. } => match rx.poll_recv(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(chunk))),
+                Poll::Ready(Some(Err(err))) => {
+                    this.finished = true;
+                    Poll::Ready(Some(Err(err)))
+                }
+                Poll::Ready(None) => {
+                    this.finished = true;
+                    Poll::Ready(None)
+                }
+            },
+            #[cfg(feature = "s3")]
+            ObjectByteStreamInner::Chunked {
+                data,
+                offset,
+                _permit,
+            } => {
+                if *offset >= data.len() {
+                    this.finished = true;
+                    *_permit = None;
+                    return Poll::Ready(None);
+                }
+                let end = (*offset).saturating_add(STREAM_CHUNK_BYTES).min(data.len());
+                let slice = data.slice(*offset..end);
+                *offset = end;
+                if *offset >= data.len() {
+                    this.finished = true;
+                    *_permit = None;
+                }
+                Poll::Ready(Some(Ok(slice)))
+            }
+        }
+    }
 }
 
 /// Errors returned by [`ObjectStorage`] backends.
@@ -224,8 +517,21 @@ impl From<StorageError> for svrkit_core::ApplicationError {
     }
 }
 
+/// Validates optional `Content-Type` metadata against header-injection control characters.
+pub(crate) fn validate_content_type(content_type: Option<&str>) -> Result<(), StorageError> {
+    if let Some(ct) = content_type
+        && (ct.trim().is_empty() || ct.len() > 256 || ct.bytes().any(|b| b < 0x20 || b == 0x7f))
+    {
+        return Err(PresignError::BadRequest(
+            "content_type must be 1..=256 printable ASCII bytes without control characters".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Primary zero-allocation RPITIT async object storage contract implemented by
-/// [`crate::LocalFsStorage`] and [`crate::S3Storage`].
+/// storage providers (`LocalFsStorage`, `S3Storage`, and [`crate::ObjectStore`]).
 pub trait ObjectStorage: Send + Sync {
     /// Stores `data` at `key`. If `options.expected_sha256` is set, verifies the digest before
     /// committing the object.
@@ -236,6 +542,15 @@ pub trait ObjectStorage: Send + Sync {
         options: PutOptions,
     ) -> impl Future<Output = Result<ObjectMeta, StorageError>> + Send + 'a;
 
+    /// Streams bounded chunks into `key`, computing SHA-256 in a single incremental pass under an
+    /// upfront write concurrency permit and enforcing `max_object_bytes`.
+    fn put_stream<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        stream: BoxByteStream<'a>,
+        options: PutOptions,
+    ) -> impl Future<Output = Result<ObjectMeta, StorageError>> + Send + 'a;
+
     /// Reads the entire object at `key` up to the backend's configured `max_object_bytes`.
     /// If `expected_sha256` is set, verifies the read bytes match before returning.
     fn get<'a>(
@@ -243,6 +558,13 @@ pub trait ObjectStorage: Send + Sync {
         key: &'a ObjectKey,
         expected_sha256: Option<Sha256Digest>,
     ) -> impl Future<Output = Result<ObjectData, StorageError>> + Send + 'a;
+
+    /// Opens a bounded asynchronous byte stream for `key`, holding an upfront read permit until
+    /// EOF or stream drop.
+    fn get_stream<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+    ) -> impl Future<Output = Result<ObjectByteStream, StorageError>> + Send + 'a;
 
     /// Reads an exact inclusive byte range from `key`.
     ///
@@ -266,7 +588,7 @@ pub trait ObjectStorage: Send + Sync {
         key: &'a ObjectKey,
     ) -> impl Future<Output = Result<(), StorageError>> + Send + 'a;
 
-    /// Lists objects matching `options.prefix` in lexicographic key order with cursor pagination.
+    /// Lists objects matching `options.prefix()` in lexicographic key order with cursor pagination.
     fn list_prefix<'a>(
         &'a self,
         options: &'a ListObjectsOptions,
@@ -285,11 +607,23 @@ pub trait DynObjectStorage: Send + Sync {
         options: PutOptions,
     ) -> BoxFuture<'a, Result<ObjectMeta, StorageError>>;
 
+    fn put_stream<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        stream: BoxByteStream<'a>,
+        options: PutOptions,
+    ) -> BoxFuture<'a, Result<ObjectMeta, StorageError>>;
+
     fn get<'a>(
         &'a self,
         key: &'a ObjectKey,
         expected_sha256: Option<Sha256Digest>,
     ) -> BoxFuture<'a, Result<ObjectData, StorageError>>;
+
+    fn get_stream<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+    ) -> BoxFuture<'a, Result<ObjectByteStream, StorageError>>;
 
     fn get_range<'a>(
         &'a self,
@@ -319,12 +653,28 @@ impl<T: ObjectStorage> DynObjectStorage for T {
         Box::pin(ObjectStorage::put(self, key, data, options))
     }
 
+    fn put_stream<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        stream: BoxByteStream<'a>,
+        options: PutOptions,
+    ) -> BoxFuture<'a, Result<ObjectMeta, StorageError>> {
+        Box::pin(ObjectStorage::put_stream(self, key, stream, options))
+    }
+
     fn get<'a>(
         &'a self,
         key: &'a ObjectKey,
         expected_sha256: Option<Sha256Digest>,
     ) -> BoxFuture<'a, Result<ObjectData, StorageError>> {
         Box::pin(ObjectStorage::get(self, key, expected_sha256))
+    }
+
+    fn get_stream<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+    ) -> BoxFuture<'a, Result<ObjectByteStream, StorageError>> {
+        Box::pin(ObjectStorage::get_stream(self, key))
     }
 
     fn get_range<'a>(
@@ -365,12 +715,28 @@ impl ObjectStorage for dyn DynObjectStorage {
         DynObjectStorage::put(self, key, data, options).await
     }
 
+    async fn put_stream<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+        stream: BoxByteStream<'a>,
+        options: PutOptions,
+    ) -> Result<ObjectMeta, StorageError> {
+        DynObjectStorage::put_stream(self, key, stream, options).await
+    }
+
     async fn get<'a>(
         &'a self,
         key: &'a ObjectKey,
         expected_sha256: Option<Sha256Digest>,
     ) -> Result<ObjectData, StorageError> {
         DynObjectStorage::get(self, key, expected_sha256).await
+    }
+
+    async fn get_stream<'a>(
+        &'a self,
+        key: &'a ObjectKey,
+    ) -> Result<ObjectByteStream, StorageError> {
+        DynObjectStorage::get_stream(self, key).await
     }
 
     async fn get_range<'a>(
@@ -415,8 +781,8 @@ pub(crate) async fn compute_sha256_offloaded(data: Bytes) -> Result<Sha256Digest
         .map_err(|_| StorageError::Cancelled)
 }
 
-/// Computes `data`'s SHA-256 digest, builds a sharded content-addressed [`ObjectKey`] under
-/// `prefix`, and stores `data` with verified SHA-256 enforcement.
+/// Computes `data`'s SHA-256 digest once, builds a sharded content-addressed [`ObjectKey`] under
+/// `prefix`, and stores `data` without computing a redundant second SHA-256 pass.
 pub async fn put_content_addressed<S: ObjectStorage + ?Sized>(
     storage: &S,
     prefix: &str,
@@ -425,7 +791,9 @@ pub async fn put_content_addressed<S: ObjectStorage + ?Sized>(
 ) -> Result<(ObjectKey, ObjectMeta), StorageError> {
     let digest = compute_sha256_offloaded(data.clone()).await?;
     let key = content_addressed_key_for_digest(prefix, &digest)?;
-    let mut options = PutOptions::new().with_expected_sha256(digest);
+    let mut options = PutOptions::new()
+        .with_expected_sha256(digest)
+        .with_precomputed_sha256(digest);
     if let Some(ct) = content_type {
         options = options.with_content_type(ct);
     }

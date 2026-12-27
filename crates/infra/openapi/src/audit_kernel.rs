@@ -206,7 +206,7 @@ fn audit_paths(
             }
         };
 
-        if policy.require_kebab_case_paths && !policy.kebab_case_exempt_paths.contains(path) {
+        if policy.require_kebab_case_paths() && !policy.kebab_case_exempt_paths().contains(path) {
             for segment in path.split('/').skip(1) {
                 if segment.is_empty() || (segment.starts_with('{') && segment.ends_with('}')) {
                     continue;
@@ -274,7 +274,7 @@ fn audit_paths(
                 }
             }
 
-            if policy.forbid_untyped_object_schemas {
+            if policy.forbid_untyped_object_schemas() {
                 check_operation_untyped_object_schemas(op_obj, path, method, issues);
             }
         }
@@ -557,6 +557,22 @@ fn collect_refs_in_value(value: &Value, pointer: &str, out: &mut Vec<FoundRef>) 
                     continue;
                 }
 
+                // Handle `examples`:
+                // - JSON Schema 2020-12 `examples: [...]` holds raw literal values -> skip.
+                // - OpenAPI `examples: { "<name>": ExampleObject | ReferenceObject }` -> validate
+                //   ReferenceObject `$ref`s while skipping raw payload data inside
+                //   `ExampleObject.value` / `dataValue` / `serializedValue`.
+                if key == "examples" {
+                    if let Value::Object(examples_map) = val {
+                        for (ex_name, ex_val) in sorted_object_entries(examples_map) {
+                            let ex_ptr =
+                                format!("{child_ptr}/{}", encode_json_pointer_token(ex_name));
+                            collect_refs_in_example_object(ex_val, &ex_ptr, out);
+                        }
+                    }
+                    continue;
+                }
+
                 // Inside keyed schema maps (`properties`, `patternProperties`, `dependentSchemas`,
                 // `$defs`, `definitions`), immediate keys are user-defined names rather than OAS keywords.
                 if matches!(
@@ -581,6 +597,27 @@ fn collect_refs_in_value(value: &Value, pointer: &str, out: &mut Vec<FoundRef>) 
             }
         }
         _ => {}
+    }
+}
+
+fn collect_refs_in_example_object(value: &Value, pointer: &str, out: &mut Vec<FoundRef>) {
+    let Some(map) = value.as_object() else {
+        return;
+    };
+    for (key, val) in sorted_object_entries(map) {
+        // Raw user example payloads inside ExampleObject must never be treated as OpenAPI `$ref`s.
+        if matches!(key, "value" | "dataValue" | "serializedValue") {
+            continue;
+        }
+        let child_ptr = format!("{pointer}/{}", encode_json_pointer_token(key));
+        if key == "$ref" {
+            out.push(FoundRef {
+                pointer: child_ptr,
+                reference: val.as_str().map(ToOwned::to_owned),
+            });
+        } else {
+            collect_refs_in_value(val, &child_ptr, out);
+        }
     }
 }
 
@@ -631,7 +668,7 @@ fn audit_refs_and_orphans(
                     });
                 }
             }
-        } else if !policy.allow_external_refs {
+        } else if !policy.allow_external_refs() {
             issues.push(OpenApiAuditIssue::InvalidRef {
                 pointer: found.pointer.clone(),
                 reference: ref_str.to_owned(),
@@ -641,7 +678,7 @@ fn audit_refs_and_orphans(
         }
     }
 
-    if !policy.check_orphan_schemas {
+    if !policy.check_orphan_schemas() {
         return;
     }
 
