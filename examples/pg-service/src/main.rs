@@ -364,56 +364,78 @@ mod tests {
     #[ignore = "requires SVRKIT_TEST_PG_URL pointing to a disposable PostgreSQL database"]
     async fn live_pg_service_idempotent_order_outbox_and_audit_end_to_end() -> Result<(), BoxError>
     {
+        use sqlx::Executor as _;
+        use svrkit_core::Clock as _;
+
         let Ok(url) = std::env::var("SVRKIT_TEST_PG_URL") else {
             return Ok(());
         };
-        let schema = PgSchema::parse("svrkit_pg_example")?;
+        let schema = PgSchema::parse(&format!(
+            "svrkit_pg_ex_{}",
+            EpochClock::system().now_micros().as_micros()
+        ))?;
+        let setup_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await?;
+        let create_sql = format!("CREATE SCHEMA {}", schema.quoted());
+        setup_pool.execute(create_sql.as_str()).await?;
+
         let now = EpochMs::from_millis(1_760_000_000_000);
         let clock = EpochClock::fixed(now);
         let rt = RuntimeScope::new();
 
-        let mut parts = assemble_service(
-            &rt,
-            &url,
-            schema,
-            b"pg-example-live-signing-key-32b!".to_vec(),
-            clock,
-        )
-        .await?;
-        let report = rt.readiness.refresh_all().await;
-        assert!(report.public.ready);
+        let test_res: Result<(), BoxError> = async {
+            let mut parts = assemble_service(
+                &rt,
+                &url,
+                schema.clone(),
+                b"pg-example-live-signing-key-32b!".to_vec(),
+                clock,
+            )
+            .await?;
+            let report = rt.readiness.refresh_all().await;
+            assert!(report.public.ready);
 
-        let codec = SignedTokenCodec::new("ORD1", b"pg-example-live-signing-key-32b!".to_vec())?;
-        let token = sign_token(&codec, "alice", now)?;
-        let client = TestClient::with_clock(parts.router, now);
+            let codec =
+                SignedTokenCodec::new("ORD1", b"pg-example-live-signing-key-32b!".to_vec())?;
+            let token = sign_token(&codec, "alice", now)?;
+            let client = TestClient::with_clock(parts.router, now);
 
-        let cmd = CreateOrderRequest {
-            sku: "SKU-LIVE-1".to_owned(),
-            amount_cents: 9_900,
-        };
-        let r1 = client
-            .post_json("/v1/orders", &cmd)?
-            .bearer(&token)
-            .idempotency_key("pg-live-key-1")
-            .send()
-            .await;
-        r1.check_status(StatusCode::CREATED)?;
-        let body1: CreateOrderResponse = r1.json()?;
-        assert!(body1.audit_seq >= 1);
+            let cmd = CreateOrderRequest {
+                sku: "SKU-LIVE-1".to_owned(),
+                amount_cents: 9_900,
+            };
+            let r1 = client
+                .post_json("/v1/orders", &cmd)?
+                .bearer(&token)
+                .idempotency_key("pg-live-key-1")
+                .send()
+                .await;
+            r1.check_status(StatusCode::CREATED)?;
+            let body1: CreateOrderResponse = r1.json()?;
+            assert!(body1.audit_seq >= 1);
 
-        let r2 = client
-            .post_json("/v1/orders", &cmd)?
-            .bearer(&token)
-            .idempotency_key("pg-live-key-1")
-            .send()
-            .await;
-        r2.check_status(StatusCode::CREATED)?;
-        assert!(r2.is_idempotency_replayed());
-        let body2: CreateOrderResponse = r2.json()?;
-        assert_eq!(body1, body2);
+            let r2 = client
+                .post_json("/v1/orders", &cmd)?
+                .bearer(&token)
+                .idempotency_key("pg-live-key-1")
+                .send()
+                .await;
+            r2.check_status(StatusCode::CREATED)?;
+            assert!(r2.is_idempotency_replayed());
+            let body2: CreateOrderResponse = r2.json()?;
+            assert_eq!(body1, body2);
 
-        rt.lifecycle.begin_shutdown();
-        let _ = parts.supervisor.join_all().await;
-        Ok(())
+            rt.lifecycle.begin_shutdown();
+            let _ = parts.supervisor.join_all().await;
+            Ok(())
+        }
+        .await;
+
+        let drop_sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", schema.quoted());
+        let _ = setup_pool.execute(drop_sql.as_str()).await;
+        setup_pool.close().await;
+        test_res
     }
 }
