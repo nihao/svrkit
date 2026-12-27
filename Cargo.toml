@@ -51,7 +51,6 @@ http-body-util = "0.1"
 httpdate = "1"
 hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "http2", "server", "server-auto", "server-graceful", "service", "tokio"] }
-jiff = { version = "1.1", default-features = false }
 oauth2 = { version = "5", default-features = false }
 percent-encoding = "2"
 pin-project-lite = "0.2"
@@ -120,11 +119,7 @@ svrkit-iam = { path = "crates/mech/iam", version = "0.7.0", default-features = f
 svrkit-kit-pg = { path = "crates/host/kit-pg", version = "0.7.0" }
 svrkit-kit-sqlite = { path = "crates/host/kit-sqlite", version = "0.7.0" }
 svrkit-ledger = { path = "crates/mech/ledger", version = "0.7.0", default-features = false }
-svrkit-llm = { path = "crates/mech/llm", version = "0.7.0", default-features = false }
-svrkit-mcp-gateway = { path = "crates/mech/mcp-gateway", version = "0.7.0", default-features = false }
 svrkit-notify = { path = "crates/mech/notify", version = "0.7.0", default-features = false }
-svrkit-notify-channels = { path = "crates/providers/notify-channels", version = "0.7.0" }
-svrkit-object-store = { path = "crates/infra/object-store", version = "0.7.0" }
 svrkit-openapi = { path = "crates/infra/openapi", version = "0.7.0" }
 svrkit-payment = { path = "crates/mech/payment", version = "0.7.0", default-features = false }
 svrkit-pg = { path = "crates/infra/pg", version = "0.7.0" }
@@ -133,7 +128,6 @@ svrkit-server = { path = "crates/host/server", version = "0.7.0" }
 svrkit-sqlite = { path = "crates/infra/sqlite", version = "0.7.0" }
 svrkit-testing = { path = "crates/host/testing", version = "0.7.0" }
 svrkit-tower = { path = "crates/infra/tower", version = "0.7.0" }
-svrkit-wechat = { path = "crates/providers/wechat", version = "0.7.0", default-features = false }
 svrkit-workflow = { path = "crates/mech/workflow", version = "0.7.0", default-features = false }
 
 [workspace.lints.rust]
