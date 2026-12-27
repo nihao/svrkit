@@ -17,8 +17,6 @@ postgres = [
     "dep:sqlx",
     "sqlx/postgres",
     "sqlx/tls-rustls-ring",
-    "sqlx/uuid",
-    "sqlx/migrate",
 ]
 outbox = ["svrkit-core/outbox", "svrkit-runtime/outbox"]
 money = ["svrkit-core/money"]
@@ -26,7 +24,7 @@ money = ["svrkit-core/money"]
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "json"], optional = true }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio"], optional = true }
 svrkit-config.workspace = true
 svrkit-core.workspace = true
 svrkit-runtime = { workspace = true, features = ["tokio"] }

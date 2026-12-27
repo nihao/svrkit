@@ -5,7 +5,7 @@
 //! roots, redirect blocking, retry disabling, and process-global `CryptoProvider` isolation stay
 //! consistent across the entire workspace.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -77,9 +77,7 @@ pub enum BoundedReadError {
 /// - Disables HTTP redirects (`reqwest::redirect::Policy::none()`).
 /// - Disables automatic retries (`reqwest::retry::never()`).
 /// - Honors `config.no_proxy`, `config.connect_timeout`, and `config.request_timeout`.
-pub fn build_hardened_reqwest_client(
-    config: &HardenedClientConfig,
-) -> Result<reqwest::Client, TransportError> {
+static HARDENED_TLS_CONFIG: LazyLock<Option<rustls::ClientConfig>> = LazyLock::new(|| {
     #[expect(
         deprecated,
         reason = "ring provider is explicitly used for portable cmake-free TLS without global CryptoProvider installation"
@@ -88,11 +86,19 @@ pub fn build_hardened_reqwest_client(
     let root_store = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+    rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|_| TransportError::TlsConfig)?
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+        .ok()
+        .map(|b| b.with_root_certificates(root_store).with_no_client_auth())
+});
+
+pub fn build_hardened_reqwest_client(
+    config: &HardenedClientConfig,
+) -> Result<reqwest::Client, TransportError> {
+    let tls_config = HARDENED_TLS_CONFIG
+        .as_ref()
+        .cloned()
+        .ok_or(TransportError::TlsConfig)?;
 
     let mut builder = reqwest::Client::builder()
         .tls_backend_preconfigured(tls_config)

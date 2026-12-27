@@ -267,12 +267,13 @@ fn next_tag_block<'a>(
     input: &'a str,
     tag: &'static str,
 ) -> Result<Option<(&'a str, &'a str)>, S3ListXmlError> {
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-
     let mut search = input;
-    while let Some(pos) = search.find(&open) {
-        let after_name = &search[pos + open.len()..];
+    while let Some(pos) = search.find('<') {
+        let after_lt = search.get(pos + 1..).unwrap_or("");
+        let Some(after_name) = after_lt.strip_prefix(tag) else {
+            search = after_lt;
+            continue;
+        };
         let Some(next_byte) = after_name.as_bytes().first() else {
             return Err(S3ListXmlError::MalformedElement(tag));
         };
@@ -283,19 +284,32 @@ fn next_tag_block<'a>(
         let Some(gt) = after_name.find('>') else {
             return Err(S3ListXmlError::MalformedElement(tag));
         };
-        let attrs = &after_name[..gt];
-        let rest_after_open = &after_name[gt + 1..];
+        let attrs = after_name.get(..gt).unwrap_or("");
+        let rest_after_open = after_name.get(gt + 1..).unwrap_or("");
         if attrs.trim_end().ends_with('/') {
             return Ok(Some(("", rest_after_open)));
         }
-        let Some(end_pos) = rest_after_open.find(&close) else {
+        let Some((inner, remaining)) = split_close_tag(rest_after_open, tag) else {
             return Err(S3ListXmlError::MalformedElement(tag));
         };
-        let inner = &rest_after_open[..end_pos];
-        let remaining = &rest_after_open[end_pos + close.len()..];
         return Ok(Some((inner, remaining)));
     }
     Ok(None)
+}
+
+fn split_close_tag<'a>(input: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
+    let mut offset = 0usize;
+    while let Some(rel) = input.get(offset..)?.find("</") {
+        let close_start = offset + rel;
+        let after_slash = input.get(close_start + 2..)?;
+        if let Some(after_name) = after_slash.strip_prefix(tag)
+            && let Some(remaining) = after_name.strip_prefix('>')
+        {
+            return Some((input.get(..close_start)?, remaining));
+        }
+        offset = close_start + 2;
+    }
+    None
 }
 
 fn extract_tag_text<'a>(

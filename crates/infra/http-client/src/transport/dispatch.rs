@@ -437,22 +437,28 @@ impl JsonTransport {
         body: Option<Bytes>,
         options: &RequestOptions,
     ) -> Result<RawResponseHead, TransportError> {
-        let mut merged_headers =
-            Vec::with_capacity(options.headers.len() + options.secret_headers.len() + 2);
         let has_content_type =
             has_header(&options.headers, &options.secret_headers, "content-type");
         let has_accept = has_header(&options.headers, &options.secret_headers, "accept");
 
-        if body.is_some() && !has_content_type {
-            merged_headers.push(("content-type".to_owned(), "application/json".to_owned()));
-        }
-        if !has_accept {
-            merged_headers.push(("accept".to_owned(), "application/json".to_owned()));
-        }
-        merged_headers.extend(options.headers.iter().cloned());
-        for (name, secret) in &options.secret_headers {
-            merged_headers.push((name.clone(), secret.expose_secret().to_owned()));
-        }
+        let default_ct =
+            (body.is_some() && !has_content_type).then_some(("content-type", "application/json"));
+        let default_accept = (!has_accept).then_some(("accept", "application/json"));
+        let all_headers = default_ct
+            .into_iter()
+            .chain(default_accept)
+            .chain(
+                options
+                    .headers
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+            )
+            .chain(
+                options
+                    .secret_headers
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.expose_secret())),
+            );
 
         match &self.backend {
             TransportBackend::Reqwest(client) => {
@@ -465,7 +471,7 @@ impl JsonTransport {
                     HttpMethod::Delete => client.delete(target_url),
                 };
 
-                for (name, value) in &merged_headers {
+                for (name, value) in all_headers {
                     let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
                         .map_err(|_| TransportError::InvalidRequest {
                             reason: "invalid header name",
@@ -533,7 +539,7 @@ impl JsonTransport {
                     builder = builder.header(axum::http::header::HOST, host_header);
                 }
 
-                for (name, value) in &merged_headers {
+                for (name, value) in all_headers {
                     let header_name = axum::http::header::HeaderName::from_bytes(name.as_bytes())
                         .map_err(|_| TransportError::InvalidRequest {
                         reason: "invalid header name",

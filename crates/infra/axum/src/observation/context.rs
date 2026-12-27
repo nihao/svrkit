@@ -14,11 +14,7 @@ use tracing::Instrument as _;
 use uuid::{Timestamp, Uuid};
 
 use crate::headers::single_header;
-
-/// Standard request identifier HTTP header name (`x-request-id`).
-pub const HEADER_REQUEST_ID: &str = "x-request-id";
-/// Standard correlation identifier HTTP header name (`x-correlation-id`).
-pub const HEADER_CORRELATION_ID: &str = "x-correlation-id";
+pub use crate::headers::{HEADER_CORRELATION_ID, HEADER_REQUEST_ID};
 /// Maximum accepted byte length for incoming request or correlation IDs.
 pub const MAX_CORRELATION_ID_LEN: usize = 128;
 

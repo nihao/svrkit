@@ -462,18 +462,18 @@ where
                     "RATE_LIMITED",
                     "Too Many Requests",
                 ))
-                .with_no_store();
-                if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
-                    err = err.with_header(header::RETRY_AFTER, val);
-                }
+                .with_no_store()
+                .with_header(header::RETRY_AFTER, HeaderValue::from(retry_after_secs));
                 if include_headers {
-                    if let Ok(val) = HeaderValue::from_str(&limit.to_string()) {
-                        err = err.with_header(HeaderName::from_static(HEADER_RATELIMIT_LIMIT), val);
-                    }
-                    err = err.with_header(
-                        HeaderName::from_static(HEADER_RATELIMIT_REMAINING),
-                        HeaderValue::from_static("0"),
-                    );
+                    err = err
+                        .with_header(
+                            HeaderName::from_static(HEADER_RATELIMIT_LIMIT),
+                            HeaderValue::from(limit),
+                        )
+                        .with_header(
+                            HeaderName::from_static(HEADER_RATELIMIT_REMAINING),
+                            HeaderValue::from_static("0"),
+                        );
                 }
                 let response = err.into_response_for_extensions(&parts.extensions);
                 ResponseFuture::immediate(Ok(response))
@@ -484,16 +484,14 @@ where
                 ResponseFuture::boxed(async move {
                     let mut response = fut.await?;
                     if include_headers {
-                        if let Ok(val) = HeaderValue::from_str(&limit.to_string()) {
-                            response
-                                .headers_mut()
-                                .insert(HeaderName::from_static(HEADER_RATELIMIT_LIMIT), val);
-                        }
-                        if let Ok(val) = HeaderValue::from_str(&remaining.to_string()) {
-                            response
-                                .headers_mut()
-                                .insert(HeaderName::from_static(HEADER_RATELIMIT_REMAINING), val);
-                        }
+                        response.headers_mut().insert(
+                            HeaderName::from_static(HEADER_RATELIMIT_LIMIT),
+                            HeaderValue::from(limit),
+                        );
+                        response.headers_mut().insert(
+                            HeaderName::from_static(HEADER_RATELIMIT_REMAINING),
+                            HeaderValue::from(remaining),
+                        );
                     }
                     Ok(response)
                 })

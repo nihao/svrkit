@@ -65,14 +65,31 @@ pub struct HealthReadyResponse {
     pub degraded: bool,
 }
 
+#[derive(Serialize)]
+struct HealthLiveRef<'a> {
+    status: &'static str,
+    code: &'static str,
+    service: &'a str,
+    version: &'a str,
+}
+
+#[derive(Serialize)]
+struct HealthReadyRef<'a> {
+    status: &'static str,
+    code: &'static str,
+    service: &'a str,
+    version: &'a str,
+    degraded: bool,
+}
+
 /// Renders the standard `200 OK` liveness HTTP response with `Cache-Control: no-store`.
 #[must_use]
 pub fn liveness_response(info: &HealthInfo) -> Response {
-    let payload = HealthLiveResponse {
+    let payload = HealthLiveRef {
         status: "live",
         code: HEALTH_CODE_LIVE,
-        service: info.service.clone(),
-        version: info.version.clone(),
+        service: &info.service,
+        version: &info.version,
     };
     let mut response = (StatusCode::OK, Json(payload)).into_response();
     response
@@ -96,11 +113,11 @@ pub fn readiness_response(
 ) -> Response {
     let snapshot = registry.snapshot();
     if snapshot.ready {
-        let payload = HealthReadyResponse {
+        let payload = HealthReadyRef {
             status: "ready",
             code: HEALTH_CODE_READY,
-            service: info.service.clone(),
-            version: info.version.clone(),
+            service: &info.service,
+            version: &info.version,
             degraded: snapshot.degraded,
         };
         let mut response = (StatusCode::OK, Json(payload)).into_response();

@@ -56,16 +56,6 @@ CREATE TABLE IF NOT EXISTS idempotency_receipts (
     PRIMARY KEY (scope_kind, scope_key, resource_kind, idempotency_key)
 );";
 
-/// Formats a validated [`IdempotencyScope`] into a deterministic scope string.
-#[must_use]
-pub fn scope_key_from_scope(scope: &IdempotencyScope) -> String {
-    if scope.is_global() {
-        "GLOBAL".to_owned()
-    } else {
-        format!("{}:{}", scope.scope_kind(), scope.scope_key())
-    }
-}
-
 fn is_valid_resource_kind(value: &str) -> bool {
     let trimmed = value.trim();
     !trimmed.is_empty()

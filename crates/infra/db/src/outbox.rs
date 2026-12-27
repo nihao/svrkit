@@ -237,44 +237,40 @@ impl DbOutboxStore {
             return rows.iter().map(decode_outbox_row).collect();
         }
 
-        let due_rows = query(
-            "SELECT job_id FROM outbox_jobs
-             WHERE (status = 'pending' AND available_at_ms <= $1)
-                OR (status = 'leased' AND lease_until_ms IS NOT NULL AND lease_until_ms <= $1)
-             ORDER BY available_at_ms ASC, job_id ASC
-             LIMIT $2",
+        let rows = query(
+            "UPDATE outbox_jobs
+             SET status = 'leased',
+                 attempts = attempts + 1,
+                 lease_owner = $1,
+                 lease_until_ms = $2,
+                 updated_at_ms = $3
+             WHERE job_id IN (
+                 SELECT job_id FROM outbox_jobs
+                 WHERE (status = 'pending' AND available_at_ms <= $3)
+                    OR (status = 'leased' AND lease_until_ms IS NOT NULL AND lease_until_ms <= $3)
+                 ORDER BY available_at_ms ASC, job_id ASC
+                 LIMIT $4
+             )
+             RETURNING job_id, topic, dedup_key, payload_json, status,
+                       attempts, max_attempts, available_at_ms, lease_until_ms,
+                       lease_owner, last_error, created_at_ms, updated_at_ms",
         )
+        .bind(owner)
+        .bind(lease_until)
         .bind(now)
         .bind(limit_i64)
         .fetch_all(tx)
         .await?;
 
-        let mut claimed = Vec::with_capacity(due_rows.len());
-        for due in due_rows {
-            let id: String = due.try_get("job_id")?;
-            let res = query(
-                "UPDATE outbox_jobs
-                 SET status = 'leased',
-                     attempts = attempts + 1,
-                     lease_owner = $1,
-                     lease_until_ms = $2,
-                     updated_at_ms = $3
-                 WHERE job_id = $4
-                   AND ((status = 'pending' AND available_at_ms <= $3)
-                     OR (status = 'leased' AND lease_until_ms IS NOT NULL AND lease_until_ms <= $3))",
-            )
-            .bind(owner)
-            .bind(lease_until)
-            .bind(now)
-            .bind(id.as_str())
-            .execute(tx)
-            .await?;
-            if res.rows_affected() == 1
-                && let Some(job) = Self::load_job(tx, &id).await?
-            {
-                claimed.push(job);
-            }
-        }
+        let mut claimed: Vec<OutboxJob> = rows
+            .iter()
+            .map(decode_outbox_row)
+            .collect::<Result<_, _>>()?;
+        claimed.sort_by(|a, b| {
+            a.available_at
+                .cmp(&b.available_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         Ok(claimed)
     }
 

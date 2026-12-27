@@ -24,6 +24,16 @@ impl DbBackend {
             Self::Postgres => "postgres",
         }
     }
+
+    /// Returns `" FOR UPDATE"` on PostgreSQL and `""` on SQLite (whose write transactions already
+    /// serialize via `BEGIN IMMEDIATE`).
+    #[must_use]
+    pub const fn for_update_clause(self) -> &'static str {
+        match self {
+            Self::Sqlite => "",
+            Self::Postgres => " FOR UPDATE",
+        }
+    }
 }
 
 impl fmt::Display for DbBackend {

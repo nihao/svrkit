@@ -26,7 +26,7 @@
 //!
 //! let _app = RouterBuilder::new()
 //!     .route("/ping", get(|| async { "pong" }))
-//!     .merge_stateless(health_router("demo-api", "0.5.0", registry))
+//!     .merge_stateless(health_router("demo-api", "0.6.0", registry))
 //!     .with_defaults(HttpDefaults::default().with_trace(false))
 //!     .build();
 //!

@@ -214,7 +214,15 @@ impl StreamResponse {
 
     /// Incrementally collects the full response body into [`Bytes`] within `max_response_bytes`.
     pub async fn into_bytes(mut self) -> Result<Bytes, TransportError> {
-        let mut buf = Vec::new();
+        let Some(first) = self.next_chunk().await? else {
+            return Ok(Bytes::new());
+        };
+        let Some(second) = self.next_chunk().await? else {
+            return Ok(first);
+        };
+        let mut buf = Vec::with_capacity(first.len().saturating_add(second.len()));
+        buf.extend_from_slice(&first);
+        buf.extend_from_slice(&second);
         while let Some(chunk) = self.next_chunk().await? {
             buf.extend_from_slice(&chunk);
         }
@@ -225,17 +233,19 @@ impl StreamResponse {
     pub(crate) async fn into_raw_parts(
         mut self,
     ) -> Result<(u16, Vec<(String, String)>, Bytes), TransportError> {
+        let status = self.status;
+        let headers = std::mem::take(&mut self.headers);
+        let body = self.into_bytes().await?;
+        Ok((status, headers, body))
+    }
+
+    /// Incrementally collects the full response body into a UTF-8 [`String`].
+    pub async fn into_string(mut self) -> Result<String, TransportError> {
         let mut buf = Vec::new();
         while let Some(chunk) = self.next_chunk().await? {
             buf.extend_from_slice(&chunk);
         }
-        Ok((self.status, self.headers, Bytes::from(buf)))
-    }
-
-    /// Incrementally collects the full response body into a UTF-8 [`String`].
-    pub async fn into_string(self) -> Result<String, TransportError> {
-        let bytes = self.into_bytes().await?;
-        String::from_utf8(bytes.to_vec()).map_err(|_| TransportError::InvalidUtf8)
+        String::from_utf8(buf).map_err(|_| TransportError::InvalidUtf8)
     }
 
     /// Incrementally collects the response body and deserializes it as JSON.

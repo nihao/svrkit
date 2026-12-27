@@ -361,6 +361,10 @@ fn emit_operations_ts(
 ) -> Result<String, TsCodegenError> {
     let mut ops: Vec<OpEntry> = Vec::new();
     let mut referenced_types = BTreeSet::new();
+    let doc_has_security = root
+        .get("security")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
 
     if let Some(paths) = root.get("paths").and_then(Value::as_object) {
         for (path, item_val) in sorted_object_entries(paths) {
@@ -414,10 +418,10 @@ fn emit_operations_ts(
                     .and_then(Value::as_str)
                     .unwrap_or("default")
                     .to_owned();
-                let auth = op_obj
-                    .get("security")
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| !arr.is_empty());
+                let auth = match op_obj.get("security").and_then(Value::as_array) {
+                    Some(arr) => !arr.is_empty(),
+                    None => doc_has_security,
+                };
                 let idempotent = merged_params.keys().any(|(loc, name)| {
                     loc == "header" && name.eq_ignore_ascii_case("Idempotency-Key")
                 });

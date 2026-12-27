@@ -149,15 +149,14 @@ pub fn render_scalar_html(config: &ScalarConfig) -> Result<String, ScalarConfigE
   <title>{safe_title}</title>
 </head>
 <body>
-  <script id="api-reference" data-url="{safe_spec_url}" data-configuration="{safe_attr_json}"></script>
+  <script id="api-reference" data-url="{safe_spec_url}"></script>
   <script>
     document.getElementById('api-reference').dataset.configuration = JSON.stringify({safe_opts_json});
   </script>
   <script src="{safe_cdn}"></script>
 </body>
 </html>
-"#,
-        safe_attr_json = escape_html(&opts_json),
+"#
     ))
 }
 

@@ -348,15 +348,33 @@ impl DbRow {
         T::from_column_index(self, index)
     }
 
-    /// Decodes a JSON-encoded `TEXT` column into `T`, wrapping malformed JSON in
-    /// [`DbError::Corrupt`].
+    /// Borrows a named `TEXT` column as `&str` without allocating an intermediate `String`.
+    pub fn try_get_str(&self, column: &'static str) -> Result<&str, DbError> {
+        #[cfg(feature = "sqlite")]
+        if let Some(r) = self.as_sqlite() {
+            return sqlx::Row::try_get(r, column)
+                .map_err(|err| map_column_decode_error(column, err));
+        }
+        #[cfg(feature = "postgres")]
+        if let Some(r) = self.as_postgres() {
+            return sqlx::Row::try_get(r, column)
+                .map_err(|err| map_column_decode_error(column, err));
+        }
+        let _ = column;
+        Err(DbError::UnsupportedBackend(
+            "no database driver feature enabled in svrkit-db",
+        ))
+    }
+
+    /// Decodes a JSON-encoded `TEXT` column into `T`, borrowing the column slice directly without
+    /// allocating an intermediate `String` and wrapping malformed JSON in [`DbError::Corrupt`].
     pub fn try_get_json<T: DeserializeOwned>(
         &self,
         entity: &'static str,
         column: &'static str,
     ) -> Result<T, DbError> {
-        let raw: String = self.try_get(column)?;
-        serde_json::from_str(&raw)
+        let raw = self.try_get_str(column)?;
+        serde_json::from_str(raw)
             .map_err(|err| DbError::Corrupt(DataIntegrityError::decode(entity, column, err)))
     }
 

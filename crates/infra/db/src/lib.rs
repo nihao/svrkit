@@ -46,7 +46,7 @@ pub use error::{DbError, classify_db_error_chain_in_phase};
 pub use error::{DbSqlxError, classify_sqlx_error, classify_sqlx_error_in_phase};
 pub use idempotency::{
     DbIdempotencyStore, IDEMPOTENCY_RECEIPTS_POSTGRES_DDL, IDEMPOTENCY_RECEIPTS_SQLITE_DDL,
-    IDEMPOTENCY_RECEIPTS_TABLE, MAX_RESOURCE_KIND_LEN, scope_key_from_scope,
+    IDEMPOTENCY_RECEIPTS_TABLE, MAX_RESOURCE_KIND_LEN,
 };
 pub use identifier::{
     IdentifierError, MAX_PG_IDENTIFIER_LEN, QualifiedTable, validate_pg_identifier,

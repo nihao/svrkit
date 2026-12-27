@@ -30,12 +30,18 @@ impl Serialize for CanonicalJson<'_> {
                 seq.end()
             }
             Value::Object(map) => {
-                let mut entries: Vec<(&str, &Value)> =
-                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                entries.sort_unstable_by_key(|(a, _)| *a);
-                let mut ser_map = serializer.serialize_map(Some(entries.len()))?;
-                for (key, val) in entries {
-                    ser_map.serialize_entry(key, &Self(val))?;
+                let mut ser_map = serializer.serialize_map(Some(map.len()))?;
+                if map.keys().is_sorted() {
+                    for (key, val) in map {
+                        ser_map.serialize_entry(key, &Self(val))?;
+                    }
+                } else {
+                    let mut entries: Vec<(&str, &Value)> =
+                        map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                    entries.sort_unstable_by_key(|(a, _)| *a);
+                    for (key, val) in entries {
+                        ser_map.serialize_entry(key, &Self(val))?;
+                    }
                 }
                 ser_map.end()
             }

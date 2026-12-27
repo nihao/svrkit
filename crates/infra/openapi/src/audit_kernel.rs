@@ -263,14 +263,9 @@ fn audit_paths(
                 issues,
             );
 
-            // Effective parameters: inherit path-level, override by `(name, location)` from operation.
-            let mut effective = path_level_params.clone();
-            for (key, param) in op_params {
-                effective.insert(key, param);
-            }
-
             for template_param in &template_params {
-                if !effective.contains_key(&(template_param.clone(), "path".to_owned())) {
+                let path_key = (template_param.clone(), "path".to_owned());
+                if !path_level_params.contains(&path_key) && !op_params.contains(&path_key) {
                     issues.push(OpenApiAuditIssue::MissingPathParameter {
                         path: path.to_owned(),
                         method,
@@ -403,11 +398,6 @@ fn check_operation_id(
     }
 }
 
-#[derive(Debug, Clone)]
-struct ParsedParam {
-    _required: bool,
-}
-
 fn parse_parameter_list(
     doc: &Value,
     raw_params: Option<&Value>,
@@ -415,8 +405,8 @@ fn parse_parameter_list(
     method: Option<OpenApiHttpMethod>,
     template_params: &BTreeSet<&str>,
     issues: &mut Vec<OpenApiAuditIssue>,
-) -> BTreeMap<(String, String), ParsedParam> {
-    let mut parsed = BTreeMap::new();
+) -> BTreeSet<(String, String)> {
+    let mut parsed = BTreeSet::new();
     let Some(params_val) = raw_params else {
         return parsed;
     };
@@ -485,7 +475,7 @@ fn parse_parameter_list(
         }
 
         let key = (name.to_owned(), location.to_owned());
-        if parsed.contains_key(&key) {
+        if parsed.contains(&key) {
             issues.push(OpenApiAuditIssue::DuplicateParameter {
                 path: path.to_owned(),
                 method,
@@ -527,12 +517,7 @@ fn parse_parameter_list(
             }
         }
 
-        parsed.insert(
-            key,
-            ParsedParam {
-                _required: required,
-            },
-        );
+        parsed.insert(key);
     }
 
     parsed

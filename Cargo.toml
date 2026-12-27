@@ -37,7 +37,6 @@ http-body-util = "0.1"
 percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false, features = [
     "rustls-no-provider",
-    "json",
 ] }
 ring = "0.17"
 rustls = { version = "0.23.43", default-features = false, features = [
@@ -64,9 +63,6 @@ toml = "0.8"
 tower = "0.5"
 tower-http = { version = "0.6", features = [
     "cors",
-    "trace",
-    "timeout",
-    "limit",
 ] }
 tracing = "0.1"
 utoipa = "6"

@@ -92,9 +92,6 @@ pub enum DbError {
     #[cfg(any(feature = "sqlite", feature = "postgres"))]
     #[error("database driver error: {0}")]
     Database(#[from] sqlx::Error),
-    #[cfg(feature = "postgres")]
-    #[error("PostgreSQL migration error: {0}")]
-    Migrate(#[from] sqlx::migrate::MigrateError),
 }
 
 impl DbError {
@@ -241,7 +238,6 @@ pub fn classify_sqlx_error_in_phase(err: &sqlx::Error, phase: CommitPhase) -> Re
         | sqlx::Error::ColumnNotFound(_)
         | sqlx::Error::RowNotFound
         | sqlx::Error::Configuration(_)
-        | sqlx::Error::Migrate(_)
         | sqlx::Error::Encode(_)
         | sqlx::Error::BeginFailed
         | sqlx::Error::InvalidArgument(_)
