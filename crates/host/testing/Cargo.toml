@@ -3,6 +3,7 @@ name = "svrkit-testing"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+publish = false
 description = "In-process HTTP test context, client, and request/SSE assertion helpers for svrkit"
 
 [package.metadata.svrkit]
@@ -18,6 +19,7 @@ axum.workspace = true
 bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+httpdate.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 svrkit-axum.workspace = true

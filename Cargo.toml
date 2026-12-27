@@ -23,7 +23,10 @@ members = [
     "crates/providers/wechat",
     "crates/host/server",
     "crates/host/kit-pg",
+    "crates/host/kit-sqlite",
     "crates/host/testing",
+    "examples/enterprise-pg-platform",
+    "examples/lightweight-sqlite-service",
     "xtask",
 ]
 
@@ -115,6 +118,7 @@ svrkit-http = { path = "crates/kernel/http", version = "0.7.0" }
 svrkit-http-client = { path = "crates/infra/http-client", version = "0.7.0" }
 svrkit-iam = { path = "crates/mech/iam", version = "0.7.0", default-features = false }
 svrkit-kit-pg = { path = "crates/host/kit-pg", version = "0.7.0" }
+svrkit-kit-sqlite = { path = "crates/host/kit-sqlite", version = "0.7.0" }
 svrkit-ledger = { path = "crates/mech/ledger", version = "0.7.0", default-features = false }
 svrkit-llm = { path = "crates/mech/llm", version = "0.7.0", default-features = false }
 svrkit-mcp-gateway = { path = "crates/mech/mcp-gateway", version = "0.7.0", default-features = false }

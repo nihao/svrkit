@@ -30,6 +30,8 @@ const MAX_DIAGNOSTIC_PREVIEW_BYTES: usize = 512;
 pub enum TestResponseError {
     #[error("failed to build in-process HTTP request: {0}")]
     InvalidRequest(String),
+    #[error("invalid HTTP header on test request: {0}")]
+    InvalidHeader(String),
     #[error("CSRF preparation failed: {0}")]
     Csrf(String),
     #[error("response body exceeded maximum allowed size of {limit} bytes")]

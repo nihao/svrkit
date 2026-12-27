@@ -3,8 +3,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::{HeaderMap, header};
+use svrkit_core::EpochSecs;
 
 /// A single cookie stored inside a [`CookieJar`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,12 +17,12 @@ pub struct StoredCookie {
     pub domain: Option<String>,
     pub secure: bool,
     pub http_only: bool,
-    pub expires_at_secs: Option<i64>,
+    pub expires_at: Option<EpochSecs>,
 }
 
 impl StoredCookie {
-    fn is_expired_at(&self, now_secs: Option<i64>) -> bool {
-        match (self.expires_at_secs, now_secs) {
+    fn is_expired_at(&self, now: Option<EpochSecs>) -> bool {
+        match (self.expires_at, now) {
             (Some(exp), Some(now)) => now >= exp,
             _ => false,
         }
@@ -105,7 +107,7 @@ impl CookieJar {
                 domain: None,
                 secure: false,
                 http_only: false,
-                expires_at_secs: None,
+                expires_at: None,
             },
         );
     }
@@ -128,20 +130,20 @@ impl CookieJar {
         self.get_opt_at(name, None)
     }
 
-    /// Returns the stored value for `name` if present and not expired at `now_secs`.
+    /// Returns the stored value for `name` if present and not expired at `now`.
     #[must_use]
-    pub fn get_at(&self, name: &str, now_secs: i64) -> Option<String> {
-        self.get_opt_at(name, Some(now_secs))
+    pub fn get_at(&self, name: &str, now: EpochSecs) -> Option<String> {
+        self.get_opt_at(name, Some(now))
     }
 
-    /// Returns all non-expired stored cookies (or all stored cookies if `now_secs` is `None`).
+    /// Returns all non-expired stored cookies (or all stored cookies if `now` is `None`).
     #[must_use]
-    pub fn snapshot(&self, now_secs: Option<i64>) -> Vec<StoredCookie> {
+    pub fn snapshot(&self, now: Option<EpochSecs>) -> Vec<StoredCookie> {
         let guard = self.lock_inner();
         guard
             .cookies
             .values()
-            .filter(|c| !c.is_expired_at(now_secs))
+            .filter(|c| !c.is_expired_at(now))
             .cloned()
             .collect()
     }
@@ -164,9 +166,9 @@ impl CookieJar {
     }
 
     /// Parses and stores all `Set-Cookie` headers from `headers`, computing `Max-Age` expiration
-    /// and checking `Expires` against `now_secs` (UNIX epoch seconds).
-    pub fn store_from_headers_at(&self, headers: &HeaderMap, now_secs: i64) {
-        self.store_from_headers_opt(headers, Some(now_secs));
+    /// and checking `Expires` against `now`.
+    pub fn store_from_headers_at(&self, headers: &HeaderMap, now: EpochSecs) {
+        self.store_from_headers_opt(headers, Some(now));
     }
 
     /// Builds a `Cookie` request header value for `uri` from stored cookies.
@@ -175,16 +177,20 @@ impl CookieJar {
         self.cookie_header_for_opt(uri, None)
     }
 
-    /// Builds a `Cookie` request header value for `uri`, pruning cookies expired at `now_secs`.
+    /// Builds a `Cookie` request header value for `uri`, pruning cookies expired at `now`.
     #[must_use]
-    pub fn cookie_header_for_at(&self, uri: &str, now_secs: i64) -> Option<String> {
-        self.cookie_header_for_opt(uri, Some(now_secs))
+    pub fn cookie_header_for_at(&self, uri: &str, now: EpochSecs) -> Option<String> {
+        self.cookie_header_for_opt(uri, Some(now))
     }
 
     /// Returns matching `(name, value)` pairs for `uri`, ordered by longest path first then name.
-    pub(crate) fn matching_pairs(&self, uri: &str, now_secs: Option<i64>) -> Vec<(String, String)> {
+    pub(crate) fn matching_pairs(
+        &self,
+        uri: &str,
+        now: Option<EpochSecs>,
+    ) -> Vec<(String, String)> {
         let mut guard = self.lock_inner();
-        if let Some(now) = now_secs {
+        if let Some(now) = now {
             guard.cookies.retain(|_, c| !c.is_expired_at(Some(now)));
         }
         let mut matched: Vec<&StoredCookie> = guard
@@ -205,9 +211,9 @@ impl CookieJar {
             .collect()
     }
 
-    fn get_opt_at(&self, name: &str, now_secs: Option<i64>) -> Option<String> {
+    fn get_opt_at(&self, name: &str, now: Option<EpochSecs>) -> Option<String> {
         let mut guard = self.lock_inner();
-        if let Some(now) = now_secs {
+        if let Some(now) = now {
             guard.cookies.retain(|_, c| !c.is_expired_at(Some(now)));
         }
         guard
@@ -218,8 +224,8 @@ impl CookieJar {
             .map(|c| c.value.clone())
     }
 
-    fn cookie_header_for_opt(&self, uri: &str, now_secs: Option<i64>) -> Option<String> {
-        let pairs = self.matching_pairs(uri, now_secs);
+    fn cookie_header_for_opt(&self, uri: &str, now: Option<EpochSecs>) -> Option<String> {
+        let pairs = self.matching_pairs(uri, now);
         if pairs.is_empty() {
             return None;
         }
@@ -235,7 +241,7 @@ impl CookieJar {
         Some(out)
     }
 
-    fn store_from_headers_opt(&self, headers: &HeaderMap, now_secs: Option<i64>) {
+    fn store_from_headers_opt(&self, headers: &HeaderMap, now: Option<EpochSecs>) {
         if !headers.contains_key(header::SET_COOKIE) {
             return;
         }
@@ -245,7 +251,7 @@ impl CookieJar {
             let Ok(raw) = val.to_str() else {
                 continue;
             };
-            let Some(parsed) = parse_set_cookie(raw, now_secs) else {
+            let Some(parsed) = parse_set_cookie(raw, now) else {
                 continue;
             };
             if let Some(ref host) = jar_host
@@ -271,7 +277,7 @@ impl CookieJar {
                         domain: parsed.domain,
                         secure: parsed.secure,
                         http_only: parsed.http_only,
-                        expires_at_secs: parsed.expires_at_secs,
+                        expires_at: parsed.expires_at,
                     },
                 );
             }
@@ -292,11 +298,11 @@ struct ParsedSetCookie {
     domain: Option<String>,
     secure: bool,
     http_only: bool,
-    expires_at_secs: Option<i64>,
+    expires_at: Option<EpochSecs>,
     delete: bool,
 }
 
-fn parse_set_cookie(raw: &str, now_secs: Option<i64>) -> Option<ParsedSetCookie> {
+fn parse_set_cookie(raw: &str, now: Option<EpochSecs>) -> Option<ParsedSetCookie> {
     let mut parts = raw.split(';');
     let first = parts.next()?.trim();
     let (raw_name, raw_value) = first.split_once('=')?;
@@ -311,7 +317,7 @@ fn parse_set_cookie(raw: &str, now_secs: Option<i64>) -> Option<ParsedSetCookie>
     let mut secure = false;
     let mut http_only = false;
     let mut max_age: Option<i64> = None;
-    let mut expires_epoch: Option<i64> = None;
+    let mut expires_epoch: Option<EpochSecs> = None;
 
     for attr in parts {
         let trimmed = attr.trim();
@@ -345,16 +351,16 @@ fn parse_set_cookie(raw: &str, now_secs: Option<i64>) -> Option<ParsedSetCookie>
     }
 
     // Per RFC 6265 §5.3, Max-Age takes precedence over Expires.
-    let (expires_at_secs, delete) = if let Some(ma) = max_age {
+    let (expires_at, delete) = if let Some(ma) = max_age {
         if ma <= 0 {
             (None, true)
         } else {
-            (now_secs.map(|now| now.saturating_add(ma)), false)
+            (now.map(|n| n.saturating_add_secs(ma)), false)
         }
     } else if let Some(exp) = expires_epoch {
-        let expired = match now_secs {
+        let expired = match now {
             Some(now) => exp <= now,
-            None => exp <= 0,
+            None => exp <= EpochSecs::ZERO,
         };
         (Some(exp), expired)
     } else {
@@ -368,7 +374,7 @@ fn parse_set_cookie(raw: &str, now_secs: Option<i64>) -> Option<ParsedSetCookie>
         domain,
         secure,
         http_only,
-        expires_at_secs,
+        expires_at,
         delete,
     })
 }
@@ -384,15 +390,18 @@ fn normalize_cookie_path(raw: &str) -> String {
 
 fn strip_query_and_fragment(uri: &str) -> &str {
     let without_scheme = if let Some(idx) = uri.find("://") {
-        let after = &uri[idx + 3..];
-        after.find('/').map_or("/", |slash| &after[slash..])
+        let after = uri.get(idx + 3..).unwrap_or("");
+        after
+            .find('/')
+            .and_then(|slash| after.get(slash..))
+            .unwrap_or("/")
     } else {
         uri
     };
     let end = without_scheme
         .find(['?', '#'])
         .unwrap_or(without_scheme.len());
-    let path = &without_scheme[..end];
+    let path = without_scheme.get(..end).unwrap_or("");
     if path.is_empty() { "/" } else { path }
 }
 
@@ -407,55 +416,18 @@ fn domain_matches_host(cookie_domain: Option<&str>, host: &str) -> bool {
         .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
-/// Parses an RFC 9110 IMF-fixdate (e.g. `"Thu, 01 Jan 1970 00:00:00 GMT"`) into UNIX epoch seconds.
-fn parse_http_date_epoch_secs(raw: &str) -> Option<i64> {
-    let after_comma = raw.split_once(',').map_or(raw, |(_, rest)| rest).trim();
-    let parts: Vec<&str> = after_comma.split_whitespace().collect();
-    let [day_s, month_s, year_s, time_s, ..] = parts.as_slice() else {
-        return None;
-    };
-    let day: i64 = day_s.parse().ok()?;
-    let month: i64 = match *month_s {
-        m if m.eq_ignore_ascii_case("jan") => 1,
-        m if m.eq_ignore_ascii_case("feb") => 2,
-        m if m.eq_ignore_ascii_case("mar") => 3,
-        m if m.eq_ignore_ascii_case("apr") => 4,
-        m if m.eq_ignore_ascii_case("may") => 5,
-        m if m.eq_ignore_ascii_case("jun") => 6,
-        m if m.eq_ignore_ascii_case("jul") => 7,
-        m if m.eq_ignore_ascii_case("aug") => 8,
-        m if m.eq_ignore_ascii_case("sep") => 9,
-        m if m.eq_ignore_ascii_case("oct") => 10,
-        m if m.eq_ignore_ascii_case("nov") => 11,
-        m if m.eq_ignore_ascii_case("dec") => 12,
-        _ => return None,
-    };
-    let year: i64 = year_s.parse().ok()?;
-    let time_parts: Vec<&str> = time_s.split(':').collect();
-    let [hour_s, min_s, sec_s] = time_parts.as_slice() else {
-        return None;
-    };
-    let hour: i64 = hour_s.parse().ok()?;
-    let min: i64 = min_s.parse().ok()?;
-    let sec: i64 = sec_s.parse().ok()?;
-    if !(1..=31).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&min)
-        || !(0..=60).contains(&sec)
-    {
-        return None;
-    }
-    let days = days_from_civil(year, month, day);
-    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+/// Parses an RFC 9110 / RFC 850 / asctime HTTP-date using `httpdate` into [`EpochSecs`].
+fn parse_http_date_epoch_secs(raw: &str) -> Option<EpochSecs> {
+    let parsed: SystemTime = httpdate::parse_http_date(raw.trim()).ok()?;
+    system_time_to_epoch_secs(parsed)
 }
 
-/// Howard Hinnant's civil-from-days inverse returning signed days since `1970-01-01`.
-const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = month + if month > 2 { -3 } else { 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+fn system_time_to_epoch_secs(time: SystemTime) -> Option<EpochSecs> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(dur) => i64::try_from(dur.as_secs()).ok().map(EpochSecs::from_secs),
+        Err(err) => {
+            let secs = i64::try_from(err.duration().as_secs()).ok()?;
+            secs.checked_neg().map(EpochSecs::from_secs)
+        }
+    }
 }

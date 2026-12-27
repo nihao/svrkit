@@ -81,15 +81,15 @@ fn run_postgres_gate(root: &Path) -> Result<(), String> {
     };
     log_out("==> [PostgreSQL] Running ignored contract tests (`SVRKIT_TEST_PG_URL` set)");
     for &(pkg, feats, test_target) in PG_GATE_TARGETS {
-        let mut args = vec!["test".to_owned(), "-p".to_owned(), pkg.to_owned()];
-        args.extend(feats.iter().map(|s| (*s).to_owned()));
-        args.extend([
-            "--test".into(),
-            test_target.into(),
-            "--".into(),
-            "--ignored".into(),
-            "--nocapture".into(),
-        ]);
+        let mut args = owned(&["test", "-p", pkg]);
+        args.extend(owned(feats));
+        args.extend(owned(&[
+            "--test",
+            test_target,
+            "--",
+            "--ignored",
+            "--nocapture",
+        ]));
         let _ = run_cargo_output(root, &args, Some(&secret_url))?;
         log_out(&format!("  ok: {pkg} ({test_target})"));
     }

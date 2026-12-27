@@ -13,7 +13,7 @@
 //! use axum::routing::get;
 //! use serde_json::{Value, json};
 //! use svrkit_axum::observation::RequestContext;
-//! use svrkit_core::Clock as _;
+//! use svrkit_core::{Clock as _, EpochMs};
 //! use svrkit_runtime::clock::EpochClock;
 //! use svrkit_testing::TestContext;
 //!
@@ -22,7 +22,7 @@
 //!     clock: EpochClock,
 //! }
 //!
-//! let ctx = TestContext::new(1_760_000_000_000);
+//! let ctx = TestContext::new(EpochMs::from_millis(1_760_000_000_000));
 //! let client = ctx.build_app(|ctx, app| {
 //!     let state = AppState {
 //!         clock: ctx.clock().clone(),
@@ -54,6 +54,7 @@
 //! # });
 //! ```
 
+pub mod cancel_matrix;
 pub mod client;
 pub mod context;
 pub mod cookies;
@@ -62,6 +63,7 @@ pub mod http_client;
 pub mod response;
 pub mod sse;
 
+pub use cancel_matrix::{CancelMatrixPoll, CancelMatrixReport, YieldOnce, run_cancel_matrix};
 pub use client::{
     TestClient, TestRequestBuilder, send_request, send_request_bounded, send_streaming_request,
 };

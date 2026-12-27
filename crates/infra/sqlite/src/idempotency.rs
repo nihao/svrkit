@@ -244,7 +244,7 @@ where
     Cmd: Serialize,
     T: Serialize + DeserializeOwned + Send,
     E: From<SqliteError> + SafeDiagnosticError,
-    F: for<'tx> AsyncFnMut(&'tx mut SqliteTx<'static>) -> Result<IdempotencyReceipt<T>, E>,
+    F: for<'tx, 'c> AsyncFnMut(&'tx mut SqliteTx<'c>) -> Result<IdempotencyReceipt<T>, E>,
 {
     let principal_scope = request.principal.format_scope().map_err(E::from)?;
     if !is_valid_visible_token(request.operation) || request.operation.len() > 128 {
@@ -329,14 +329,14 @@ where
 }
 
 async fn execute_with_key<T, E, F>(
-    tx: &mut SqliteTx<'static>,
+    tx: &mut SqliteTx<'_>,
     params: &KeyedAttempt<'_>,
     work: &mut F,
 ) -> Result<IdempotentExecution<IdempotencyReceipt<T>>, E>
 where
     T: Serialize + DeserializeOwned + Send,
     E: From<SqliteError>,
-    F: for<'tx> AsyncFnMut(&'tx mut SqliteTx<'static>) -> Result<IdempotencyReceipt<T>, E>,
+    F: for<'tx, 'c> AsyncFnMut(&'tx mut SqliteTx<'c>) -> Result<IdempotencyReceipt<T>, E>,
 {
     if let Some(existing) = load_active_receipt(tx.conn(), params)
         .await

@@ -228,25 +228,13 @@ impl<'ast> Visit<'ast> for FileAuditor<'_> {
         let line = ident.span().start().line;
         check_neutrality(&name, self.rel_path, line, "ident", self.errors);
         if self.is_pure && PURE_IDENTS.contains(&name.as_str()) {
-            self.errors.push(format!(
-                "SK-AR-02: {}:{} pure file uses `{name}`",
-                self.rel_path.display(),
-                line
-            ));
+            self.push_err("SK-AR-02", line, format!("pure file uses `{name}`"));
         }
         if self.is_core && CORE_FORBIDDEN.contains(&name.as_str()) {
-            self.errors.push(format!(
-                "Core-Isolation: {}:{} uses `{name}`",
-                self.rel_path.display(),
-                line
-            ));
+            self.push_err("Core-Isolation", line, format!("uses `{name}`"));
         }
         if self.is_infra_db && DB_FORBIDDEN.contains(&name.as_str()) {
-            self.errors.push(format!(
-                "DB-Isolation: {}:{} uses `{name}`",
-                self.rel_path.display(),
-                line
-            ));
+            self.push_err("DB-Isolation", line, format!("uses `{name}`"));
         }
     }
 
@@ -284,6 +272,13 @@ impl<'ast> Visit<'ast> for FileAuditor<'_> {
 }
 
 impl FileAuditor<'_> {
+    fn push_err(&mut self, tag: &str, line: usize, detail: impl std::fmt::Display) {
+        self.errors.push(format!(
+            "{tag}: {}:{line} {detail}",
+            self.rel_path.display()
+        ));
+    }
+
     fn audit_str_lit(&mut self, val: &str, line: usize) {
         check_neutrality(val, self.rel_path, line, "literal", self.errors);
         if self.is_infra_db || self.is_pg_hygiene {
@@ -313,47 +308,30 @@ impl FileAuditor<'_> {
             }
         }
     }
+
     fn check_path(&mut self, segs: &[String], line: usize) {
         let first = segs.first().map(String::as_str).unwrap_or("");
         let second = segs.get(1).map(String::as_str).unwrap_or("");
         if self.is_pure {
             if PURE_CRATES.contains(&first) {
-                self.errors.push(format!(
-                    "SK-AR-02: {}:{} pure file uses `{first}`",
-                    self.rel_path.display(),
-                    line
-                ));
+                self.push_err("SK-AR-02", line, format!("pure file uses `{first}`"));
             }
             if first == "std" && matches!(second, "fs" | "net" | "env") {
-                self.errors.push(format!(
-                    "SK-AR-02: {}:{} pure file uses `std::{second}`",
-                    self.rel_path.display(),
-                    line
-                ));
+                self.push_err("SK-AR-02", line, format!("pure file uses `std::{second}`"));
             }
             if self.is_core && first == "ring" && second == "rand" {
-                self.errors.push(format!(
-                    "SK-AR-02: {}:{} core file uses `ring::rand`",
-                    self.rel_path.display(),
-                    line
-                ));
+                self.push_err("SK-AR-02", line, "core file uses `ring::rand`");
             }
         }
         if self.is_core && CORE_FORBIDDEN.contains(&first) {
-            self.errors.push(format!(
-                "Core-Isolation: {}:{} uses `{}`",
-                self.rel_path.display(),
+            self.push_err(
+                "Core-Isolation",
                 line,
-                segs.join("::")
-            ));
+                format!("uses `{}`", segs.join("::")),
+            );
         }
         if self.is_infra_db && DB_FORBIDDEN.contains(&first) {
-            self.errors.push(format!(
-                "DB-Isolation: {}:{} uses `{}`",
-                self.rel_path.display(),
-                line,
-                segs.join("::")
-            ));
+            self.push_err("DB-Isolation", line, format!("uses `{}`", segs.join("::")));
         }
     }
 }
@@ -425,95 +403,63 @@ fn check_sql_hygiene(
     sql: &str,
     rel: &Path,
     line: usize,
-    enforce_infra_table_allowlist: bool,
+    infra_allowlist: bool,
     is_pg: bool,
     errors: &mut Vec<String>,
 ) {
     let toks: Vec<&str> = sql.split_whitespace().collect();
+    let eq = |idx: usize, w: &str| toks.get(idx).is_some_and(|t| t.eq_ignore_ascii_case(w));
+    let loc = rel.display();
     for i in 0..toks.len() {
-        let kw = toks.get(i).copied().unwrap_or("").to_ascii_uppercase();
-        if kw == "CREATE"
-            && toks
-                .get(i + 1)
-                .is_some_and(|t| t.eq_ignore_ascii_case("TABLE"))
-        {
-            let idx = if toks
-                .get(i + 2)
-                .is_some_and(|t| t.eq_ignore_ascii_case("IF"))
+        if eq(i, "CREATE") && eq(i + 1, "TABLE") {
+            let idx = if eq(i + 2, "IF") { i + 5 } else { i + 2 };
+            let Some(raw) = toks.get(idx) else { continue };
+            let cleaned = raw.trim_matches(|c: char| matches!(c, '(' | ';' | '"' | '`' | ','));
+            let bare = cleaned
+                .rsplit('.')
+                .next()
+                .unwrap_or(cleaned)
+                .trim_matches('"');
+            if infra_allowlist
+                && !bare.is_empty()
+                && !bare.starts_with('{')
+                && !INFRA_TABLES.contains(&bare)
             {
-                i + 5
-            } else {
-                i + 2
-            };
-            if let Some(raw) = toks.get(idx) {
-                let cleaned = raw.trim_matches(|c: char| matches!(c, '(' | ';' | '"' | '`' | ','));
-                let bare = cleaned
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or(cleaned)
-                    .trim_matches('"');
-                if enforce_infra_table_allowlist
-                    && !bare.is_empty()
-                    && !bare.starts_with('{')
-                    && !INFRA_TABLES.contains(&bare)
-                {
-                    errors.push(format!(
-                        "R5: {}:{} infra DB creates `{cleaned}`",
-                        rel.display(),
-                        line
-                    ));
-                }
-                if is_pg && !cleaned.contains('.') && !cleaned.starts_with('{') {
-                    errors.push(format!(
-                        "PG-Hygiene: {}:{} bare CREATE TABLE `{cleaned}`",
-                        rel.display(),
-                        line
-                    ));
-                }
+                errors.push(format!("R5: {loc}:{line} infra DB creates `{cleaned}`"));
             }
-        } else if is_pg {
-            let target = match kw.as_str() {
-                "INSERT"
-                    if toks
-                        .get(i + 1)
-                        .is_some_and(|t| t.eq_ignore_ascii_case("INTO")) =>
-                {
-                    toks.get(i + 2).copied()
-                }
-                "DELETE"
-                    if toks
-                        .get(i + 1)
-                        .is_some_and(|t| t.eq_ignore_ascii_case("FROM")) =>
-                {
-                    toks.get(i + 2).copied()
-                }
-                "UPDATE"
-                    if i == 0
-                        || !toks.get(i - 1).is_some_and(|t| {
-                            t.eq_ignore_ascii_case("FOR")
-                                || t.eq_ignore_ascii_case("ON")
-                                || t.eq_ignore_ascii_case("DO")
-                        }) =>
-                {
-                    toks.get(i + 1).copied()
-                }
-                _ => None,
-            };
-            if let Some(raw) = target {
-                let cleaned = raw.trim_matches(|c: char| matches!(c, '(' | ';' | ','));
-                if !cleaned.is_empty()
-                    && !cleaned.contains('.')
-                    && !cleaned.starts_with('{')
-                    && cleaned
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'"'))
-                {
-                    errors.push(format!(
-                        "PG-Hygiene: {}:{} bare `{kw}` target `{cleaned}`",
-                        rel.display(),
-                        line
-                    ));
-                }
+            if is_pg && !cleaned.contains('.') && !cleaned.starts_with('{') {
+                errors.push(format!(
+                    "PG-Hygiene: {loc}:{line} bare CREATE TABLE `{cleaned}`"
+                ));
+            }
+            continue;
+        }
+        if !is_pg {
+            continue;
+        }
+        let target = if (eq(i, "INSERT") && eq(i + 1, "INTO"))
+            || (eq(i, "DELETE") && eq(i + 1, "FROM"))
+        {
+            toks.get(i + 2).copied()
+        } else if eq(i, "UPDATE") && (i == 0 || !["FOR", "ON", "DO"].iter().any(|w| eq(i - 1, w))) {
+            toks.get(i + 1).copied()
+        } else {
+            None
+        };
+        if let Some(raw) = target {
+            let cleaned = raw.trim_matches(|c: char| matches!(c, '(' | ';' | ','));
+            let is_ident = cleaned
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'"'));
+            if !cleaned.is_empty()
+                && !cleaned.contains('.')
+                && !cleaned.starts_with('{')
+                && is_ident
+            {
+                let kw = toks.get(i).copied().unwrap_or("").to_ascii_uppercase();
+                errors.push(format!(
+                    "PG-Hygiene: {loc}:{line} bare `{kw}` target `{cleaned}`"
+                ));
             }
         }
     }

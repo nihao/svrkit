@@ -596,3 +596,185 @@ async fn real_pg_catalog_only_pg_tx_context_workflow_and_idempotent_retry()
     pool.close().await;
     test_result
 }
+
+/// Compile-verified multi-mechanism single-transaction ACID composition helper demonstrating
+/// `tx.iam()`, `tx.workflow()`, `tx.ledger()`, `tx.payment()`, `tx.outbox()`, `tx.audit()`,
+/// and `svrkit_notify::PgNotifyOutboxExt` (`tx.enqueue_notification`) operating seamlessly over
+/// the **same `&mut PgTxContext<'_>`** without any normal `mech` dependency in `svrkit-kit-pg`.
+async fn execute_multi_mechanism_acid_tx(
+    tx: &mut PgTxContext<'_>,
+    actor: PrincipalId,
+    now: EpochMs,
+) -> Result<(uuid::Uuid, uuid::Uuid, uuid::Uuid), Box<dyn std::error::Error>> {
+    use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
+    use svrkit_iam::{PgIamTxExt as _, PrincipalKind};
+    use svrkit_ledger::{
+        AccountBalancePolicy, JournalDraft, NormalBalance, PgLedgerTxExt as _, PostingLine,
+    };
+    use svrkit_notify::{NotificationMessage, PgNotifyOutboxExt as _};
+    use svrkit_payment::PgPaymentTxExt as _;
+    use svrkit_pg::{AuditEntryDraft, PgAuditTxExt as _, PgOutboxTxExt as _, PgTxEnv as _};
+    use svrkit_runtime::outbox::{OutboxJobSpec, OutboxTopic};
+
+    // 1. IAM: create actor account inside the shared transaction.
+    let _acct = tx
+        .iam()
+        .create_account(actor.clone(), PrincipalKind::User)
+        .await?;
+
+    // 2. Workflow: start an approval instance bound to the payment command.
+    let subject = SubjectBinding::from_json(1, &json!({ "order_id": "ord-900", "cents": 15_000 }))?;
+    let policy = ApprovalPolicy::new(vec![ApprovalStepSpec::new(
+        "finance",
+        ApprovalStepMode::AnyOf,
+        vec!["approver-1".into()],
+    )]);
+    let wf = tx
+        .workflow()
+        .create_instance("payout", "ord-900", subject, actor.as_str(), policy)
+        .await?;
+    let workflow_id = wf.next().instance_id();
+
+    // 3. Ledger: open two USD accounts and post a balanced double-entry journal.
+    let usd = CurrencyCode::parse("USD")?;
+    let cash = tx
+        .ledger()
+        .open_account(
+            usd,
+            NormalBalance::Debit,
+            AccountBalancePolicy::Unrestricted,
+        )
+        .await?;
+    let revenue = tx
+        .ledger()
+        .open_account(
+            usd,
+            NormalBalance::Credit,
+            AccountBalancePolicy::Unrestricted,
+        )
+        .await?;
+    let amount = NonNegativeMinorAmount::new(15_000)?;
+    let journal_id = tx.id_generator().next_uuid_v7(now);
+    let draft = JournalDraft::new(
+        journal_id,
+        "journal-ord-900",
+        usd,
+        vec![
+            PostingLine::debit(cash.account_id(), amount)?,
+            PostingLine::credit(revenue.account_id(), amount)?,
+        ],
+        now,
+    )?;
+    let _posted = tx.ledger().post_journal(&draft).await?;
+
+    // 4. Payment: create an idempotent payment intent in the same transaction.
+    let payment = tx
+        .payment()
+        .create_payment_intent("ord-900", "demo-gateway", usd, amount)
+        .await?;
+
+    // 5. Outbox: enqueue a domain event job directly via `tx.outbox()`.
+    let domain_job = OutboxJobSpec::new(
+        OutboxTopic::parse("orders.created")?,
+        json!({ "order_id": "ord-900", "payment_id": payment.intent_id() }),
+        now,
+    );
+    let (outbox_job_id, _) = tx.outbox().enqueue(&domain_job).await?;
+
+    // 6. Notify: enqueue a dual-body notification atomically via `PgNotifyOutboxExt`.
+    let notif = NotificationMessage::new(
+        "notif-ord-900",
+        "finance@example.com",
+        "Payout pending approval",
+        "Order ord-900 requires finance approval",
+        now,
+    )?;
+    let _ = tx
+        .enqueue_notification(OutboxTopic::parse("notify.email")?, &notif, now)
+        .await?;
+
+    // 7. Audit: append a tamper-evident hash-chained audit entry via `tx.audit()`.
+    let audit_draft = AuditEntryDraft::new(
+        "orders",
+        "order.created",
+        "order",
+        "ord-900",
+        json!({
+            "workflow_id": workflow_id,
+            "journal_id": journal_id,
+            "payment_id": payment.intent_id(),
+            "outbox_job_id": outbox_job_id,
+        }),
+    )?;
+    let _audit_entry = tx.audit().append(&audit_draft).await?;
+
+    Ok((workflow_id, payment.intent_id(), outbox_job_id))
+}
+
+#[test]
+fn multi_mechanism_single_tx_composition_signature_compiles() {
+    // Compile-time proof that `execute_multi_mechanism_acid_tx` type-checks all 7 blanket
+    // extensions over `&mut PgTxContext<'_>` even when `SVRKIT_TEST_PG_URL` is unset.
+    let _fn_ptr = execute_multi_mechanism_acid_tx;
+}
+
+#[tokio::test]
+#[ignore = "requires SVRKIT_TEST_PG_URL pointing to a disposable PostgreSQL database"]
+async fn real_pg_multi_mechanism_single_tx_acid_composition()
+-> Result<(), Box<dyn std::error::Error>> {
+    use svrkit_iam::iam_migration;
+    use svrkit_ledger::ledger_migration;
+    use svrkit_payment::payment_migration;
+    use svrkit_pg::{audit_migration, outbox_migration};
+
+    let url = std::env::var("SVRKIT_TEST_PG_URL")?;
+    let suffix = uuid::Uuid::now_v7().simple().to_string();
+    let schema_name = format!("svrkit_multi_{}", suffix.get(..12).unwrap_or("test"));
+    let schema = PgSchema::parse(&schema_name)?;
+    let now = EpochMs::from_millis(1_760_000_000_000);
+    let clock = EpochClock::fixed(now);
+
+    let pool = PgPoolHandle::connect(
+        &url,
+        PgPoolConfig::hardened(4, schema.clone()).with_clock(clock),
+    )
+    .await?;
+    let create_schema = format!("CREATE SCHEMA {}", schema.quoted());
+    pool.pool().execute(create_schema.as_str()).await?;
+
+    let test_result: Result<(), Box<dyn std::error::Error>> = async {
+        let sp: String = sqlx::query_scalar("SELECT pg_catalog.current_setting('search_path')")
+            .fetch_one(pool.pool())
+            .await?;
+        assert_eq!(sp, "pg_catalog");
+
+        let migrations = vec![
+            idempotency_migration(&schema, 1)?,
+            outbox_migration(&schema, 2)?,
+            audit_migration(&schema, 3)?,
+            iam_migration(&schema, 4)?,
+            workflow_migration(&schema, 5)?,
+            ledger_migration(&schema, 6)?,
+            payment_migration(&schema, 7)?,
+        ];
+        let report = apply_migrations(&pool, &schema, &migrations).await?;
+        assert_eq!(report.newly_applied, vec![1, 2, 3, 4, 5, 6, 7]);
+
+        let actor = PrincipalId::parse("multi-mech-actor")?;
+        let mut tx = PgTxContext::begin(&pool).await?;
+        let (wf_id, pay_id, outbox_id) =
+            execute_multi_mechanism_acid_tx(&mut tx, actor, now).await?;
+        tx.commit().await?;
+
+        assert!(!wf_id.is_nil());
+        assert!(!pay_id.is_nil());
+        assert!(!outbox_id.is_nil());
+        Ok(())
+    }
+    .await;
+
+    let drop_schema = format!("DROP SCHEMA IF EXISTS {} CASCADE", schema.quoted());
+    let _ = pool.pool().execute(drop_schema.as_str()).await;
+    pool.close().await;
+    test_result
+}

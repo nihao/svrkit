@@ -14,42 +14,28 @@ pub const PG_URL_ENV: &str = "SVRKIT_TEST_PG_URL";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("check-arch") if args.len() == 1 => match run_check_arch(false) {
-            Ok(_) => {
-                log_out("xtask check-arch: ALL ARCHITECTURE GATES PASSED");
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                log_err(&format!("xtask check-arch FAILED: {err}"));
-                ExitCode::FAILURE
-            }
-        },
-        Some("verify") => {
-            let mut skip_matrix = false;
-            for flag in args.iter().skip(1) {
-                if flag == "--skip-matrix" {
-                    skip_matrix = true;
-                } else {
-                    log_err(&format!(
-                        "usage: cargo run -p xtask -- verify [--skip-matrix] (unknown {flag:?})"
-                    ));
-                    return ExitCode::FAILURE;
-                }
-            }
-            match verify::run_verify(skip_matrix) {
-                Ok(()) => {
-                    log_out("xtask verify: ALL GATES PASSED");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    log_err(&format!("xtask verify FAILED: {err}"));
-                    ExitCode::FAILURE
-                }
-            }
+    let res = match args.first().map(String::as_str) {
+        Some("check-arch") if args.len() == 1 => {
+            run_check_arch(false).map(|_| "xtask check-arch: ALL ARCHITECTURE GATES PASSED")
         }
-        _ => {
-            log_err("usage: cargo run -p xtask -- <check-arch | verify [--skip-matrix]>");
+        Some("verify") => match args.get(1..).unwrap_or_default() {
+            [] => verify::run_verify(false).map(|()| "xtask verify: ALL GATES PASSED"),
+            [flag] if flag == "--skip-matrix" => {
+                verify::run_verify(true).map(|()| "xtask verify: ALL GATES PASSED")
+            }
+            rest => Err(format!(
+                "usage: cargo run -p xtask -- verify [--skip-matrix] (unexpected {rest:?})"
+            )),
+        },
+        _ => Err("usage: cargo run -p xtask -- <check-arch | verify [--skip-matrix]>".to_owned()),
+    };
+    match res {
+        Ok(msg) => {
+            log_out(msg);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            log_err(&format!("xtask FAILED: {err}"));
             ExitCode::FAILURE
         }
     }
@@ -126,9 +112,7 @@ fn prepare_cargo_args(args: &[String]) -> Vec<String> {
     if is_offline_env() && !prefix.iter().any(|a| a == "--offline") {
         out.push("--offline".to_owned());
     }
-    if let Some(rest) = args.get(1..) {
-        out.extend(rest.iter().cloned());
-    }
+    out.extend(args.get(1..).into_iter().flatten().cloned());
     out
 }
 
@@ -140,13 +124,10 @@ pub fn redact_secret(text: &str, secret: Option<&str>) -> String {
     if let Some(scheme) = secret.find("://")
         && let Some(after) = secret.get(scheme + 3..)
         && let Some(at) = after.find('@')
-        && let Some(userinfo) = after.get(..at)
-        && !userinfo.is_empty()
+        && let Some(userinfo) = after.get(..at).filter(|u| !u.is_empty())
     {
         redacted = redacted.replace(userinfo, "[REDACTED_PG_CREDS]");
-        if let Some((_, pass)) = userinfo.split_once(':')
-            && !pass.is_empty()
-        {
+        if let Some((_, pass)) = userinfo.split_once(':').filter(|(_, p)| !p.is_empty()) {
             redacted = redacted.replace(pass, "[REDACTED_PG_PASS]");
         }
     }
@@ -166,24 +147,20 @@ pub fn run_cargo_output(
         .output()
         .map_err(|err| format!("failed to spawn `cargo {}`: {err}", final_args.join(" ")))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        let diag_out = redact_secret(stdout.trim(), secret);
-        let diag_err = redact_secret(stderr.trim(), secret);
-        let mut msg = format!(
-            "`cargo {}` failed ({})",
-            final_args.join(" "),
-            output.status
-        );
-        if !diag_out.is_empty() {
-            msg.push_str("\n--- stdout ---\n");
-            msg.push_str(&diag_out);
-        }
-        if !diag_err.is_empty() {
-            msg.push_str("\n--- stderr ---\n");
-            msg.push_str(&diag_err);
-        }
-        return Err(msg);
+    if output.status.success() {
+        return Ok(stdout.into_owned());
     }
-    Ok(stdout.into_owned())
+    let diag_out = redact_secret(stdout.trim(), secret);
+    let diag_err = redact_secret(String::from_utf8_lossy(&output.stderr).trim(), secret);
+    let mut msg = format!(
+        "`cargo {}` failed ({})",
+        final_args.join(" "),
+        output.status
+    );
+    for (label, text) in [("stdout", diag_out), ("stderr", diag_err)] {
+        if !text.is_empty() {
+            msg.push_str(&format!("\n--- {label} ---\n{text}"));
+        }
+    }
+    Err(msg)
 }

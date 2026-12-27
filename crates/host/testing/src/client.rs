@@ -1,5 +1,6 @@
 //! In-process [`TestClient`], fluent [`TestRequestBuilder`], and bounded request dispatch helpers.
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,12 +53,12 @@ impl TestClient {
     }
 
     /// Creates a [`TestClient`] backed by `router` and a deterministic fixed [`EpochClock`]
-    /// initialized to `initial_ms` milliseconds since UNIX epoch.
+    /// initialized to `initial`.
     #[must_use]
-    pub fn with_clock(router: Router, initial_ms: i64) -> Self {
+    pub fn with_clock(router: Router, initial: EpochMs) -> Self {
         Self {
             router,
-            clock: EpochClock::fixed(EpochMs::from_millis(initial_ms)),
+            clock: EpochClock::fixed(initial),
             metrics: None,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             csrf: None,
@@ -195,7 +196,7 @@ impl TestClient {
         let status = response.status();
         let headers = response.headers().clone();
         if let Some(jar) = jar {
-            jar.store_from_headers_at(&headers, self.clock.now_secs().as_secs());
+            jar.store_from_headers_at(&headers, self.clock.now_secs());
         }
         let body = collect_body_bounded(response.into_body(), max_bytes).await?;
         Ok(TestResponse::new(status, headers, body))
@@ -216,7 +217,7 @@ impl TestClient {
         let status = response.status();
         let headers = response.headers().clone();
         if let Some(jar) = jar {
-            jar.store_from_headers_at(&headers, self.clock.now_secs().as_secs());
+            jar.store_from_headers_at(&headers, self.clock.now_secs());
         }
         TestStreamResponse::new(status, headers, response.into_body(), max_bytes)
     }
@@ -350,29 +351,110 @@ pub struct TestRequestBuilder<'a> {
 
 impl<'a> TestRequestBuilder<'a> {
     /// Adds or replaces an HTTP header on the request.
+    ///
+    /// Invalid header names or values are NEVER silently dropped: any parse error is recorded on
+    /// the builder and surfaced deterministically when [`Self::try_send`] / [`Self::send`] (or
+    /// their streaming variants) executes. Use [`Self::try_header`] for immediate `Result`
+    /// checking.
     #[must_use]
     pub fn header<K, V>(mut self, name: K, value: V) -> Self
     where
         K: TryInto<HeaderName>,
+        K::Error: fmt::Display,
         V: TryInto<HeaderValue>,
+        V::Error: fmt::Display,
     {
-        if let (Ok(name), Ok(value)) = (name.try_into(), value.try_into()) {
-            self.headers.insert(name, value);
+        match (name.try_into(), value.try_into()) {
+            (Ok(name), Ok(value)) => {
+                self.headers.insert(name, value);
+            }
+            (Err(err), _) => {
+                self.record_error(TestResponseError::InvalidHeader(format!(
+                    "invalid header name: {err}"
+                )));
+            }
+            (_, Err(err)) => {
+                self.record_error(TestResponseError::InvalidHeader(format!(
+                    "invalid header value: {err}"
+                )));
+            }
         }
         self
     }
 
+    /// Fallible variant of [`Self::header`] returning [`TestResponseError::InvalidHeader`]
+    /// immediately if `name` or `value` is not a valid HTTP header.
+    pub fn try_header<K, V>(mut self, name: K, value: V) -> Result<Self, TestResponseError>
+    where
+        K: TryInto<HeaderName>,
+        K::Error: fmt::Display,
+        V: TryInto<HeaderValue>,
+        V::Error: fmt::Display,
+    {
+        let name = name.try_into().map_err(|err| {
+            TestResponseError::InvalidHeader(format!("invalid header name: {err}"))
+        })?;
+        let value = value.try_into().map_err(|err| {
+            TestResponseError::InvalidHeader(format!("invalid header value: {err}"))
+        })?;
+        self.headers.insert(name, value);
+        Ok(self)
+    }
+
     /// Appends an HTTP header without replacing existing values of the same header name.
+    ///
+    /// Invalid header names or values are NEVER silently dropped: any parse error is recorded on
+    /// the builder and surfaced deterministically when dispatching the request. Use
+    /// [`Self::try_append_header`] for immediate `Result` checking.
     #[must_use]
     pub fn append_header<K, V>(mut self, name: K, value: V) -> Self
     where
         K: TryInto<HeaderName>,
+        K::Error: fmt::Display,
         V: TryInto<HeaderValue>,
+        V::Error: fmt::Display,
     {
-        if let (Ok(name), Ok(value)) = (name.try_into(), value.try_into()) {
-            self.headers.append(name, value);
+        match (name.try_into(), value.try_into()) {
+            (Ok(name), Ok(value)) => {
+                self.headers.append(name, value);
+            }
+            (Err(err), _) => {
+                self.record_error(TestResponseError::InvalidHeader(format!(
+                    "invalid header name: {err}"
+                )));
+            }
+            (_, Err(err)) => {
+                self.record_error(TestResponseError::InvalidHeader(format!(
+                    "invalid header value: {err}"
+                )));
+            }
         }
         self
+    }
+
+    /// Fallible variant of [`Self::append_header`] returning [`TestResponseError::InvalidHeader`]
+    /// immediately if `name` or `value` is not a valid HTTP header.
+    pub fn try_append_header<K, V>(mut self, name: K, value: V) -> Result<Self, TestResponseError>
+    where
+        K: TryInto<HeaderName>,
+        K::Error: fmt::Display,
+        V: TryInto<HeaderValue>,
+        V::Error: fmt::Display,
+    {
+        let name = name.try_into().map_err(|err| {
+            TestResponseError::InvalidHeader(format!("invalid header name: {err}"))
+        })?;
+        let value = value.try_into().map_err(|err| {
+            TestResponseError::InvalidHeader(format!("invalid header value: {err}"))
+        })?;
+        self.headers.append(name, value);
+        Ok(self)
+    }
+
+    fn record_error(&mut self, err: TestResponseError) {
+        if self.pending_error.is_none() {
+            self.pending_error = Some(err);
+        }
     }
 
     /// Sets `Authorization: Bearer <token>`.
@@ -489,7 +571,7 @@ impl<'a> TestRequestBuilder<'a> {
                 self
             }
             Err(err) => {
-                self.pending_error = Some(TestResponseError::Csrf(err));
+                self.record_error(TestResponseError::Csrf(err));
                 self
             }
         }
@@ -500,11 +582,11 @@ impl<'a> TestRequestBuilder<'a> {
     #[must_use]
     pub fn with_csrf_from_jar(mut self, cookie_name: &str) -> Self {
         let jar = self.active_cookie_jar();
-        let val = jar.and_then(|j| j.get_at(cookie_name, self.client.clock.now_secs().as_secs()));
+        let val = jar.and_then(|j| j.get_at(cookie_name, self.client.clock.now_secs()));
         match val {
             Some(cookie_val) => self.with_csrf(&cookie_val),
             None => {
-                self.pending_error = Some(TestResponseError::Csrf(format!(
+                self.record_error(TestResponseError::Csrf(format!(
                     "cookie `{cookie_name}` not found in active CookieJar"
                 )));
                 self
@@ -517,6 +599,7 @@ impl<'a> TestRequestBuilder<'a> {
     pub fn with_csrf_header<K>(self, header_name: K, value: &str) -> Self
     where
         K: TryInto<HeaderName>,
+        K::Error: fmt::Display,
     {
         self.header(header_name, value)
     }
@@ -641,9 +724,7 @@ impl<'a> TestRequestBuilder<'a> {
 
         let mut merged_cookies: Vec<(String, String)> = Vec::new();
         if let Some(jar) = jar {
-            for (k, v) in
-                jar.matching_pairs(&self.uri, Some(self.client.clock.now_secs().as_secs()))
-            {
+            for (k, v) in jar.matching_pairs(&self.uri, Some(self.client.clock.now_secs())) {
                 if !self.cookies.iter().any(|(ek, _)| ek == &k) {
                     merged_cookies.push((k, v));
                 }

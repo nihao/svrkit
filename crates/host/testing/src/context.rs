@@ -10,7 +10,7 @@ use axum::Router;
 use svrkit_axum::middleware::{HttpMetricsCollector, HttpMetricsSnapshot};
 use svrkit_axum::observation::{ObservationConfig, ObservationHook};
 use svrkit_axum::routing::{HttpPolicyConfig, RouterPolicyExt as _};
-use svrkit_core::{Clock as _, EpochMs};
+use svrkit_core::{Clock as _, EpochMs, EpochSecs};
 use svrkit_runtime::clock::EpochClock;
 use svrkit_runtime::{
     DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, Lifecycle, ReadinessRegistry,
@@ -45,10 +45,10 @@ pub struct TestContext {
 
 impl TestContext {
     /// Creates a [`TestContext`] with a deterministic fixed [`EpochClock`] initialized to
-    /// `initial_ms` milliseconds since UNIX epoch.
+    /// `initial`.
     #[must_use]
-    pub fn new(initial_ms: i64) -> Self {
-        Self::with_clock(EpochClock::fixed(EpochMs::from_millis(initial_ms)))
+    pub fn new(initial: EpochMs) -> Self {
+        Self::with_clock(EpochClock::fixed(initial))
     }
 
     /// Creates a [`TestContext`] backed by a live system [`EpochClock`].
@@ -134,14 +134,14 @@ impl TestContext {
 
     /// Returns the current clock timestamp in milliseconds since UNIX epoch.
     #[must_use]
-    pub fn now_millis(&self) -> i64 {
-        self.clock.now_ms().as_millis()
+    pub fn now_ms(&self) -> EpochMs {
+        self.clock.now_ms()
     }
 
     /// Returns the current clock timestamp in whole seconds since UNIX epoch.
     #[must_use]
-    pub fn now_secs(&self) -> i64 {
-        self.clock.now_secs().as_secs()
+    pub fn now_secs(&self) -> EpochSecs {
+        self.clock.now_secs()
     }
 
     /// Advances the shared fixed [`EpochClock`] by `delta`.
@@ -149,11 +149,11 @@ impl TestContext {
         let _ = self.clock.advance(delta);
     }
 
-    /// Sets the shared fixed [`EpochClock`] to `millis` milliseconds since UNIX epoch.
+    /// Sets the shared fixed [`EpochClock`] to `at`.
     ///
     /// Returns `true` for fixed clocks, or `false` for non-fixed clocks.
-    pub fn set_clock_millis(&self, millis: i64) -> bool {
-        self.clock.set(EpochMs::from_millis(millis))
+    pub fn set_clock(&self, at: EpochMs) -> bool {
+        self.clock.set(at)
     }
 
     /// Returns the shared [`Lifecycle`] coordinator.

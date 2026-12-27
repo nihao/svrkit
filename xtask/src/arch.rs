@@ -59,6 +59,7 @@ enum Role {
     Mechanism,
     Provider,
     Host,
+    Example,
     Tooling,
 }
 
@@ -70,6 +71,7 @@ impl Role {
             "mechanism" => Some(Self::Mechanism),
             "provider" => Some(Self::Provider),
             "host" => Some(Self::Host),
+            "example" => Some(Self::Example),
             "tooling" => Some(Self::Tooling),
             _ => None,
         }
@@ -105,7 +107,7 @@ pub fn verify_roles_and_dag(metadata: &CargoMetadata) -> Result<(), String> {
             continue;
         };
         roles.insert(pkg.name.as_str(), role);
-        if role != Role::Tooling {
+        if !matches!(role, Role::Tooling | Role::Example) {
             if meta.pure.is_none() && meta.pure_default != Some(true) {
                 errors.push(format!(
                     "{}: missing `pure` or `pure_default = true`",
@@ -134,7 +136,7 @@ pub fn verify_roles_and_dag(metadata: &CargoMetadata) -> Result<(), String> {
                 continue;
             };
             edges.push(dep.name.as_str());
-            if dep.name == "svrkit-server" && src != Role::Host {
+            if dep.name == "svrkit-server" && !matches!(src, Role::Host | Role::Example) {
                 errors.push(format!(
                     "R7: `{}` must not depend on `svrkit-server`",
                     pkg.name
@@ -144,24 +146,39 @@ pub fn verify_roles_and_dag(metadata: &CargoMetadata) -> Result<(), String> {
                 Role::Kernel if dst != Role::Kernel => {
                     Some("R1: kernel must only depend on kernel")
                 }
-                Role::Infra if matches!(dst, Role::Mechanism | Role::Provider | Role::Host) => {
-                    Some("R2: infra must not depend on mechanism/provider/host")
+                Role::Infra
+                    if matches!(
+                        dst,
+                        Role::Mechanism | Role::Provider | Role::Host | Role::Example
+                    ) =>
+                {
+                    Some("R2: infra must not depend on mechanism/provider/host/example")
                 }
-                Role::Mechanism if matches!(dst, Role::Mechanism | Role::Provider | Role::Host) => {
-                    Some("R3/R4: mechanism must not depend on mechanism/provider/host")
+                Role::Mechanism
+                    if matches!(
+                        dst,
+                        Role::Mechanism | Role::Provider | Role::Host | Role::Example
+                    ) =>
+                {
+                    Some("R3/R4: mechanism must not depend on mechanism/provider/host/example")
                 }
                 Role::Mechanism if !dep.optional && dst != Role::Kernel => {
                     Some("R1/R3: mechanism default dep must be kernel")
                 }
-                Role::Provider if matches!(dst, Role::Host | Role::Tooling) => {
-                    Some("R6: provider must not depend on host/tooling")
+                Role::Provider if matches!(dst, Role::Host | Role::Example | Role::Tooling) => {
+                    Some("R6: provider must not depend on host/example/tooling")
                 }
-                Role::Host if dst == Role::Provider => Some("R7: host must not depend on provider"),
+                Role::Host if matches!(dst, Role::Provider | Role::Example) => {
+                    Some("R7: host must not depend on provider/example")
+                }
                 Role::Host
                     if matches!(pkg.name.as_str(), "svrkit-kit-pg" | "svrkit-kit-sqlite")
                         && dst == Role::Mechanism =>
                 {
                     Some("R7: lean host kit must not depend on mechanism")
+                }
+                Role::Example if matches!(dst, Role::Tooling | Role::Example) => {
+                    Some("R7: example must not depend on tooling/example")
                 }
                 _ => None,
             };
@@ -252,21 +269,25 @@ pub fn verify_readme_version(root: &Path) -> Result<(), String> {
     let root_toml = fs::read_to_string(root.join("Cargo.toml"))
         .map_err(|e| format!("read root Cargo.toml: {e}"))?;
     let mut in_ws_pkg = false;
-    let mut version = None;
-    for raw_line in root_toml.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.starts_with('[') {
-            in_ws_pkg = line == "[workspace.package]";
-        } else if in_ws_pkg
-            && let Some(rest) = line.strip_prefix("version")
-            && let Some((_, v)) = rest.split_once('=')
-        {
-            version = Some(v.trim().trim_matches('"').to_owned());
-            break;
-        }
-    }
-    let version = version
-        .filter(|v| !v.is_empty())
+    let version = root_toml
+        .lines()
+        .find_map(|raw| {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.starts_with('[') {
+                in_ws_pkg = line == "[workspace.package]";
+                return None;
+            }
+            if !in_ws_pkg {
+                return None;
+            }
+            let val = line
+                .strip_prefix("version")?
+                .split_once('=')?
+                .1
+                .trim()
+                .trim_matches('"');
+            (!val.is_empty()).then(|| val.to_owned())
+        })
         .ok_or("missing [workspace.package].version")?;
     let readme =
         fs::read_to_string(root.join("README.md")).map_err(|e| format!("read README.md: {e}"))?;
@@ -317,10 +338,9 @@ pub fn verify_markdown_links(root: &Path) -> Result<(), String> {
                 let target = after.get(..close).unwrap_or("").trim();
                 rest = after.get(close + 1..).unwrap_or("");
                 if target.is_empty()
-                    || target.starts_with('#')
-                    || target.starts_with("http://")
-                    || target.starts_with("https://")
-                    || target.starts_with("mailto:")
+                    || ["#", "http://", "https://", "mailto:"]
+                        .iter()
+                        .any(|p| target.starts_with(p))
                 {
                     continue;
                 }
@@ -352,15 +372,12 @@ pub fn verify_cargo_tree_isolation(root: &Path, metadata: &CargoMetadata) -> Res
         ],
         STRICT,
     )?;
-    if workspace_packages(metadata)
-        .into_iter()
-        .find(|p| p.name == "svrkit-core")
-        .is_some_and(|p| {
-            p.dependencies
+    if workspace_packages(metadata).into_iter().any(|p| {
+        p.name == "svrkit-core"
+            && p.dependencies
                 .iter()
                 .any(|d| d.kind.is_none() && d.name == "getrandom")
-        })
-    {
+    }) {
         return Err("SK-AR-02: svrkit-core must not directly depend on `getrandom`".to_owned());
     }
     check_tree_forbids(root, "svrkit-http", &["--all-features"], STRICT)?;
@@ -373,11 +390,13 @@ pub fn verify_cargo_tree_isolation(root: &Path, metadata: &CargoMetadata) -> Res
     for name in zero_tokio {
         check_tree_forbids(root, name, &["--no-default-features"], &["tokio"])?;
     }
-    const DB_HTTP_FORBIDDEN: &[&str] = &["axum", "svrkit-http", "svrkit-axum"];
-    for pkg in workspace_packages(metadata) {
-        if matches!(pkg.name.as_str(), "svrkit-pg" | "svrkit-sqlite") {
-            check_tree_forbids(root, &pkg.name, &["--all-features"], DB_HTTP_FORBIDDEN)?;
-        }
+    for pkg in ["svrkit-pg", "svrkit-sqlite"] {
+        check_tree_forbids(
+            root,
+            pkg,
+            &["--all-features"],
+            &["axum", "svrkit-http", "svrkit-axum"],
+        )?;
     }
     log_out("  ok: cargo tree isolation verified");
     Ok(())

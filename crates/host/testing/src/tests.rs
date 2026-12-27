@@ -23,7 +23,7 @@ use svrkit_axum::routing::{HttpPolicyConfig, RouterPolicyExt as _};
 use svrkit_axum::security::{
     DEFAULT_CSRF_HEADER, clear_host_cookie_header, set_host_cookie_header,
 };
-use svrkit_core::{ApplicationError, Clock as _};
+use svrkit_core::{ApplicationError, Clock as _, EpochMs, EpochSecs};
 use svrkit_http::{HostCookieAttributes, ProblemPolicy};
 use svrkit_iam::{ExpiringClaims, SignedTokenCodec, SignedTokenError};
 use svrkit_runtime::clock::EpochClock;
@@ -32,7 +32,7 @@ use super::*;
 
 #[tokio::test]
 async fn test_context_readiness_health_router_and_send_request_drive_router_in_process() {
-    let ctx = TestContext::new(1_760_000_000_000);
+    let ctx = TestContext::new(EpochMs::from_millis(1_760_000_000_000));
     ctx.readiness()
         .register_critical("primary-db", Duration::from_secs(2), || async {
             Ok::<(), &'static str>(())
@@ -122,7 +122,7 @@ async fn rich_test_client_supports_clock_builders_and_json_responses() {
             HttpPolicyConfig::default().with_request_context(Some(ObservationConfig::new())),
         );
 
-    let client = TestClient::with_clock(app, 1_760_000_000_000);
+    let client = TestClient::with_clock(app, EpochMs::from_millis(1_760_000_000_000));
     assert_eq!(client.clock().now_ms().as_millis(), 1_760_000_000_000);
     client.advance_clock(Duration::from_secs(5));
     assert_eq!(client.clock().now_ms().as_millis(), 1_760_000_005_000);
@@ -191,7 +191,7 @@ async fn test_context_synchronizes_business_clock_observation_readiness_stalenes
         })
         .expect("encode");
 
-    let ctx = TestContext::new(initial_ms)
+    let ctx = TestContext::new(EpochMs::from_millis(initial_ms))
         .with_readiness_intervals(Duration::from_secs(5), Duration::from_secs(15));
     ctx.readiness()
         .register_critical("auth-db", Duration::from_secs(1), || async {
@@ -335,7 +335,7 @@ async fn all_http_verbs_headers_etag_idempotency_and_conditional_requests() {
     let reads = Arc::new(AtomicUsize::new(0));
     let reads_for_route = Arc::clone(&reads);
 
-    let ctx = TestContext::new(1_760_000_000_000);
+    let ctx = TestContext::new(EpochMs::from_millis(1_760_000_000_000));
     let client = ctx.build_stateless_app(|_ctx, app| {
         app.route(
             "/items",
@@ -513,7 +513,7 @@ async fn all_http_verbs_headers_etag_idempotency_and_conditional_requests() {
 
 #[tokio::test]
 async fn cookie_jar_persists_paths_expires_with_clock_and_clears_same_origin_cookies() {
-    let ctx = TestContext::new(1_760_000_000_000).with_cookies();
+    let ctx = TestContext::new(EpochMs::from_millis(1_760_000_000_000)).with_cookies();
     let client = ctx.build_stateless_app(|_ctx, app| {
         app.route(
             "/login",
@@ -623,7 +623,7 @@ async fn cookie_jar_persists_paths_expires_with_clock_and_clears_same_origin_coo
 
 #[tokio::test]
 async fn csrf_explicit_header_and_custom_policy_strategy_work_without_auth_feature() {
-    let ctx = TestContext::new(1_760_000_000_000);
+    let ctx = TestContext::new(EpochMs::from_millis(1_760_000_000_000));
 
     // 1. Default explicit header mode (`with_csrf` sets `x-csrf-token`).
     let client = ctx.build_stateless_app(|_ctx, app| {
@@ -702,7 +702,7 @@ async fn csrf_auth_policy_strategy_and_cookie_jar_pass_csrf_origin_guard_end_to_
     )
     .expect("guard cfg");
 
-    let ctx = TestContext::new(1_760_000_000_000)
+    let ctx = TestContext::new(EpochMs::from_millis(1_760_000_000_000))
         .with_cookies()
         .with_csrf_config(
             TestCsrfConfig::from_policy(policy.clone())
@@ -800,7 +800,7 @@ async fn sse_multiline_parsing_streaming_limits_and_active_disconnect_cancellati
     let sse_clock = ManualSseClock::fixed_millis(1_760_000_000_000);
     let sse_clock_for_route = sse_clock.clone();
 
-    let ctx = TestContext::new(1_760_000_000_000);
+    let ctx = TestContext::new(EpochMs::from_millis(1_760_000_000_000));
     let client = ctx.build_stateless_app(|_ctx, app| {
         app.route(
             "/sse/finite",
@@ -907,23 +907,25 @@ async fn sequenced_sse_hub_disconnect_and_last_event_id_replay_via_test_client()
     let hub = SequencedSseHub::new(8);
     let hub_for_route = hub.clone();
 
-    let client = TestContext::new(1_760_000_000_000).build_stateless_app(|_ctx, app| {
-        app.route(
-            "/events",
-            get(move |headers: HeaderMap| {
-                let hub = hub_for_route.clone();
-                async move {
-                    let last_id = headers
-                        .get("last-event-id")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.parse::<u64>().ok());
-                    let cfg = SseConfig::with_capacity(4);
-                    let sub = hub.subscribe(last_id, &cfg);
-                    spawn_sequenced_sse_response(cfg, sub)
-                }
-            }),
-        )
-    });
+    let client = TestContext::new(EpochMs::from_millis(1_760_000_000_000)).build_stateless_app(
+        |_ctx, app| {
+            app.route(
+                "/events",
+                get(move |headers: HeaderMap| {
+                    let hub = hub_for_route.clone();
+                    async move {
+                        let last_id = headers
+                            .get("last-event-id")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse::<u64>().ok());
+                        let cfg = SseConfig::with_capacity(4);
+                        let sub = hub.subscribe(last_id, &cfg);
+                        spawn_sequenced_sse_response(cfg, sub)
+                    }
+                }),
+            )
+        },
+    );
 
     let mut s1 = client.get("/events").send_stream().await;
     assert_eq!(hub.publish(Some("msg"), "first"), 1);
@@ -963,7 +965,7 @@ async fn sequenced_sse_hub_disconnect_and_last_event_id_replay_via_test_client()
 
 #[tokio::test]
 async fn bounded_response_and_stream_byte_limits_and_assertion_error_paths() {
-    let client = TestContext::new(1_760_000_000_000)
+    let client = TestContext::new(EpochMs::from_millis(1_760_000_000_000))
         .with_max_response_bytes(32)
         .build_stateless_app(|_ctx, app| {
             app.route("/large", get(|| async { "x".repeat(128) }))
@@ -1062,16 +1064,18 @@ async fn bounded_response_and_stream_byte_limits_and_assertion_error_paths() {
     ));
 
     // `read_sse_frames` enforces `SseReadLimits::max_bytes` on incremental reads.
-    let sse_client = TestContext::new(1_760_000_000_000).build_stateless_app(|_ctx, app| {
-        app.route(
-            "/big-sse",
-            get(|| async {
-                spawn_sse_response(SseConfig::with_capacity(2), |tx, _cancel| async move {
-                    let _ = tx.send(SseFrame::data("a".repeat(64))).await;
-                })
-            }),
-        )
-    });
+    let sse_client = TestContext::new(EpochMs::from_millis(1_760_000_000_000)).build_stateless_app(
+        |_ctx, app| {
+            app.route(
+                "/big-sse",
+                get(|| async {
+                    spawn_sse_response(SseConfig::with_capacity(2), |tx, _cancel| async move {
+                        let _ = tx.send(SseFrame::data("a".repeat(64))).await;
+                    })
+                }),
+            )
+        },
+    );
     let mut big_stream = sse_client.get("/big-sse").send_stream().await;
     let sse_limit_err = big_stream
         .read_sse_frames(SseReadLimits::new(1, 32, Duration::from_secs(1)))
@@ -1121,7 +1125,7 @@ async fn bounded_response_and_stream_byte_limits_and_assertion_error_paths() {
 
 #[tokio::test]
 async fn test_context_build_app_async_and_cookie_jar_host_expires_rules() {
-    let ctx = TestContext::new(1_760_000_000_000);
+    let ctx = TestContext::new(EpochMs::from_millis(1_760_000_000_000));
     let client = ctx
         .build_app_async(|ctx, app| async move {
             ctx.readiness()
@@ -1148,11 +1152,11 @@ async fn test_context_build_app_async_and_cookie_jar_host_expires_rules() {
     assert_eq!(ready_json["code"], "SERVICE_READY");
     assert_eq!(ready_json["service"], "async-svc");
 
-    assert!(ctx.set_clock_millis(1_760_000_123_000));
+    assert!(ctx.set_clock(EpochMs::from_millis(1_760_000_123_000)));
     let ts = client.get("/ts").send().await;
     assert_eq!(ts.text().expect("utf8"), "1760000123000");
 
-    // CookieJar host matching, `__Host-` invariants, and RFC 9110 `Expires` clearing.
+    // CookieJar host matching, `__Host-` invariants, and RFC 9110 `Expires` clearing via httpdate.
     let jar = CookieJar::for_host("api.example.com");
     let mut headers = HeaderMap::new();
     headers.append(
@@ -1171,12 +1175,43 @@ async fn test_context_build_app_async_and_cookie_jar_host_expires_rules() {
         header::SET_COOKIE,
         HeaderValue::from_static("temp=4; Path=/; Expires=Wed, 01 Jan 2025 00:00:00 GMT"),
     );
-    jar.store_from_headers_at(&headers, 1_700_000_000);
+    headers.append(
+        header::SET_COOKIE,
+        HeaderValue::from_static("leap_ok=5; Path=/; Expires=Thu, 29 Feb 2024 00:00:00 GMT"),
+    );
+    headers.append(
+        header::SET_COOKIE,
+        // Invalid non-leap-year Feb 29 must be rejected cleanly by httpdate (treated as session cookie, no bogus timestamp).
+        HeaderValue::from_static("leap_bad=6; Path=/; Expires=Wed, 29 Feb 2023 00:00:00 GMT"),
+    );
+    jar.store_from_headers_at(&headers, EpochSecs::from_secs(1_700_000_000));
     assert_eq!(jar.get("ok").as_deref(), Some("1"));
     assert_eq!(jar.get("foreign"), None);
     assert_eq!(jar.get("__Host-bad"), None);
-    assert_eq!(jar.get_at("temp", 1_700_000_000).as_deref(), Some("4"));
-    assert_eq!(jar.get_at("temp", 1_735_689_600), None);
+    assert_eq!(
+        jar.get_at("leap_ok", EpochSecs::from_secs(1_709_164_799))
+            .as_deref(),
+        Some("5")
+    );
+    assert_eq!(
+        jar.get_at("leap_ok", EpochSecs::from_secs(1_709_164_800)),
+        None
+    );
+    assert_eq!(
+        jar.get_at("temp", EpochSecs::from_secs(1_700_000_000))
+            .as_deref(),
+        Some("4")
+    );
+    assert_eq!(
+        jar.get_at("temp", EpochSecs::from_secs(1_735_689_600)),
+        None
+    );
+    let bad_cookie = jar
+        .snapshot(None)
+        .into_iter()
+        .find(|c| c.name == "leap_bad")
+        .expect("leap_bad stored as session cookie");
+    assert_eq!(bad_cookie.expires_at, None);
 
     // Clearing via epoch Expires=1970 removes cookie immediately.
     let mut clear_hdrs = HeaderMap::new();
@@ -1184,19 +1219,167 @@ async fn test_context_build_app_async_and_cookie_jar_host_expires_rules() {
         header::SET_COOKIE,
         HeaderValue::from_static("ok=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT"),
     );
-    jar.store_from_headers_at(&clear_hdrs, 1_700_000_000);
+    jar.store_from_headers_at(&clear_hdrs, EpochSecs::from_secs(1_700_000_000));
     assert_eq!(jar.get("ok"), None);
+}
+
+#[tokio::test]
+async fn invalid_headers_are_never_silently_dropped() {
+    let client = TestContext::new(EpochMs::from_millis(1_760_000_000_000))
+        .build_stateless_app(|_ctx, app| app.route("/ping", get(|| async { "pong" })));
+
+    // Invalid header name on `.header(...)` surfaces explicitly on `try_send()`.
+    let bad_name = client
+        .get("/ping")
+        .header("bad header\r\n", "ok")
+        .try_send()
+        .await
+        .expect_err("invalid header name must fail");
+    assert!(matches!(bad_name, TestResponseError::InvalidHeader(_)));
+
+    // Invalid header value on `.header(...)` surfaces explicitly on `try_send()`.
+    let bad_val = client
+        .get("/ping")
+        .header("x-custom", "line1\r\nline2")
+        .try_send()
+        .await
+        .expect_err("invalid header value must fail");
+    assert!(matches!(bad_val, TestResponseError::InvalidHeader(_)));
+
+    // Invalid header on `.append_header(...)` surfaces explicitly on `try_send_stream()`.
+    let bad_append = client
+        .get("/ping")
+        .append_header("x-custom", "\0bad")
+        .try_send_stream()
+        .await
+        .expect_err("invalid appended header must fail");
+    assert!(matches!(bad_append, TestResponseError::InvalidHeader(_)));
+
+    // Immediate fallible `try_header` and `try_append_header` return `Err(InvalidHeader)`.
+    assert!(matches!(
+        client.get("/ping").try_header("bad name", "v"),
+        Err(TestResponseError::InvalidHeader(_))
+    ));
+    assert!(matches!(
+        client.get("/ping").try_append_header("x-ok", "bad\nval"),
+        Err(TestResponseError::InvalidHeader(_))
+    ));
+}
+
+#[test]
+fn run_cancel_matrix_verifies_raii_permits_and_hooks_across_all_suspension_points()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Mutex;
+    use svrkit_axum::middleware::admission::ConcurrencyBudget;
+    use svrkit_axum::observation::{
+        RequestCompletion, RequestContextConfig, RequestContextHook, RequestOutcome,
+    };
+    use tower::ServiceExt as _;
+
+    #[derive(Default)]
+    struct OutcomeHook(Mutex<Vec<RequestOutcome>>);
+    impl RequestContextHook for OutcomeHook {
+        fn on_finish(&self, completion: &RequestCompletion<'_>) {
+            if let Ok(mut guard) = self.0.lock() {
+                guard.push(completion.outcome);
+            }
+        }
+    }
+
+    struct ActiveGuard(Arc<AtomicUsize>);
+    impl ActiveGuard {
+        fn enter(counter: &Arc<AtomicUsize>) -> Self {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Self(Arc::clone(counter))
+        }
+    }
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    let budget = ConcurrencyBudget::new(1);
+    let hook = Arc::new(OutcomeHook::default());
+    let active_guards = Arc::new(AtomicUsize::new(0));
+
+    let make_app = || {
+        let counter = Arc::clone(&active_guards);
+        Router::new()
+            .route(
+                "/work",
+                get(move || {
+                    let counter = Arc::clone(&counter);
+                    async move {
+                        let _guard = ActiveGuard::enter(&counter);
+                        YieldOnce::new().await;
+                        YieldOnce::new().await;
+                        YieldOnce::new().await;
+                        "done"
+                    }
+                }),
+            )
+            .with_concurrency_budget(budget.clone(), None)
+            .with_request_context(
+                RequestContextConfig::new()
+                    .with_http_trace(false)
+                    .with_hook(Arc::clone(&hook) as Arc<dyn RequestContextHook>),
+            )
+    };
+
+    let report = run_cancel_matrix(
+        16,
+        || {
+            if let Ok(mut g) = hook.0.lock() {
+                g.clear();
+            }
+            let req = Request::builder().uri("/work").body(Body::empty());
+            async move {
+                let req = req.map_err(|e| e.to_string())?;
+                let resp = make_app().oneshot(req).await.unwrap_or_else(|e| match e {});
+                Ok::<_, String>(resp.status())
+            }
+        },
+        |drop_step| -> Result<(), Box<dyn std::error::Error>> {
+            assert_eq!(
+                budget.available_permits(),
+                1,
+                "permit leaked at drop step {drop_step}"
+            );
+            assert_eq!(
+                active_guards.load(Ordering::SeqCst),
+                0,
+                "guard leaked at drop step {drop_step}"
+            );
+            if drop_step > 0 {
+                let outcomes = hook.0.lock().map_err(|_| "lock poisoned")?.clone();
+                assert_eq!(outcomes, vec![RequestOutcome::Dropped]);
+            }
+            Ok(())
+        },
+    )?;
+
+    assert!(report.total_pending_steps >= 3);
+    assert_eq!(report.dropped_steps_tested, report.total_pending_steps + 1);
+    assert_eq!(report.final_output, Ok(StatusCode::OK));
+    assert_eq!(budget.available_permits(), 1);
+    assert_eq!(active_guards.load(Ordering::SeqCst), 0);
+    Ok(())
 }
 
 #[tokio::test]
 #[should_panic(expected = "expected ProblemDetails code")]
 async fn assert_problem_panics_with_helpful_message_on_code_mismatch() {
-    let client = TestContext::new(1_760_000_000_000).build_stateless_app(|_ctx, app| {
-        app.route(
-            "/err",
-            get(|| async { ApiError::new(ApplicationError::not_found("ITEM_MISSING", "Missing")) }),
-        )
-    });
+    let client = TestContext::new(EpochMs::from_millis(1_760_000_000_000)).build_stateless_app(
+        |_ctx, app| {
+            app.route(
+                "/err",
+                get(|| async {
+                    ApiError::new(ApplicationError::not_found("ITEM_MISSING", "Missing"))
+                }),
+            )
+        },
+    );
     let resp = client.get("/err").send().await;
     let _ = resp.assert_problem(StatusCode::NOT_FOUND, "WRONG_CODE");
 }
@@ -1205,7 +1388,7 @@ async fn assert_problem_panics_with_helpful_message_on_code_mismatch() {
 #[tokio::test]
 async fn open_in_memory_db_uses_svrkit_sqlite_and_shares_context_clock()
 -> Result<(), Box<dyn std::error::Error>> {
-    let ctx = TestContext::new(1_760_000_000_000);
+    let ctx = TestContext::new(EpochMs::from_millis(1_760_000_000_000));
     let db = ctx.open_in_memory_db().await?;
     assert!(db.is_in_memory());
     assert_eq!(db.clock().now_ms().as_millis(), 1_760_000_000_000);
