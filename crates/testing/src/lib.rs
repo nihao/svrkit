@@ -77,5 +77,9 @@ pub use response::{
 };
 pub use sse::{SseFrame, SseItem, SseParseError, SseReadLimits, parse_sse_frames, parse_sse_items};
 
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+mod readme_doctests {}
+
 #[cfg(test)]
 mod tests;

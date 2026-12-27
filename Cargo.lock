@@ -1069,25 +1069,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lightweight-sqlite-service"
-version = "0.8.0"
-dependencies = [
- "axum",
- "serde",
- "serde_json",
- "sqlx",
- "svrkit-authn",
- "svrkit-core",
- "svrkit-db",
- "svrkit-testing",
- "svrkit-web",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1292,6 +1273,23 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
+name = "pg-service"
+version = "0.8.0"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "svrkit-authn",
+ "svrkit-core",
+ "svrkit-db",
+ "svrkit-testing",
+ "svrkit-web",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "pin-project-lite"
@@ -2039,6 +2037,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sqlite-service"
+version = "0.8.0"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "svrkit-authn",
+ "svrkit-core",
+ "svrkit-db",
+ "svrkit-testing",
+ "svrkit-web",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "sqlx"
 version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2383,6 +2399,7 @@ dependencies = [
  "httpdate",
  "serde",
  "serde_json",
+ "sqlx",
  "svrkit-authn",
  "svrkit-core",
  "svrkit-db",

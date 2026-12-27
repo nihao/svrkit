@@ -9,7 +9,8 @@ members = [
     "crates/object-store",
     "crates/openapi",
     "crates/testing",
-    "examples/lightweight-sqlite-service",
+    "examples/pg-service",
+    "examples/sqlite-service",
     "xtask",
 ]
 

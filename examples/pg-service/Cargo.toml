@@ -1,10 +1,10 @@
 [package]
-name = "lightweight-sqlite-service"
+name = "pg-service"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Lightweight single-node SQLite service built on svrkit-core, svrkit-web, svrkit-db, and svrkit-authn"
+description = "Reference PostgreSQL service built on the 0.8.0 four-crate svrkit foundation"
 
 [package.metadata.svrkit]
 role = "example"
@@ -14,15 +14,13 @@ pure = false
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sqlx = { workspace = true, features = ["sqlite", "uuid", "json"] }
+sqlx = { workspace = true, features = ["postgres", "uuid", "json"] }
 svrkit-authn = { workspace = true, features = ["web"] }
 svrkit-core = { workspace = true, features = ["rt", "telemetry"] }
-svrkit-db = { workspace = true, features = ["sqlite"] }
+svrkit-db = { workspace = true, features = ["postgres"] }
 svrkit-web.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
-uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]
 svrkit-testing.workspace = true

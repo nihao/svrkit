@@ -1,0 +1,30 @@
+[package]
+name = "sqlite-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Reference single-node SQLite service built on the 0.8.0 four-crate svrkit foundation"
+
+[package.metadata.svrkit]
+role = "example"
+pure = false
+
+[dependencies]
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { workspace = true, features = ["sqlite", "uuid", "json"] }
+svrkit-authn = { workspace = true, features = ["web"] }
+svrkit-core = { workspace = true, features = ["rt", "telemetry"] }
+svrkit-db = { workspace = true, features = ["sqlite"] }
+svrkit-web.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid = { workspace = true, features = ["v7"] }
+
+[dev-dependencies]
+svrkit-testing.workspace = true
+
+[lints]
+workspace = true

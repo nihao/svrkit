@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Lightweight single-node SQLite service built on the 0.8.0 four-crate foundation
+//! Reference single-node SQLite service built on the `svrkit` 0.8.0 four-crate foundation
 //! (`svrkit-core` + `svrkit-web` + `svrkit-db` + `svrkit-authn`).
 
 use std::net::SocketAddr;
@@ -21,7 +21,7 @@ use svrkit_core::{
 };
 use svrkit_db::sqlite::{
     IdempotentTxRequest, SqliteError, SqliteOutboxStore, SqliteOutboxTxExt as _, SqlitePoolConfig,
-    SqlitePoolHandle, SqliteTxEnv as _, apply_migrations, idempotency_migration,
+    SqlitePoolHandle, SqliteTx, SqliteTxEnv as _, apply_migrations, idempotency_migration,
     idempotent_write_tx, sqlite_outbox_migration,
 };
 use svrkit_db::{
@@ -35,8 +35,8 @@ use svrkit_web::{
 };
 
 const TOKEN_ISSUER: &str = "https://auth.edge.local";
-const TOKEN_AUDIENCE: &str = "lightweight-sqlite-service";
-const PROBLEM_BASE_URI: &str = "urn:lightweight-sqlite:problem:";
+const TOKEN_AUDIENCE: &str = "sqlite-service";
+const PROBLEM_BASE_URI: &str = "urn:sqlite-service:problem:";
 
 #[derive(Clone)]
 struct TaskState {
@@ -72,6 +72,43 @@ fn tasks_migration() -> NamespacedMigration {
     )
 }
 
+async fn insert_task_and_outbox(
+    tx: &mut SqliteTx<'_>,
+    owner_id: &str,
+    cmd: &CreateTaskRequest,
+) -> Result<CreateTaskResponse, ApplicationError> {
+    let now = tx.clock().now_ms();
+    let task_id = tx.id_generator().next_uuid_v7(now).to_string();
+    sqlx::query(
+        "INSERT INTO tasks (task_id, owner_id, title, priority, created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .bind(&task_id)
+    .bind(owner_id)
+    .bind(&cmd.title)
+    .bind(cmd.priority)
+    .bind(now.as_millis())
+    .execute(tx.conn())
+    .await
+    .map_err(SqliteError::Database)?;
+
+    let topic = OutboxTopic::parse("tasks.created").map_err(SqliteError::from)?;
+    let spec = OutboxJobSpec::new(
+        topic,
+        json!({ "task_id": &task_id, "owner_id": owner_id, "priority": cmd.priority }),
+        now,
+    )
+    .with_dedup_key(format!("task:{task_id}"))
+    .map_err(SqliteError::from)?;
+    let (outbox_job_id, _) = tx.outbox().enqueue(&spec).await?;
+    Ok(CreateTaskResponse {
+        task_id,
+        title: cmd.title.clone(),
+        priority: cmd.priority,
+        outbox_job_id,
+    })
+}
+
 async fn create_task(
     State(state): State<TaskState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
@@ -85,9 +122,6 @@ async fn create_task(
             "Task title must be non-empty and priority must be in 1..=5",
         ));
     }
-
-    let mut tx_cfg = IdempotentTxConfig::default();
-    tx_cfg.ttl = Duration::from_secs(600);
     let tx_req = IdempotentTxRequest::new(
         IdempotencyPrincipal::Authenticated(principal.id()),
         "tasks.create",
@@ -95,58 +129,20 @@ async fn create_task(
     )
     .with_idempotency_key(Some(&idem_key))
     .with_correlation_id(req_ctx.as_ref().map(|c| c.correlation_id()))
-    .with_config(tx_cfg);
-
-    let (owner_id, title, priority) = (
-        principal.id().as_str().to_owned(),
-        cmd.title.clone(),
-        cmd.priority,
-    );
+    .with_config(IdempotentTxConfig::default());
+    let (owner_id, cmd_owned) = (principal.id().as_str().to_owned(), cmd.clone());
     let exec = idempotent_write_tx(&state.pool, &tx_req, async move |tx| {
-        let now = tx.clock().now_ms();
-        let task_id = tx.id_generator().next_uuid_v7(now).to_string();
-        sqlx::query(
-            "INSERT INTO tasks (task_id, owner_id, title, priority, created_at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )
-        .bind(&task_id)
-        .bind(&owner_id)
-        .bind(&title)
-        .bind(priority)
-        .bind(now.as_millis())
-        .execute(tx.conn())
-        .await
-        .map_err(SqliteError::Database)?;
-
-        let topic = OutboxTopic::parse("tasks.created").map_err(SqliteError::from)?;
-        let spec = OutboxJobSpec::new(
-            topic,
-            json!({ "task_id": &task_id, "owner_id": &owner_id, "priority": priority }),
-            now,
-        )
-        .with_dedup_key(format!("task:{task_id}"))
-        .map_err(SqliteError::from)?;
-        let (outbox_job_id, _) = tx.outbox().enqueue(&spec).await?;
-
-        Ok::<_, ApplicationError>(IdempotencyReceipt::with_code(
-            201,
-            CreateTaskResponse {
-                task_id,
-                title: title.clone(),
-                priority,
-                outbox_job_id,
-            },
-        ))
+        let created = insert_task_and_outbox(tx, &owner_id, &cmd_owned).await?;
+        Ok::<_, ApplicationError>(IdempotencyReceipt::with_code(201, created))
     })
     .await?;
-
     if matches!(exec, IdempotentExecution::Executed(_)) {
         state.wakeup.notify();
     }
-    Reply::from_idempotent(exec, IdempotencyMismatchPolicy::Rejected422, |receipt| {
+    Reply::from_idempotent(exec, IdempotencyMismatchPolicy::Rejected422, |r| {
         Reply::new(
-            StatusCode::from_u16(receipt.code).unwrap_or(StatusCode::CREATED),
-            receipt.payload,
+            StatusCode::from_u16(r.code).unwrap_or(StatusCode::CREATED),
+            r.payload,
         )
     })
 }
@@ -182,7 +178,7 @@ fn build_router(
         .route("/v1/tasks/stats", get(task_stats))
         .with_auth(SignedTokenAuthenticator::new(codec, auth_cfg))
         .with_state(state)
-        .with_health_routes("lightweight-sqlite-service", "0.8.0", readiness)
+        .with_health_routes("sqlite-service", "0.8.0", readiness)
         .with_http_policy(
             HttpPolicyConfig::default()
                 .with_idempotency_policy(IdempotencyPolicy::REQUIRED_160_SAFE)
@@ -230,14 +226,9 @@ async fn assemble_service(
     .with_wakeup(wakeup.clone());
 
     let mut supervisor = rt.supervisor::<BoxError>();
-    rt.spawn_worker(
-        &mut supervisor,
-        "outbox-worker",
-        move |shutdown| async move {
-            worker.run_until_shutdown(shutdown).await;
-        },
-    );
-
+    rt.spawn_worker(&mut supervisor, "outbox-worker", move |s| async move {
+        worker.run_until_shutdown(s).await;
+    });
     let codec = SignedTokenCodec::new("SQL1", secret)?;
     let router = build_router(TaskState { pool, wakeup }, codec, clock, &rt.readiness);
     Ok(ServerParts::new(router, supervisor))
@@ -252,9 +243,9 @@ async fn main() -> Result<(), BoxError> {
     let secret = std::env::var("TOKEN_SIGNING_SECRET")
         .unwrap_or_else(|_| "dev-only-32-byte-sqlite-secret!!".to_owned());
 
-    let server = Server::from_config(&ServerConfig::new(bind.to_string()))?.init_tracing()?;
-    server
-        .run(move |rt: RuntimeScope| async move {
+    Server::from_config(&ServerConfig::new(bind.to_string()))?
+        .init_tracing()?
+        .run(move |rt| async move {
             assemble_service(&rt, db_uri, secret.into_bytes(), EpochClock::system()).await
         })
         .await?;

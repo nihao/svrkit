@@ -32,7 +32,10 @@ tower = { workspace = true, features = ["util"] }
 
 [dev-dependencies]
 futures-core.workspace = true
-svrkit-authn.workspace = true
+sqlx = { workspace = true, features = ["postgres", "sqlite", "uuid", "json"] }
+svrkit-authn = { workspace = true, features = ["web"] }
+svrkit-core = { workspace = true, features = ["rt", "telemetry"] }
+svrkit-db = { workspace = true, features = ["postgres", "sqlite"] }
 
 [lints]
 workspace = true
