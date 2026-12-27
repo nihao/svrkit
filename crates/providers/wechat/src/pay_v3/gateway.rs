@@ -10,22 +10,22 @@ use svrkit_http_client::{
 };
 use svrkit_payment::{
     ChargeCreated, CreateChargeRequest, CreateRefundRequest, GatewayError, NextAction,
-    PaymentGateway, ProviderChargeSnapshot, ProviderRefundSnapshot, QueryChargeRequest,
+    PaymentGateway, ProviderChargePayload, ProviderRefundPayload, QueryChargeRequest,
     QueryRefundRequest, RefundCreated,
 };
 use svrkit_runtime::EpochClock;
 
 use super::config::{WECHAT_PAY_PROVIDER, WechatPayConfig};
 use super::crypto::{
-    WechatMerchantSigner, WechatPlatformKeyRing, WechatSigningRequest, is_valid_auth_header_token,
-    random_nonce_hex, verify_wechat_v3_headers,
+    WechatMerchantSigner, WechatPlatformKeyRing, WechatSigningRequest, random_nonce_hex,
+    verify_wechat_v3_headers,
 };
 use super::webhook::{
     WechatRefundResource, WechatTransactionResource, WechatWebhookEvent,
-    parse_and_decrypt_wechat_webhook_for_merchant, refund_to_snapshot, transaction_to_snapshot,
+    parse_and_decrypt_wechat_webhook_for_merchant, refund_to_payload, transaction_to_payload,
     wechat_refund_status_to_status,
 };
-use crate::error::WechatCryptoError;
+use crate::error::{WechatCryptoError, WechatPayError};
 
 #[derive(Debug, Deserialize)]
 struct JsapiCreateResponse {
@@ -60,31 +60,20 @@ impl WechatPayGateway {
         config: WechatPayConfig,
         transport: HttpClient,
         clock: EpochClock,
-    ) -> Result<Self, String> {
-        if config.app_id.trim().is_empty()
-            || config.mch_id.trim().is_empty()
-            || config.mch_serial_no.trim().is_empty()
-        {
-            return Err("WeChat Pay app_id, mch_id, and mch_serial_no must not be empty".into());
-        }
-        if !is_valid_auth_header_token(&config.mch_id)
-            || !is_valid_auth_header_token(&config.mch_serial_no)
-            || config.app_id.bytes().any(|b| b < 0x20 || b == 0x7f)
-        {
-            return Err(
-                "WeChat Pay app_id, mch_id, and mch_serial_no contain forbidden characters".into(),
-            );
-        }
+    ) -> Result<Self, WechatPayError> {
         config
-            .outbound_policy
-            .check_url(&config.api_base_url)
-            .map_err(|e| format!("WeChat Pay api_base_url rejected by outbound policy: {e}"))?;
-        let base_url = HttpBaseUrl::parse(&config.api_base_url)
-            .map_err(|e| format!("invalid WeChat Pay api_base_url: {e}"))?;
-        let signer = WechatMerchantSigner::from_pkcs8_pem(&config.merchant_private_key_pem)
-            .map_err(|e| e.to_string())?;
-        let key_ring = WechatPlatformKeyRing::from_spki_pems(&config.platform_public_keys)
-            .map_err(|e| e.to_string())?;
+            .outbound_policy()
+            .check_url(config.api_base_url())
+            .map_err(|e| WechatPayError::OutboundUrlRejected {
+                detail: e.to_string(),
+            })?;
+        let base_url =
+            HttpBaseUrl::parse(config.api_base_url()).map_err(|e| WechatPayError::InvalidUrl {
+                field: "api_base_url",
+                detail: e.to_string(),
+            })?;
+        let signer = WechatMerchantSigner::from_pkcs8_pem(config.merchant_private_key_pem())?;
+        let key_ring = WechatPlatformKeyRing::from_spki_pems(config.platform_public_keys())?;
         Ok(Self {
             config,
             base_url,
@@ -113,9 +102,9 @@ impl WechatPayGateway {
         occurred_at: EpochMs,
     ) -> Result<WechatWebhookEvent, svrkit_core::ApplicationError> {
         parse_and_decrypt_wechat_webhook_for_merchant(
-            &self.config.api_v3_key,
-            &self.config.mch_id,
-            Some(&self.config.app_id),
+            self.config.api_v3_key(),
+            self.config.mch_id(),
+            Some(self.config.app_id()),
             raw_body,
             occurred_at,
         )
@@ -123,7 +112,7 @@ impl WechatPayGateway {
 
     fn validate_outbound_url(&self, raw: &str) -> Result<(), GatewayError> {
         self.config
-            .outbound_policy
+            .outbound_policy()
             .check_url(raw)
             .map(|_| ())
             .map_err(|err: OutboundUrlError| GatewayError::Permanent {
@@ -165,8 +154,8 @@ impl WechatPayGateway {
         let auth_header = self
             .signer
             .try_build_authorization_header(&WechatSigningRequest {
-                mch_id: &self.config.mch_id,
-                mch_serial_no: &self.config.mch_serial_no,
+                mch_id: self.config.mch_id(),
+                mch_serial_no: self.config.mch_serial_no(),
                 method: method_str,
                 canonical_path_and_query: &canonical_path_and_query,
                 timestamp_secs: ts_secs,
@@ -194,7 +183,7 @@ impl WechatPayGateway {
             .map_err(|err| classify_transport_error(err, is_mutating))?;
 
         if response.is_success() {
-            if self.config.verify_response_signatures {
+            if self.config.verify_response_signatures() {
                 self.verify_response_signature(&response, self.clock.now_ms(), is_mutating)?;
             }
             return Ok(response);
@@ -215,7 +204,7 @@ impl WechatPayGateway {
             &headers,
             response.body(),
             now,
-            self.config.replay_window,
+            self.config.replay_window(),
         )
         .map(|_| ())
         .map_err(|_| {
@@ -244,7 +233,7 @@ impl PaymentGateway for WechatPayGateway {
         request: &CreateChargeRequest,
     ) -> Result<ChargeCreated, GatewayError> {
         let openid = request
-            .channel_params
+            .channel_params()
             .get("openid")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -255,23 +244,22 @@ impl PaymentGateway for WechatPayGateway {
             })?;
 
         let notify_url = request
-            .notify_url
-            .as_deref()
-            .or(self.config.notify_url.as_deref())
+            .notify_url()
+            .or(self.config.notify_url())
             .ok_or_else(|| GatewayError::Permanent {
                 code: "MISSING_NOTIFY_URL".to_owned(),
                 detail: "WeChat JSAPI create_charge requires notify_url".to_owned(),
             })?;
 
         let payload = json!({
-            "appid": self.config.app_id,
-            "mchid": self.config.mch_id,
-            "description": request.description,
-            "out_trade_no": request.merchant_trade_no,
+            "appid": self.config.app_id(),
+            "mchid": self.config.mch_id(),
+            "description": request.description(),
+            "out_trade_no": request.merchant_trade_no(),
             "notify_url": notify_url,
             "amount": {
-                "total": request.amount.as_i64(),
-                "currency": request.currency.as_str(),
+                "total": request.amount().as_i64(),
+                "currency": request.currency().as_str(),
             },
             "payer": {
                 "openid": openid,
@@ -296,24 +284,24 @@ impl PaymentGateway for WechatPayGateway {
         let ts_secs = self.clock.now_secs().as_secs();
         let nonce = random_nonce_hex(16).map_err(crypto_to_gateway_error)?;
         let sdk_payload = self.signer.build_miniprogram_pay_payload(
-            &self.config.app_id,
+            self.config.app_id(),
             &created.prepay_id,
             ts_secs,
             &nonce,
         );
 
-        Ok(ChargeCreated {
-            provider_trade_no: None,
-            next_action: NextAction::ClientSdkPayload(sdk_payload),
-            expires_at: request.expires_at,
-        })
+        Ok(ChargeCreated::new(
+            None,
+            NextAction::ClientSdkPayload(sdk_payload),
+            request.expires_at(),
+        ))
     }
 
     async fn query_charge(
         &self,
         request: &QueryChargeRequest,
-    ) -> Result<ProviderChargeSnapshot, GatewayError> {
-        let trade_no = request.merchant_trade_no.trim();
+    ) -> Result<ProviderChargePayload, GatewayError> {
+        let trade_no = request.merchant_trade_no().trim();
         if trade_no.is_empty() {
             return Err(GatewayError::Permanent {
                 code: "EMPTY_MERCHANT_TRADE_NO".to_owned(),
@@ -321,7 +309,7 @@ impl PaymentGateway for WechatPayGateway {
             });
         }
         let path = format!("/v3/pay/transactions/out-trade-no/{trade_no}");
-        let query = vec![("mchid".to_owned(), self.config.mch_id.clone())];
+        let query = vec![("mchid".to_owned(), self.config.mch_id().to_owned())];
 
         let response = self
             .send_signed(Method::GET, &path, &query, None, false)
@@ -332,7 +320,7 @@ impl PaymentGateway for WechatPayGateway {
                 code: "WECHAT_INVALID_JSON",
                 detail: "WeChat query_charge returned unparseable JSON".to_owned(),
             })?;
-        if tx.mchid.trim() != self.config.mch_id.trim() {
+        if tx.mchid.trim() != self.config.mch_id() {
             return Err(GatewayError::Transient {
                 code: "WECHAT_MERCHANT_MISMATCH",
                 detail: "WeChat query_charge response mchid does not match configured mch_id"
@@ -340,7 +328,7 @@ impl PaymentGateway for WechatPayGateway {
             });
         }
         if let Some(ref app_id) = tx.appid
-            && app_id.trim() != self.config.app_id.trim()
+            && app_id.trim() != self.config.app_id()
         {
             return Err(GatewayError::Transient {
                 code: "WECHAT_APPID_MISMATCH",
@@ -348,11 +336,9 @@ impl PaymentGateway for WechatPayGateway {
                     .to_owned(),
             });
         }
-        transaction_to_snapshot(&tx, self.clock.now_ms()).map_err(|detail| {
-            GatewayError::Transient {
-                code: "WECHAT_INVALID_TRADE_STATE",
-                detail,
-            }
+        transaction_to_payload(&tx, self.clock.now_ms()).map_err(|err| GatewayError::Transient {
+            code: "WECHAT_INVALID_TRADE_STATE",
+            detail: err.to_string(),
         })
     }
 
@@ -361,26 +347,22 @@ impl PaymentGateway for WechatPayGateway {
         request: &CreateRefundRequest,
     ) -> Result<RefundCreated, GatewayError> {
         let mut payload = json!({
-            "out_trade_no": request.merchant_trade_no,
-            "out_refund_no": request.merchant_refund_no,
+            "out_trade_no": request.merchant_trade_no(),
+            "out_refund_no": request.merchant_refund_no(),
             "amount": {
-                "refund": request.refund_amount.as_i64(),
-                "total": request.total_amount.as_i64(),
-                "currency": request.currency.as_str(),
+                "refund": request.refund_amount().as_i64(),
+                "total": request.total_amount().as_i64(),
+                "currency": request.currency().as_str(),
             },
         });
         if let Some(obj) = payload.as_object_mut() {
-            if let Some(ref tx_id) = request.provider_trade_no {
+            if let Some(tx_id) = request.provider_trade_no() {
                 obj.insert("transaction_id".to_owned(), json!(tx_id));
             }
-            if let Some(ref reason) = request.reason {
+            if let Some(reason) = request.reason() {
                 obj.insert("reason".to_owned(), json!(reason));
             }
-            if let Some(notify) = request
-                .notify_url
-                .as_deref()
-                .or(self.config.notify_url.as_deref())
-            {
+            if let Some(notify) = request.notify_url().or(self.config.notify_url()) {
                 obj.insert("notify_url".to_owned(), json!(notify));
             }
         }
@@ -399,20 +381,20 @@ impl PaymentGateway for WechatPayGateway {
             response.json().map_err(|_| GatewayError::UnknownOutcome {
                 detail: "WeChat create_refund returned unparseable JSON".to_owned(),
             })?;
-        let status = wechat_refund_status_to_status(&rf.refund_status)
-            .map_err(|detail| GatewayError::UnknownOutcome { detail })?;
+        let status = wechat_refund_status_to_status(&rf.refund_status).map_err(|err| {
+            GatewayError::UnknownOutcome {
+                detail: err.to_string(),
+            }
+        })?;
 
-        Ok(RefundCreated {
-            provider_refund_no: rf.refund_id,
-            status,
-        })
+        Ok(RefundCreated::new(rf.refund_id, status))
     }
 
     async fn query_refund(
         &self,
         request: &QueryRefundRequest,
-    ) -> Result<ProviderRefundSnapshot, GatewayError> {
-        let refund_no = request.merchant_refund_no.trim();
+    ) -> Result<ProviderRefundPayload, GatewayError> {
+        let refund_no = request.merchant_refund_no().trim();
         if refund_no.is_empty() {
             return Err(GatewayError::Permanent {
                 code: "EMPTY_MERCHANT_REFUND_NO".to_owned(),
@@ -430,7 +412,7 @@ impl PaymentGateway for WechatPayGateway {
             detail: "WeChat query_refund returned unparseable JSON".to_owned(),
         })?;
         if let Some(ref mchid) = rf.mchid
-            && mchid.trim() != self.config.mch_id.trim()
+            && mchid.trim() != self.config.mch_id()
         {
             return Err(GatewayError::Transient {
                 code: "WECHAT_MERCHANT_MISMATCH",
@@ -438,9 +420,9 @@ impl PaymentGateway for WechatPayGateway {
                     .to_owned(),
             });
         }
-        refund_to_snapshot(&rf, self.clock.now_ms()).map_err(|detail| GatewayError::Transient {
+        refund_to_payload(&rf, self.clock.now_ms()).map_err(|err| GatewayError::Transient {
             code: "WECHAT_INVALID_REFUND_STATE",
-            detail,
+            detail: err.to_string(),
         })
     }
 }

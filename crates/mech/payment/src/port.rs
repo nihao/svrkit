@@ -1,22 +1,17 @@
-//! Channel-neutral payment gateway and atomic storage ports for `svrkit-payment`.
+//! Channel-neutral external payment gateway port for `svrkit-payment`.
 //!
-//! - **Gateway port**: 4-method RPITIT [`PaymentGateway`] + object-safe [`DynPaymentGateway`].
-//! - **Storage port**: atomic RPITIT [`PaymentStore`] encapsulating transaction boundaries,
-//!   conditional refund-ceiling reservation, and `(provider, provider_event_id)` deduplication.
+//! External network boundary ONLY: 4-method RPITIT [`PaymentGateway`] + object-safe
+//! [`DynPaymentGateway`] with 100%-private request/response structs and redacted [`NextAction`].
 
 use core::fmt;
 use core::future::Future;
 
 use serde::{Deserialize, Serialize};
 use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
-use svrkit_core::{
-    ApplicationError, BoxFuture, ClassifyRetry, DataIntegrityError, EpochMs, ErrorKind, RetryClass,
-    contains_corrupt_fact,
-};
+use svrkit_core::{ApplicationError, BoxFuture, ClassifyRetry, EpochMs, ErrorKind, RetryClass};
 
 use crate::intent::{
-    PaymentConvergence, PaymentError, PaymentIntent, ProviderChargeSnapshot, ProviderEventReceipt,
-    ProviderRefundSnapshot, ProviderRefundStatus, RefundConvergence, RefundIntent,
+    PaymentError, ProviderChargePayload, ProviderRefundPayload, ProviderRefundStatus, validate_id,
 };
 
 /// Channel-neutral client invocation instruction returned by [`PaymentGateway::create_charge`].
@@ -43,66 +38,362 @@ impl fmt::Debug for NextAction {
     }
 }
 
-/// Request payload passed to [`PaymentGateway::create_charge`].
+/// Request payload passed to [`PaymentGateway::create_charge`] (100% private fields).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateChargeRequest {
-    pub merchant_trade_no: String,
-    pub currency: CurrencyCode,
-    pub amount: NonNegativeMinorAmount,
-    pub description: String,
-    pub notify_url: Option<String>,
-    pub expires_at: Option<EpochMs>,
+    merchant_trade_no: String,
+    currency: CurrencyCode,
+    amount: NonNegativeMinorAmount,
+    description: String,
+    notify_url: Option<String>,
+    expires_at: Option<EpochMs>,
     /// Optional opaque channel-specific parameters (kept outside core typed fields).
     #[serde(default)]
-    pub channel_params: serde_json::Value,
+    channel_params: serde_json::Value,
 }
 
-/// Provider acknowledgement returned by [`PaymentGateway::create_charge`].
+impl CreateChargeRequest {
+    pub fn new(
+        merchant_trade_no: impl Into<String>,
+        currency: CurrencyCode,
+        amount: NonNegativeMinorAmount,
+        description: impl Into<String>,
+    ) -> Result<Self, PaymentError> {
+        let merchant_trade_no = merchant_trade_no.into();
+        validate_id(&merchant_trade_no, "merchant_trade_no")?;
+        if amount.is_zero() {
+            return Err(PaymentError::ZeroAmount);
+        }
+        Ok(Self {
+            merchant_trade_no,
+            currency,
+            amount,
+            description: description.into(),
+            notify_url: None,
+            expires_at: None,
+            channel_params: serde_json::Value::Null,
+        })
+    }
+
+    #[must_use]
+    pub fn with_notify_url(mut self, notify_url: impl Into<String>) -> Self {
+        self.notify_url = Some(notify_url.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn with_expires_at(mut self, expires_at: EpochMs) -> Self {
+        self.expires_at = Some(expires_at);
+        self
+    }
+
+    #[must_use]
+    pub fn with_channel_params(mut self, channel_params: serde_json::Value) -> Self {
+        self.channel_params = channel_params;
+        self
+    }
+
+    #[must_use]
+    pub fn merchant_trade_no(&self) -> &str {
+        &self.merchant_trade_no
+    }
+
+    #[must_use]
+    pub const fn currency(&self) -> CurrencyCode {
+        self.currency
+    }
+
+    #[must_use]
+    pub const fn amount(&self) -> NonNegativeMinorAmount {
+        self.amount
+    }
+
+    #[must_use]
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    #[must_use]
+    pub fn notify_url(&self) -> Option<&str> {
+        self.notify_url.as_deref()
+    }
+
+    #[must_use]
+    pub const fn expires_at(&self) -> Option<EpochMs> {
+        self.expires_at
+    }
+
+    #[must_use]
+    pub const fn channel_params(&self) -> &serde_json::Value {
+        &self.channel_params
+    }
+}
+
+/// Provider acknowledgement returned by [`PaymentGateway::create_charge`] (100% private fields).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChargeCreated {
-    pub provider_trade_no: Option<String>,
-    pub next_action: NextAction,
-    pub expires_at: Option<EpochMs>,
+    provider_trade_no: Option<String>,
+    next_action: NextAction,
+    expires_at: Option<EpochMs>,
 }
 
-/// Lookup request for [`PaymentGateway::query_charge`].
+impl ChargeCreated {
+    #[must_use]
+    pub const fn new(
+        provider_trade_no: Option<String>,
+        next_action: NextAction,
+        expires_at: Option<EpochMs>,
+    ) -> Self {
+        Self {
+            provider_trade_no,
+            next_action,
+            expires_at,
+        }
+    }
+
+    #[must_use]
+    pub fn provider_trade_no(&self) -> Option<&str> {
+        self.provider_trade_no.as_deref()
+    }
+
+    #[must_use]
+    pub const fn next_action(&self) -> &NextAction {
+        &self.next_action
+    }
+
+    #[must_use]
+    pub const fn expires_at(&self) -> Option<EpochMs> {
+        self.expires_at
+    }
+}
+
+/// Lookup request for [`PaymentGateway::query_charge`] (100% private fields).
 ///
 /// `merchant_trade_no` is the mandatory first-class key so `OutcomeUnknown` recovery works even
 /// when no `provider_trade_no` was ever received.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryChargeRequest {
-    pub merchant_trade_no: String,
-    pub provider_trade_no: Option<String>,
+    merchant_trade_no: String,
+    provider_trade_no: Option<String>,
 }
 
-/// Request payload passed to [`PaymentGateway::create_refund`].
+impl QueryChargeRequest {
+    pub fn new(merchant_trade_no: impl Into<String>) -> Result<Self, PaymentError> {
+        let merchant_trade_no = merchant_trade_no.into();
+        validate_id(&merchant_trade_no, "merchant_trade_no")?;
+        Ok(Self {
+            merchant_trade_no,
+            provider_trade_no: None,
+        })
+    }
+
+    pub fn with_provider_trade_no(
+        mut self,
+        provider_trade_no: impl Into<String>,
+    ) -> Result<Self, PaymentError> {
+        let trade_no = provider_trade_no.into();
+        validate_id(&trade_no, "provider_trade_no")?;
+        self.provider_trade_no = Some(trade_no);
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn merchant_trade_no(&self) -> &str {
+        &self.merchant_trade_no
+    }
+
+    #[must_use]
+    pub fn provider_trade_no(&self) -> Option<&str> {
+        self.provider_trade_no.as_deref()
+    }
+}
+
+/// Request payload passed to [`PaymentGateway::create_refund`] (100% private fields).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateRefundRequest {
-    pub merchant_trade_no: String,
-    pub merchant_refund_no: String,
-    pub provider_trade_no: Option<String>,
-    pub currency: CurrencyCode,
-    pub total_amount: NonNegativeMinorAmount,
-    pub refund_amount: NonNegativeMinorAmount,
-    pub reason: Option<String>,
-    pub notify_url: Option<String>,
+    merchant_trade_no: String,
+    merchant_refund_no: String,
+    provider_trade_no: Option<String>,
+    currency: CurrencyCode,
+    total_amount: NonNegativeMinorAmount,
+    refund_amount: NonNegativeMinorAmount,
+    reason: Option<String>,
+    notify_url: Option<String>,
 }
 
-/// Provider acknowledgement returned by [`PaymentGateway::create_refund`].
+impl CreateRefundRequest {
+    pub fn new(
+        merchant_trade_no: impl Into<String>,
+        merchant_refund_no: impl Into<String>,
+        currency: CurrencyCode,
+        total_amount: NonNegativeMinorAmount,
+        refund_amount: NonNegativeMinorAmount,
+    ) -> Result<Self, PaymentError> {
+        let merchant_trade_no = merchant_trade_no.into();
+        let merchant_refund_no = merchant_refund_no.into();
+        validate_id(&merchant_trade_no, "merchant_trade_no")?;
+        validate_id(&merchant_refund_no, "merchant_refund_no")?;
+        if total_amount.is_zero() || refund_amount.is_zero() {
+            return Err(PaymentError::ZeroAmount);
+        }
+        if refund_amount.as_i64() > total_amount.as_i64() {
+            return Err(PaymentError::RefundExceedsCaptured {
+                requested_minor: refund_amount.as_i64(),
+                available_minor: total_amount.as_i64(),
+            });
+        }
+        Ok(Self {
+            merchant_trade_no,
+            merchant_refund_no,
+            provider_trade_no: None,
+            currency,
+            total_amount,
+            refund_amount,
+            reason: None,
+            notify_url: None,
+        })
+    }
+
+    pub fn with_provider_trade_no(
+        mut self,
+        provider_trade_no: impl Into<String>,
+    ) -> Result<Self, PaymentError> {
+        let trade_no = provider_trade_no.into();
+        validate_id(&trade_no, "provider_trade_no")?;
+        self.provider_trade_no = Some(trade_no);
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_notify_url(mut self, notify_url: impl Into<String>) -> Self {
+        self.notify_url = Some(notify_url.into());
+        self
+    }
+
+    #[must_use]
+    pub fn merchant_trade_no(&self) -> &str {
+        &self.merchant_trade_no
+    }
+
+    #[must_use]
+    pub fn merchant_refund_no(&self) -> &str {
+        &self.merchant_refund_no
+    }
+
+    #[must_use]
+    pub fn provider_trade_no(&self) -> Option<&str> {
+        self.provider_trade_no.as_deref()
+    }
+
+    #[must_use]
+    pub const fn currency(&self) -> CurrencyCode {
+        self.currency
+    }
+
+    #[must_use]
+    pub const fn total_amount(&self) -> NonNegativeMinorAmount {
+        self.total_amount
+    }
+
+    #[must_use]
+    pub const fn refund_amount(&self) -> NonNegativeMinorAmount {
+        self.refund_amount
+    }
+
+    #[must_use]
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
+    #[must_use]
+    pub fn notify_url(&self) -> Option<&str> {
+        self.notify_url.as_deref()
+    }
+}
+
+/// Provider acknowledgement returned by [`PaymentGateway::create_refund`] (100% private fields).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefundCreated {
-    pub provider_refund_no: Option<String>,
-    pub status: ProviderRefundStatus,
+    provider_refund_no: Option<String>,
+    status: ProviderRefundStatus,
 }
 
-/// Lookup request for [`PaymentGateway::query_refund`].
+impl RefundCreated {
+    #[must_use]
+    pub const fn new(provider_refund_no: Option<String>, status: ProviderRefundStatus) -> Self {
+        Self {
+            provider_refund_no,
+            status,
+        }
+    }
+
+    #[must_use]
+    pub fn provider_refund_no(&self) -> Option<&str> {
+        self.provider_refund_no.as_deref()
+    }
+
+    #[must_use]
+    pub const fn status(&self) -> ProviderRefundStatus {
+        self.status
+    }
+}
+
+/// Lookup request for [`PaymentGateway::query_refund`] (100% private fields).
 ///
 /// `merchant_refund_no` is the mandatory first-class key for `OutcomeUnknown` recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryRefundRequest {
-    pub merchant_refund_no: String,
-    pub merchant_trade_no: String,
-    pub provider_refund_no: Option<String>,
+    merchant_refund_no: String,
+    merchant_trade_no: String,
+    provider_refund_no: Option<String>,
+}
+
+impl QueryRefundRequest {
+    pub fn new(
+        merchant_refund_no: impl Into<String>,
+        merchant_trade_no: impl Into<String>,
+    ) -> Result<Self, PaymentError> {
+        let merchant_refund_no = merchant_refund_no.into();
+        let merchant_trade_no = merchant_trade_no.into();
+        validate_id(&merchant_refund_no, "merchant_refund_no")?;
+        validate_id(&merchant_trade_no, "merchant_trade_no")?;
+        Ok(Self {
+            merchant_refund_no,
+            merchant_trade_no,
+            provider_refund_no: None,
+        })
+    }
+
+    pub fn with_provider_refund_no(
+        mut self,
+        provider_refund_no: impl Into<String>,
+    ) -> Result<Self, PaymentError> {
+        let refund_no = provider_refund_no.into();
+        validate_id(&refund_no, "provider_refund_no")?;
+        self.provider_refund_no = Some(refund_no);
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn merchant_refund_no(&self) -> &str {
+        &self.merchant_refund_no
+    }
+
+    #[must_use]
+    pub fn merchant_trade_no(&self) -> &str {
+        &self.merchant_trade_no
+    }
+
+    #[must_use]
+    pub fn provider_refund_no(&self) -> Option<&str> {
+        self.provider_refund_no.as_deref()
+    }
 }
 
 /// Sanitized errors returned by external [`PaymentGateway`] implementations.
@@ -166,7 +457,7 @@ pub trait PaymentGateway: Send + Sync {
     fn query_charge(
         &self,
         request: &QueryChargeRequest,
-    ) -> impl Future<Output = Result<ProviderChargeSnapshot, GatewayError>> + Send;
+    ) -> impl Future<Output = Result<ProviderChargePayload, GatewayError>> + Send;
 
     fn create_refund(
         &self,
@@ -176,7 +467,7 @@ pub trait PaymentGateway: Send + Sync {
     fn query_refund(
         &self,
         request: &QueryRefundRequest,
-    ) -> impl Future<Output = Result<ProviderRefundSnapshot, GatewayError>> + Send;
+    ) -> impl Future<Output = Result<ProviderRefundPayload, GatewayError>> + Send;
 }
 
 /// Object-safe dynamic-dispatch wrapper for [`PaymentGateway`] (`Arc<dyn DynPaymentGateway>`).
@@ -192,7 +483,7 @@ pub trait DynPaymentGateway: Send + Sync {
     fn query_charge<'a>(
         &'a self,
         request: &'a QueryChargeRequest,
-    ) -> BoxFuture<'a, Result<ProviderChargeSnapshot, GatewayError>>;
+    ) -> BoxFuture<'a, Result<ProviderChargePayload, GatewayError>>;
 
     fn create_refund<'a>(
         &'a self,
@@ -202,7 +493,7 @@ pub trait DynPaymentGateway: Send + Sync {
     fn query_refund<'a>(
         &'a self,
         request: &'a QueryRefundRequest,
-    ) -> BoxFuture<'a, Result<ProviderRefundSnapshot, GatewayError>>;
+    ) -> BoxFuture<'a, Result<ProviderRefundPayload, GatewayError>>;
 }
 
 impl<T: PaymentGateway> DynPaymentGateway for T {
@@ -220,7 +511,7 @@ impl<T: PaymentGateway> DynPaymentGateway for T {
     fn query_charge<'a>(
         &'a self,
         request: &'a QueryChargeRequest,
-    ) -> BoxFuture<'a, Result<ProviderChargeSnapshot, GatewayError>> {
+    ) -> BoxFuture<'a, Result<ProviderChargePayload, GatewayError>> {
         Box::pin(PaymentGateway::query_charge(self, request))
     }
 
@@ -234,155 +525,9 @@ impl<T: PaymentGateway> DynPaymentGateway for T {
     fn query_refund<'a>(
         &'a self,
         request: &'a QueryRefundRequest,
-    ) -> BoxFuture<'a, Result<ProviderRefundSnapshot, GatewayError>> {
+    ) -> BoxFuture<'a, Result<ProviderRefundPayload, GatewayError>> {
         Box::pin(PaymentGateway::query_refund(self, request))
     }
-}
-
-/// Protocol-agnostic error returned by [`PaymentStore`] implementations.
-#[derive(Debug, thiserror::Error)]
-pub enum PaymentStoreError {
-    #[error("{0}")]
-    Payment(#[from] PaymentError),
-    #[error("corrupt payment persistence row: {0}")]
-    Corrupt(#[from] DataIntegrityError),
-    #[error("payment store temporarily unavailable: {message}")]
-    Unavailable { message: String },
-    #[error("payment store internal error: {message}")]
-    Internal { message: String },
-}
-
-impl PaymentStoreError {
-    /// Constructs a transient storage unavailability error.
-    #[must_use]
-    pub fn unavailable(message: impl Into<String>) -> Self {
-        Self::Unavailable {
-            message: message.into(),
-        }
-    }
-
-    /// Constructs a permanent internal storage error.
-    #[must_use]
-    pub fn internal(message: impl Into<String>) -> Self {
-        Self::Internal {
-            message: message.into(),
-        }
-    }
-}
-
-impl From<PaymentStoreError> for ApplicationError {
-    fn from(err: PaymentStoreError) -> Self {
-        match err {
-            PaymentStoreError::Payment(err) => Self::from(err),
-            PaymentStoreError::Corrupt(fact) => Self::corrupt_fact(fact),
-            PaymentStoreError::Unavailable { .. } => Self::unavailable(
-                "PAYMENT_STORE_UNAVAILABLE",
-                "Payment store temporarily unavailable",
-            )
-            .with_source(err),
-            PaymentStoreError::Internal { .. } => Self::new(
-                ErrorKind::Internal,
-                "PAYMENT_STORE_ERROR",
-                "Payment store error",
-            )
-            .with_source(err),
-        }
-    }
-}
-
-impl ClassifyRetry for PaymentStoreError {
-    fn retry_class(&self) -> RetryClass {
-        if contains_corrupt_fact(self) {
-            return RetryClass::Permanent;
-        }
-        match self {
-            Self::Unavailable { .. } => RetryClass::Transient,
-            Self::Payment(_) | Self::Corrupt(_) | Self::Internal { .. } => RetryClass::Permanent,
-        }
-    }
-}
-
-/// Atomic persistence port for payment intents, refund intents, and provider event deduplication.
-pub trait PaymentStore: Send + Sync {
-    /// Atomically and idempotently creates a [`PaymentIntent`] in `PendingSubmission`.
-    fn create_payment_intent(
-        &self,
-        intent_id: &str,
-        merchant_trade_no: &str,
-        provider: &str,
-        currency: CurrencyCode,
-        amount: NonNegativeMinorAmount,
-        now: EpochMs,
-    ) -> impl Future<Output = Result<PaymentIntent, PaymentStoreError>> + Send;
-
-    /// Loads a [`PaymentIntent`] by `intent_id`.
-    fn load_payment(
-        &self,
-        intent_id: &str,
-    ) -> impl Future<Output = Result<Option<PaymentIntent>, PaymentStoreError>> + Send;
-
-    /// Loads a [`PaymentIntent`] by `merchant_trade_no`.
-    fn load_payment_by_trade_no(
-        &self,
-        merchant_trade_no: &str,
-    ) -> impl Future<Output = Result<Option<PaymentIntent>, PaymentStoreError>> + Send;
-
-    /// Records the outcome of an outbound `create_charge` call.
-    fn record_charge_submission(
-        &self,
-        merchant_trade_no: &str,
-        provider_trade_no: Option<String>,
-        unknown_outcome: bool,
-        now: EpochMs,
-    ) -> impl Future<Output = Result<PaymentConvergence, PaymentStoreError>> + Send;
-
-    /// Atomically records an inbound `(provider, provider_event_id)` deduplication receipt.
-    fn record_provider_event_once(
-        &self,
-        provider: &str,
-        provider_event_id: &str,
-        payload_sha256: &str,
-        now: EpochMs,
-    ) -> impl Future<Output = Result<ProviderEventReceipt, PaymentStoreError>> + Send;
-
-    /// Monotonically converges a [`PaymentIntent`] against a [`ProviderChargeSnapshot`].
-    fn converge_payment(
-        &self,
-        snapshot: &ProviderChargeSnapshot,
-        now: EpochMs,
-    ) -> impl Future<Output = Result<PaymentConvergence, PaymentStoreError>> + Send;
-
-    /// Atomically reserves refund headroom and inserts a [`RefundIntent`].
-    fn reserve_refund_intent(
-        &self,
-        payment_intent_id: &str,
-        refund_id: &str,
-        merchant_refund_no: &str,
-        amount: NonNegativeMinorAmount,
-        now: EpochMs,
-    ) -> impl Future<Output = Result<(PaymentIntent, RefundIntent), PaymentStoreError>> + Send;
-
-    /// Loads a [`RefundIntent`] by `merchant_refund_no`.
-    fn load_refund_by_no(
-        &self,
-        merchant_refund_no: &str,
-    ) -> impl Future<Output = Result<Option<RefundIntent>, PaymentStoreError>> + Send;
-
-    /// Records the outcome of an outbound `create_refund` call.
-    fn record_refund_submission(
-        &self,
-        merchant_refund_no: &str,
-        provider_refund_no: Option<String>,
-        outcome: Option<ProviderRefundStatus>,
-        now: EpochMs,
-    ) -> impl Future<Output = Result<RefundConvergence, PaymentStoreError>> + Send;
-
-    /// Monotonically converges a [`RefundIntent`] and updates its parent [`PaymentIntent`].
-    fn converge_refund(
-        &self,
-        snapshot: &ProviderRefundSnapshot,
-        now: EpochMs,
-    ) -> impl Future<Output = Result<RefundConvergence, PaymentStoreError>> + Send;
 }
 
 #[cfg(test)]

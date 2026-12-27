@@ -24,6 +24,87 @@ const DEFAULT_WECHAT_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_WECHAT_RESPONSE_BYTES: usize = 128 * 1024;
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(300);
 
+/// Official WeChat Mini Program OpenAPI origin.
+pub const DEFAULT_WECHAT_MINIAPP_API_BASE_URL: &str = "https://api.weixin.qq.com";
+
+/// Validated configuration for [`HttpWechatMiniAppClient`] (100% private fields).
+#[derive(Clone)]
+pub struct WechatMiniAppConfig {
+    base_url: String,
+    app_id: String,
+    app_secret: Option<SecretString>,
+    timeout: Duration,
+}
+
+impl fmt::Debug for WechatMiniAppConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WechatMiniAppConfig")
+            .field("base_url", &self.base_url)
+            .field("app_id", &self.app_id)
+            .field("has_app_secret", &self.app_secret.is_some())
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+impl WechatMiniAppConfig {
+    /// Builds a configuration targeting `https://api.weixin.qq.com`.
+    pub fn new(
+        app_id: impl Into<String>,
+        app_secret: Option<SecretString>,
+    ) -> Result<Self, WechatApiError> {
+        Self::with_base_url(DEFAULT_WECHAT_MINIAPP_API_BASE_URL, app_id, app_secret)
+    }
+
+    /// Builds a configuration targeting a validated custom `base_url`.
+    pub fn with_base_url(
+        base_url: impl Into<String>,
+        app_id: impl Into<String>,
+        app_secret: Option<SecretString>,
+    ) -> Result<Self, WechatApiError> {
+        let base_url = base_url.into().trim().trim_end_matches('/').to_owned();
+        if base_url.is_empty() {
+            return Err(WechatApiError::InvalidInput(
+                "WeChat Mini Program base_url must not be empty".to_owned(),
+            ));
+        }
+        HttpBaseUrl::parse(&base_url)
+            .map_err(|e| WechatApiError::InvalidInput(format!("invalid base_url: {e}")))?;
+        Ok(Self {
+            base_url,
+            app_id: app_id.into().trim().to_owned(),
+            app_secret: app_secret.filter(|s| !s.expose_secret().trim().is_empty()),
+            timeout: DEFAULT_WECHAT_TIMEOUT,
+        })
+    }
+
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    #[must_use]
+    pub fn app_id(&self) -> &str {
+        &self.app_id
+    }
+
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        !self.app_id.is_empty() && self.app_secret.is_some()
+    }
+
+    #[must_use]
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+}
+
 /// Object-safe port for exchanging a WeChat Mini Program `wx.login()` code for
 /// `(openid, unionid, session_key)`.
 pub trait WechatCodeExchange: Send + Sync {
@@ -60,10 +141,7 @@ pub trait WechatMiniAppClient: Send + Sync {
 /// singleflight `access_token` caching and single-retry invalid-token recovery.
 #[derive(Clone)]
 pub struct HttpWechatMiniAppClient {
-    base_url: String,
-    app_id: String,
-    app_secret: Option<SecretString>,
-    timeout: Duration,
+    config: WechatMiniAppConfig,
     transport_override: Option<HttpClient>,
     cached_transport: Arc<OnceLock<HttpClient>>,
     token_cache: SingleflightTokenCache,
@@ -72,37 +150,24 @@ pub struct HttpWechatMiniAppClient {
 impl fmt::Debug for HttpWechatMiniAppClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpWechatMiniAppClient")
-            .field("base_url", &self.base_url)
-            .field("app_id", &self.app_id)
+            .field("config", &self.config)
             .field("configured", &self.is_configured())
             .finish()
     }
 }
 
 impl HttpWechatMiniAppClient {
-    /// Constructs a client targeting `base_url` (usually `"https://api.weixin.qq.com"`).
+    /// Constructs a client from a validated [`WechatMiniAppConfig`] using the system clock.
     #[must_use]
-    pub fn new(
-        base_url: impl Into<String>,
-        app_id: impl Into<String>,
-        app_secret: Option<SecretString>,
-    ) -> Self {
-        Self::with_clock(base_url, app_id, app_secret, EpochClock::system())
+    pub fn from_config(config: WechatMiniAppConfig) -> Self {
+        Self::from_config_with_clock(config, EpochClock::system())
     }
 
-    /// Constructs a client with an explicit [`EpochClock`] for deterministic token expiry tests.
+    /// Constructs a client from a validated [`WechatMiniAppConfig`] and explicit [`EpochClock`].
     #[must_use]
-    pub fn with_clock(
-        base_url: impl Into<String>,
-        app_id: impl Into<String>,
-        app_secret: Option<SecretString>,
-        clock: EpochClock,
-    ) -> Self {
+    pub fn from_config_with_clock(config: WechatMiniAppConfig, clock: EpochClock) -> Self {
         Self {
-            base_url: base_url.into().trim().trim_end_matches('/').to_owned(),
-            app_id: app_id.into().trim().to_owned(),
-            app_secret: app_secret.filter(|s| !s.expose_secret().trim().is_empty()),
-            timeout: DEFAULT_WECHAT_TIMEOUT,
+            config,
             transport_override: None,
             cached_transport: Arc::new(OnceLock::new()),
             token_cache: SingleflightTokenCache::new(clock, TOKEN_REFRESH_MARGIN),
@@ -112,17 +177,22 @@ impl HttpWechatMiniAppClient {
     /// Overrides the per-request timeout.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.config = self.config.with_timeout(timeout);
         self.cached_transport = Arc::new(OnceLock::new());
         self
     }
 
-    /// Injects a custom [`HttpClient`] (for example `svrkit_testing::http_client_from_router` in tests or a
-    /// transport carrying a strict `OutboundUrlPolicy`).
+    /// Injects a custom [`HttpClient`] (for example a test double or transport carrying a strict
+    /// `OutboundUrlPolicy`).
     #[must_use]
     pub fn with_transport(mut self, transport: HttpClient) -> Self {
         self.transport_override = Some(transport);
         self
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> &WechatMiniAppConfig {
+        &self.config
     }
 
     fn build_transport(&self) -> Result<HttpClient, WechatApiError> {
@@ -134,8 +204,8 @@ impl HttpWechatMiniAppClient {
         }
         let created = HttpClient::new(
             HttpClientConfig::default()
-                .with_first_byte_timeout(self.timeout)
-                .with_total_wall_timeout(self.timeout)
+                .with_first_byte_timeout(self.config.timeout)
+                .with_total_wall_timeout(self.config.timeout)
                 .with_max_response_bytes(MAX_WECHAT_RESPONSE_BYTES)
                 .with_no_proxy(true),
         )
@@ -145,21 +215,22 @@ impl HttpWechatMiniAppClient {
 
     async fn get_access_token(&self) -> Result<SecretString, WechatApiError> {
         let secret = self
+            .config
             .app_secret
             .as_ref()
             .ok_or(WechatApiError::Unconfigured)?;
-        if self.app_id.is_empty() {
+        if self.config.app_id.is_empty() {
             return Err(WechatApiError::Unconfigured);
         }
 
         self.token_cache
             .get_or_refresh(|| async {
-                let url = HttpBaseUrl::parse(&format!("{}/cgi-bin/token", self.base_url))
+                let url = HttpBaseUrl::parse(&format!("{}/cgi-bin/token", self.config.base_url))
                     .map_err(|e| WechatApiError::Transport(e.to_string()))?;
                 let transport = self.build_transport()?;
                 let options = RequestOptions::new()
                     .with_query_param("grant_type", "client_credential")
-                    .with_query_param("appid", &self.app_id)
+                    .with_query_param("appid", &self.config.app_id)
                     .with_query_param("secret", secret.expose_secret().trim());
                 let raw = transport
                     .get_text(&url, &options)
@@ -223,7 +294,7 @@ impl HttpWechatMiniAppClient {
         body: &Value,
         token: &SecretString,
     ) -> Result<String, WechatApiError> {
-        let url = HttpBaseUrl::parse(&format!("{}{}", self.base_url, path))
+        let url = HttpBaseUrl::parse(&format!("{}{}", self.config.base_url, path))
             .map_err(|e| WechatApiError::Transport(e.to_string()))?;
         let transport = self.build_transport()?;
         let options = RequestOptions::new().with_query_param("access_token", token.expose_secret());
@@ -238,7 +309,7 @@ impl HttpWechatMiniAppClient {
         path: &str,
         token: &SecretString,
     ) -> Result<String, WechatApiError> {
-        let url = HttpBaseUrl::parse(&format!("{}{}", self.base_url, path))
+        let url = HttpBaseUrl::parse(&format!("{}{}", self.config.base_url, path))
             .map_err(|e| WechatApiError::Transport(e.to_string()))?;
         let transport = self.build_transport()?;
         let options = RequestOptions::new().with_query_param("access_token", token.expose_secret());
@@ -263,18 +334,19 @@ impl WechatCodeExchange for HttpWechatMiniAppClient {
                 ));
             }
             let secret = self
+                .config
                 .app_secret
                 .as_ref()
                 .ok_or(WechatApiError::Unconfigured)?;
             let effective_app_id = app_id_override
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(self.app_id.as_str());
+                .unwrap_or(self.config.app_id.as_str());
             if effective_app_id.is_empty() {
                 return Err(WechatApiError::Unconfigured);
             }
 
-            let url = HttpBaseUrl::parse(&format!("{}/sns/jscode2session", self.base_url))
+            let url = HttpBaseUrl::parse(&format!("{}/sns/jscode2session", self.config.base_url))
                 .map_err(|e| WechatApiError::Transport(e.to_string()))?;
             let transport = self.build_transport()?;
             let options = RequestOptions::new()
@@ -293,7 +365,7 @@ impl WechatCodeExchange for HttpWechatMiniAppClient {
 
 impl WechatMiniAppClient for HttpWechatMiniAppClient {
     fn is_configured(&self) -> bool {
-        !self.app_id.is_empty() && self.app_secret.is_some()
+        self.config.is_configured()
     }
 
     fn send_subscribe_message<'a>(
@@ -302,14 +374,14 @@ impl WechatMiniAppClient for HttpWechatMiniAppClient {
     ) -> BoxFuture<'a, Result<(), WechatApiError>> {
         Box::pin(async move {
             let mut data_map = serde_json::Map::new();
-            for (k, v) in &payload.data {
+            for (k, v) in payload.data() {
                 data_map.insert(k.clone(), json!({ "value": v }));
             }
             let body = json!({
-                "touser": payload.touser,
-                "template_id": payload.template_id,
-                "page": payload.page,
-                "miniprogram_state": payload.miniprogram_state,
+                "touser": payload.touser(),
+                "template_id": payload.template_id(),
+                "page": payload.page(),
+                "miniprogram_state": payload.miniprogram_state(),
                 "lang": "zh_CN",
                 "data": Value::Object(data_map),
             });
@@ -333,16 +405,26 @@ impl WechatMiniAppClient for HttpWechatMiniAppClient {
         payload: &'a WechatSetUpdatableMsgPayload,
     ) -> BoxFuture<'a, Result<(), WechatApiError>> {
         Box::pin(async move {
+            let mut params: Vec<Value> = payload
+                .parameter_list()
+                .iter()
+                .map(|p| json!({ "name": p.name(), "value": p.value() }))
+                .collect();
+            let has_version_type = payload
+                .parameter_list()
+                .iter()
+                .any(|p| p.name() == "version_type");
+            if !has_version_type {
+                params.push(json!({
+                    "name": "version_type",
+                    "value": payload.version_type().as_str(),
+                }));
+            }
             let body = json!({
-                "activity_id": payload.activity_id,
-                "target_state": payload.target_state,
+                "activity_id": payload.activity_id(),
+                "target_state": payload.target_state(),
                 "template_info": {
-                    "parameter_list": [
-                        { "name": "member_count", "value": payload.confirmed_count.to_string() },
-                        { "name": "room_limit", "value": payload.capacity.to_string() },
-                        { "name": "path", "value": payload.path },
-                        { "name": "version_type", "value": "release" },
-                    ]
+                    "parameter_list": params,
                 }
             });
             self.post_json_with_retry(
@@ -369,20 +451,23 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn unconfigured_client_fails_closed_and_redacts_secret_in_debug() {
-        let client = HttpWechatMiniAppClient::new("http://127.0.0.1:1", "wx-app", None);
+    async fn unconfigured_client_fails_closed_and_redacts_secret_in_debug()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = WechatMiniAppConfig::with_base_url("http://127.0.0.1:1", "wx-app", None)?;
+        let client = HttpWechatMiniAppClient::from_config(cfg);
         assert!(!client.is_configured());
         assert_eq!(
             client.exchange_code("code-1", None).await,
             Err(WechatApiError::Unconfigured)
         );
 
-        let configured = HttpWechatMiniAppClient::new(
-            "https://api.weixin.qq.com",
+        let configured_cfg = WechatMiniAppConfig::new(
             "wx-app",
             Some(SecretString::from_str_value("super-secret-value")),
-        );
+        )?;
+        let configured = HttpWechatMiniAppClient::from_config(configured_cfg);
         assert!(configured.is_configured());
         assert!(!format!("{configured:?}").contains("super-secret-value"));
+        Ok(())
     }
 }

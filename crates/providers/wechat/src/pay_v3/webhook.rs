@@ -1,13 +1,14 @@
-//! WeChat Pay v3 webhook envelope decoding, AEAD decryption, and channel-neutral snapshot mapping.
+//! WeChat Pay v3 webhook envelope decoding, AEAD decryption, and channel-neutral payload mapping.
 
 use serde::{Deserialize, Serialize};
 use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
 use svrkit_core::{ApplicationError, EpochMs, SecretString};
 use svrkit_payment::{
-    ProviderChargeSnapshot, ProviderChargeStatus, ProviderRefundSnapshot, ProviderRefundStatus,
+    ProviderChargePayload, ProviderChargeStatus, ProviderRefundPayload, ProviderRefundStatus,
 };
 
 use super::crypto::decrypt_wechat_v3_resource;
+use crate::error::WechatPayError;
 
 /// Outer WeChat Pay v3 webhook notification envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,11 +90,11 @@ pub struct WechatRefundResource {
 pub enum WechatWebhookEvent {
     Transaction {
         event_id: String,
-        snapshot: ProviderChargeSnapshot,
+        payload: ProviderChargePayload,
     },
     Refund {
         event_id: String,
-        snapshot: ProviderRefundSnapshot,
+        payload: ProviderRefundPayload,
     },
     Unsupported {
         event_id: String,
@@ -105,97 +106,149 @@ pub enum WechatWebhookEvent {
 ///
 /// Rejects `"REFUND"` fail-closed so a refunded transaction is never misclassified as newly
 /// `Succeeded`; refund state must be reconciled via the refund query/webhook path.
-pub fn wechat_trade_state_to_status(trade_state: &str) -> Result<ProviderChargeStatus, String> {
+pub fn wechat_trade_state_to_status(
+    trade_state: &str,
+) -> Result<ProviderChargeStatus, WechatPayError> {
     match trade_state.trim().to_ascii_uppercase().as_str() {
         "NOTPAY" | "USERPAYING" | "ACCEPT" => Ok(ProviderChargeStatus::Pending),
         "SUCCESS" => Ok(ProviderChargeStatus::Succeeded),
-        "REFUND" => Err(
-            "WeChat trade_state `REFUND` cannot be mapped to ProviderChargeStatus; reconcile via refund API"
-                .to_owned(),
-        ),
+        "REFUND" => Err(WechatPayError::TradeStateRequiresRefundReconciliation),
         "PAYERROR" => Ok(ProviderChargeStatus::Failed),
         "CLOSED" | "REVOKED" => Ok(ProviderChargeStatus::Closed),
-        other => Err(format!("unrecognized WeChat trade_state `{other}`")),
+        other => Err(WechatPayError::UnknownTradeState {
+            trade_state: other.to_owned(),
+        }),
     }
 }
 
 /// Maps WeChat Pay v3 refund `status` / `refund_status` strings to [`ProviderRefundStatus`].
-pub fn wechat_refund_status_to_status(status: &str) -> Result<ProviderRefundStatus, String> {
+pub fn wechat_refund_status_to_status(
+    status: &str,
+) -> Result<ProviderRefundStatus, WechatPayError> {
     match status.trim().to_ascii_uppercase().as_str() {
         "PROCESSING" => Ok(ProviderRefundStatus::Processing),
         "SUCCESS" => Ok(ProviderRefundStatus::Succeeded),
         "ABNORMAL" => Ok(ProviderRefundStatus::Failed),
         "CLOSED" => Ok(ProviderRefundStatus::Closed),
-        other => Err(format!("unrecognized WeChat refund status `{other}`")),
+        other => Err(WechatPayError::UnknownRefundStatus {
+            status: other.to_owned(),
+        }),
     }
 }
 
-/// Converts a WeChat Pay v3 transaction payload into a channel-neutral [`ProviderChargeSnapshot`].
+/// Converts a WeChat Pay v3 transaction payload into a channel-neutral [`ProviderChargePayload`].
 ///
 /// Requires a non-empty `mchid`, non-empty `out_trade_no`, and an explicit `amount` object with
 /// `currency` so missing fields never silently fabricate `0 CNY`.
-pub fn transaction_to_snapshot(
+pub fn transaction_to_payload(
     tx: &WechatTransactionResource,
     occurred_at: EpochMs,
-) -> Result<ProviderChargeSnapshot, String> {
+) -> Result<ProviderChargePayload, WechatPayError> {
     if tx.mchid.trim().is_empty() {
-        return Err("WeChat transaction missing mchid".to_owned());
+        return Err(WechatPayError::InvalidResource {
+            field: "mchid",
+            detail: "WeChat transaction missing mchid".to_owned(),
+        });
     }
     if tx.out_trade_no.trim().is_empty() {
-        return Err("WeChat transaction missing out_trade_no".to_owned());
+        return Err(WechatPayError::InvalidResource {
+            field: "out_trade_no",
+            detail: "WeChat transaction missing out_trade_no".to_owned(),
+        });
     }
     let status = wechat_trade_state_to_status(&tx.trade_state)?;
     let amt = tx
         .amount
         .as_ref()
-        .ok_or_else(|| "WeChat transaction missing required amount object".to_owned())?;
+        .ok_or_else(|| WechatPayError::InvalidResource {
+            field: "amount",
+            detail: "WeChat transaction missing required amount object".to_owned(),
+        })?;
     let code = amt
         .currency
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "WeChat transaction amount missing currency".to_owned())?;
-    let currency = CurrencyCode::parse(code).map_err(|e| e.to_string())?;
-    let amount = NonNegativeMinorAmount::new(amt.total).map_err(|e| e.to_string())?;
+        .ok_or_else(|| WechatPayError::InvalidResource {
+            field: "amount.currency",
+            detail: "WeChat transaction amount missing currency".to_owned(),
+        })?;
+    let currency = CurrencyCode::parse(code).map_err(|e| WechatPayError::InvalidResource {
+        field: "amount.currency",
+        detail: e.to_string(),
+    })?;
+    let amount =
+        NonNegativeMinorAmount::new(amt.total).map_err(|e| WechatPayError::InvalidResource {
+            field: "amount.total",
+            detail: e.to_string(),
+        })?;
 
-    Ok(ProviderChargeSnapshot {
-        merchant_trade_no: tx.out_trade_no.clone(),
-        provider_trade_no: tx.transaction_id.clone(),
-        status,
+    ProviderChargePayload::new(
+        tx.out_trade_no.clone(),
+        tx.transaction_id.clone(),
         currency,
         amount,
+        status,
         occurred_at,
+    )
+    .map_err(|e| WechatPayError::InvalidResource {
+        field: "transaction",
+        detail: e.to_string(),
     })
 }
 
-/// Converts a WeChat Pay v3 refund payload into a channel-neutral [`ProviderRefundSnapshot`].
-pub fn refund_to_snapshot(
+/// Converts a WeChat Pay v3 refund payload into a channel-neutral [`ProviderRefundPayload`].
+pub fn refund_to_payload(
     rf: &WechatRefundResource,
     occurred_at: EpochMs,
-) -> Result<ProviderRefundSnapshot, String> {
+) -> Result<ProviderRefundPayload, WechatPayError> {
     if let Some(mchid) = rf.mchid.as_deref()
         && mchid.trim().is_empty()
     {
-        return Err("WeChat refund contains blank mchid".to_owned());
+        return Err(WechatPayError::InvalidResource {
+            field: "mchid",
+            detail: "WeChat refund contains blank mchid".to_owned(),
+        });
     }
     if rf.out_trade_no.trim().is_empty() {
-        return Err("WeChat refund missing out_trade_no".to_owned());
+        return Err(WechatPayError::InvalidResource {
+            field: "out_trade_no",
+            detail: "WeChat refund missing out_trade_no".to_owned(),
+        });
     }
     if rf.out_refund_no.trim().is_empty() {
-        return Err("WeChat refund missing out_refund_no".to_owned());
+        return Err(WechatPayError::InvalidResource {
+            field: "out_refund_no",
+            detail: "WeChat refund missing out_refund_no".to_owned(),
+        });
     }
     let status = wechat_refund_status_to_status(&rf.refund_status)?;
-    let currency = CurrencyCode::parse(rf.amount.currency.as_deref().unwrap_or("CNY"))
-        .map_err(|e| e.to_string())?;
-    let amount = NonNegativeMinorAmount::new(rf.amount.refund).map_err(|e| e.to_string())?;
-    Ok(ProviderRefundSnapshot {
-        merchant_refund_no: rf.out_refund_no.clone(),
-        merchant_trade_no: rf.out_trade_no.clone(),
-        provider_refund_no: rf.refund_id.clone(),
-        status,
+    let currency =
+        CurrencyCode::parse(rf.amount.currency.as_deref().unwrap_or("CNY")).map_err(|e| {
+            WechatPayError::InvalidResource {
+                field: "amount.currency",
+                detail: e.to_string(),
+            }
+        })?;
+    let amount = NonNegativeMinorAmount::new(rf.amount.refund).map_err(|e| {
+        WechatPayError::InvalidResource {
+            field: "amount.refund",
+            detail: e.to_string(),
+        }
+    })?;
+
+    ProviderRefundPayload::new(
+        rf.out_refund_no.clone(),
+        rf.out_trade_no.clone(),
+        rf.refund_id.clone(),
         currency,
         amount,
+        status,
         occurred_at,
+    )
+    .map_err(|e| WechatPayError::InvalidResource {
+        field: "refund",
+        detail: e.to_string(),
     })
 }
 
@@ -268,14 +321,14 @@ fn parse_and_decrypt_wechat_webhook_inner(
                     "WeChat webhook application identifier mismatch",
                 ));
             }
-            let snapshot = transaction_to_snapshot(&tx, occurred_at).map_err(|detail| {
+            let payload = transaction_to_payload(&tx, occurred_at).map_err(|err| {
                 ApplicationError::bad_request(
                     "WECHAT_WEBHOOK_INVALID_TRANSACTION",
-                    "Invalid WeChat transaction snapshot",
+                    "Invalid WeChat transaction payload",
                 )
-                .with_detail(detail)
+                .with_detail(err.to_string())
             })?;
-            Ok(WechatWebhookEvent::Transaction { event_id, snapshot })
+            Ok(WechatWebhookEvent::Transaction { event_id, payload })
         }
         "REFUND.SUCCESS" | "REFUND.ABNORMAL" | "REFUND.CLOSED" => {
             let rf: WechatRefundResource = serde_json::from_slice(&plaintext).map_err(|_| {
@@ -292,14 +345,14 @@ fn parse_and_decrypt_wechat_webhook_inner(
                     "WeChat webhook merchant identifier mismatch",
                 ));
             }
-            let snapshot = refund_to_snapshot(&rf, occurred_at).map_err(|detail| {
+            let payload = refund_to_payload(&rf, occurred_at).map_err(|err| {
                 ApplicationError::bad_request(
                     "WECHAT_WEBHOOK_INVALID_REFUND",
-                    "Invalid WeChat refund snapshot",
+                    "Invalid WeChat refund payload",
                 )
-                .with_detail(detail)
+                .with_detail(err.to_string())
             })?;
-            Ok(WechatWebhookEvent::Refund { event_id, snapshot })
+            Ok(WechatWebhookEvent::Refund { event_id, payload })
         }
         other => Ok(WechatWebhookEvent::Unsupported {
             event_id,
@@ -362,11 +415,14 @@ mod tests {
             wechat_trade_state_to_status("NOTPAY"),
             Ok(ProviderChargeStatus::Pending)
         );
-        assert!(wechat_trade_state_to_status("REFUND").is_err());
+        assert_eq!(
+            wechat_trade_state_to_status("REFUND"),
+            Err(WechatPayError::TradeStateRequiresRefundReconciliation)
+        );
     }
 
     #[test]
-    fn transaction_to_snapshot_rejects_missing_amount_and_blank_mchid() {
+    fn transaction_to_payload_rejects_missing_amount_and_blank_mchid() {
         let now = EpochMs::from_millis(1_700_000_000_000);
         let missing_amount = WechatTransactionResource {
             mchid: "1900000109".to_owned(),
@@ -377,7 +433,7 @@ mod tests {
             trade_state_desc: None,
             amount: None,
         };
-        assert!(transaction_to_snapshot(&missing_amount, now).is_err());
+        assert!(transaction_to_payload(&missing_amount, now).is_err());
 
         let missing_currency = WechatTransactionResource {
             amount: Some(WechatTransactionAmount {
@@ -387,7 +443,7 @@ mod tests {
             }),
             ..missing_amount.clone()
         };
-        assert!(transaction_to_snapshot(&missing_currency, now).is_err());
+        assert!(transaction_to_payload(&missing_currency, now).is_err());
 
         let blank_mchid = WechatTransactionResource {
             mchid: "   ".to_owned(),
@@ -398,7 +454,7 @@ mod tests {
             }),
             ..missing_amount
         };
-        assert!(transaction_to_snapshot(&blank_mchid, now).is_err());
+        assert!(transaction_to_payload(&blank_mchid, now).is_err());
     }
 
     #[test]

@@ -2569,13 +2569,17 @@ dependencies = [
 name = "svrkit-ledger"
 version = "0.7.0"
 dependencies = [
+ "proptest",
+ "rust_decimal",
  "serde",
  "serde_json",
+ "sqlx",
  "svrkit-core",
- "svrkit-db",
- "tempfile",
+ "svrkit-pg",
+ "svrkit-runtime",
  "thiserror 2.0.24",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2671,13 +2675,16 @@ dependencies = [
 name = "svrkit-payment"
 version = "0.7.0"
 dependencies = [
+ "proptest",
  "serde",
  "serde_json",
+ "sqlx",
  "svrkit-core",
- "svrkit-db",
- "tempfile",
+ "svrkit-pg",
+ "svrkit-runtime",
  "thiserror 2.0.24",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
