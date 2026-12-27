@@ -2527,17 +2527,20 @@ dependencies = [
  "axum",
  "http",
  "http-body-util",
+ "proptest",
  "serde",
  "serde_json",
+ "sqlx",
  "svrkit-axum",
  "svrkit-core",
- "svrkit-db",
  "svrkit-http",
+ "svrkit-pg",
  "svrkit-runtime",
- "tempfile",
+ "svrkit-tower",
  "thiserror 2.0.24",
  "tokio",
  "tower",
+ "uuid",
 ]
 
 [[package]]

@@ -3,24 +3,22 @@ name = "svrkit-iam"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Zero-I/O pure identity, credential, access decision, optional password hashing, and storage/HTTP adapters for svrkit"
+description = "Zero-I/O pure identity, credential, access lattice/SoD, optional password hashing, and Tower/Axum/PostgreSQL adapters for svrkit"
 
 [package.metadata.svrkit]
 role = "mechanism"
 pure_default = true
-io_modules = ["axum", "password_service", "sql", "testing", "tower"]
+io_modules = ["axum", "password_service", "pg", "tower"]
 
 [features]
 default = []
-access = []
 identity = []
+access = []
 password = ["dep:argon2"]
 runtime = ["dep:svrkit-runtime", "svrkit-runtime/tokio"]
-testing = []
-sqlite = ["dep:svrkit-db", "svrkit-db/sqlite"]
-postgres = ["dep:svrkit-db", "svrkit-db/postgres"]
-tower = ["dep:http", "dep:tower", "dep:svrkit-runtime", "dep:svrkit-http"]
-axum = ["tower", "dep:svrkit-axum", "dep:svrkit-http", "dep:axum"]
+postgres = ["identity", "access", "dep:svrkit-pg", "dep:sqlx"]
+tower = ["identity", "dep:http", "dep:tower", "dep:svrkit-http", "dep:svrkit-tower", "runtime"]
+axum = ["tower", "access", "dep:axum", "dep:svrkit-axum"]
 
 [dependencies]
 argon2 = { workspace = true, optional = true }
@@ -28,19 +26,24 @@ axum = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+sqlx = { workspace = true, optional = true, features = ["postgres", "uuid", "json"] }
 svrkit-axum = { workspace = true, optional = true }
 svrkit-core.workspace = true
-svrkit-db = { workspace = true, optional = true }
 svrkit-http = { workspace = true, optional = true }
+svrkit-pg = { workspace = true, optional = true }
 svrkit-runtime = { workspace = true, optional = true }
+svrkit-tower = { workspace = true, optional = true }
 thiserror.workspace = true
 tower = { workspace = true, optional = true }
+uuid.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
-tempfile.workspace = true
+proptest.workspace = true
+svrkit-runtime = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tower = { workspace = true, features = ["util"] }
+uuid = { workspace = true, features = ["v7"] }
 
 [lints]
 workspace = true

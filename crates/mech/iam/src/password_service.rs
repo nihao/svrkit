@@ -120,24 +120,23 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn password_service_hashes_and_verifies_on_blocking_executor() {
+    async fn password_service_hashes_and_verifies_on_blocking_executor()
+    -> Result<(), Box<dyn std::error::Error>> {
         let svc = PasswordService::new(BlockingExecutor::new(2));
         let salt = vec![0x42u8; 16];
         let hash = svc
             .hash_password(SecretString::from("correct-horse-battery"), salt)
-            .await
-            .expect("hash");
+            .await?;
         assert!(hash.expose_secret().starts_with("$argon2id$v=19$"));
 
         assert!(
             svc.verify_password(SecretString::from("correct-horse-battery"), hash.clone())
-                .await
-                .expect("verify ok")
+                .await?
         );
         assert!(
             !svc.verify_password(SecretString::from("wrong-password"), hash)
-                .await
-                .expect("verify mismatch")
+                .await?
         );
+        Ok(())
     }
 }
