@@ -23,7 +23,7 @@ use tower::{Layer, Service};
 
 use crate::context::{
     CorrelationIdStrategy, DiagnosticErrorExtension, HEADER_CORRELATION_ID, HEADER_REQUEST_ID,
-    PROBLEM_JSON_CONTENT_TYPE, ProblemObservation, RequestContext,
+    PROBLEM_JSON_CONTENT_TYPE, ProblemObservation, RequestContext, UNMATCHED_ROUTE_LABEL,
 };
 
 const FALLBACK_SERIALIZATION_ERROR_BODY: &[u8] =
@@ -373,12 +373,72 @@ fn static_method_str(method: &Method) -> &'static str {
 }
 
 pin_project! {
+    /// Zero-`Box::pin` HTTP body wrapper holding the request completion RAII guard until the
+    /// response body reaches EOF, errors, or is dropped mid-stream.
+    pub struct CompletionBody<B> {
+        #[pin]
+        inner: B,
+        guard: Option<CompletionGuard>,
+    }
+}
+
+impl<B> CompletionBody<B> {
+    const fn untracked(inner: B) -> Self {
+        Self { inner, guard: None }
+    }
+
+    const fn tracked(inner: B, guard: CompletionGuard) -> Self {
+        Self {
+            inner,
+            guard: Some(guard),
+        }
+    }
+}
+
+impl<B: http_body::Body> http_body::Body for CompletionBody<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let mut this = self.project();
+        match this.inner.as_mut().poll_frame(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => {
+                *this.guard = None;
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(err))) => {
+                *this.guard = None;
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(Some(Ok(frame))) => {
+                if this.inner.is_end_stream() {
+                    *this.guard = None;
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+pin_project! {
     /// Zero-`Box::pin` response future returned by [`RequestContextService`].
     pub struct RequestContextFuture<F> {
         #[pin]
         inner: F,
         span: Option<tracing::Span>,
-        guard: CompletionGuard,
+        guard: Option<CompletionGuard>,
         config: RequestContextConfig,
         ctx: RequestContext,
     }
@@ -387,9 +447,9 @@ pin_project! {
 impl<S, ReqBody, ResBody> Service<Request<ReqBody>> for RequestContextService<S>
 where
     S: Service<Request<ReqBody>, Response = Response<ResBody>>,
-    ResBody: From<Bytes>,
+    ResBody: http_body::Body + From<Bytes>,
 {
-    type Response = Response<ResBody>;
+    type Response = Response<CompletionBody<ResBody>>;
     type Error = S::Error;
     type Future = RequestContextFuture<S::Future>;
 
@@ -411,12 +471,10 @@ where
             enricher(&parts, &mut ctx);
         }
 
-        let route = self
-            .config
-            .route_extractor
-            .as_ref()
-            .and_then(|extract| extract(&parts))
-            .unwrap_or_else(|| parts.uri.path().to_owned());
+        let route = match &self.config.route_extractor {
+            Some(extract) => extract(&parts).unwrap_or_else(|| UNMATCHED_ROUTE_LABEL.to_owned()),
+            None => parts.uri.path().to_owned(),
+        };
         let method = static_method_str(&parts.method);
 
         parts.extensions.insert(ctx.clone());
@@ -458,7 +516,7 @@ where
         RequestContextFuture {
             inner,
             span,
-            guard,
+            guard: Some(guard),
             config: self.config.clone(),
             ctx,
         }
@@ -468,9 +526,9 @@ where
 impl<F, ResBody, E> Future for RequestContextFuture<F>
 where
     F: Future<Output = Result<Response<ResBody>, E>>,
-    ResBody: From<Bytes>,
+    ResBody: http_body::Body + From<Bytes>,
 {
-    type Output = Result<Response<ResBody>, E>;
+    type Output = Result<Response<CompletionBody<ResBody>>, E>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
@@ -480,7 +538,8 @@ where
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
             Poll::Ready(Ok(response)) => {
-                let finalized = finalize_response(response, this.ctx, this.config, this.guard);
+                let finalized =
+                    finalize_response(response, this.ctx, this.config, this.guard.take());
                 Poll::Ready(Ok(finalized))
             }
         }
@@ -491,10 +550,10 @@ fn finalize_response<ResBody>(
     response: Response<ResBody>,
     ctx: &RequestContext,
     config: &RequestContextConfig,
-    guard: &mut CompletionGuard,
-) -> Response<ResBody>
+    mut guard: Option<CompletionGuard>,
+) -> Response<CompletionBody<ResBody>>
 where
-    ResBody: From<Bytes>,
+    ResBody: http_body::Body + From<Bytes>,
 {
     let (mut parts, mut body) = response.into_parts();
 
@@ -588,7 +647,9 @@ where
     if let Some(hook) = &config.hook {
         let mut meta = ResponseMetaSlot::default();
         hook.on_response(ctx, &mut parts, &mut meta);
-        guard.response_meta = meta.0;
+        if let Some(g) = &mut guard {
+            g.response_meta = meta.0;
+        }
     }
 
     if let Ok(val) = HeaderValue::from_str(ctx.correlation_id()) {
@@ -602,10 +663,20 @@ where
             .insert(HeaderName::from_static(HEADER_REQUEST_ID), val);
     }
 
-    guard.status = Some(parts.status.as_u16());
-    guard.outcome = RequestOutcome::Headers;
+    if let Some(g) = &mut guard {
+        g.status = Some(parts.status.as_u16());
+        g.outcome = RequestOutcome::Headers;
+    }
 
-    Response::from_parts(parts, body)
+    let wrapped_body = match guard {
+        Some(g) if !body.is_end_stream() => CompletionBody::tracked(body, g),
+        other => {
+            drop(other);
+            CompletionBody::untracked(body)
+        }
+    };
+
+    Response::from_parts(parts, wrapped_body)
 }
 
 #[cfg(test)]

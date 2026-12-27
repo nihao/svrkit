@@ -1,23 +1,24 @@
 //! Unified Problem-JSON request body limit (`413`), request timeout (`408`), concurrency
-//! admission (`503`), and fallback (`404`/`405` preserving RFC 9110 `Allow`) middleware.
+//! admission (`503`, backed by [`svrkit_tower::ConcurrencyLimitBodyLayer`]), and fallback
+//! (`404`/`405` preserving RFC 9110 `Allow`) middleware.
 
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Request};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse as _, Response};
 use http_body::Body as _;
 use http_body_util::Limited;
 use svrkit_core::ApplicationError;
+use svrkit_tower::{
+    ConcurrencyBudget, ConcurrencyLimitBodyLayer, RequestConcurrencyBudget, RequestTimedOut,
+    StreamSubscriptionBudget,
+};
 
 use crate::headers::PROBLEM_JSON_CONTENT_TYPE;
-use crate::health::{HEALTH_LIVE_PATH, HEALTH_READY_PATH};
-use crate::middleware::admission::{AdmittedSlot, ConcurrencyBudget};
 use crate::response::ApiError;
 
 fn is_problem_json(response: &Response) -> bool {
@@ -40,11 +41,6 @@ fn payload_too_large_response(max_bytes: usize) -> Response {
     )
     .into_response()
 }
-
-/// Private response extension marker set by [`apply_timeout_layer`] so an outer
-/// [`ConcurrencyBudget`] releases the slot immediately when the inner handler timed out.
-#[derive(Clone, Copy)]
-struct RequestTimedOut;
 
 fn request_timeout_response(status: StatusCode) -> Response {
     let api_error = match status {
@@ -144,87 +140,9 @@ where
     ))
 }
 
-struct SlotHoldingBody {
-    inner: Body,
-    slot: Option<AdmittedSlot>,
-}
-
-impl http_body::Body for SlotHoldingBody {
-    type Data = Bytes;
-    type Error = axum::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        let this = self.as_mut().get_mut();
-        match Pin::new(&mut this.inner).poll_frame(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => {
-                this.slot = None;
-                Poll::Ready(None)
-            }
-            Poll::Ready(Some(Err(err))) => {
-                this.slot = None;
-                Poll::Ready(Some(Err(err)))
-            }
-            Poll::Ready(Some(Ok(frame))) => {
-                if this.inner.is_end_stream() {
-                    this.slot = None;
-                }
-                Poll::Ready(Some(Ok(frame)))
-            }
-        }
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.inner.size_hint()
-    }
-}
-
-fn concurrency_exhausted_response() -> Response {
-    let mut response = ApiError::new(ApplicationError::service_not_ready(
-        "Concurrency budget exhausted",
-    ))
-    .with_no_store()
-    .into_response();
-    response
-        .headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-    response
-}
-
-fn is_exempt_health_probe(req: &Request) -> bool {
-    matches!(*req.method(), Method::GET | Method::HEAD)
-        && matches!(req.uri().path(), HEALTH_LIVE_PATH | HEALTH_READY_PATH)
-}
-
-async fn run_with_admitted_slot(req: Request, next: Next, slot: AdmittedSlot) -> Response {
-    let (mut parts, body) = next.run(req).await.into_parts();
-    let timed_out = parts.extensions.remove::<RequestTimedOut>().is_some();
-    if timed_out || body.is_end_stream() {
-        drop(slot);
-        return Response::from_parts(parts, body);
-    }
-    let tracked = Body::new(SlotHoldingBody {
-        inner: body,
-        slot: Some(slot),
-    });
-    Response::from_parts(parts, tracked)
-}
-
-/// Applies a per-router/per-group [`ConcurrencyBudget`] admission layer returning fail-closed
-/// `503 SERVICE_NOT_READY` `application/problem+json` with `Retry-After: 1` when saturated.
-///
-/// The acquired concurrency slot is held through handler execution AND the full response body
-/// lifetime (including streaming / SSE bodies) until EOF, stream error, or body drop. Empty
-/// bodies (`is_end_stream() == true`), cancelled requests, and timed-out requests release their
-/// slot immediately. Slots are owned by the response body rather than response extensions so
-/// cloning extensions can never retain permits.
+/// Applies a per-router/per-group [`ConcurrencyBudget`] admission layer backed by
+/// [`svrkit_tower::ConcurrencyLimitBodyLayer`], returning fail-closed `503 SERVICE_NOT_READY`
+/// `application/problem+json` with `Retry-After: 1` when saturated.
 pub fn apply_concurrency_budget_layer<S>(
     router: Router<S>,
     budget: ConcurrencyBudget,
@@ -233,44 +151,61 @@ pub fn apply_concurrency_budget_layer<S>(
 where
     S: Clone + Send + Sync + 'static,
 {
-    router.layer(middleware::from_fn(move |req: Request, next: Next| {
-        let budget = budget.clone();
-        async move {
-            let slot = match acquire_timeout {
-                Some(timeout) => budget.acquire_timeout(timeout).await.ok(),
-                None => budget.try_acquire().ok(),
-            };
-            let Some(slot) = slot else {
-                return concurrency_exhausted_response();
-            };
-            run_with_admitted_slot(req, next, slot).await
-        }
-    }))
+    router
+        .layer(ConcurrencyLimitBodyLayer::from_budget(budget).with_acquire_timeout(acquire_timeout))
 }
 
-/// Applies a global immediate-reject [`ConcurrencyBudget`] guardrail returning `503
+/// Applies a dual-budget [`ConcurrencyLimitBodyLayer`] separating short request-response
+/// concurrency ([`RequestConcurrencyBudget`]) from long-lived streams
+/// ([`StreamSubscriptionBudget`]) while exempting `GET`/`HEAD` `/health/live` and `/health/ready`.
+pub fn apply_dual_concurrency_budget_layer<S>(
+    router: Router<S>,
+    request_budget: RequestConcurrencyBudget,
+    stream_budget: StreamSubscriptionBudget,
+    acquire_timeout: Option<Duration>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router.layer(
+        ConcurrencyLimitBodyLayer::new(request_budget, stream_budget)
+            .with_acquire_timeout(acquire_timeout),
+    )
+}
+
+/// Applies a stream-only [`StreamSubscriptionBudget`] admission layer for SSE / MCP sub-routers.
+pub fn apply_stream_concurrency_budget_layer<S>(
+    router: Router<S>,
+    stream_budget: StreamSubscriptionBudget,
+    acquire_timeout: Option<Duration>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router.layer(
+        ConcurrencyLimitBodyLayer::for_streams(stream_budget).with_acquire_timeout(acquire_timeout),
+    )
+}
+
+/// Applies a global immediate-reject [`ConcurrencyLimitBodyLayer`] returning `503
 /// SERVICE_NOT_READY` + `Retry-After: 1` when saturated, while exempting standard `GET`/`HEAD`
 /// liveness and readiness probe endpoints (`/health/live`, `/health/ready`).
 pub(crate) fn apply_global_concurrency_budget_layer<S>(
     router: Router<S>,
     max_in_flight: usize,
+    max_stream_subscriptions: Option<usize>,
 ) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    let budget = ConcurrencyBudget::new(max_in_flight);
-    router.layer(middleware::from_fn(move |req: Request, next: Next| {
-        let budget = budget.clone();
-        async move {
-            if is_exempt_health_probe(&req) {
-                return next.run(req).await;
-            }
-            let Ok(slot) = budget.try_acquire() else {
-                return concurrency_exhausted_response();
-            };
-            run_with_admitted_slot(req, next, slot).await
+    let req_budget = RequestConcurrencyBudget::new(max_in_flight);
+    let layer = match max_stream_subscriptions {
+        Some(max_streams) => {
+            ConcurrencyLimitBodyLayer::new(req_budget, StreamSubscriptionBudget::new(max_streams))
         }
-    }))
+        None => ConcurrencyLimitBodyLayer::for_requests(req_budget),
+    };
+    router.layer(layer)
 }
 
 /// Installs unified RFC 9457 Problem-JSON fallbacks for default empty `404 ROUTE_NOT_FOUND` and

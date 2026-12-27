@@ -3,9 +3,10 @@
 
 use axum::Router;
 use axum::extract::MatchedPath;
+use svrkit_tower::UNMATCHED_ROUTE_LABEL;
 pub use svrkit_tower::{
-    RequestCompletion, RequestContextConfig, RequestContextHook, RequestContextLayer,
-    RequestContextService, RequestOutcome, ResponseMetaSlot,
+    CompletionBody, RequestCompletion, RequestContextConfig, RequestContextHook,
+    RequestContextLayer, RequestContextService, RequestOutcome, ResponseMetaSlot,
 };
 
 /// Canonical alias for [`RequestContextConfig`].
@@ -13,17 +14,18 @@ pub type ObservationConfig = RequestContextConfig;
 /// Canonical alias for [`RequestContextHook`].
 pub use svrkit_tower::RequestContextHook as ObservationHook;
 
-/// Attaches Axum's [`MatchedPath`] route-template extractor to `config` and installs
-/// [`RequestContextLayer`] on `router`.
+/// Attaches Axum's [`MatchedPath`] route-template extractor to `config` (collapsing unmatched
+/// `404` requests to [`UNMATCHED_ROUTE_LABEL`] `"__unmatched__"` to prevent high-cardinality
+/// metric/span label explosions) and installs [`RequestContextLayer`] on `router`.
 pub fn with_request_context<S>(router: Router<S>, config: RequestContextConfig) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
     let config = config.with_route_extractor(|parts| {
-        parts
-            .extensions
-            .get::<MatchedPath>()
-            .map(|matched| matched.as_str().to_owned())
+        Some(parts.extensions.get::<MatchedPath>().map_or_else(
+            || UNMATCHED_ROUTE_LABEL.to_owned(),
+            |matched| matched.as_str().to_owned(),
+        ))
     });
     router.layer(RequestContextLayer::new(config))
 }

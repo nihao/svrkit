@@ -1,6 +1,6 @@
-//! Bounded-backpressure Server-Sent Events (SSE) streaming with producer/subscriber separation,
-//! immediate body-drop cancellation, deterministic clock heartbeats/timeouts, and observation
-//! context + `tracing::Span` propagation.
+//! Zero-copy shared-`Bytes` Server-Sent Events (SSE) streaming with producer/subscriber
+//! separation, immediate body-drop cancellation, in-place pinned timer reuse (zero per-frame
+//! `Box::pin`), and `tracing::Span` propagation.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -18,14 +18,15 @@ use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use bytes::Bytes;
 use http_body::{Body as HttpBody, Frame};
+use pin_project_lite::pin_project;
 use serde::Serialize;
 use svrkit_core::{Clock as _, EpochMs};
 pub use svrkit_http::sse::SseFrame;
 use svrkit_runtime::cancel::{CancelOnDrop, CancellationToken};
 use svrkit_runtime::clock::EpochClock;
 use thiserror::Error;
+use tokio::sync::futures::OwnedNotified;
 use tokio::sync::{Notify, mpsc};
-
 use tracing::Instrument as _;
 
 /// Default bounded per-connection SSE queue capacity.
@@ -107,26 +108,86 @@ pub enum SseClock {
     Manual(ManualSseClock),
 }
 
-impl SseClock {
-    fn sleep_duration(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        match self {
-            Self::Tokio => Box::pin(tokio::time::sleep(duration)),
-            Self::Manual(manual) => {
-                let delta_ms = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
+pin_project! {
+    /// Inline pinned SSE timer supporting zero-allocation in-place resets via
+    /// `tokio::time::Sleep::reset` (for `SseClock::Tokio`) and `OwnedNotified` (for
+    /// `SseClock::Manual`).
+    #[project = SseTimerProj]
+    enum SseTimer {
+        Disabled,
+        Tokio {
+            #[pin]
+            sleep: tokio::time::Sleep,
+        },
+        Manual {
+            clock: ManualSseClock,
+            deadline_ms: i64,
+            #[pin]
+            notified: OwnedNotified,
+        },
+    }
+}
+
+impl SseTimer {
+    fn new(clock: &SseClock, duration: Option<Duration>) -> Self {
+        let Some(dur) = duration else {
+            return Self::Disabled;
+        };
+        match clock {
+            SseClock::Tokio => Self::Tokio {
+                sleep: tokio::time::sleep(dur),
+            },
+            SseClock::Manual(manual) => {
+                let delta_ms = i64::try_from(dur.as_millis()).unwrap_or(i64::MAX);
                 let deadline_ms = manual.now_millis().saturating_add(delta_ms);
-                let manual = manual.clone();
-                Box::pin(async move {
-                    loop {
-                        let notified = manual.notify.notified();
-                        tokio::pin!(notified);
-                        notified.as_mut().enable();
-                        if manual.now_millis() >= deadline_ms {
-                            return;
-                        }
-                        notified.await;
-                    }
-                })
+                Self::Manual {
+                    clock: manual.clone(),
+                    deadline_ms,
+                    notified: Arc::clone(&manual.notify).notified_owned(),
+                }
             }
+        }
+    }
+
+    /// Resets the timer deadline in place without allocating a new `Sleep` future.
+    fn reset_in_place(self: Pin<&mut Self>, duration: Duration) {
+        match self.project() {
+            SseTimerProj::Disabled => {}
+            SseTimerProj::Tokio { sleep } => {
+                sleep.reset(tokio::time::Instant::now() + duration);
+            }
+            SseTimerProj::Manual {
+                clock,
+                deadline_ms,
+                mut notified,
+            } => {
+                let delta_ms = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
+                *deadline_ms = clock.now_millis().saturating_add(delta_ms);
+                notified.set(Arc::clone(&clock.notify).notified_owned());
+            }
+        }
+    }
+
+    fn poll_elapsed(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        match self.project() {
+            SseTimerProj::Disabled => Poll::Pending,
+            SseTimerProj::Tokio { sleep } => sleep.poll(cx),
+            SseTimerProj::Manual {
+                clock,
+                deadline_ms,
+                mut notified,
+            } => loop {
+                let _ = notified.as_mut().enable();
+                if clock.now_millis() >= *deadline_ms {
+                    return Poll::Ready(());
+                }
+                match notified.as_mut().poll(cx) {
+                    Poll::Ready(()) => {
+                        notified.set(Arc::clone(&clock.notify).notified_owned());
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+            },
         }
     }
 }
@@ -396,35 +457,60 @@ impl SseSender {
     }
 }
 
-struct SseBody<T> {
-    rx: mpsc::Receiver<T>,
-    encode: fn(T) -> Bytes,
-    heartbeat_interval: Option<Duration>,
-    heartbeat_bytes: Bytes,
-    idle_timeout: Option<Duration>,
-    clock: SseClock,
-    heartbeat_fut: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
-    idle_fut: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
-    shutdown_fut: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
-    force_close_fut: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
-    _disconnect_guard: Option<CancelOnDrop>,
-    closed: bool,
+enum SseSource {
+    EncodedBytes(mpsc::Receiver<Bytes>),
+    DirectFrames(mpsc::Receiver<SseFrame>),
+    SequencedFrames(mpsc::Receiver<SequencedSseFrame>),
 }
 
-impl<T> SseBody<T> {
+impl SseSource {
+    fn poll_next_bytes(&mut self, cx: &mut Context<'_>) -> Poll<Option<Bytes>> {
+        match self {
+            Self::EncodedBytes(rx) => rx.poll_recv(cx),
+            Self::DirectFrames(rx) => rx
+                .poll_recv(cx)
+                .map(|opt| opt.map(|frame| Bytes::from(frame.encode()))),
+            Self::SequencedFrames(rx) => rx
+                .poll_recv(cx)
+                .map(|opt| opt.map(|frame| Bytes::from(frame.into_sse_frame().encode()))),
+        }
+    }
+
+    fn close(&mut self) {
+        match self {
+            Self::EncodedBytes(rx) => rx.close(),
+            Self::DirectFrames(rx) => rx.close(),
+            Self::SequencedFrames(rx) => rx.close(),
+        }
+    }
+}
+
+pin_project! {
+    struct SseBody {
+        source: SseSource,
+        heartbeat_interval: Option<Duration>,
+        heartbeat_bytes: Bytes,
+        idle_timeout: Option<Duration>,
+        #[pin]
+        heartbeat_timer: SseTimer,
+        #[pin]
+        idle_timer: SseTimer,
+        shutdown_fut: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+        force_close_fut: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+        _disconnect_guard: Option<CancelOnDrop>,
+        closed: bool,
+    }
+}
+
+impl SseBody {
     fn new(
-        rx: mpsc::Receiver<T>,
-        encode: fn(T) -> Bytes,
+        source: SseSource,
         config: &SseConfig,
         force_close: Option<CancellationToken>,
         disconnect_guard: Option<CancelOnDrop>,
     ) -> Self {
-        let heartbeat_fut = config
-            .heartbeat
-            .map(|interval| config.clock.sleep_duration(interval));
-        let idle_fut = config
-            .idle_timeout
-            .map(|timeout| config.clock.sleep_duration(timeout));
+        let heartbeat_timer = SseTimer::new(&config.clock, config.heartbeat);
+        let idle_timer = SseTimer::new(&config.clock, config.idle_timeout);
         let shutdown_fut = config.shutdown.clone().map(|token| {
             Box::pin(async move {
                 token.cancelled().await;
@@ -438,28 +524,21 @@ impl<T> SseBody<T> {
         let heartbeat_bytes = encode_comment_frame(config.heartbeat_comment.as_ref());
 
         Self {
-            rx,
-            encode,
+            source,
             heartbeat_interval: config.heartbeat,
             heartbeat_bytes,
             idle_timeout: config.idle_timeout,
-            clock: config.clock.clone(),
-            heartbeat_fut,
-            idle_fut,
+            heartbeat_timer,
+            idle_timer,
             shutdown_fut,
             force_close_fut,
             _disconnect_guard: disconnect_guard,
             closed: false,
         }
     }
-
-    fn terminate(&mut self) {
-        self.closed = true;
-        self.rx.close();
-    }
 }
 
-impl<T: Unpin> HttpBody for SseBody<T> {
+impl HttpBody for SseBody {
     type Data = Bytes;
     type Error = Infallible;
 
@@ -467,54 +546,53 @@ impl<T: Unpin> HttpBody for SseBody<T> {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        let this = self.get_mut();
-        if this.closed {
+        let mut this = self.project();
+        if *this.closed {
             return Poll::Ready(None);
         }
 
-        if let Some(shutdown) = &mut this.shutdown_fut
+        if let Some(shutdown) = this.shutdown_fut.as_mut()
             && shutdown.as_mut().poll(cx).is_ready()
         {
-            this.terminate();
+            *this.closed = true;
+            this.source.close();
             return Poll::Ready(None);
         }
 
-        if let Some(force_close) = &mut this.force_close_fut
+        if let Some(force_close) = this.force_close_fut.as_mut()
             && force_close.as_mut().poll(cx).is_ready()
         {
-            this.terminate();
+            *this.closed = true;
+            this.source.close();
             return Poll::Ready(None);
         }
 
-        match this.rx.poll_recv(cx) {
-            Poll::Ready(Some(item)) => {
-                if let Some(timeout) = this.idle_timeout {
-                    this.idle_fut = Some(this.clock.sleep_duration(timeout));
+        match this.source.poll_next_bytes(cx) {
+            Poll::Ready(Some(bytes)) => {
+                if let Some(timeout) = *this.idle_timeout {
+                    this.idle_timer.as_mut().reset_in_place(timeout);
                 }
-                if let Some(interval) = this.heartbeat_interval {
-                    this.heartbeat_fut = Some(this.clock.sleep_duration(interval));
+                if let Some(interval) = *this.heartbeat_interval {
+                    this.heartbeat_timer.as_mut().reset_in_place(interval);
                 }
-                return Poll::Ready(Some(Ok(Frame::data((this.encode)(item)))));
+                return Poll::Ready(Some(Ok(Frame::data(bytes))));
             }
             Poll::Ready(None) => {
-                this.closed = true;
+                *this.closed = true;
                 return Poll::Ready(None);
             }
             Poll::Pending => {}
         }
 
-        if let Some(idle) = &mut this.idle_fut
-            && idle.as_mut().poll(cx).is_ready()
-        {
-            this.terminate();
+        if this.idle_timer.as_mut().poll_elapsed(cx).is_ready() {
+            *this.closed = true;
+            this.source.close();
             return Poll::Ready(None);
         }
 
-        if let Some(hb) = &mut this.heartbeat_fut
-            && hb.as_mut().poll(cx).is_ready()
-        {
-            if let Some(interval) = this.heartbeat_interval {
-                this.heartbeat_fut = Some(this.clock.sleep_duration(interval));
+        if this.heartbeat_timer.as_mut().poll_elapsed(cx).is_ready() {
+            if let Some(interval) = *this.heartbeat_interval {
+                this.heartbeat_timer.as_mut().reset_in_place(interval);
             }
             return Poll::Ready(Some(Ok(Frame::data(this.heartbeat_bytes.clone()))));
         }
@@ -523,7 +601,7 @@ impl<T: Unpin> HttpBody for SseBody<T> {
     }
 }
 
-fn build_sse_response<T: Send + Unpin + 'static>(body: SseBody<T>) -> Response {
+fn build_sse_response(body: SseBody) -> Response {
     let mut response = Response::new(Body::new(body));
     *response.status_mut() = StatusCode::OK;
     let headers = response.headers_mut();
@@ -539,22 +617,13 @@ fn build_sse_response<T: Send + Unpin + 'static>(body: SseBody<T>) -> Response {
     response
 }
 
-fn encode_sse_frame(frame: SseFrame) -> Bytes {
-    Bytes::from(frame.encode())
-}
-
-fn encode_sequenced_frame(frame: SequencedSseFrame) -> Bytes {
-    Bytes::from(frame.into_sse_frame().encode())
-}
-
-/// Spawns a request-scoped SSE producer task propagating [`crate::observation::ObservedContext`]
-/// and the current [`tracing::Span`], returning a streaming HTTP [`Response`].
+/// Spawns a request-scoped SSE producer task propagating the current [`tracing::Span`], returning
+/// a streaming HTTP [`Response`].
 ///
 /// - Enforces an explicit bounded queue (`config.capacity >= 1`) and [`SseBackpressure`].
 /// - Dropping the returned response body (even before reading to EOF) immediately drops the
 ///   channel receiver and cancels the [`CancellationToken`] passed to `producer`.
-/// - Sets `Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-store`, and
-///   `x-accel-buffering: no`.
+/// - Reuses inline pinned heartbeat/idle timers in place (zero per-frame heap allocations).
 #[must_use]
 pub fn spawn_sse_response<F, Fut>(config: SseConfig, producer: F) -> Response
 where
@@ -597,8 +666,7 @@ where
     );
 
     let body = SseBody::new(
-        rx,
-        encode_sse_frame,
+        SseSource::DirectFrames(rx),
         &config,
         Some(force_close),
         Some(disconnect_guard),
@@ -606,9 +674,14 @@ where
     build_sse_response(body)
 }
 
+enum SequencedRx {
+    Encoded(mpsc::Receiver<Bytes>),
+    Frames(mpsc::Receiver<SequencedSseFrame>),
+}
+
 /// Subscriber handle decoupled from background producers for [`spawn_sequenced_sse_response`].
 pub struct SequencedSseSubscription {
-    rx: mpsc::Receiver<SequencedSseFrame>,
+    rx: SequencedRx,
     force_close: Option<CancellationToken>,
     subscriber_disconnect: Option<CancellationToken>,
 }
@@ -630,7 +703,7 @@ impl SequencedSseSubscription {
     #[must_use]
     pub const fn from_receiver(rx: mpsc::Receiver<SequencedSseFrame>) -> Self {
         Self {
-            rx,
+            rx: SequencedRx::Frames(rx),
             force_close: None,
             subscriber_disconnect: None,
         }
@@ -649,25 +722,31 @@ impl SequencedSseSubscription {
 
 struct HubSubscriber {
     id: u64,
-    tx: mpsc::Sender<SequencedSseFrame>,
+    tx: mpsc::Sender<Bytes>,
     backpressure: SseBackpressure,
     force_close: CancellationToken,
+}
+
+struct ReplayEntry {
+    seq: u64,
+    encoded: Bytes,
 }
 
 struct HubState {
     next_seq: u64,
     next_sub_id: u64,
     replay_capacity: usize,
-    replay: VecDeque<SequencedSseFrame>,
+    replay: VecDeque<ReplayEntry>,
     subscribers: Vec<HubSubscriber>,
     closed: bool,
 }
 
-/// Decoupled, bounded fan-out hub separating a long-lived background SSE producer from transient
-/// HTTP subscribers.
+/// Zero-copy, decoupled, bounded fan-out hub separating a long-lived background SSE producer from
+/// transient HTTP subscribers.
 ///
-/// Subscriber disconnects only prune the disconnected subscriber's bounded queue and never cancel
-/// or terminate the background producer.
+/// Each published SSE frame is encoded **once** into a shared [`Bytes`] buffer before fanning out
+/// via O(1) refcount-only `Bytes::clone()` to all `N` subscribers. Slow subscribers are isolated
+/// via non-blocking `try_send` and never block `publish()` or healthy fast consumers.
 #[derive(Clone)]
 pub struct SequencedSseHub {
     state: Arc<Mutex<HubState>>,
@@ -685,7 +764,7 @@ impl fmt::Debug for SequencedSseHub {
 }
 
 impl SequencedSseHub {
-    /// Creates a new [`SequencedSseHub`] retaining up to `replay_capacity` recent frames for
+    /// Creates a new [`SequencedSseHub`] retaining up to `replay_capacity` pre-encoded frames for
     /// `Last-Event-ID` catch-up (pass `0` to disable replay buffering).
     #[must_use]
     pub fn new(replay_capacity: usize) -> Self {
@@ -702,8 +781,8 @@ impl SequencedSseHub {
         }
     }
 
-    /// Subscribes a new bounded HTTP consumer, optionally replaying cached frames with
-    /// `frame.seq > last_event_id`.
+    /// Subscribes a new bounded HTTP consumer, optionally replaying cached pre-encoded frames with
+    /// `entry.seq > last_event_id` via zero-copy [`Bytes::clone`].
     #[must_use]
     pub fn subscribe(
         &self,
@@ -721,22 +800,22 @@ impl SequencedSseHub {
         if guard.closed {
             drop(tx);
             return SequencedSseSubscription {
-                rx,
+                rx: SequencedRx::Encoded(rx),
                 force_close: Some(force_close),
                 subscriber_disconnect: None,
             };
         }
 
         if let Some(after_seq) = last_event_id {
-            for frame in guard.replay.iter().filter(|f| f.seq > after_seq) {
-                match tx.try_send(frame.clone()) {
+            for entry in guard.replay.iter().filter(|e| e.seq > after_seq) {
+                match tx.try_send(entry.encoded.clone()) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(_)) => {
                         match config.backpressure {
                             SseBackpressure::DisconnectSlowSubscriber => {
                                 force_close.cancel();
                                 return SequencedSseSubscription {
-                                    rx,
+                                    rx: SequencedRx::Encoded(rx),
                                     force_close: Some(force_close),
                                     subscriber_disconnect: None,
                                 };
@@ -762,18 +841,19 @@ impl SequencedSseHub {
         });
 
         SequencedSseSubscription {
-            rx,
+            rx: SequencedRx::Encoded(rx),
             force_close: Some(force_close),
             subscriber_disconnect: None,
         }
     }
 
-    /// Publishes a sequenced frame non-blockingly to all active subscribers, assigning the next
-    /// monotonic sequence number (`>= 1`).
+    /// Publishes a sequenced frame non-blockingly to all active subscribers, encoding the SSE wire
+    /// payload **once** into shared [`Bytes`] before fanning out to `N` subscribers.
     ///
-    /// Disconnected subscribers are pruned automatically. Never blocks the producer on a slow
-    /// subscriber (for blocking async delivery, use [`Self::publish_async`]).
+    /// Disconnected subscribers are pruned automatically. Slow subscribers are isolated according
+    /// to their [`SseBackpressure`] policy and never block `publish()` or healthy fast consumers.
     pub fn publish(&self, event: Option<&str>, data: impl Into<String>) -> u64 {
+        let data = data.into();
         let mut guard = self
             .state
             .lock()
@@ -783,18 +863,13 @@ impl SequencedSseHub {
         }
         guard.next_seq = guard.next_seq.saturating_add(1);
         let seq = guard.next_seq;
-        let frame = SequencedSseFrame {
-            seq,
-            event: event.map(str::to_owned),
-            data: data.into(),
-            retry_ms: None,
-        };
-        Self::record_replay(&mut guard, frame.clone());
+        let encoded = encode_sequenced_bytes(seq, event, data);
+        Self::record_replay(&mut guard, seq, encoded.clone());
 
         let dropped = &self.dropped;
         guard
             .subscribers
-            .retain(|sub| match sub.tx.try_send(frame.clone()) {
+            .retain(|sub| match sub.tx.try_send(encoded.clone()) {
                 Ok(()) => true,
                 Err(mpsc::error::TrySendError::Closed(_)) => false,
                 Err(mpsc::error::TrySendError::Full(_)) => match sub.backpressure {
@@ -821,10 +896,11 @@ impl SequencedSseHub {
         Ok(self.publish(event, data))
     }
 
-    /// Publishes a sequenced frame asynchronously, honoring [`SseBackpressure::Block`] without
-    /// holding any lock across `.await`.
+    /// Publishes a sequenced frame asynchronously, encoding **once** into shared [`Bytes`] and
+    /// honoring [`SseBackpressure::Block`] without holding any lock across `.await`.
     pub async fn publish_async(&self, event: Option<&str>, data: impl Into<String>) -> u64 {
-        let (frame, targets) = {
+        let data = data.into();
+        let (seq, encoded, targets) = {
             let mut guard = self
                 .state
                 .lock()
@@ -834,42 +910,33 @@ impl SequencedSseHub {
             }
             guard.next_seq = guard.next_seq.saturating_add(1);
             let seq = guard.next_seq;
-            let frame = SequencedSseFrame {
-                seq,
-                event: event.map(str::to_owned),
-                data: data.into(),
-                retry_ms: None,
-            };
-            Self::record_replay(&mut guard, frame.clone());
-            let targets: Vec<(
-                u64,
-                mpsc::Sender<SequencedSseFrame>,
-                SseBackpressure,
-                CancellationToken,
-            )> = guard
-                .subscribers
-                .iter()
-                .map(|s| (s.id, s.tx.clone(), s.backpressure, s.force_close.clone()))
-                .collect();
-            (frame, targets)
+            let encoded = encode_sequenced_bytes(seq, event, data);
+            Self::record_replay(&mut guard, seq, encoded.clone());
+            let targets: Vec<(u64, mpsc::Sender<Bytes>, SseBackpressure, CancellationToken)> =
+                guard
+                    .subscribers
+                    .iter()
+                    .map(|s| (s.id, s.tx.clone(), s.backpressure, s.force_close.clone()))
+                    .collect();
+            (seq, encoded, targets)
         };
 
         let mut dead_ids = Vec::new();
         for (id, tx, backpressure, force_close) in targets {
             match backpressure {
                 SseBackpressure::Block => {
-                    if tx.send(frame.clone()).await.is_err() {
+                    if tx.send(encoded.clone()).await.is_err() {
                         dead_ids.push(id);
                     }
                 }
-                SseBackpressure::DropNewest => match tx.try_send(frame.clone()) {
+                SseBackpressure::DropNewest => match tx.try_send(encoded.clone()) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(_)) => {
                         self.dropped.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => dead_ids.push(id),
                 },
-                SseBackpressure::DisconnectSlowSubscriber => match tx.try_send(frame.clone()) {
+                SseBackpressure::DisconnectSlowSubscriber => match tx.try_send(encoded.clone()) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(_)) => {
                         force_close.cancel();
@@ -888,7 +955,7 @@ impl SequencedSseHub {
             guard.subscribers.retain(|s| !dead_ids.contains(&s.id));
         }
 
-        frame.seq
+        seq
     }
 
     /// Closes the hub and drops all subscriber senders so active HTTP streams terminate cleanly.
@@ -927,15 +994,25 @@ impl SequencedSseHub {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    fn record_replay(state: &mut HubState, frame: SequencedSseFrame) {
+    fn record_replay(state: &mut HubState, seq: u64, encoded: Bytes) {
         if state.replay_capacity == 0 {
             return;
         }
         while state.replay.len() >= state.replay_capacity {
             state.replay.pop_front();
         }
-        state.replay.push_back(frame);
+        state.replay.push_back(ReplayEntry { seq, encoded });
     }
+}
+
+fn encode_sequenced_bytes(seq: u64, event: Option<&str>, data: String) -> Bytes {
+    let frame = SseFrame {
+        id: Some(seq.to_string()),
+        event: event.map(str::to_owned),
+        data,
+        retry_ms: None,
+    };
+    Bytes::from(frame.encode())
 }
 
 /// Returns a streaming HTTP [`Response`] consuming a decoupled [`SequencedSseSubscription`].
@@ -952,13 +1029,11 @@ pub fn spawn_sequenced_sse_response(
         .subscriber_disconnect
         .as_ref()
         .map(CancellationToken::drop_guard);
-    let body = SseBody::new(
-        subscription.rx,
-        encode_sequenced_frame,
-        &config,
-        subscription.force_close,
-        disconnect_guard,
-    );
+    let source = match subscription.rx {
+        SequencedRx::Encoded(rx) => SseSource::EncodedBytes(rx),
+        SequencedRx::Frames(rx) => SseSource::SequencedFrames(rx),
+    };
+    let body = SseBody::new(source, &config, subscription.force_close, disconnect_guard);
     build_sse_response(body)
 }
 
@@ -969,19 +1044,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sse_frame_encodes_id_event_retry_multiline_and_strips_header_newlines() {
+    fn sse_frame_encodes_id_event_retry_multiline_and_strips_header_newlines()
+    -> Result<(), Box<dyn std::error::Error>> {
         let frame = SseFrame::event("msg\r\ninjected", "line1\nline2\r\nline3")
             .with_id("42\nbad")
             .with_retry_ms(3000);
-        let encoded = String::from_utf8(frame.encode().to_vec()).unwrap();
+        let encoded = String::from_utf8(frame.encode())?;
         assert_eq!(
             encoded,
             "id: 42bad\nevent: msginjected\nretry: 3000\ndata: line1\ndata: line2\ndata: line3\n\n"
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn direct_sse_disconnect_before_eof_cancels_producer_immediately() {
+    async fn direct_sse_disconnect_before_eof_cancels_producer_immediately()
+    -> Result<(), Box<dyn std::error::Error>> {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
         let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -1002,22 +1080,24 @@ mod tests {
         );
 
         let mut body = resp.into_body();
-        started_rx.await.unwrap();
+        started_rx.await?;
 
-        // Read ONLY the first chunk — do NOT read to EOF!
-        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
-        assert_eq!(&first[..], b"event: tick\ndata: first\n\n");
-
-        // Drop body early -> producer CancellationToken must fire immediately!
-        drop(body);
-        tokio::time::timeout(Duration::from_secs(1), cancelled_rx)
+        let first = body
+            .frame()
             .await
-            .expect("cancel must fire promptly on early body drop")
-            .unwrap();
+            .ok_or("missing first frame")??
+            .into_data()
+            .map_err(|_| "expected data frame")?;
+        assert_eq!(first.as_ref(), b"event: tick\ndata: first\n\n");
+
+        drop(body);
+        tokio::time::timeout(Duration::from_secs(1), cancelled_rx).await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn sse_manual_clock_drives_heartbeat_and_idle_timeout_deterministically() {
+    async fn sse_manual_clock_drives_heartbeat_and_idle_timeout_deterministically()
+    -> Result<(), Box<dyn std::error::Error>> {
         let clock = ManualSseClock::fixed_millis(1_700_000_000_000);
         let config = SseConfig::with_capacity(4)
             .with_heartbeat(Duration::from_secs(10))
@@ -1038,11 +1118,15 @@ mod tests {
                 clock.advance(Duration::from_secs(10));
             }
         });
-        let hb1 = body.frame().await.unwrap().unwrap().into_data().unwrap();
-        assert_eq!(&hb1[..], b": keep-alive\n\n");
-        next_hb.await.unwrap();
+        let hb1 = body
+            .frame()
+            .await
+            .ok_or("missing heartbeat")??
+            .into_data()
+            .map_err(|_| "expected data frame")?;
+        assert_eq!(hb1.as_ref(), b": keep-alive\n\n");
+        next_hb.await?;
 
-        // Advance past idle timeout -> stream terminates cleanly with None!
         let trigger_idle = tokio::spawn({
             let clock = clock.clone();
             async move {
@@ -1051,11 +1135,74 @@ mod tests {
             }
         });
         assert!(body.frame().await.is_none());
-        trigger_idle.await.unwrap();
+        trigger_idle.await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn sequenced_sse_disconnect_does_not_kill_background_producer_and_supports_replay() {
+    async fn tokio_timer_resets_in_place_across_frames_and_heartbeats()
+    -> Result<(), Box<dyn std::error::Error>> {
+        tokio::time::pause();
+        let config = SseConfig::with_capacity(4)
+            .with_heartbeat(Duration::from_secs(5))
+            .with_idle_timeout(Duration::from_secs(12));
+
+        let resp = spawn_sse_response(config, |tx, cancel| async move {
+            let _ = tx.send(SseFrame::data("f1")).await;
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            let _ = tx.send(SseFrame::data("f2")).await;
+            cancel.cancelled().await;
+        });
+
+        let mut body = resp.into_body();
+        let f1 = body
+            .frame()
+            .await
+            .ok_or("f1")??
+            .into_data()
+            .map_err(|_| "data")?;
+        assert_eq!(f1.as_ref(), b"data: f1\n\n");
+
+        // Heartbeat fires at t=5s without triggering 12s idle timeout.
+        let hb = body
+            .frame()
+            .await
+            .ok_or("hb")??
+            .into_data()
+            .map_err(|_| "data")?;
+        assert_eq!(hb.as_ref(), b": keep-alive\n\n");
+
+        // Data frame f2 arrives at t=8s, resetting the 12s idle timer in-place!
+        let f2 = body
+            .frame()
+            .await
+            .ok_or("f2")??
+            .into_data()
+            .map_err(|_| "data")?;
+        assert_eq!(f2.as_ref(), b"data: f2\n\n");
+
+        // Next heartbeats at t=13s and t=18s, then idle timeout at t=20s closes stream.
+        let hb2 = body
+            .frame()
+            .await
+            .ok_or("hb2")??
+            .into_data()
+            .map_err(|_| "data")?;
+        assert_eq!(hb2.as_ref(), b": keep-alive\n\n");
+        let hb3 = body
+            .frame()
+            .await
+            .ok_or("hb3")??
+            .into_data()
+            .map_err(|_| "data")?;
+        assert_eq!(hb3.as_ref(), b": keep-alive\n\n");
+        assert!(body.frame().await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sequenced_sse_disconnect_does_not_kill_background_producer_and_supports_replay()
+    -> Result<(), Box<dyn std::error::Error>> {
         let hub = SequencedSseHub::new(8);
         let producer_cancel = CancellationToken::new();
 
@@ -1064,29 +1211,103 @@ mod tests {
         let mut body1 = resp1.into_body();
 
         assert_eq!(hub.publish(Some("update"), "one"), 1);
-        let chunk1 = body1.frame().await.unwrap().unwrap().into_data().unwrap();
-        assert_eq!(&chunk1[..], b"id: 1\nevent: update\ndata: one\n\n");
+        let chunk1 = body1
+            .frame()
+            .await
+            .ok_or("chunk1")??
+            .into_data()
+            .map_err(|_| "data")?;
+        assert_eq!(chunk1.as_ref(), b"id: 1\nevent: update\ndata: one\n\n");
 
-        // Drop subscriber 1 BEFORE EOF!
         drop(body1);
         assert!(!producer_cancel.is_cancelled());
         assert_eq!(hub.subscriber_count(), 0);
 
-        // Background producer continues publishing while zero subscribers connected.
         assert_eq!(hub.publish(Some("update"), "two"), 2);
         assert_eq!(hub.publish(Some("update"), "three"), 3);
 
-        // New subscriber resumes from Last-Event-ID = 1 -> receives 2 and 3!
         let sub2 = hub.subscribe(Some(1), &SseConfig::with_capacity(4));
         let resp2 = spawn_sequenced_sse_response(SseConfig::with_capacity(4), sub2);
         let mut body2 = resp2.into_body();
 
-        let chunk2 = body2.frame().await.unwrap().unwrap().into_data().unwrap();
-        assert_eq!(&chunk2[..], b"id: 2\nevent: update\ndata: two\n\n");
-        let chunk3 = body2.frame().await.unwrap().unwrap().into_data().unwrap();
-        assert_eq!(&chunk3[..], b"id: 3\nevent: update\ndata: three\n\n");
+        let chunk2 = body2
+            .frame()
+            .await
+            .ok_or("chunk2")??
+            .into_data()
+            .map_err(|_| "data")?;
+        assert_eq!(chunk2.as_ref(), b"id: 2\nevent: update\ndata: two\n\n");
+        let chunk3 = body2
+            .frame()
+            .await
+            .ok_or("chunk3")??
+            .into_data()
+            .map_err(|_| "data")?;
+        assert_eq!(chunk3.as_ref(), b"id: 3\nevent: update\ndata: three\n\n");
 
         hub.close();
         assert!(body2.frame().await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slow_sse_subscriber_never_blocks_publish_or_fast_consumer_and_shares_zero_copy_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let hub = SequencedSseHub::new(4);
+
+        // 1. Slow subscriber (capacity 1, DisconnectSlowSubscriber) never reads.
+        let slow_disconnect_cfg = SseConfig::with_capacity(1)
+            .with_backpressure(SseBackpressure::DisconnectSlowSubscriber);
+        let slow_disconnect_sub = hub.subscribe(None, &slow_disconnect_cfg);
+        let mut slow_disconnect_body =
+            spawn_sequenced_sse_response(slow_disconnect_cfg, slow_disconnect_sub).into_body();
+
+        // 2. Slow subscriber (capacity 1, DropNewest) never reads.
+        let slow_drop_cfg =
+            SseConfig::with_capacity(1).with_backpressure(SseBackpressure::DropNewest);
+        let slow_drop_sub = hub.subscribe(None, &slow_drop_cfg);
+        let _slow_drop_body = spawn_sequenced_sse_response(slow_drop_cfg, slow_drop_sub);
+
+        // 3. Two fast subscribers sharing zero-copy Bytes frames.
+        let fast_cfg = SseConfig::with_capacity(16);
+        let fast_a_sub = hub.subscribe(None, &fast_cfg);
+        let fast_b_sub = hub.subscribe(None, &fast_cfg);
+        let mut fast_a_body =
+            spawn_sequenced_sse_response(fast_cfg.clone(), fast_a_sub).into_body();
+        let mut fast_b_body = spawn_sequenced_sse_response(fast_cfg, fast_b_sub).into_body();
+
+        // Publish 10 frames while slow subscribers are completely stalled!
+        for i in 1..=10u32 {
+            assert_eq!(
+                hub.publish(Some("tick"), format!("payload-{i}")),
+                u64::from(i)
+            );
+        }
+
+        // Fast subscribers receive all 10 frames immediately AND share the exact same Bytes allocation!
+        for i in 1..=10u32 {
+            let expected = format!("id: {i}\nevent: tick\ndata: payload-{i}\n\n");
+            let frame_a = tokio::time::timeout(Duration::from_millis(200), fast_a_body.frame())
+                .await?
+                .ok_or("fast_a frame")??
+                .into_data()
+                .map_err(|_| "data")?;
+            let frame_b = tokio::time::timeout(Duration::from_millis(200), fast_b_body.frame())
+                .await?
+                .ok_or("fast_b frame")??
+                .into_data()
+                .map_err(|_| "data")?;
+
+            assert_eq!(frame_a.as_ref(), expected.as_bytes());
+            assert_eq!(frame_b.as_ref(), expected.as_bytes());
+            // Zero-copy proof: both subscribers point to the exact same shared Bytes buffer!
+            assert_eq!(frame_a.as_ptr(), frame_b.as_ptr());
+        }
+
+        // DisconnectSlowSubscriber was force-closed after overflowing capacity=1!
+        assert!(slow_disconnect_body.frame().await.is_none());
+        // DropNewest recorded dropped frames without stalling publish or fast consumers!
+        assert!(hub.dropped_count() >= 9);
+        Ok(())
     }
 }

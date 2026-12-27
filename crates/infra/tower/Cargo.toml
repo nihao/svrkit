@@ -18,6 +18,8 @@ serde_json.workspace = true
 svrkit-core.workspace = true
 svrkit-http.workspace = true
 svrkit-runtime = { workspace = true, features = ["tokio"] }
+thiserror.workspace = true
+tokio.workspace = true
 tower.workspace = true
 tower-http = { workspace = true, features = ["cors", "limit"] }
 tracing.workspace = true
@@ -25,6 +27,7 @@ uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]
 http-body-util.workspace = true
+proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tower = { workspace = true, features = ["util"] }
 tracing-core.workspace = true
