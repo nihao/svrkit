@@ -12,10 +12,7 @@
 //! - Dual-track pagination and bounded Base64URL JSON cursors ([`pagination`])
 //! - Pure idempotency key/scope validation and replay evaluation ([`idempotency`])
 //! - Fail-closed semantic retry classification ([`retry`])
-//! - Exact minor-unit monetary arithmetic and allocation ([`money`])
 
-#[cfg(feature = "aead")]
-pub mod aead;
 pub mod canonical_json;
 pub mod crypto;
 pub mod error;
@@ -23,8 +20,6 @@ pub mod future;
 pub mod id;
 pub mod idempotency;
 pub mod migration;
-#[cfg(feature = "money")]
-pub mod money;
 pub mod pagination;
 pub mod principal;
 pub mod retry;

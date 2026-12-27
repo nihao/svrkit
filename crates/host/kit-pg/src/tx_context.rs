@@ -9,7 +9,7 @@ use svrkit_pg::{PgError, PgPoolHandle, PgSchema, PgTx, PgTxEnv, PgTxIsolation};
 use svrkit_tower::RequestContext;
 
 /// Host-level PostgreSQL transaction context implementing [`PgTxEnv`] so any mechanism blanket
-/// extension (such as `svrkit_workflow::PgWorkflowTxExt`) composes atomically inside a single
+/// extension (such as `svrkit_outbox::PgOutboxTxExt`) composes atomically inside a single
 /// PostgreSQL transaction alongside application SQL queries.
 pub struct PgTxContext<'tx> {
     inner: PgTx<'tx>,

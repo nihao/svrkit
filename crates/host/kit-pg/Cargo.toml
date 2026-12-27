@@ -26,14 +26,8 @@ tokio.workspace = true
 [dev-dependencies]
 serde.workspace = true
 serde_json.workspace = true
-svrkit-core = { workspace = true, features = ["money", "money-decimal"] }
-svrkit-iam = { workspace = true, features = ["postgres"] }
-svrkit-ledger = { workspace = true, features = ["postgres"] }
-svrkit-notify = { workspace = true, features = ["postgres"] }
 svrkit-outbox = { workspace = true, features = ["postgres"] }
-svrkit-payment = { workspace = true, features = ["postgres"] }
 svrkit-runtime = { workspace = true, features = ["tokio"] }
-svrkit-workflow = { workspace = true, features = ["postgres"] }
 tower = { workspace = true, features = ["util"] }
 tracing.workspace = true
 tracing-core.workspace = true

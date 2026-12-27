@@ -3,7 +3,7 @@
 //!
 //! This module is 100% synchronous, zero-Tokio, zero-Axum, and zero-`bytes`, serving as the single
 //! source of truth for SSE wire formatting and parsing across `svrkit-axum`, `svrkit-testing`, and
-//! `svrkit-llm`.
+//! downstream SSE streaming endpoints and clients.
 
 use serde::Serialize;
 

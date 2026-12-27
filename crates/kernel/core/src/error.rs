@@ -18,7 +18,7 @@ pub const DEFAULT_SAFE_DIAGNOSTIC_FALLBACK: &str = "redacted_diagnostic";
 
 /// Protocol-agnostic semantic error categories with default machine codes and human titles.
 ///
-/// Transport crates (such as `svrkit-http` or `svrkit-mcp-gateway`) map each [`ErrorKind`] to
+/// Transport crates (such as `svrkit-http` or protocol gateways) map each [`ErrorKind`] to
 /// protocol-specific status or error codes while honoring [`ErrorKind::is_internal`] and
 /// [`ApplicationError::exposure`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

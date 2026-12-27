@@ -34,7 +34,7 @@ tower = { workspace = true, features = ["util"] }
 
 [dev-dependencies]
 futures-core.workspace = true
-svrkit-iam.workspace = true
+svrkit-authn.workspace = true
 
 [lints]
 workspace = true

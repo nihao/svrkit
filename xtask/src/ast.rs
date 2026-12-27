@@ -71,10 +71,7 @@ pub fn audit_workspace_sources(root: &Path, metadata: &CargoMetadata) -> Result<
         collect_files_with_ext(&src_dir, "rs", &mut rs_files)?;
         let is_core = pkg.name == "svrkit-core";
         let is_infra_db = matches!(pkg.name.as_str(), "svrkit-pg" | "svrkit-sqlite");
-        let is_pg_pkg = matches!(
-            pkg.name.as_str(),
-            "svrkit-pg" | "svrkit-iam" | "svrkit-ledger" | "svrkit-payment" | "svrkit-workflow"
-        );
+        let is_pg_pkg = pkg.name == "svrkit-pg";
 
         for file in rs_files {
             if file.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {

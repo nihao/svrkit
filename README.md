@@ -33,9 +33,9 @@
 
 `0.7.0` 不再提供根目录巨型门面 `svrkit`，下游应用直接按需引入 `svrkit-kit-pg` 或 `svrkit-kit-sqlite`（及所需正交机制包）。
 
-### 1. 企业级 PostgreSQL 服务（`svrkit-kit-pg`：`PgServiceApp` + `PgTxContext`）
+### 1. PostgreSQL 服务（`svrkit-kit-pg`）
 
-完整可运行示例见 [examples/enterprise-pg-platform/src/main.rs](examples/enterprise-pg-platform/src/main.rs)。
+（多机制业务示例已随 `crates/mech/*` 抽离至独立仓 `svrkit-mech`。）
 
 ```toml
 [dependencies]

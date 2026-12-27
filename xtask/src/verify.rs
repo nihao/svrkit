@@ -8,27 +8,6 @@ use crate::{PG_URL_ENV, log_out, owned, run_cargo_output, run_check_arch};
 const PG_GATE_TARGETS: &[(&str, &[&str], &str)] = &[
     ("svrkit-pg", &[], "postgres"),
     ("svrkit-outbox", &["--features", "postgres"], "postgres"),
-    (
-        "svrkit-iam",
-        &["--features", "postgres"],
-        "postgres_contracts",
-    ),
-    (
-        "svrkit-ledger",
-        &["--features", "postgres"],
-        "postgres_contracts",
-    ),
-    (
-        "svrkit-payment",
-        &["--features", "postgres"],
-        "postgres_contracts",
-    ),
-    (
-        "svrkit-workflow",
-        &["--features", "postgres"],
-        "postgres_contracts",
-    ),
-    ("svrkit-kit-pg", &[], "vertical_slice"),
 ];
 
 pub fn run_verify(skip_matrix: bool) -> Result<(), String> {

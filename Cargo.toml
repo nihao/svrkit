@@ -11,22 +11,13 @@ members = [
     "crates/infra/object-store",
     "crates/infra/tower",
     "crates/infra/axum",
+    "crates/infra/authn",
     "crates/infra/http-client",
     "crates/infra/openapi",
-    "crates/mech/iam",
-    "crates/mech/ledger",
-    "crates/mech/payment",
-    "crates/mech/workflow",
-    "crates/mech/notify",
-    "crates/mech/llm",
-    "crates/mech/mcp-gateway",
-    "crates/providers/notify-channels",
-    "crates/providers/wechat",
     "crates/host/server",
     "crates/host/kit-pg",
     "crates/host/kit-sqlite",
     "crates/host/testing",
-    "examples/enterprise-pg-platform",
     "examples/lightweight-sqlite-service",
     "xtask",
 ]
@@ -37,12 +28,10 @@ edition = "2024"
 rust-version = "1.101"
 
 [workspace.dependencies]
-aes = "0.9"
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
 axum = "0.8"
 base64 = "0.22"
 bytes = "1"
-cbc = { version = "0.2", features = ["alloc"] }
 dotenvy = "0.15"
 futures-core = "0.3"
 hmac = "0.12"
@@ -55,7 +44,6 @@ hyper-util = { version = "0.1", features = ["http1", "http2", "server", "server-
 oauth2 = { version = "5", default-features = false }
 percent-encoding = "2"
 pin-project-lite = "0.2"
-pkcs8 = { version = "0.10", features = ["pem"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 proptest = "1.12"
 quick-xml = "0.42"
@@ -64,7 +52,6 @@ reqwest = { version = "0.13", default-features = false, features = [
     "rustls-no-provider",
 ] }
 ring = "0.17"
-rmcp = { version = "3.10", default-features = false }
 rust_decimal = { version = "1.43", default-features = false, features = ["serde", "std"] }
 rustls = { version = "0.23.43", default-features = false, features = [
     "ring",
@@ -77,7 +64,6 @@ secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-spki = { version = "0.7", features = ["pem"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio"] }
 subtle = "2"
 syn = { version = "2", features = ["full", "visit", "visit-mut"] }
@@ -111,26 +97,21 @@ utoipa = "6"
 uuid = { version = "1", default-features = false, features = ["serde"] }
 webpki-roots = "1"
 
+svrkit-authn = { path = "crates/infra/authn", version = "0.7.0", default-features = false }
 svrkit-axum = { path = "crates/infra/axum", version = "0.7.0" }
 svrkit-config = { path = "crates/kernel/config", version = "0.7.0" }
 svrkit-core = { path = "crates/kernel/core", version = "0.7.0" }
 svrkit-http = { path = "crates/kernel/http", version = "0.7.0" }
 svrkit-http-client = { path = "crates/infra/http-client", version = "0.7.0" }
-svrkit-iam = { path = "crates/mech/iam", version = "0.7.0", default-features = false }
-svrkit-kit-pg = { path = "crates/host/kit-pg", version = "0.7.0" }
 svrkit-kit-sqlite = { path = "crates/host/kit-sqlite", version = "0.7.0" }
-svrkit-ledger = { path = "crates/mech/ledger", version = "0.7.0", default-features = false }
-svrkit-notify = { path = "crates/mech/notify", version = "0.7.0", default-features = false }
 svrkit-openapi = { path = "crates/infra/openapi", version = "0.7.0" }
 svrkit-outbox = { path = "crates/infra/outbox", version = "0.7.0", default-features = false }
-svrkit-payment = { path = "crates/mech/payment", version = "0.7.0", default-features = false }
 svrkit-pg = { path = "crates/infra/pg", version = "0.7.0" }
 svrkit-runtime = { path = "crates/kernel/runtime", version = "0.7.0", default-features = false }
 svrkit-server = { path = "crates/host/server", version = "0.7.0" }
 svrkit-sqlite = { path = "crates/infra/sqlite", version = "0.7.0" }
 svrkit-testing = { path = "crates/host/testing", version = "0.7.0" }
 svrkit-tower = { path = "crates/infra/tower", version = "0.7.0" }
-svrkit-workflow = { path = "crates/mech/workflow", version = "0.7.0", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

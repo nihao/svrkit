@@ -41,7 +41,7 @@ impl PgMigration {
     }
 
     /// Creates a [`PgMigration`] in an explicit `namespace` (for example `"svrkit_pg"`,
-    /// `"svrkit_outbox"`, or `"svrkit_iam"`) so framework/mechanism version tracks never collide
+    /// `"svrkit_outbox"`, or an external domain namespace) so framework/mechanism version tracks never collide
     /// with application migrations.
     #[must_use]
     pub fn namespaced(

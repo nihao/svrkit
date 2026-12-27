@@ -18,6 +18,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use svrkit_authn::SignedTokenCodec;
+use svrkit_authn::axum::{
+    AuthenticatedPrincipal, IdentityAuthConfig, SignedTokenAuthenticator, TokenExtractionStrategy,
+    with_identity_auth,
+};
+use svrkit_authn::identity::OwnedIdentityBinding;
 use svrkit_axum::Reply;
 use svrkit_axum::headers::HEADER_IDEMPOTENCY_KEY;
 use svrkit_axum::observation::{RequestContext, RequestContextConfig};
@@ -26,12 +32,6 @@ use svrkit_core::{
     RetryClass, SafeDiagnosticError,
 };
 use svrkit_http::ProblemPolicy;
-use svrkit_iam::SignedTokenCodec;
-use svrkit_iam::axum::{
-    AuthenticatedPrincipal, IdentityAuthConfig, SignedTokenAuthenticator, TokenExtractionStrategy,
-    with_identity_auth,
-};
-use svrkit_iam::identity::OwnedIdentityBinding;
 use svrkit_kit_sqlite::prelude::*;
 use svrkit_outbox::{
     OutboxDispatchOutcome, OutboxJob, OutboxJobSpec, OutboxTopic, OutboxWakeup, OutboxWorker,
@@ -363,9 +363,9 @@ mod tests {
 
     use axum::http::StatusCode;
     use serde_json::Value;
+    use svrkit_authn::PrincipalKind;
+    use svrkit_authn::axum::SignedTokenClaims;
     use svrkit_core::{DeterministicIdGenerator, EpochMs, EpochSecs};
-    use svrkit_iam::PrincipalKind;
-    use svrkit_iam::axum::SignedTokenClaims;
     use svrkit_outbox::OutboxStatus;
     use svrkit_testing::TestClient;
 

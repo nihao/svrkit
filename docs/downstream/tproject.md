@@ -138,7 +138,7 @@ let mcp_router = with_mcp_gateway_verifier(raw_mcp_router, cfg, my_static_bearer
 
 ### 2.4 `PgTxContext` 跨机制单事务 ACID 组合
 
-参考完整可运行基准示例 [examples/enterprise-pg-platform/src/main.rs](../../examples/enterprise-pg-platform/src/main.rs)。通过 `PgTxEnv` 能力反转，业务 Handler 在单一 `idempotent_write_tx` 事务中原子执行审批流、复式记账、通知发件箱与哈希链审计写库，无需任何本地 `*Store`/`*PoolStore` 包装：
+（业务机制示例已随 `crates/mech/*` 抽离至独立仓 `svrkit-mech`。）通过 `PgTxEnv` 能力反转，业务 Handler 在单一 `idempotent_write_tx` 事务中原子执行外部机制扩展与哈希链审计写库，无需任何本地 `*Store`/`*PoolStore` 包装：
 
 ```rust,ignore
 use svrkit_kit_pg::prelude::*;

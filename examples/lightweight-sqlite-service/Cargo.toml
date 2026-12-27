@@ -18,7 +18,7 @@ sqlx = { workspace = true, features = ["sqlite", "uuid", "json"] }
 svrkit-axum.workspace = true
 svrkit-core.workspace = true
 svrkit-http.workspace = true
-svrkit-iam = { workspace = true, features = ["identity", "tower", "axum"] }
+svrkit-authn = { workspace = true, features = ["identity", "tower", "axum"] }
 svrkit-kit-sqlite.workspace = true
 svrkit-outbox = { workspace = true, features = ["sqlite"] }
 svrkit-runtime = { workspace = true, features = ["tokio", "telemetry"] }

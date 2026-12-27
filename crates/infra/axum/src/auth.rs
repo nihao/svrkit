@@ -1,6 +1,6 @@
 //! Lightweight, fail-closed authentication slot for `svrkit-axum` (zero `tokio::task_local!`).
 //!
-//! - [`Authenticator`]: async RPITIT authentication trait for custom, closure, or `svrkit-iam`
+//! - [`Authenticator`]: async RPITIT authentication trait for custom, closure, or `svrkit-authn`
 //!   authenticators.
 //! - [`BearerAuth`]: ergonomic closure adapter extracting `Authorization: Bearer <token>` via
 //!   `svrkit-http` and failing closed with `401 UNAUTHENTICATED + Cache-Control: no-store`.

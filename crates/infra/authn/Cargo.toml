@@ -1,0 +1,44 @@
+[package]
+name = "svrkit-authn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Zero-I/O credential codecs, Argon2id password hashing, opaque session refresh rotation, and HTTP authentication adapters for svrkit"
+
+[package.metadata.svrkit]
+role = "infra"
+pure_default = true
+io_modules = ["axum", "password_service", "tower"]
+
+[features]
+default = []
+identity = []
+password = ["dep:argon2"]
+runtime = ["dep:svrkit-runtime", "svrkit-runtime/tokio"]
+tower = ["identity", "dep:http", "dep:tower", "dep:svrkit-http", "dep:svrkit-tower", "runtime"]
+axum = ["tower", "dep:axum", "dep:svrkit-axum"]
+
+[dependencies]
+argon2 = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+svrkit-axum = { workspace = true, optional = true }
+svrkit-core.workspace = true
+svrkit-http = { workspace = true, optional = true }
+svrkit-runtime = { workspace = true, optional = true }
+svrkit-tower = { workspace = true, optional = true }
+thiserror.workspace = true
+tower = { workspace = true, optional = true }
+uuid.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+proptest.workspace = true
+svrkit-runtime = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

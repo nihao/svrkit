@@ -56,8 +56,6 @@ pub struct SvrkitMetadata {
 enum Role {
     Kernel,
     Infra,
-    Mechanism,
-    Provider,
     Host,
     Example,
     Tooling,
@@ -68,8 +66,6 @@ impl Role {
         match raw {
             "kernel" => Some(Self::Kernel),
             "infra" => Some(Self::Infra),
-            "mechanism" => Some(Self::Mechanism),
-            "provider" => Some(Self::Provider),
             "host" => Some(Self::Host),
             "example" => Some(Self::Example),
             "tooling" => Some(Self::Tooling),
@@ -146,37 +142,10 @@ pub fn verify_roles_and_dag(metadata: &CargoMetadata) -> Result<(), String> {
                 Role::Kernel if dst != Role::Kernel => {
                     Some("R1: kernel must only depend on kernel")
                 }
-                Role::Infra
-                    if matches!(
-                        dst,
-                        Role::Mechanism | Role::Provider | Role::Host | Role::Example
-                    ) =>
-                {
-                    Some("R2: infra must not depend on mechanism/provider/host/example")
+                Role::Infra if matches!(dst, Role::Host | Role::Example) => {
+                    Some("R2: infra must not depend on host/example")
                 }
-                Role::Mechanism
-                    if matches!(
-                        dst,
-                        Role::Mechanism | Role::Provider | Role::Host | Role::Example
-                    ) =>
-                {
-                    Some("R3/R4: mechanism must not depend on mechanism/provider/host/example")
-                }
-                Role::Mechanism if !dep.optional && dst != Role::Kernel => {
-                    Some("R1/R3: mechanism default dep must be kernel")
-                }
-                Role::Provider if matches!(dst, Role::Host | Role::Example | Role::Tooling) => {
-                    Some("R6: provider must not depend on host/example/tooling")
-                }
-                Role::Host if matches!(dst, Role::Provider | Role::Example) => {
-                    Some("R7: host must not depend on provider/example")
-                }
-                Role::Host
-                    if matches!(pkg.name.as_str(), "svrkit-kit-pg" | "svrkit-kit-sqlite")
-                        && dst == Role::Mechanism =>
-                {
-                    Some("R7: lean host kit must not depend on mechanism")
-                }
+                Role::Host if dst == Role::Example => Some("R7: host must not depend on example"),
                 Role::Example if matches!(dst, Role::Tooling | Role::Example) => {
                     Some("R7: example must not depend on tooling/example")
                 }
@@ -359,19 +328,8 @@ pub fn verify_markdown_links(root: &Path) -> Result<(), String> {
 }
 
 pub fn verify_cargo_tree_isolation(root: &Path, metadata: &CargoMetadata) -> Result<(), String> {
-    const IO: &[&str] = &["tokio", "hyper", "reqwest", "rustls", "sqlx"];
     const STRICT: &[&str] = &["tokio", "hyper", "reqwest", "rustls", "sqlx", "getrandom"];
-    check_tree_forbids(root, "svrkit-core", &["--all-features"], IO)?;
-    check_tree_forbids(
-        root,
-        "svrkit-core",
-        &[
-            "--no-default-features",
-            "--features",
-            "money,money-decimal,utoipa,schemars",
-        ],
-        STRICT,
-    )?;
+    check_tree_forbids(root, "svrkit-core", &["--all-features"], STRICT)?;
     if workspace_packages(metadata).into_iter().any(|p| {
         p.name == "svrkit-core"
             && p.dependencies
@@ -381,13 +339,7 @@ pub fn verify_cargo_tree_isolation(root: &Path, metadata: &CargoMetadata) -> Res
         return Err("SK-AR-02: svrkit-core must not directly depend on `getrandom`".to_owned());
     }
     check_tree_forbids(root, "svrkit-http", &["--all-features"], STRICT)?;
-    let mut zero_tokio = vec!["svrkit-config", "svrkit-runtime"];
-    for pkg in workspace_packages(metadata) {
-        if package_meta(pkg).and_then(|m| m.role.as_deref()) == Some("mechanism") {
-            zero_tokio.push(pkg.name.as_str());
-        }
-    }
-    for name in zero_tokio {
+    for name in ["svrkit-config", "svrkit-runtime", "svrkit-authn"] {
         check_tree_forbids(root, name, &["--no-default-features"], &["tokio"])?;
     }
     for pkg in ["svrkit-pg", "svrkit-sqlite"] {

@@ -11,17 +11,12 @@ pure = true
 
 [features]
 default = []
-aead = ["dep:ring"]
-money = []
-money-decimal = ["money", "dep:rust_decimal"]
 utoipa = ["dep:utoipa"]
 schemars = ["dep:schemars"]
 
 [dependencies]
 base64.workspace = true
 hmac.workspace = true
-ring = { workspace = true, optional = true }
-rust_decimal = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }
 secrecy.workspace = true
 serde.workspace = true
