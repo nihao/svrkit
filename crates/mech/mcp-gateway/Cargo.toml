@@ -8,7 +8,7 @@ description = "Streamable HTTP MCP security gateway, RFC 9728 metadata, and JSON
 [package.metadata.svrkit]
 role = "mechanism"
 pure_default = true
-io_modules = ["gateway", "jsonrpc", "metadata"]
+io_modules = ["auth_bridge", "gateway", "jsonrpc", "metadata"]
 
 [features]
 default = []

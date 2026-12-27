@@ -26,6 +26,8 @@
 //!   including the mandatory JSON-RPC 2.0 §5 `"id"` member (`null` or echoed string/number).
 
 #[cfg(feature = "axum")]
+pub mod auth_bridge;
+#[cfg(feature = "axum")]
 pub mod gateway;
 #[cfg(feature = "rmcp")]
 pub mod jsonrpc;
@@ -34,6 +36,8 @@ pub mod policy;
 pub mod risk;
 pub mod schema;
 
+#[cfg(feature = "axum")]
+pub use auth_bridge::AuthenticatorBearerVerifier;
 #[cfg(feature = "axum")]
 pub use gateway::{
     BearerAuthError, BearerAuthPolicy, BearerVerificationRequest, BearerVerifier,

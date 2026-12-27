@@ -19,6 +19,7 @@ use ::axum::extract::FromRequestParts;
 use ::axum::http::Extensions;
 use ::axum::http::request::Parts;
 use ::axum::response::Response;
+use svrkit_axum::auth::Authenticator;
 use svrkit_axum::response::ApiError;
 use svrkit_core::{ApplicationError, Clock, IdGenerator};
 use svrkit_http::ProblemPolicy;
@@ -28,7 +29,9 @@ use crate::access::{AccessEvidence, AccessRequest, DenyReason, evaluate_access};
 use crate::account::AccountError;
 use crate::audit::{AuthzAuditEvent, AuthzAuditRecord};
 use crate::execution::TaskDenyReason;
-use crate::identity::{IdentityRejectReason, OwnedIdentityBinding, VerifiedIdentity};
+use crate::identity::{
+    IdentityRejectReason, OwnedIdentityBinding, VerifiedIdentity, evaluate_identity,
+};
 use crate::principal::Principal;
 pub use crate::tower::{
     AuthLookupError, AuthLookupOutcome, AuthRejection, AuthRejectionResponder, AuthenticateLayer,
@@ -521,4 +524,75 @@ where
     S: Clone + Send + Sync + 'static,
 {
     with_identity_auth(router, ErasedAuthenticator::new(authenticator), config)
+}
+
+/// Adapter implementing `svrkit-axum`'s standard [`Authenticator`] slot for any `svrkit-iam`
+/// [`IdentityAuthenticator`] + [`IdentityAuthConfig`], allowing uniform composition with
+/// `RouterPolicyExt::with_auth` and `AuthClaims<VerifiedIdentity>`.
+#[derive(Debug, Clone)]
+pub struct IamAuthenticatorBridge<A> {
+    authenticator: A,
+    config: IdentityAuthConfig,
+}
+
+impl<A: IdentityAuthenticator> IamAuthenticatorBridge<A> {
+    /// Creates an [`IamAuthenticatorBridge`] evaluating credentials against `config`.
+    #[must_use]
+    pub const fn new(authenticator: A, config: IdentityAuthConfig) -> Self {
+        Self {
+            authenticator,
+            config,
+        }
+    }
+}
+
+impl<A: IdentityAuthenticator> Authenticator for IamAuthenticatorBridge<A> {
+    type Claims = VerifiedIdentity;
+
+    fn authenticate<'a>(
+        &'a self,
+        parts: &'a Parts,
+    ) -> impl std::future::Future<Output = Result<Self::Claims, ApiError>> + Send + 'a {
+        let now = self.config.clock.now_ms();
+        let binding = self.config.expected_binding.clone();
+        let error_policy = self.config.error_policy;
+        let problem_policy = self
+            .config
+            .explicit_problem_policy
+            .then(|| self.config.problem_policy.clone());
+        let lookup = self.authenticator.authenticate(&parts.headers);
+
+        async move {
+            let outcome = lookup.await;
+            let mut api_err = match outcome {
+                AuthLookupOutcome::Verified(fact) => {
+                    match evaluate_identity(&fact.as_fact(), binding.as_binding(), now) {
+                        Ok(verified) => return Ok(verified),
+                        Err(reason) => identity_reject_to_api_error(reason, error_policy),
+                    }
+                }
+                AuthLookupOutcome::Rejected(reason) => {
+                    identity_reject_to_api_error(reason, error_policy)
+                }
+                AuthLookupOutcome::Unauthenticated => {
+                    ApiError::unauthenticated("UNAUTHENTICATED", "Authentication required")
+                }
+                AuthLookupOutcome::ServiceUnavailable => ApiError::new(
+                    ApplicationError::service_not_ready("Authentication service unavailable"),
+                )
+                .with_no_store(),
+                AuthLookupOutcome::Internal => {
+                    ApiError::internal("INTERNAL_ERROR", "Internal Server Error").with_no_store()
+                }
+            };
+            if let Some(pp) = problem_policy {
+                api_err = api_err.with_policy(pp);
+            }
+            Err(api_err)
+        }
+    }
+
+    fn subject_id(claims: &Self::Claims) -> Option<&str> {
+        Some(claims.principal().id().as_str())
+    }
 }
