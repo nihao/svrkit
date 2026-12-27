@@ -2,26 +2,26 @@
 
 安全、轻量、可渐进组合的 Rust HTTP 服务端基础套件与平台底座（Edition 2024，MSRV `1.101`，`#![forbid(unsafe_code)]`）。
 
-> **Breaking Release（`0.7.0`）**：`0.7.0` 正式演进为**纯虚拟工作区（Pure Virtual Workspace）**——移除根门面 `svrkit` 与单包 `svrkit-db`，收口为 **24 个窄职责库包**（23 个可发布窄包 + `svrkit-testing`）、**2 个独立基准应用示例**（`examples/enterprise-pg-platform`、`examples/lightweight-sqlite-service`）与 **`< 1,200` LOC** 的机械架构守门人 `xtask`。核心升级：独立硬化引擎 `svrkit-pg` / `svrkit-sqlite` 与 `PgTxEnv` / `SqliteTxEnv` 能力反转、瘦身组合套件 `svrkit-kit-pg` / `svrkit-kit-sqlite`、零 `task_local!` / 零 `Box::pin` 的 `svrkit-tower` + 原生 `axum::Router` `RouterPolicyExt`、64 分片纯整数单调时钟 GCRA 限流、双池并发护栏（短请求 vs 长流）、`hyper-util` H1 Slowloris / H2 Rapid Reset 宿主加固、`AsyncFnMut` 主体隔离幂等重试与 SHA-256 哈希链审计账本。完整升级映射见 [docs/migration/0.6-to-0.7.md](docs/migration/0.6-to-0.7.md)（历史见 [0.5 → 0.6](docs/migration/0.5-to-0.6.md)）。
+> **Breaking Release（`0.7.0`）**：`0.7.0` 正式演进为**纯虚拟工作区（Pure Virtual Workspace）**——移除根门面 `svrkit` 与单包 `svrkit-db`，收口为 **25 个窄职责库包**（24 个可发布窄包 + `svrkit-testing`）、**2 个独立基准应用示例**（`examples/enterprise-pg-platform`、`examples/lightweight-sqlite-service`）与 **`< 1,200` LOC** 的机械架构守门人 `xtask`。核心升级：独立硬化引擎 `svrkit-pg` / `svrkit-sqlite` / `svrkit-outbox` 与 `PgTxEnv` / `SqliteTxEnv` 能力反转、瘦身组合套件 `svrkit-kit-pg` / `svrkit-kit-sqlite`、零 `task_local!` / 零 `Box::pin` 的 `svrkit-tower` + 原生 `axum::Router` `RouterPolicyExt`、64 分片纯整数单调时钟 GCRA 限流、双池并发护栏（短请求 vs 长流）、`hyper-util` H1 Slowloris / H2 Rapid Reset 与四阶段 LIFO 优雅停机（含 `on_close` 与启动失败回滚）、只读零 `setenv` 配置引擎（`load_toml`）、命名空间迁移、`AsyncFnMut` 主体隔离幂等重试与 SHA-256 哈希链审计账本。完整升级映射见 [docs/migration/0.6-to-0.7.md](docs/migration/0.6-to-0.7.md)（历史见 [0.5 → 0.6](docs/migration/0.5-to-0.6.md)）。
 
 `svrkit` 采用 **五目录角色拓扑（`crates/{kernel,infra,mech,providers,host}/*`，角色门禁 `R1–R7`）**：
 
 - **零 Tokio 纯核边界（`R1`）**：`svrkit-core`、`svrkit-http`、`svrkit-config`（默认）、`svrkit-runtime`（默认）以及 7 个 `crates/mech/*` 默认空特性均零 Tokio、零网络 I/O、零隐式 RNG；
-- **基础设施零领域耦合（`R2` / `R5`）**：`svrkit-pg`、`svrkit-sqlite`、`svrkit-tower`、`svrkit-axum`、`svrkit-http-client`、`svrkit-object-store`、`svrkit-openapi` 对机制层完全无知；DB 引擎仅保留基础设施表（`_schema_migrations`、`idempotency_receipts`、`outbox_jobs`、`audit_log_entries`）；
+- **基础设施零领域耦合（`R2` / `R5`）**：`svrkit-pg`、`svrkit-sqlite`、`svrkit-outbox`、`svrkit-tower`、`svrkit-axum`、`svrkit-http-client`、`svrkit-object-store`、`svrkit-openapi` 对机制层完全无知；DB 引擎仅保留基础设施表（`_schema_migrations`、`idempotency_receipts`、`audit_log_entries`），Outbox 独立收敛于 `svrkit-outbox`；
 - **机制正交切片与能力反转（`R3` / `R4`）**：`iam`、`ledger`、`payment`、`workflow`、`notify`、`llm`、`mcp-gateway` 同层零互依；PostgreSQL/SQLite 适配器以 `impl<T: PgTxEnv> Pg*TxExt for T` / `impl<T: SqliteTxEnv> Sqlite*TxExt for T` 接入业务单事务，消除冗余本地 `*Store`/`*PoolStore` 样板；
 - **外部厂商下沉与瘦身宿主（`R6` / `R7`）**：第三方厂商协议收归 `crates/providers/{notify-channels,wechat}`；`svrkit-kit-pg` 与 `svrkit-kit-sqlite` 零捆绑机制/厂商包，由应用按需正交装配。
 
 ---
 
-## 架构分层与工作区目录（24 库包 + 2 示例 + `xtask`）
+## 架构分层与工作区目录（25 库包 + 2 示例 + `xtask`）
 
 | 层级目录 | 角色（`R1–R7`） | 包含包（发布属性） | 核心职责与依赖边界 |
 | :--- | :--- | :--- | :--- |
-| `crates/kernel/*` | `kernel`（`R1`） | `svrkit-core`、`svrkit-config`、`svrkit-runtime`、`svrkit-http`（4） | 零 I/O 内核：`Id<Tag>`/`SymbolId`、`EpochMs`/`Clock`、`Secret`、`ApplicationError`、`aead`/`money`、RFC 9457 Problem、CSRF/ETag/SigV4/SSE/OutboundUrlPolicy、TOML/dotenv、同步取消/就绪状态与可选 `tokio`/`outbox`/`telemetry`/`rustls-ring` |
-| `crates/infra/*` | `infra`（`R2`/`R5`） | `svrkit-pg`、`svrkit-sqlite`、`svrkit-object-store`、`svrkit-http-client`、`svrkit-tower`、`svrkit-axum`、`svrkit-openapi`（7） | 零领域基础设施：`PgPoolHandle`/`PgTxEnv`/`PgOutboxTxExt`/`PgAuditTxExt`、`SqlitePoolHandle`/`SqliteTxEnv`、本地/S3 对象存储、防 DNS-Rebinding `HttpClient`、`RequestContextLayer`/GCRA/双池并发/CSRF、原生 `RouterPolicyExt`/Fail-Safe `ApiError`/零拷贝 `SequencedSseHub`、OpenAPI 3.1 审计与离线 Scalar |
+| `crates/kernel/*` | `kernel`（`R1`） | `svrkit-core`、`svrkit-config`、`svrkit-runtime`、`svrkit-http`（4） | 零 I/O 内核：`Id<Tag>`/`SymbolId`、`EpochMs`/`Clock`、`Secret`、`ApplicationError`、`aead`/`money`、RFC 9457 Problem、CSRF/ETag/SigV4/SSE/OutboundUrlPolicy、只读零 `setenv` TOML/dotenv + 标量插值 + `ValidateConfig`、同步取消/就绪状态与可选 `tokio`/`telemetry` |
+| `crates/infra/*` | `infra`（`R2`/`R5`） | `svrkit-pg`、`svrkit-sqlite`、`svrkit-outbox`、`svrkit-object-store`、`svrkit-http-client`、`svrkit-tower`、`svrkit-axum`、`svrkit-openapi`（8） | 零领域基础设施：`PgPoolHandle`/`PgTxEnv`/`PgAuditTxExt`、`SqlitePoolHandle`/`SqliteTxEnv`、独立并发心跳 `OutboxWorker`（`OutboxWakeup` + 只读空闲探针 + PG/SQLite 适配）、本地/S3 对象存储、防 DNS-Rebinding `HttpClient`、`RequestContextLayer`/GCRA/双池并发/CSRF、原生 `RouterPolicyExt`/Fail-Safe `ApiError`/`Authenticator`/`ClientIp`/`Idempotent<T>`/零拷贝 `SequencedSseHub`、OpenAPI 3.1 审计与离线 Scalar |
 | `crates/mech/*` | `mechanism`（`R3`/`R4`） | `svrkit-iam`、`svrkit-ledger`、`svrkit-payment`、`svrkit-workflow`、`svrkit-notify`、`svrkit-llm`、`svrkit-mcp-gateway`（7） | 同层零耦合纯决策核（`default = []` 零 Tokio）：`(iss, aud)` IAM & 权限格/SoD、复式记账、支付状态机、FSM 审批流、多通道通知模型、多协议 LLM 编解码、无状态 MCP 安全网关与 `AiRiskTier`；按 Feature 启用 `postgres`/`sqlite`/`axum`/`tower`/`rmcp` 等适配器 |
 | `crates/providers/*` | `provider`（`R6`） | `svrkit-notify-channels`、`svrkit-wechat`（2） | 外部厂商网络适配器：Slack/飞书/企微/钉钉/Resend/Postmark/签名 Webhook，以及微信小程序（零 `unsafe` AES-128-CBC + `SingleflightTokenCache`）与微信支付 v3（`ring` 验签 + `AEAD_AES_256_GCM`） |
-| `crates/host/*` | `host`（`R7`） | `svrkit-server`、`svrkit-kit-pg`、`svrkit-kit-sqlite`、`svrkit-testing`（4，其中 `svrkit-testing` `publish = false`） | `hyper-util` H1 Slowloris + H2 Rapid Reset 宿主与双阶段停机；瘦身 PG/SQLite 组合套件（零 `mech`/`provider` 依赖）；零端口内存测试夹具与取消安全矩阵 |
+| `crates/host/*` | `host`（`R7`） | `svrkit-server`、`svrkit-kit-pg`、`svrkit-kit-sqlite`、`svrkit-testing`（4，其中 `svrkit-testing` `publish = false`） | `hyper-util` H1 Slowloris + H2 Rapid Reset 宿主、内聚 `ServerConfig`/`init_tracing` 与四阶段 LIFO 停机；瘦身 PG/SQLite 组合套件（零 `mech`/`provider` 依赖）；零端口内存测试夹具与取消安全矩阵 |
 | `examples/*` | `example` | `enterprise-pg-platform`、`lightweight-sqlite-service`（2，`publish = false`） | 完整可运行的企业级 PG 多机制单事务平台基准与单节点 SQLite + `OutboxWorker` 基准服务 |
 | `xtask` | `tooling` | `xtask`（1，`< 1,200` LOC，`publish = false`） | 秒级 `R1–R7` DAG、AST 纯核/PG `<schema>.` 卫生/SLOC/领域中立、文档链接、`cargo tree` 隔离与全量验证门禁 |
 
@@ -48,7 +48,7 @@ svrkit-http = "0.7.0"
 svrkit-kit-pg = "0.7.0"
 svrkit-ledger = { version = "0.7.0", features = ["postgres"] }
 svrkit-pg = "0.7.0"
-svrkit-runtime = { version = "0.7.0", features = ["tokio", "telemetry", "rustls-ring"] }
+svrkit-runtime = { version = "0.7.0", features = ["tokio", "telemetry"] }
 svrkit-workflow = { version = "0.7.0", features = ["postgres"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 
@@ -67,7 +67,6 @@ use svrkit_axum::observation::RequestContext;
 use svrkit_kit_pg::prelude::*;
 use svrkit_pg::{AuditEntryDraft, PgAuditTxExt as _, PgTxIsolation};
 use svrkit_runtime::telemetry::{LogFormat, TelemetryConfig, try_init_tracing};
-use svrkit_runtime::tls::ensure_rustls_ring_provider;
 
 #[derive(Clone)]
 struct AppState {
@@ -118,7 +117,6 @@ async fn create_order(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    ensure_rustls_ring_provider();
     let _ = try_init_tracing(&TelemetryConfig::new(LogFormat::Json))?;
 
     let schema = PgSchema::parse("app")?;
@@ -146,7 +144,8 @@ sqlx = { version = "0.8", features = ["sqlite"] }
 svrkit-axum = "0.7.0"
 svrkit-core = "0.7.0"
 svrkit-kit-sqlite = "0.7.0"
-svrkit-runtime = { version = "0.7.0", features = ["tokio", "outbox", "telemetry"] }
+svrkit-outbox = { version = "0.7.0", features = ["sqlite"] }
+svrkit-runtime = { version = "0.7.0", features = ["tokio", "telemetry"] }
 svrkit-sqlite = "0.7.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 
@@ -163,7 +162,7 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use svrkit_axum::observation::RequestContext;
 use svrkit_kit_sqlite::prelude::*;
-use svrkit_runtime::outbox::{OutboxJobSpec, OutboxTopic};
+use svrkit_outbox::{OutboxJobSpec, OutboxTopic, SqliteOutboxTxExt as _};
 
 #[derive(Clone)]
 struct AppState {

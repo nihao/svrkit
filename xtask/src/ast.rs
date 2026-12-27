@@ -45,7 +45,6 @@ const DB_FORBIDDEN: &[&str] = &[
 const INFRA_TABLES: &[&str] = &[
     "_schema_migrations",
     "idempotency_receipts",
-    "outbox_jobs",
     "audit_log_entries",
 ];
 const NEUTRALITY_TERMS: &[&str] = &[
@@ -72,7 +71,7 @@ pub fn audit_workspace_sources(root: &Path, metadata: &CargoMetadata) -> Result<
         collect_files_with_ext(&src_dir, "rs", &mut rs_files)?;
         let is_core = pkg.name == "svrkit-core";
         let is_infra_db = matches!(pkg.name.as_str(), "svrkit-pg" | "svrkit-sqlite");
-        let is_pg_hygiene = matches!(
+        let is_pg_pkg = matches!(
             pkg.name.as_str(),
             "svrkit-pg" | "svrkit-iam" | "svrkit-ledger" | "svrkit-payment" | "svrkit-workflow"
         );
@@ -96,7 +95,8 @@ pub fn audit_workspace_sources(root: &Path, metadata: &CargoMetadata) -> Result<
                 is_pure: is_module_pure(meta, rel_src),
                 is_core,
                 is_infra_db,
-                is_pg_hygiene,
+                is_pg_hygiene: is_pg_pkg
+                    || (pkg.name == "svrkit-outbox" && rel_src == Path::new("pg.rs")),
                 errors: &mut errors,
             };
             for item in &parsed.items {

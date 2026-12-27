@@ -1,8 +1,21 @@
 # `svrkit` 研发实施计划与交付验收记录
 
 > **【版本与归档说明】**
-> 本文第 0 节记录 **`0.6.0`（Phase 0–5 调用侧 DX 收口、统一 `svrkit-db` 与机制单 SQL 化，已交付验收）**、**`0.5.0`（Wave 0–4 全仓目录薄门面同构、编译期领域状态不变量闭合、`<Port>`/`Dyn<Port>` 双轨范式统一与 `xtask check-arch` 秒级门禁）** 及 **`0.4.0`（S0–S10）** 交付验收记录；升级对照见 [docs/migration/0.5-to-0.6.md](migration/0.5-to-0.6.md)、[docs/migration/0.4-to-0.5.md](migration/0.4-to-0.5.md) 与 [docs/migration/0.3-to-0.4.md](migration/0.3-to-0.4.md)。
-> 第 1 节至第 4 节完整保留 **`0.2` 阶段（2026-12-24 验收）** 的历史实施计划与交付明细，仅供追溯参考。现行 `0.6.0` 使用与架构规范请以 [README.md](../README.md) 与 [docs/architecture.md](architecture.md) 为准。
+> 本文记录 **`0.7.0` 架构收口与 DX/正确性硬化交付（Phase 0–6）**、**`0.6.0`（Phase 0–5）**、**`0.5.0`（Wave 0–4）** 及 **`0.4.0`（S0–S10）** 交付验收记录；升级对照见 [docs/migration/0.6-to-0.7.md](migration/0.6-to-0.7.md)、[docs/migration/0.5-to-0.6.md](migration/0.5-to-0.6.md)、[docs/migration/0.4-to-0.5.md](migration/0.4-to-0.5.md) 与 [docs/migration/0.3-to-0.4.md](migration/0.3-to-0.4.md)。现行 `0.7.0` 架构规范请以 [README.md](../README.md) 与 [docs/architecture.md](architecture.md) 为准。
+
+---
+
+## 0C. `0.7.0` 正确性硬化、内核净化与 DX 收敛（Phase 0–6，已完成）
+
+| 阶段 | 覆盖范围 | 核心交付 | 状态 |
+| :--- | :--- | :--- | :---: |
+| **Phase 0：正确性缺陷修复** | `crates/host/{server,kit-pg,kit-sqlite}`、`crates/kernel/runtime` | 1. 补齐停机 Stage 4 `on_close`（`supervisor.join_all()` 之后按 LIFO 逆序执行），`kit-pg`/`kit-sqlite` 切换 `pool.close()` 至 `on_close`，根治 Worker 收尾写库 `PoolClosed` 竞态；<br>2. 启动期 `build` 失败自动逆序执行已注册 `on_close` 防止半初始化泄漏；<br>3. `ServerError`/`ServerParts` 默认错误类型由 `String` 升级为 `BoxError`；<br>4. Outbox `renew_lease` 返回 `Ok(false)` 时立即 drop 在途 Future 并计入 `lease_lost`，杜绝脑裂双写。 | 已完成 |
+| **Phase 1：内核净化与只读配置引擎** | `crates/kernel/{runtime,config}` | 1. 移除全局 `rustls-ring` 安装器与 `runtime::tls`；<br>2. 废除 `load_dotenv*` 全局 `setenv` 调用，改为 `dotenvy::from_path_iter` / `dotenv_iter` 纯内存只读合并（OS Env > `.env` > TOML 默认）；<br>3. 实现插值节点感知的标量反序列化桥接（整数/布尔/Option）与 `ValidateConfig` + 一行 `load_toml`。 | 已完成 |
+| **Phase 2：独立 `svrkit-outbox` 与并发 Worker** | `crates/infra/{outbox,pg,sqlite}`、`crates/mech/notify`、`xtask` | 1. 新建 `crates/infra/outbox`（`role = "infra"`）承接模型、`TypedOutboxJob`、Worker 与可选 `postgres`/`sqlite` 适配，移除冗余 `DynOutboxStore`，并从 `svrkit-pg`/`svrkit-sqlite` `R5` 白名单移除 `outbox_jobs`；<br>2. Worker 升级为 `Semaphore` 槽位限流 + `JoinSet` 并发执行、每任务独立心跳、进程内 `OutboxWakeup` 即时唤醒，SQLite 空闲期走只读池 `has_due_jobs` 探测零写锁空转。 | 已完成 |
+| **Phase 3：`svrkit-axum` DX 与底座补齐** | `crates/infra/{tower,axum}` | 1. `ApiError` 直接构造器 + blanket `impl<E: Into<ApplicationError>> From<E> for ApiError`；<br>2. 自包含 `Json<T>` 兼任提取器与响应器，新增 `Reply<T>`、`Idempotent<T>` 指纹提取器及高频路由原语根导出；<br>3. 新增 fail-closed `auth` 插槽（`Authenticator`、`BearerAuth::verify`、`AuthClaims<T>`、`OptionalAuthClaims<T>`、`RouterPolicyExt::with_auth`）；<br>4. 新增 `ClientIp` 提取器与 `TrustedProxyPolicy::loopback()` 预设（默认保持 fail-closed `direct()`）。 | 已完成 |
+| **Phase 4：宿主内聚与 `RuntimeScope`** | `crates/host/{server,kit-pg,kit-sqlite}` | `ServerConfig` 内聚 `RuntimeEnv`/`TelemetryConfig` 并实现 `ValidateConfig`；新增 `Server::init_tracing()`、`RuntimeScope::manage` / `spawn_worker`、`manage_pg_pool` / `manage_sqlite_pool` 与 `serve_with_config`。 | 已完成 |
+| **Phase 5：命名空间迁移与 DB 错误辅助** | `crates/infra/{pg,sqlite,outbox}`、`crates/mech/{iam,ledger,payment,workflow}` | `_schema_migrations` 升级为 `(namespace, version)` 复合主键（支持旧单列就地兼容升级），基础设施与机制迁移切入独立命名空间；补齐 `is_unique_violation` / `on_unique_violation` 与 fail-closed `decode_checked_int`。 | 已完成 |
+| **Phase 6：Track B 桥接、示例与全量封板** | `crates/mech/{iam,mcp-gateway}`、`examples/*`、`docs/*` | 新增 `IamAuthenticatorBridge` 与 `AuthenticatorBearerVerifier` 统一 Web 与 MCP 鉴权；升级示例使用 `RuntimeScope`、blanket `?` 与 `OutboxWakeup`；同步文档并通过 `xtask verify` + `rustdoc` + `cargo hack` 门禁。 | 已完成 |
 
 ---
 

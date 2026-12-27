@@ -8,7 +8,7 @@
 
 ## 1. 五目录角色拓扑与依赖规则（`R1–R7`）
 
-工作区包含 **27 个成员**：**24 个库包**（23 个可发布窄职责包 + 1 个 `publish = false` 的 `svrkit-testing`）、**2 个独立基准应用示例**（`examples/enterprise-pg-platform`、`examples/lightweight-sqlite-service`）与 **1 个机械守门人工具** `xtask`（`< 1,200` LOC）。每个成员均须在 `Cargo.toml` 的 `[package.metadata.svrkit]` 显式声明 `role` 及纯洁性边界（`pure = true`、`pure_default = true` + `io_modules` 或 `pure = false` + `pure_modules`）。
+工作区包含 **28 个成员**：**25 个库包**（24 个可发布窄职责包 + 1 个 `publish = false` 的 `svrkit-testing`）、**2 个独立基准应用示例**（`examples/enterprise-pg-platform`、`examples/lightweight-sqlite-service`）与 **1 个机械守门人工具** `xtask`（`< 1,200` LOC）。每个成员均须在 `Cargo.toml` 的 `[package.metadata.svrkit]` 显式声明 `role` 及纯洁性边界（`pure = true`、`pure_default = true` + `io_modules` 或 `pure = false` + `pure_modules`）。
 
 | 规则 | 强约束定义（由 [xtask/src/arch.rs](../xtask/src/arch.rs) 与 [xtask/src/ast.rs](../xtask/src/ast.rs) 机械门禁锁定） |
 | :--- | :--- |
@@ -16,53 +16,54 @@
 | **`R2`** | **`infra` 禁止依赖 `mechanism`、`provider`、`host` 或 `example`**：基础设施包对领域机制完全无知（允许基础设施内部复用，如 `svrkit-axum → svrkit-tower`、`svrkit-object-store/s3 → svrkit-http-client`）。 |
 | **`R3`** | **`mechanism` 默认空特性只依赖 `kernel`（零 Tokio）**：对 `infra` 的依赖仅能以 `optional = true` 出现在显式适配器 Feature 下（`postgres`、`sqlite`、`tower`、`axum`、`http-client`、`rmcp`、`utoipa`）。 |
 | **`R4`** | **`mechanism` 之间零直接依赖，且禁止依赖 `provider`/`host`/`example`**：同层 7 个机制包完全正交切片，跨机制协同在应用层通过 `PgTxEnv` / `SqliteTxEnv` 或组合根端口装配完成。 |
-| **`R5`** | **驱动包 DDL 白名单与 DB HTTP 隔离**：`svrkit-pg`、`svrkit-sqlite` 禁止任何 HTTP/Axum/Problem 符号，且仅允许声明基础设施表（`_schema_migrations`、`idempotency_receipts`、`outbox_jobs`、`audit_log_entries`）；`crates/infra/pg` 与机制包 PG 模块严禁无 `<schema>.` 限定的裸表名。 |
+| **`R5`** | **驱动包 DDL 白名单与 DB HTTP 隔离**：`svrkit-pg`、`svrkit-sqlite` 禁止任何 HTTP/Axum/Problem 符号，且仅允许声明基础设施表（`_schema_migrations`、`idempotency_receipts`、`audit_log_entries`）；`outbox_jobs` 归属独立基础设施包 `svrkit-outbox`；`crates/infra/pg`、`crates/infra/outbox/src/pg.rs` 与机制包 PG 模块严禁无 `<schema>.` 限定的裸表名。 |
 | **`R6`** | **`provider`（外部厂商适配）禁止依赖 `host`/`example`/`tooling`**：全部第三方厂商网络协议（Slack/飞书/企微/钉钉/Resend/Postmark/签名 Webhook、微信小程序与微信支付 v3）下沉至 `crates/providers/*`，`crates/mech/*` 保持厂商中立。 |
 | **`R7`** | **`host` 禁止依赖 `provider`/`example`；瘦身套件禁捆绑 `mechanism`**：`svrkit-kit-pg` 与 `svrkit-kit-sqlite` 严禁依赖任何 `mechanism` 或 `provider`；非 `host`/`example` 包禁止依赖 `svrkit-server`；`svrkit-server` 独立于 `svrkit-axum`。 |
 
-### 1.1 `0.7.0` 工作区直接依赖 DAG（24 库包 + 2 示例 + `xtask`）
+### 1.1 `0.7.0` 工作区直接依赖 DAG（25 库包 + 2 示例 + `xtask`）
 
 约定：**`A → B`** 表示 crate `A` 在 `[dependencies]`（normal 生产依赖，对应 `cargo tree -e normal`）中直接依赖工作区 crate `B`；`(opt: <feature>)` 表示仅在对应 Feature 启用时拉入。
 
 ```text
 # crates/kernel/（4 个零 I/O 内核包，R1）
 svrkit-core            (crates/kernel/core)            无工作区依赖；Id<Tag>/SymbolId/IdGenerator、EpochMs/EpochSecs/EpochMicros/Clock、PrincipalId/PrincipalKind、Secret/SecretString、指针大小 ApplicationError/DataIntegrityError/SafeDiagnosticError、CanonicalJson、MigrationRecord、Idempotency、Pagination、RetryClass；opt: aead, money, money-decimal, utoipa, schemars
-svrkit-config          (crates/kernel/config)          → svrkit-core；配置校验、env_policy、脱敏；opt: toml, dotenv
-svrkit-runtime         (crates/kernel/runtime)         → svrkit-core；默认零 Tokio（EpochClock impl Clock、CancellationToken/CancelOnDrop、ReadinessState、timer）；opt: tokio (Lifecycle/ReadinessRegistry/TaskSupervisor/BlockingExecutor/OsIdGenerator), outbox (OutboxStore/DynOutboxStore/OutboxWorker), telemetry (TelemetryConfig::new(LogFormat), 零 config 依赖), rustls-ring
+svrkit-config          (crates/kernel/config)          → svrkit-core；配置校验（ValidateConfig）、只读零 setenv `.env` 合并、标量感知 `${ENV:-default}` AST 反序列化、load_toml、env_policy、脱敏；opt: toml, dotenv
+svrkit-runtime         (crates/kernel/runtime)         → svrkit-core；默认零 Tokio（EpochClock impl Clock、CancellationToken/CancelOnDrop、ReadinessState、timer）；opt: tokio (Lifecycle/ReadinessRegistry/TaskSupervisor/BlockingExecutor/OsIdGenerator), telemetry (TelemetryConfig::new(LogFormat), 零 config 依赖)
 svrkit-http            (crates/kernel/http)            → svrkit-core；零 Tokio / 零 Axum 纯 HTTP 协议语义：RFC 9457 ProblemDetails/ProblemPolicy、IdempotencyMismatchPolicy、auth_header、WebOrigin/__Host- Cookie、Host/:authority、CSRF、HttpBaseUrl、OutboundUrlPolicy、ETag、ByteRange、SigV4、status_retry、Disposition、Webhook HMAC、SSE 编解码；opt: utoipa, schemars
 
-# crates/infra/（7 个零领域基础设施包，R2/R5）
-svrkit-pg              (crates/infra/pg)               → svrkit-core, svrkit-config, svrkit-runtime[tokio,outbox]（原生 PgPoolHandle、PgSchema/QualifiedTable/PgSearchPath、PgTimestamptz、3 角色 pg_catalog 校验、PgTxEnv/PgTx、AsyncFnMut 主体隔离 idempotent_write_tx、双部分索引心跳 Outbox/PgOutboxTxExt、SHA-256 哈希链审计账本/PgAuditTxExt）
-svrkit-sqlite          (crates/infra/sqlite)           → svrkit-core, svrkit-runtime[tokio,outbox]（纯 URI 校验、1W+NR WAL & 隔离命名共享内存 SqlitePoolHandle、SqliteTxEnv/SqliteTx、主体隔离 TTL idempotent_write_tx、SqliteOutboxStore/SqliteOutboxTxExt）
+# crates/infra/（8 个零领域基础设施包，R2/R5）
+svrkit-pg              (crates/infra/pg)               → svrkit-core, svrkit-config, svrkit-runtime[tokio]（原生 PgPoolHandle、PgSchema/QualifiedTable/PgSearchPath、PgTimestamptz、3 角色 pg_catalog 校验、PgTxEnv/PgTx、命名空间迁移、AsyncFnMut 主体隔离 idempotent_write_tx、SHA-256 哈希链审计账本/PgAuditTxExt）
+svrkit-sqlite          (crates/infra/sqlite)           → svrkit-core, svrkit-runtime[tokio]（纯 URI 校验、1W+NR WAL & 隔离命名共享内存 SqlitePoolHandle、SqliteTxEnv/SqliteTx、命名空间迁移、主体隔离 TTL idempotent_write_tx）
+svrkit-outbox          (crates/infra/outbox)           → svrkit-core, svrkit-runtime[tokio], svrkit-pg(opt: postgres), svrkit-sqlite(opt: sqlite)（纯模型与 TypedOutboxJob、Semaphore+JoinSet 并发 OutboxWorker、租约丢失即时中止、OutboxWakeup、SQLite 只读空闲探针与 PgOutboxTxExt/SqliteOutboxTxExt）
 svrkit-http-client     (crates/infra/http-client)      → svrkit-core, svrkit-http, svrkit-runtime[tokio]（有界 HttpClient/HttpClientConfig、三级独立超时、DNS-Rebinding 解析后 IP 复核、逐跳重定向守卫、默认 no_proxy=true、毫秒级 SingleflightTokenCache；opt: oidc 含 OidcHttpClient）
 svrkit-object-store    (crates/infra/object-store)     → svrkit-core, svrkit-http, svrkit-config(opt: local-fs|s3), svrkit-runtime(opt: local-fs|s3), svrkit-http-client(opt: s3)（默认零 Tokio SigV4/键原语；正交 local-fs 与 s3 后端 + ObjectStorage/DynObjectStorage）
-svrkit-tower           (crates/infra/tower)            → svrkit-core, svrkit-http, svrkit-runtime[tokio]（零 Box::pin、零 task_local! 中间件：RequestContextLayer/CompletionBody、双池 ConcurrencyLimitBodyLayer、64 分片纯整数单调时钟 ShardedGcraRateLimitLayer、CsrfOriginGuardLayer/OriginGuardLayer、SecurityHeadersLayer/CorsLayer/RequestBodyLimitLayer）
-svrkit-axum            (crates/infra/axum)             → svrkit-core, svrkit-http, svrkit-runtime[tokio], svrkit-tower（原生 axum::Router<S> 策略扩展 RouterPolicyExt/HttpPolicyConfig、Fail-Safe ApiError + Arc<dyn SafeDiagnosticError>、IntoApiResult、零拷贝共享 Bytes SequencedSseHub、条件请求/ETag/CursorQuery/NumberedQuery/ParsedJson、/health/{live,ready}、Webhook 验签）
+svrkit-tower           (crates/infra/tower)            → svrkit-core, svrkit-http, svrkit-runtime[tokio]（零 Box::pin、零 task_local! 中间件：RequestContextLayer/CompletionBody、双池 ConcurrencyLimitBodyLayer、64 分片纯整数单调时钟 ShardedGcraRateLimitLayer、TrustedProxyPolicy[direct/loopback]、CsrfOriginGuardLayer/OriginGuardLayer、SecurityHeadersLayer/CorsLayer/RequestBodyLimitLayer）
+svrkit-axum            (crates/infra/axum)             → svrkit-core, svrkit-http, svrkit-runtime[tokio], svrkit-tower（原生 axum::Router<S> 策略扩展 RouterPolicyExt/HttpPolicyConfig、Fail-Safe ApiError 构造器与 blanket From<E>、自包含 Json<T>、Reply<T>、Idempotent<T>、ClientIp、Authenticator/BearerAuth/AuthClaims<T>、零拷贝 SequencedSseHub、/health/{live,ready}、Webhook 验签）
 svrkit-openapi         (crates/infra/openapi)          → svrkit-core（JSON-AST 3.1 审计、安全闭合校验、Canonical JSON；opt: fs, axum, scalar[离线 CSP 安全], utoipa, schemars）
 
 # crates/mech/（7 个正交机制包，default = [] 零 Tokio，R3/R4 零互依）
-svrkit-iam             (crates/mech/iam)               → svrkit-core, svrkit-http(opt: axum), svrkit-runtime(opt: runtime|tower|axum), svrkit-tower(opt: tower|axum), svrkit-axum(opt: axum), svrkit-pg(opt: postgres)（多密钥 kid SignedTokenCodec、RFC 7519/8707 (iss, aud) + 自定义 claims 谓词、RFC 9700 刷新轮换、启动编译 PermissionLattice/SodConflictMatrix、Argon2id、AuthenticateLayer<A,F>、PgIamTxExt）
+svrkit-iam             (crates/mech/iam)               → svrkit-core, svrkit-http(opt: axum), svrkit-runtime(opt: runtime|tower|axum), svrkit-tower(opt: tower|axum), svrkit-axum(opt: axum), svrkit-pg(opt: postgres)（多密钥 kid SignedTokenCodec、RFC 7519/8707 (iss, aud) + 自定义 claims 谓词、RFC 9700 刷新轮换、启动编译 PermissionLattice/SodConflictMatrix、Argon2id、AuthenticateLayer<A,F> / IamAuthenticatorBridge、PgIamTxExt）
 svrkit-ledger          (crates/mech/ledger)            → svrkit-core[money], svrkit-pg(opt: postgres)（复式记账守恒/冲正/Hold 聚合不变量；opt: testing, postgres 含 PgLedgerTxExt）
 svrkit-payment         (crates/mech/payment)           → svrkit-core[money], svrkit-pg(opt: postgres)（支付/退款状态机、乱序收敛、对账、PaymentGateway/DynPaymentGateway；opt: testing, postgres 含 PgPaymentTxExt）
 svrkit-workflow        (crates/mech/workflow)          → svrkit-core, svrkit-pg(opt: postgres)（通用 FSM 与多模式审批流；opt: postgres 含 PgWorkflowTxExt）
-svrkit-notify          (crates/mech/notify)            → svrkit-core, svrkit-http, svrkit-runtime(opt: postgres|sqlite), svrkit-pg(opt: postgres), svrkit-sqlite(opt: sqlite)（厂商中立 NotificationMessage、上下文转义模板、NotificationChannel/DynNotificationChannel/ChannelRouter；opt: postgres 含 PgNotifyOutboxExt, sqlite 含 SqliteNotifyOutboxExt）
+svrkit-notify          (crates/mech/notify)            → svrkit-core, svrkit-http, svrkit-outbox(opt: postgres|sqlite)（厂商中立 NotificationMessage、上下文转义模板、NotificationChannel/DynNotificationChannel/ChannelRouter；opt: postgres 含 PgNotifyOutboxExt, sqlite 含 SqliteNotifyOutboxExt）
 svrkit-llm             (crates/mech/llm)               → svrkit-core, svrkit-http, svrkit-runtime(opt: http-client), svrkit-http-client(opt: http-client)（多协议 Chat/SSE 纯编解码 + LlmWireCodec；opt: http-client 含 LlmClient）
-svrkit-mcp-gateway     (crates/mech/mcp-gateway)       → svrkit-core, svrkit-http, svrkit-axum(opt: axum)（无状态 Streamable HTTP 策略、RFC 9728 元数据、四级 AiRiskTier/ToolRiskRegistry、严格 additionalProperties:false Schema 归一化；opt: axum 含 McpGatewayLayer<V>, rmcp 含标准 -32xxx JSON-RPC 映射, utoipa）
+svrkit-mcp-gateway     (crates/mech/mcp-gateway)       → svrkit-core, svrkit-http, svrkit-axum(opt: axum)（无状态 Streamable HTTP 策略、RFC 9728 元数据、四级 AiRiskTier/ToolRiskRegistry、严格 additionalProperties:false Schema 归一化；opt: axum 含 McpGatewayLayer<V> / AuthenticatorBearerVerifier, rmcp 含标准 -32xxx JSON-RPC 映射, utoipa）
 
 # crates/providers/（2 个外部厂商适配器包，R6）
 svrkit-notify-channels (crates/providers/notify-channels) → svrkit-core, svrkit-http, svrkit-http-client, svrkit-notify, svrkit-runtime[tokio]（Slack/飞书/企微/钉钉 IM Webhook、Resend/Postmark 邮件、HMAC 签名 Webhook）
 svrkit-wechat          (crates/providers/wechat)       → svrkit-core[aead], svrkit-http(opt: miniapp|pay-v3), svrkit-http-client(opt: miniapp|pay-v3), svrkit-runtime(opt: miniapp|pay-v3), svrkit-payment(opt: pay-v3)（默认零 Tokio：通用 decrypt_miniapp_data<T> 零 unsafe AES-128-CBC + session_key AEAD 托管 + UpdatableMsgParam；opt: miniapp, pay-v3[ring RSA-SHA256 + AEAD_AES_256_GCM]）
 
 # crates/host/（4 个宿主与组装包，R7）
-svrkit-server          (crates/host/server)            → svrkit-runtime[tokio]（hyper-util H1 Slowloris 头超时 + H2 Rapid Reset 防护、StartupFatal 首刷熔断、所有权双阶段 LIFO 停机；独立于 svrkit-axum）
-svrkit-kit-pg          (crates/host/kit-pg)            → svrkit-core, svrkit-config, svrkit-runtime, svrkit-http, svrkit-pg, svrkit-tower, svrkit-axum, svrkit-openapi, svrkit-server（瘦身 PG 组装套件：PgServiceApp/PgAppModule/PgTxContext，零 mech/provider 依赖）
-svrkit-kit-sqlite      (crates/host/kit-sqlite)        → svrkit-core, svrkit-config, svrkit-runtime, svrkit-http, svrkit-sqlite, svrkit-tower, svrkit-axum, svrkit-openapi, svrkit-server（瘦身 SQLite 组装套件：SqliteServiceApp/SqliteAppModule/SqliteTxContext，零 mech/provider 依赖）
+svrkit-server          (crates/host/server)            → svrkit-config, svrkit-runtime[tokio,telemetry]（hyper-util H1 Slowloris 头超时 + H2 Rapid Reset 防护、内聚 ServerConfig/init_tracing、StartupFatal 首刷熔断、RuntimeScope、四阶段 LIFO 优雅停机含 Stage 4 on_close 与启动失败回滚；独立于 svrkit-axum）
+svrkit-kit-pg          (crates/host/kit-pg)            → svrkit-core, svrkit-config, svrkit-runtime, svrkit-http, svrkit-pg, svrkit-tower, svrkit-axum, svrkit-openapi, svrkit-server（瘦身 PG 组装套件：PgServiceApp/PgAppModule/PgTxContext/manage_pg_pool，零 mech/provider 依赖）
+svrkit-kit-sqlite      (crates/host/kit-sqlite)        → svrkit-core, svrkit-config, svrkit-runtime, svrkit-http, svrkit-sqlite, svrkit-tower, svrkit-axum, svrkit-openapi, svrkit-server（瘦身 SQLite 组装套件：SqliteServiceApp/SqliteAppModule/SqliteTxContext/manage_sqlite_pool，零 mech/provider 依赖）
 svrkit-testing         (crates/host/testing)           → svrkit-core, svrkit-http, svrkit-runtime[tokio], svrkit-http-client, svrkit-axum, svrkit-sqlite(opt: sqlite)（publish = false；零 svrkit-server 内存夹具、http_client_from_router、cancel_matrix 取消安全测试矩阵）
 
 # examples/ & xtask/（独立基准示例与守门人，publish = false）
-enterprise-pg-platform     (examples/enterprise-pg-platform)     → svrkit-kit-pg + iam/ledger/workflow/notify[postgres] + openapi[axum,scalar,utoipa]
-lightweight-sqlite-service (examples/lightweight-sqlite-service) → svrkit-kit-sqlite + iam[identity,tower,axum] + runtime[outbox]
-xtask                      (xtask)                               → 无工作区库依赖（1,186 LOC < 1,200 LOC）
+enterprise-pg-platform     (examples/enterprise-pg-platform)     → svrkit-kit-pg + svrkit-outbox[postgres] + iam/ledger/workflow/notify[postgres] + openapi[axum,scalar,utoipa]
+lightweight-sqlite-service (examples/lightweight-sqlite-service) → svrkit-kit-sqlite + svrkit-outbox[sqlite] + iam[identity,tower,axum]
+xtask                      (xtask)                               → 无工作区库依赖（< 1,200 LOC）
 ```
 
 ---
@@ -78,7 +79,7 @@ xtask                      (xtask)                               → 无工作�
 - **动态擦除包装 `Dyn<Port>`**：使用 `svrkit_core::BoxFuture` 与统一 blanket `impl<T: <Port>> Dyn<Port> for T`，仅在异构集合（如 `ChannelRouter`）或动态策略切换时按需装箱；
 - **厂商协议归属 `crates/providers/*`**：`svrkit-wechat` 实现 `svrkit-payment::PaymentGateway` 与小程序 HTTP 客户端，`svrkit-notify-channels` 实现 `svrkit-notify::NotificationChannel`；机制包本身（`svrkit-payment`、`svrkit-notify`）零厂商依赖。
 
-全仓保留的外部端口清单：`OutboxStore`/`DynOutboxStore`、`ObjectStorage`/`DynObjectStorage`、`NotificationChannel`/`DynNotificationChannel`、`PaymentGateway`/`DynPaymentGateway`、`BearerVerifier`/`DynBearerVerifier`、`IdentityAuthenticator`/`DynIdentityAuthenticator`、`WechatCodeExchange`/`WechatMiniAppClient`。
+全仓保留的外部端口清单：`ObjectStorage`/`DynObjectStorage`、`NotificationChannel`/`DynNotificationChannel`、`PaymentGateway`/`DynPaymentGateway`、`BearerVerifier`/`DynBearerVerifier`、`IdentityAuthenticator`/`DynIdentityAuthenticator`、`WechatCodeExchange`/`WechatMiniAppClient`（`svrkit_outbox::OutboxStore` 仅保留静态 RPITIT 后端 trait，已移除冗余 `DynOutboxStore`）。
 
 ### 2.2 `PgTxEnv` / `SqliteTxEnv` 能力反转（本地 ACID 事务零样板）
 
@@ -129,16 +130,18 @@ xtask                      (xtask)                               → 无工作�
 响应完成（至多 1 个 http.request Span，许可与取消守卫由 RAII Drop 闭合）
 ```
 
-### 3.2 `svrkit-server` `hyper-util` 硬化与双阶段停机（[crates/host/server/src/server.rs](../crates/host/server/src/server.rs)）
+### 3.2 `svrkit-server` `hyper-util` 硬化与四阶段 LIFO 停机（[crates/host/server/src/server.rs](../crates/host/server/src/server.rs)）
 
 `svrkit-server` 直接基于 `hyper` 1 + `hyper-util` `auto::Builder` 接管连接层防护，不依赖 `svrkit-axum`：
-- **HTTP/1.1 Slowloris 防护**：强制配置 `http1_header_read_timeout`（默认 `15s`）与有界 `http1_max_buf_size`（默认 `64 KiB`）；
-- **HTTP/2 Rapid Reset（CVE-2023-44487）防护**：强制配置 `http2_max_concurrent_streams`（默认 `256`）、`http2_max_local_error_reset_streams`（默认 `100`）、有界流/连接窗口与 HTTP/2 Keep-Alive 探测；
-- **`StartupFatal` 启动首刷熔断**：`Server::run` 在监听端口后、接收业务流量前对已注册的 `ReadinessRegistry` 执行可中止首刷；若关键探针失败或启动回调报错，立即触发 `lifecycle.begin_shutdown()` 并以 `ServerError::StartupFatal` 失败退出，拒绝带病接流；
-- **所有权双阶段 LIFO 优雅停机**：收到 `SIGTERM`/`SIGINT` 或 `TaskSupervisor` 提前退出后：
-  - **阶段 0**：`lifecycle.begin_shutdown()` → `/health/ready` 立即返回 `503 SERVICE_NOT_READY`；
-  - **阶段 1（`drain_timeout`，默认 `30s`）**：并发执行 `before_drain` 钩子 + `hyper-util` `GracefulShutdown` 排空所有在途 H1/H2 连接；
-  - **阶段 2（`cleanup_timeout`）**：按 LIFO 逆序执行 `after_drain` 钩子并 `supervisor.join_all()`（超时执行 `abort_all()`），最坏停机耗时严格有界为 `drain_timeout + cleanup_timeout`。
+- **HTTP/1.1 Slowloris 防护**：强制配置 `http1_header_read_timeout`（默认 `10s`）与有界 `http1_max_buf_size`（默认 `64 KiB`）；
+- **HTTP/2 Rapid Reset（CVE-2023-44487）防护**：强制配置 `http2_max_concurrent_streams`（默认 `128`）、`http2_max_local_error_reset_streams`（默认 `100`）、有界流/连接窗口与 HTTP/2 Keep-Alive 探测；
+- **内聚 `ServerConfig` 与显式 `.init_tracing()?`**：内聚 `RuntimeEnv`、`TelemetryConfig` 与 `ValidateConfig`；`Server::from_config(&cfg.server)?.init_tracing()?.run(|rt| async move { ... })` 自动按环境解析 `Compact`/`Json`；
+- **`StartupFatal` 与半初始化回收**：`Server::run` 在监听端口后、接收业务流量前对已注册的 `ReadinessRegistry` 执行可中止首刷；若启动回调中途 `?` 失败，立即触发 `lifecycle.begin_shutdown()` 并按 LIFO 逆序执行已注册 `on_close` 钩子，防止半初始化连接池泄漏；
+- **四阶段确定性 LIFO 优雅停机**：收到 `SIGTERM`/`SIGINT` 或 `TaskSupervisor` 提前退出后：
+  - **阶段 1**：`lifecycle.begin_shutdown()` → `/health/ready` 立即返回 `503 SERVICE_NOT_READY`；
+  - **阶段 2（`drain_timeout`，默认 `30s`）**：并发执行 `before_drain` 钩子 + `hyper-util` `GracefulShutdown` 排空所有在途 H1/H2 连接；
+  - **阶段 3（`cleanup_timeout`）**：按 LIFO 逆序执行 `after_drain` 钩子并 `supervisor.join_all()`（超时执行 `abort_all()`），确保所有后台 Worker 完成收尾写库；
+  - **阶段 4（`close_timeout`）**：按 LIFO 逆序执行 `on_close` 资源析构钩子（如 `pool.close().await`），彻底消除停机期 Worker 收尾写库遭遇 `PoolClosed` 竞态。
 
 ---
 
@@ -175,16 +178,16 @@ xtask                      (xtask)                               → 无工作�
 
 | 门禁 / 编号 | 规则定义 | 验证入口 |
 | :--- | :--- | :--- |
-| **`R1–R7` 与无环 DAG（`SK-AR-01`）** | 校验全部 27 成员 `[package.metadata.svrkit].role`、无环依赖图、100% `.workspace = true` 依赖集中与 `README.md` 版本同步。 | [xtask/src/arch.rs](../xtask/src/arch.rs) |
+| **`R1–R7` 与无环 DAG（`SK-AR-01`）** | 校验全部 28 成员 `[package.metadata.svrkit].role`、无环依赖图、100% `.workspace = true` 依赖集中与 `README.md` 版本同步。 | [xtask/src/arch.rs](../xtask/src/arch.rs) |
 | **Fail-Closed 纯核 AST（`SK-AR-02`）** | 校验纯核 crate/模块零 Tokio、零网络/文件/环境变量 I/O、零 `SystemTime`/`Instant`、零隐式 RNG（含 `cargo tree -e normal` 二次验证）。 | [xtask/src/ast.rs](../xtask/src/ast.rs) + [xtask/src/arch.rs](../xtask/src/arch.rs) |
 | **协议纯洁性与 PG `<schema>.` 卫生（`R5`）** | `svrkit-core` 零 HTTP/SQL 符号；`svrkit-pg`/`svrkit-sqlite` 零 HTTP/Axum/Problem 符号且仅允许基础设施 DDL；PG 源码禁止裸 SQL 表名。 | [xtask/src/ast.rs](../xtask/src/ast.rs) |
 | **单文件 SLOC & 领域中立（`SK-AR-07`）** | 单个生产 `.rs` 文件去注释/测试后 AST SLOC `<= 1,100`；生产代码与 `#[doc]` 注释禁止下游产品词。 | [xtask/src/ast.rs](../xtask/src/ast.rs) |
 | **类型不变量与指针大小错误（`SK-AR-04`/`06`）** | `Id<Tag>`、`EpochMs`、`PgSchema`、`HttpBaseUrl`、`WebOrigin`、聚合根均隐藏字段并在构造期校验；`size_of::<ApplicationError>() == size_of::<usize>()`；`DataIntegrityError` 强制 `500 DATA_INTEGRITY_VIOLATION` 且不可降级。 | 边界单测 + [crates/kernel/core/src/error.rs](../crates/kernel/core/src/error.rs) |
 | **零 Unsafe 与严苛 Clippy/Rustdoc（`SK-AR-08`）** | `#![forbid(unsafe_code)]`、`deny` `unwrap_used`/`expect_used`/`indexing_slicing`/`panic`/`async_fn_in_trait`/`await_holding_lock`/`allow_attributes`、`RUSTDOCFLAGS="-D warnings"` 零死链。 | [Cargo.toml](../Cargo.toml) + [xtask/src/verify.rs](../xtask/src/verify.rs) |
 | **文档链接完整性** | 审计 `README.md` 与 `docs/**/*.md` 全部相对链接零漂移。 | [xtask/src/arch.rs](../xtask/src/arch.rs) |
-| **条件 PG 一次性库契约门禁** | 设置 `SVRKIT_TEST_PG_URL` 时通过表驱动 `PG_GATE_TARGETS` 运行 6 个真实 PG 契约测试（`svrkit-pg`、`svrkit-iam`、`svrkit-ledger`、`svrkit-payment`、`svrkit-workflow`、`svrkit-kit-pg`）；未设置时显式报告 `skipped`。 | [xtask/src/verify.rs](../xtask/src/verify.rs) |
+| **条件 PG 一次性库契约门禁** | 设置 `SVRKIT_TEST_PG_URL` 时通过表驱动 `PG_GATE_TARGETS` 运行 7 个真实 PG 契约测试（`svrkit-pg`、`svrkit-outbox`、`svrkit-iam`、`svrkit-ledger`、`svrkit-payment`、`svrkit-workflow`、`svrkit-kit-pg`）；未设置时显式报告 `skipped`。 | [xtask/src/verify.rs](../xtask/src/verify.rs) |
 
 ### 5.1 真实验证边界声明
 
-1. `xtask` 总代码量严格控制在 `< 1,200` LOC（当前 `1,186` LOC：`arch.rs` + `ast.rs` + `main.rs` + `verify.rs`），专注于机械、无歧义的结构与不变量门禁，**不替代下游业务仓的端到端验收**。
+1. `xtask` 总代码量严格控制在 `< 1,200` LOC（`arch.rs` + `ast.rs` + `main.rs` + `verify.rs`），专注于机械、无歧义的结构与不变量门禁，**不替代下游业务仓的端到端验收**。
 2. 仓内默认离线测试不连接真实 S3、LLM、OAuth 或微信线上接口；真实 PostgreSQL 契约测试仅在显式提供**专用一次性测试库** `SVRKIT_TEST_PG_URL` 时运行。
