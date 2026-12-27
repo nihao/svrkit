@@ -3,7 +3,7 @@ name = "svrkit-server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Graceful Axum HTTP server host, bootstrap context, and explicit telemetry/TLS helpers for svrkit"
+description = "Graceful Axum HTTP server host, bootstrap context, and two-phase drain lifecycle for svrkit"
 
 [package.metadata.svrkit]
 role = "host"

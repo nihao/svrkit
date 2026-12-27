@@ -9,7 +9,7 @@ use crate::server::Server;
 use crate::shutdown::GRACEFUL_SHUTDOWN_TIMEOUT;
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
-const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 15_000;
+const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 30_000;
 
 fn default_bind_addr() -> String {
     DEFAULT_BIND_ADDR.to_owned()
@@ -27,7 +27,8 @@ pub struct HttpServerConfig {
     /// TCP socket address to bind (defaults to `"127.0.0.1:8080"`).
     #[serde(default = "default_bind_addr")]
     pub bind: String,
-    /// Graceful connection drain timeout in milliseconds (defaults to `15_000`).
+    /// Graceful connection drain timeout in milliseconds (defaults to `30_000`, matching
+    /// [`GRACEFUL_SHUTDOWN_TIMEOUT`]).
     #[serde(default = "default_drain_timeout_ms")]
     pub drain_timeout_ms: u64,
     /// Optional post-drain background task cleanup timeout in milliseconds.

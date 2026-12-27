@@ -319,6 +319,14 @@ pub fn encrypt_wechat_v3_resource(
 /// Generates a lowercase hex cryptographic nonce of `num_bytes * 2` characters.
 pub fn random_nonce_hex(num_bytes: usize) -> Result<String, WechatCryptoError> {
     let rng = SystemRandom::new();
+    if num_bytes <= 32 {
+        let mut stack_buf = [0_u8; 32];
+        let slice = stack_buf
+            .get_mut(..num_bytes)
+            .ok_or(WechatCryptoError::RngFailed)?;
+        rng.fill(slice).map_err(|_| WechatCryptoError::RngFailed)?;
+        return Ok(hex_lower(slice));
+    }
     let mut buf = vec![0_u8; num_bytes];
     rng.fill(&mut buf)
         .map_err(|_| WechatCryptoError::RngFailed)?;

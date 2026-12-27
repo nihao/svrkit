@@ -14,7 +14,7 @@ enum CsrfDeriveMode {
     ExplicitHeader,
     /// Derives the CSRF header value from a session cookie via `svrkit-http`'s [`CsrfPolicy`].
     Policy(CsrfPolicy),
-    /// Custom pure derivation callback usable even without the optional `auth` feature.
+    /// Custom pure derivation callback for bespoke CSRF derivation schemes.
     Custom(CustomDeriver),
 }
 
@@ -77,7 +77,7 @@ impl TestCsrfConfig {
         }
     }
 
-    /// Strategy using a caller-supplied derivation closure (usable without the `auth` feature).
+    /// Strategy using a caller-supplied derivation closure.
     #[must_use]
     pub fn custom<F>(derive: F) -> Self
     where

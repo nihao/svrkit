@@ -2,6 +2,7 @@
 //! `svrkit-http-client` (`JsonTransport` + `SingleflightTokenCache`).
 
 use std::fmt;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -64,6 +65,7 @@ pub struct HttpWechatMiniAppClient {
     app_secret: Option<SecretString>,
     timeout: Duration,
     transport_override: Option<JsonTransport>,
+    cached_transport: Arc<OnceLock<JsonTransport>>,
     token_cache: SingleflightTokenCache,
 }
 
@@ -102,14 +104,16 @@ impl HttpWechatMiniAppClient {
             app_secret: app_secret.filter(|s| !s.expose_secret().trim().is_empty()),
             timeout: DEFAULT_WECHAT_TIMEOUT,
             transport_override: None,
+            cached_transport: Arc::new(OnceLock::new()),
             token_cache: SingleflightTokenCache::new(clock, TOKEN_REFRESH_MARGIN),
         }
     }
 
     /// Overrides the per-request timeout.
     #[must_use]
-    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self.cached_transport = Arc::new(OnceLock::new());
         self
     }
 
@@ -125,14 +129,18 @@ impl HttpWechatMiniAppClient {
         if let Some(transport) = &self.transport_override {
             return Ok(transport.clone());
         }
-        JsonTransport::new(
+        if let Some(cached) = self.cached_transport.get() {
+            return Ok(cached.clone());
+        }
+        let created = JsonTransport::new(
             TransportConfig::default()
                 .with_first_byte_timeout(self.timeout)
                 .with_total_wall_timeout(self.timeout)
                 .with_max_response_bytes(MAX_WECHAT_RESPONSE_BYTES)
                 .with_no_proxy(true),
         )
-        .map_err(map_transport_err)
+        .map_err(map_transport_err)?;
+        Ok(self.cached_transport.get_or_init(|| created).clone())
     }
 
     async fn get_access_token(&self) -> Result<SecretString, WechatApiError> {

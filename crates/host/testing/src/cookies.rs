@@ -236,6 +236,9 @@ impl CookieJar {
     }
 
     fn store_from_headers_opt(&self, headers: &HeaderMap, now_secs: Option<i64>) {
+        if !headers.contains_key(header::SET_COOKIE) {
+            return;
+        }
         let mut guard = self.lock_inner();
         let jar_host = guard.host.clone();
         for val in headers.get_all(header::SET_COOKIE) {
