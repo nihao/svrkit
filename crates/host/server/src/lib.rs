@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Graceful Axum HTTP server host and bootstrap context.
+//! Hardened HTTP/1.1 + HTTP/2 Axum server host and bootstrap context.
 //!
 //! Runtime primitives (`Lifecycle`, `ShutdownSignal`, `ReadinessRegistry`, `TaskSupervisor`,
 //! `telemetry`, `tls`) live in `svrkit-runtime`, and standard `/health/live` & `/health/ready`
@@ -13,7 +13,13 @@ pub mod startup;
 #[cfg(test)]
 mod tests;
 
-pub use config::HttpServerConfig;
+pub use config::{
+    DEFAULT_HTTP1_HEADER_READ_TIMEOUT, DEFAULT_HTTP1_MAX_BUF_SIZE,
+    DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE, DEFAULT_HTTP2_INITIAL_STREAM_WINDOW_SIZE,
+    DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL, DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT,
+    DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS, DEFAULT_HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS,
+    MIN_HTTP1_MAX_BUF_SIZE, ServerConfig,
+};
 pub use server::{Server, ServerError};
 pub use shutdown::{GRACEFUL_SHUTDOWN_TIMEOUT, ServeError, serve_with_graceful_shutdown};
 pub use startup::{ServerParts, StartupContext};

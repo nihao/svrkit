@@ -31,7 +31,7 @@ svrkit-runtime     (crates/kernel/runtime)      → svrkit-core；默认零 Toki
 
 # crates/infra/（5 个子包：零领域基础设施适配基座，R2 禁依赖 mechanism）
 svrkit-axum        (crates/infra/axum)          → svrkit-core, svrkit-http, svrkit-runtime[tokio]（包根重导出 RouterBuilder/HttpDefaults/RouteGroup/ApiError/IntoApiResult/CursorQuery/NumberedQuery/ReplyWithEtag::from_idempotent_auto/health_router/SSE/限流/安全头/Webhook）
-svrkit-http-client (crates/infra/http-client)   → svrkit-core, svrkit-http, svrkit-runtime[tokio]（有界 HTTP/JSON + OutboundUrlPolicy，不暴露 reqwest；opt: router, oidc）
+svrkit-http-client (crates/infra/http-client)   → svrkit-core, svrkit-http, svrkit-runtime[tokio]（有界 HttpClient + OutboundUrlPolicy + DNS-Rebinding 后验 + 逐跳重定向校验 + 毫秒级 SingleflightTokenCache，默认 no_proxy=true；零 axum/router 依赖；opt: oidc）
 svrkit-openapi     (crates/infra/openapi)       → svrkit-core（JSON-AST 3.1 审计、Canonical JSON、安全闭合；opt: fs, axum, scalar, utoipa, schemars）
 svrkit-db          (crates/infra/db)            → svrkit-core, svrkit-config, svrkit-runtime[tokio]（100% sqlx 0.8 统一 Db/DbTx/DbQuery/DbRow、SQLite 1W+NR WAL 池与 :memory: 保活、PG 硬化池与 search_path/角色校验、SHA-256 迁移器、DbIdempotencyStore、sqlstate 与重试；default = []；opt: sqlite, postgres, outbox, money）
 svrkit-object-store(crates/infra/object-store)  → svrkit-core, svrkit-config (opt: backend), svrkit-runtime[tokio] (opt: backend), svrkit-http-client (opt: backend)（默认零 Tokio SigV4；backend 含统一枚举 ObjectStore (LocalFs | S3) + ObjectStorage + DynObjectStorage）
@@ -46,8 +46,8 @@ svrkit-llm         (crates/mech/llm)            → svrkit-core, svrkit-http（c
 svrkit-mcp-gateway (crates/mech/mcp-gateway)    → svrkit-core, svrkit-http（policy/{host,origin,error} + metadata + BearerVerifier/DynBearerVerifier；default = []；opt: axum 含静态泛型 McpGatewayLayer<V>）
 
 # crates/host/（2 个子包 + 根门面 svrkit：组合根、宿主与内存测试）
-svrkit-server      (crates/host/server)         → svrkit-runtime[tokio]（监听、自动探针首刷/轮询、双阶段优雅停机；不依赖 svrkit-axum）
-svrkit-testing     (crates/host/testing)        → svrkit-axum, svrkit-http, svrkit-runtime[tokio]（零 svrkit-server 内存测试夹具）
+svrkit-server      (crates/host/server)         → svrkit-runtime[tokio], hyper, hyper-util（ServerConfig 封装、H1 Slowloris 头超时 & H2 Rapid Reset 防护、StartupFatal 启动首刷熔断、所有权双阶段 LIFO 优雅停机；不依赖 svrkit-axum）
+svrkit-testing     (crates/host/testing)        → svrkit-axum, svrkit-http, svrkit-http-client, svrkit-runtime[tokio]（零 svrkit-server 内存测试夹具与 `http_client_from_router` 适配器）
 svrkit             (root)                       → svrkit-core, svrkit-config, svrkit-runtime + 16 个可选子包（default = ["server"]）
 ```
 
@@ -200,7 +200,7 @@ crates/mech/iam/src/
 | **`HttpDefaults` / `RouteGroup` `request_timeout`** | **仅覆盖请求进入至响应头返回**（`next.run(req)`） | 超时返 `408 REQUEST_TIMEOUT` Problem JSON；流式组应显式设 `.with_request_timeout(None)` 并由 `SseConfig` 控制空闲超时 |
 | **有界 SSE（`SseConfig`）** | 响应头发出后的事件流 | 显式 `capacity` + `Block`/`DropNewest`/`DisconnectSlowSubscriber`；直连断连立即取消生产者，广播 Hub 断连不误杀生产者 |
 | **阻塞计算舱壁（`BlockingExecutor`）** | 有界 `Semaphore` + `spawn_blocking`（[crates/kernel/runtime/src/blocking.rs](../crates/kernel/runtime/src/blocking.rs)） | `OwnedSemaphorePermit` 移入 `spawn_blocking` 闭包直至返回/panic 才释放；协作取消经 `BlockingContext::checkpoint()` 退出 |
-| **出站传输（`JsonTransport`）** | `get` / `post_json` / `post_json_stream` | 三级独立超时（`first_byte_timeout` / `chunk_idle_timeout` / `total_wall_timeout`）+ `max_response_bytes` + `CancellationToken` |
+| **出站客户端（`HttpClient`）** | `get` / `post_json` / `post_json_stream` / `send_raw` | 三级独立超时（`first_byte_timeout` / `chunk_idle_timeout` / `total_wall_timeout`）+ `max_response_bytes` + `CancellationToken` + DNS-Rebinding 后验 + 逐跳重定向守卫 |
 
 ---
 
@@ -224,7 +224,7 @@ crates/mech/iam/src/
 
 ### 6.4 出站传输、OIDC、LLM、对象存储与 MCP 安全边界
 
-- **`svrkit-http::url::HttpBaseUrl` & `svrkit-http-client`**：`HttpBaseUrl::parse` 仅校验基础 URL 语法卫生，不构成 SSRF 防护；必须配合 `TransportConfig::with_outbound_policy(OutboundUrlPolicy)` 或出口层白名单。
+- **`svrkit-http::url::HttpBaseUrl` & `svrkit-http-client`**：`HttpBaseUrl::parse` 仅校验基础 URL 语法卫生，不构成 SSRF 防护；必须配合 `HttpClientConfig::with_outbound_policy(OutboundUrlPolicy)`（同步强制 DNS 解析后 Socket IP 复核防 DNS-Rebinding、逐跳重定向策略复核与防 `https -> http` 降级，默认 `no_proxy = true`、禁重定向）或出口层白名单。
 - **`svrkit-http-client/oidc`（根 `http-client-oidc`）**：[crates/infra/http-client/src/oidc.rs](../crates/infra/http-client/src/oidc.rs) 提供有界 `OidcHttpClient` 实现 `oauth2` 5 `AsyncHttpClient` 供上游 `openidconnect` 使用，**绝非 IdP**，且零 `svrkit-iam` 依赖。
 - **`svrkit-object-store`**：默认 `s3-presign` 为零 Tokio 显式时间戳 SigV4 纯核；`object-store` 启用 `LocalFsStorage`（原子临时文件 RAII 清理）与 `S3Storage`。
 - **`svrkit-mcp-gateway`**：[crates/mech/mcp-gateway/src/gateway.rs](../crates/mech/mcp-gateway/src/gateway.rs) 强制 `Host`/`:authority`、`Origin`、禁 `Cookie`、`64 KiB` 体限（含 chunked）、`Cache-Control: no-store` 与 `rmcp::ErrorData` Fail-Closed 脱敏；默认 `McpGatewayLayer::new(config)` 支持动态 `BearerAuthPolicy`（`Arc<dyn DynBearerVerifier>`），亦可通过 `McpGatewayLayer::with_verifier` / `with_mcp_gateway_verifier` 静态分发具体 `BearerVerifier` 消除热路径虚表与 `Box::pin`。

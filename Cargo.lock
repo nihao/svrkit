@@ -501,6 +501,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fnv"
+version = "1.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
+
+[[package]]
 name = "foldhash"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -661,6 +667,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "h2"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -787,7 +812,9 @@ checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "httparse",
@@ -2366,10 +2393,8 @@ dependencies = [
 name = "svrkit-http-client"
 version = "0.7.0"
 dependencies = [
- "axum",
  "bytes",
- "futures-core",
- "http-body-util",
+ "http",
  "oauth2",
  "reqwest",
  "rustls",
@@ -2380,7 +2405,6 @@ dependencies = [
  "svrkit-runtime",
  "thiserror 2.0.24",
  "tokio",
- "tower",
  "url",
  "webpki-roots 1.0.12",
 ]
@@ -2457,6 +2481,7 @@ dependencies = [
  "svrkit-http",
  "svrkit-http-client",
  "svrkit-runtime",
+ "svrkit-testing",
  "thiserror 2.0.24",
  "tokio",
 ]
@@ -2491,6 +2516,7 @@ dependencies = [
  "svrkit-http",
  "svrkit-http-client",
  "svrkit-runtime",
+ "svrkit-testing",
  "thiserror 2.0.24",
  "tokio",
 ]
@@ -2579,12 +2605,16 @@ name = "svrkit-server"
 version = "0.7.0"
 dependencies = [
  "axum",
+ "http",
+ "hyper",
+ "hyper-util",
  "serde",
  "serde_json",
  "svrkit-axum",
  "svrkit-runtime",
  "thiserror 2.0.24",
  "tokio",
+ "tower",
  "tracing",
 ]
 
@@ -2594,6 +2624,8 @@ version = "0.7.0"
 dependencies = [
  "axum",
  "bytes",
+ "futures-core",
+ "http",
  "http-body-util",
  "serde",
  "serde_json",
@@ -2601,6 +2633,7 @@ dependencies = [
  "svrkit-core",
  "svrkit-db",
  "svrkit-http",
+ "svrkit-http-client",
  "svrkit-iam",
  "svrkit-runtime",
  "thiserror 2.0.24",
@@ -2843,6 +2876,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]

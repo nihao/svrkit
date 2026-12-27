@@ -20,7 +20,9 @@ use svrkit_axum::routing::{HttpPolicyConfig, RouterPolicyExt as _};
 use svrkit_runtime::{
     CancellationToken, ReadinessCode, ReadinessRegistry, TaskSupervisionError, TaskSupervisor,
 };
-use svrkit_server::{ServeError, Server, ServerError, ServerParts};
+use svrkit_server::{
+    MIN_HTTP1_MAX_BUF_SIZE, ServeError, Server, ServerConfig, ServerError, ServerParts,
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, oneshot};
@@ -293,8 +295,10 @@ async fn dual_phase_hooks_preserve_order_single_execution_and_immediate_not_read
 
     let events_server_before = Arc::clone(&events);
     let runs_server_before = Arc::clone(&hook_runs);
-    let events_server_after = Arc::clone(&events);
-    let runs_server_after = Arc::clone(&hook_runs);
+    let events_server_after_1 = Arc::clone(&events);
+    let runs_server_after_1 = Arc::clone(&hook_runs);
+    let events_server_after_2 = Arc::clone(&events);
+    let runs_server_after_2 = Arc::clone(&hook_runs);
     let after_done_server = Arc::clone(&after_done);
 
     let events_build = Arc::clone(&events);
@@ -314,12 +318,19 @@ async fn dual_phase_hooks_preserve_order_single_execution_and_immediate_not_read
                 .push("server_before_drain");
         })
         .with_after_drain(move || async move {
-            runs_server_after.fetch_add(1, Ordering::AcqRel);
-            events_server_after
+            runs_server_after_1.fetch_add(1, Ordering::AcqRel);
+            events_server_after_1
                 .lock()
                 .expect("lock")
-                .push("server_after_drain");
-            after_done_server.notify_waiters();
+                .push("server_after_drain_1");
+            after_done_server.notify_one();
+        })
+        .with_after_drain(move || async move {
+            runs_server_after_2.fetch_add(1, Ordering::AcqRel);
+            events_server_after_2
+                .lock()
+                .expect("lock")
+                .push("server_after_drain_2");
         });
 
     let server_task = tokio::spawn(async move {
@@ -412,7 +423,7 @@ async fn dual_phase_hooks_preserve_order_single_execution_and_immediate_not_read
 
     assert!(before_saw_shutdown.load(Ordering::Acquire));
     assert!(before_saw_unready.load(Ordering::Acquire));
-    assert_eq!(hook_runs.load(Ordering::Acquire), 5);
+    assert_eq!(hook_runs.load(Ordering::Acquire), 6);
 
     let recorded = events.lock().expect("lock").clone();
     assert_eq!(
@@ -421,9 +432,10 @@ async fn dual_phase_hooks_preserve_order_single_execution_and_immediate_not_read
             "server_before_drain",
             "build_before_drain",
             "sse_drained",
-            "build_after_drain_1",
             "build_after_drain_2",
-            "server_after_drain",
+            "build_after_drain_1",
+            "server_after_drain_2",
+            "server_after_drain_1",
             "worker_joined",
         ]
     );
@@ -747,7 +759,7 @@ async fn real_loopback_health_routes_use_startup_context_readiness_with_auto_ref
     let addr = listener.local_addr().expect("addr");
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let (reg_tx, reg_rx) = oneshot::channel::<ReadinessRegistry>();
-    let db_ready = Arc::new(AtomicBool::new(false));
+    let db_ready = Arc::new(AtomicBool::new(true));
     let db_ready_probe = Arc::clone(&db_ready);
     let probe_calls = Arc::new(AtomicUsize::new(0));
     let probe_calls_build = Arc::clone(&probe_calls);
@@ -805,7 +817,16 @@ async fn real_loopback_health_routes_use_startup_context_readiness_with_auto_ref
     assert_eq!(live["service"], "orders-api");
     assert_eq!(live["version"], "2.4.1");
 
-    // 2. /health/ready immediately reflects automatic initial refresh_all -> 503 SERVICE_NOT_READY, no leak.
+    // 2. Flip probe unhealthy at runtime -> automatic supervised refresh reports 503 without leaking.
+    db_ready.store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while registry.is_ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("supervised periodic refresh observes unhealthy probe");
+
     let (status, head, body) = send_raw_http_get(addr, "/health/ready").await;
     assert_eq!(status, 503);
     assert!(
@@ -841,7 +862,7 @@ async fn real_loopback_health_routes_use_startup_context_readiness_with_auto_ref
     assert_eq!(ready["service"], "orders-api");
     assert_eq!(ready["version"], "2.4.1");
     assert_eq!(ready["degraded"], false);
-    assert!(probe_calls.load(Ordering::Acquire) >= 2);
+    assert!(probe_calls.load(Ordering::Acquire) >= 3);
 
     let _ = stop_tx.send(());
     server_task.await.expect("join").expect("serve ok");
@@ -970,4 +991,292 @@ async fn slow_in_flight_periodic_probe_and_long_worker_do_not_block_shutdown_or_
 
     assert!(started.elapsed() < Duration::from_millis(500));
     assert!(worker_exited.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn startup_fatal_aborts_before_accepting_traffic_and_cleans_up_workers() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (reg_tx, reg_rx) = oneshot::channel::<ReadinessRegistry>();
+    let worker_exited = Arc::new(AtomicBool::new(false));
+    let worker_exited_build = Arc::clone(&worker_exited);
+    let after_ran = Arc::new(AtomicBool::new(false));
+    let after_ran_build = Arc::clone(&after_ran);
+    let route_hits = Arc::new(AtomicUsize::new(0));
+    let route_hits_build = Arc::clone(&route_hits);
+
+    let err = Server::new(addr)
+        .with_drain_timeout(Duration::from_secs(1))
+        .serve_with_shutdown(
+            listener,
+            std::future::pending::<()>(),
+            move |ctx| async move {
+                ctx.readiness
+                    .register_critical("database", Duration::from_secs(1), || async {
+                        Err::<(), &'static str>("postgres://root:super-secret-pw@db.internal:5432")
+                    })
+                    .expect("register critical probe");
+                let _ = reg_tx.send(ctx.readiness.clone());
+
+                let shutdown = ctx.shutdown.clone();
+                let mut supervisor = TaskSupervisor::<String>::new(Arc::clone(&ctx.lifecycle));
+                supervisor.spawn_critical("bg-worker", async move {
+                    shutdown.cancelled().await;
+                    worker_exited_build.store(true, Ordering::Release);
+                    Ok(())
+                });
+
+                let hits = Arc::clone(&route_hits_build);
+                let router = Router::new().route(
+                    "/ping",
+                    get(move || {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            "pong"
+                        }
+                    }),
+                );
+                Ok(
+                    ServerParts::new(router, supervisor).with_after_drain(move || async move {
+                        after_ran_build.store(true, Ordering::Release);
+                    }),
+                )
+            },
+        )
+        .await
+        .expect_err("failed critical startup probe must abort startup");
+
+    match &err {
+        ServerError::StartupFatal {
+            code,
+            failed_probes,
+        } => {
+            assert_eq!(*code, ReadinessCode::ProbeFailed);
+            assert_eq!(failed_probes, &vec!["database".to_owned()]);
+        }
+        other => panic!("expected StartupFatal, got {other:?}"),
+    }
+    let rendered = format!("{err} | {err:?}");
+    assert!(!rendered.contains("super-secret-pw"));
+    assert!(!rendered.contains("db.internal"));
+
+    let registry = reg_rx.await.expect("registry received");
+    assert!(!registry.is_ready());
+    assert_eq!(registry.snapshot().code, ReadinessCode::ShuttingDown);
+    assert!(worker_exited.load(Ordering::Acquire));
+    assert!(after_ran.load(Ordering::Acquire));
+    assert_eq!(route_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn http1_slowloris_incomplete_headers_times_out_within_configured_budget() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let config = ServerConfig::new(addr.to_string())
+        .with_drain_timeout(Duration::from_secs(2))
+        .with_http1_header_read_timeout(Duration::from_millis(120));
+    let server = config.into_server().expect("server from config");
+
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_with_shutdown(
+                listener,
+                async move {
+                    let _ = stop_rx.await;
+                },
+                |ctx| async move {
+                    let router = Router::new().route("/ping", get(|| async { "pong" }));
+                    Ok::<_, String>(ServerParts::from_router(router, ctx.lifecycle))
+                },
+            )
+            .await
+    });
+
+    // Normal HTTP/1.1 request succeeds.
+    let (status, _, body) = send_raw_http_get(addr, "/ping").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "pong");
+
+    // Slowloris attacker sends incomplete headers (missing terminating CRLF CRLF) and stalls.
+    let mut attacker = TcpStream::connect(addr).await.expect("connect attacker");
+    let started = Instant::now();
+    attacker
+        .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nX-Slow: ")
+        .await
+        .expect("write partial headers");
+
+    let mut response = Vec::new();
+    let read_res = tokio::time::timeout(
+        Duration::from_millis(800),
+        attacker.read_to_end(&mut response),
+    )
+    .await
+    .expect("server must close Slowloris socket promptly on header_read_timeout");
+    // Either clean EOF (0 bytes) or connection reset by peer is acceptable on timeout close.
+    if let Ok(n) = read_res {
+        assert_eq!(n, 0, "expected no HTTP response for incomplete headers");
+    }
+    assert!(
+        started.elapsed() >= Duration::from_millis(90)
+            && started.elapsed() < Duration::from_millis(800),
+        "unexpected timeout duration: {:?}",
+        started.elapsed()
+    );
+
+    let _ = stop_tx.send(());
+    server_task.await.expect("join").expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn graceful_two_phase_shutdown_runs_before_drain_drains_inflight_then_lifo_after_drain() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let (entered_tx, entered_rx) = oneshot::channel::<()>();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let release_req = Arc::new(Notify::new());
+    let release_req_route = Arc::clone(&release_req);
+    let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+    let events_s_before = Arc::clone(&events);
+    let events_s_after_1 = Arc::clone(&events);
+    let events_s_after_2 = Arc::clone(&events);
+    let events_build = Arc::clone(&events);
+
+    let server = Server::new(addr)
+        .with_drain_timeout(Duration::from_secs(2))
+        .with_before_drain(move || async move {
+            events_s_before.lock().expect("lock").push("server_before");
+        })
+        .with_after_drain(move || async move {
+            events_s_after_1
+                .lock()
+                .expect("lock")
+                .push("server_after_1");
+        })
+        .with_after_drain(move || async move {
+            events_s_after_2
+                .lock()
+                .expect("lock")
+                .push("server_after_2");
+        });
+
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_with_shutdown(
+                listener,
+                async move {
+                    let _ = stop_rx.await;
+                },
+                move |ctx| async move {
+                    let entered = Arc::clone(&entered_tx);
+                    let release = Arc::clone(&release_req_route);
+                    let events_req = Arc::clone(&events_build);
+                    let router = Router::new().route(
+                        "/inflight",
+                        get(move || {
+                            let entered = Arc::clone(&entered);
+                            let release = Arc::clone(&release);
+                            let events_req = Arc::clone(&events_req);
+                            async move {
+                                if let Some(tx) = entered.lock().expect("lock").take() {
+                                    let _ = tx.send(());
+                                }
+                                release.notified().await;
+                                events_req.lock().expect("lock").push("inflight_completed");
+                                "drained-ok"
+                            }
+                        }),
+                    );
+
+                    let events_p_before = Arc::clone(&events_build);
+                    let events_p_after_1 = Arc::clone(&events_build);
+                    let events_p_after_2 = Arc::clone(&events_build);
+                    let release_from_before = Arc::clone(&release_req);
+                    Ok::<_, String>(
+                        ServerParts::from_router(router, ctx.lifecycle)
+                            .with_before_drain(move || async move {
+                                events_p_before.lock().expect("lock").push("parts_before");
+                                // Release in-flight request after both before_drain hooks run.
+                                release_from_before.notify_one();
+                            })
+                            .with_after_drain(move || async move {
+                                events_p_after_1.lock().expect("lock").push("parts_after_1");
+                            })
+                            .with_after_drain(move || async move {
+                                events_p_after_2.lock().expect("lock").push("parts_after_2");
+                            }),
+                    )
+                },
+            )
+            .await
+    });
+
+    let client_task = tokio::spawn(async move { send_raw_http_get(addr, "/inflight").await });
+    entered_rx.await.expect("handler entered");
+
+    let _ = stop_tx.send(());
+    let (status, _, body) = client_task.await.expect("client join");
+    assert_eq!(status, 200);
+    assert_eq!(body, "drained-ok");
+
+    server_task
+        .await
+        .expect("server join")
+        .expect("clean drain");
+
+    let recorded = events.lock().expect("lock").clone();
+    assert_eq!(
+        recorded,
+        vec![
+            "server_before",
+            "parts_before",
+            "inflight_completed",
+            "parts_after_2",
+            "parts_after_1",
+            "server_after_2",
+            "server_after_1",
+        ]
+    );
+}
+
+#[test]
+fn server_config_serde_and_getters_enforce_safe_bounds() {
+    let cfg: ServerConfig = serde_json::from_str(
+        r#"{
+            "bind": "127.0.0.1:9090",
+            "drain_timeout_ms": 5000,
+            "cleanup_timeout_ms": 2000,
+            "http1_header_read_timeout_ms": 3000,
+            "http1_max_buf_size": 1024,
+            "http2_max_concurrent_streams": 64,
+            "http2_max_local_error_reset_streams": 50,
+            "http2_keep_alive_interval_ms": 15000,
+            "http2_keep_alive_timeout_ms": 4000
+        }"#,
+    )
+    .expect("deserialize ServerConfig");
+
+    assert_eq!(cfg.bind_addr(), "127.0.0.1:9090");
+    assert_eq!(cfg.drain_timeout(), Duration::from_secs(5));
+    assert_eq!(cfg.cleanup_timeout(), Some(Duration::from_secs(2)));
+    assert_eq!(cfg.http1_header_read_timeout(), Duration::from_secs(3));
+    assert_eq!(cfg.http1_max_buf_size(), MIN_HTTP1_MAX_BUF_SIZE);
+    assert_eq!(cfg.http2_max_concurrent_streams(), 64);
+    assert_eq!(cfg.http2_max_local_error_reset_streams(), 50);
+    assert_eq!(
+        cfg.http2_keep_alive_interval(),
+        Some(Duration::from_secs(15))
+    );
+    assert_eq!(cfg.http2_keep_alive_timeout(), Duration::from_secs(4));
+    assert!(cfg.into_server().is_ok());
 }

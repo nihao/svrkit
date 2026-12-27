@@ -10,7 +10,7 @@ use svrkit_runtime::{
     ShutdownSignal, TaskSupervisor,
 };
 
-use crate::shutdown::OnceShutdownHook;
+use crate::shutdown::{ShutdownHook, box_shutdown_hook};
 
 /// Lifecycle primitives pre-allocated by [`crate::Server`] before application construction,
 /// eliminating circular bootstrap dependencies between router state, readiness probes, and
@@ -52,6 +52,7 @@ impl StartupContext {
             readiness,
         }
     }
+
     /// Creates a [`TaskSupervisor`] already bound to this context's [`Lifecycle`].
     #[must_use]
     pub fn supervisor<E: 'static>(&self) -> TaskSupervisor<E> {
@@ -65,8 +66,8 @@ impl StartupContext {
 pub struct ServerParts<E: 'static = String> {
     pub router: axum::Router,
     pub supervisor: TaskSupervisor<E>,
-    pub(crate) before_drain: Vec<OnceShutdownHook>,
-    pub(crate) after_drain: Vec<OnceShutdownHook>,
+    pub(crate) before_drain: Vec<ShutdownHook>,
+    pub(crate) after_drain: Vec<ShutdownHook>,
 }
 
 impl<E: 'static> fmt::Debug for ServerParts<E> {
@@ -104,29 +105,29 @@ impl<E: 'static> ServerParts<E> {
     ///
     /// Use this to close active SSE hubs or long-lived streams so HTTP drain completes promptly
     /// without hitting [`crate::ServeError::DrainTimeout`]. Multiple calls execute in registration
-    /// order and each hook executes at most once.
+    /// order (`Server` hooks -> `ServerParts` hooks).
     #[must_use]
     pub fn with_before_drain<F, Fut>(mut self, hook: F) -> Self
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.before_drain.push(OnceShutdownHook::new(hook));
+        self.before_drain.push(box_shutdown_hook(hook));
         self
     }
 
     /// Appends an async cleanup hook executed AFTER HTTP connection drain completes (or times out)
     /// and BEFORE `supervisor.join_all()`, inside the server's cleanup timeout budget.
     ///
-    /// Multiple calls append in registration order without overwriting previous hooks, and each
-    /// hook executes at most once.
+    /// `after_drain` hooks run in deterministic reverse/LIFO teardown order (`ServerParts` hooks
+    /// in reverse registration order -> `Server` hooks in reverse registration order).
     #[must_use]
     pub fn with_after_drain<F, Fut>(mut self, hook: F) -> Self
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.after_drain.push(OnceShutdownHook::new(hook));
+        self.after_drain.push(box_shutdown_hook(hook));
         self
     }
 }

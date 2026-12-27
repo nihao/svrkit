@@ -1,5 +1,5 @@
 //! Provider-agnostic async [`LlmClient`] and incremental [`LlmEventStream`] backed by
-//! [`svrkit_http_client::JsonTransport`] and pluggable [`LlmWireCodec`] implementations.
+//! [`svrkit_http_client::HttpClient`] and pluggable [`LlmWireCodec`] implementations.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use svrkit_core::SecretString;
 use svrkit_http_client::{
-    HttpBaseUrl, JsonTransport, RequestOptions, StreamResponse, TransportConfig, TransportError,
+    HttpBaseUrl, HttpClient, HttpClientConfig, RequestOptions, StreamResponse, TransportError,
 };
 use svrkit_runtime::cancel::CancellationToken;
 
@@ -66,7 +66,7 @@ fn builtin_codec(provider: LlmProvider) -> Result<Arc<dyn LlmWireCodec>, LlmErro
     }
 }
 
-/// Async multi-protocol LLM client powered by [`JsonTransport`] and any [`LlmWireCodec`].
+/// Async multi-protocol LLM client powered by [`HttpClient`] and any [`LlmWireCodec`].
 ///
 /// Built-in codecs cover OpenAI Chat Completions, Google AI Studio Gemini, and Vertex AI Gemini;
 /// additional providers can be plugged in via [`Self::with_codec`] without modifying `svrkit-llm`.
@@ -74,7 +74,7 @@ fn builtin_codec(provider: LlmProvider) -> Result<Arc<dyn LlmWireCodec>, LlmErro
 /// Never performs implicit retries; callers decide retry policy based on [`LlmError`].
 #[derive(Clone)]
 pub struct LlmClient {
-    transport: JsonTransport,
+    transport: HttpClient,
     codec: Arc<dyn LlmWireCodec>,
     base_url: HttpBaseUrl,
     endpoint_url: HttpBaseUrl,
@@ -101,7 +101,7 @@ impl fmt::Debug for LlmClient {
 
 impl LlmClient {
     /// Constructs an [`LlmClient`] for a built-in [`LlmProvider`] targeting `base_url` with
-    /// `api_key`, backed by a local `rustls` (`ring` + `webpki-roots`) [`JsonTransport`].
+    /// `api_key`, backed by a local `rustls` (`ring` + `webpki-roots`) [`HttpClient`].
     ///
     /// - [`LlmProvider::OpenAiChat`]: resolves `/chat/completions` and sends `Authorization: Bearer`.
     /// - [`LlmProvider::Gemini`]: resolves AI Studio / Vertex Gemini action URLs and sends `x-goog-api-key`.
@@ -112,8 +112,8 @@ impl LlmClient {
         api_key: SecretString,
     ) -> Result<Self, LlmError> {
         let codec = builtin_codec(provider)?;
-        let transport = JsonTransport::new(
-            TransportConfig::default()
+        let transport = HttpClient::new(
+            HttpClientConfig::default()
                 .with_first_byte_timeout(DEFAULT_LLM_TIMEOUT)
                 .with_total_wall_timeout(DEFAULT_LLM_TIMEOUT)
                 .with_max_response_bytes(DEFAULT_MAX_RESPONSE_BYTES),
@@ -121,13 +121,13 @@ impl LlmClient {
         Self::with_codec(codec, base_url, api_key, transport)
     }
 
-    /// Constructs an [`LlmClient`] with a built-in [`LlmProvider`] and custom [`JsonTransport`]
-    /// (such as `JsonTransport::from_router` with the `router` feature enabled).
+    /// Constructs an [`LlmClient`] with a built-in [`LlmProvider`] and custom [`HttpClient`]
+    /// (such as `svrkit_testing::http_client_from_router` in tests).
     pub fn with_transport(
         provider: LlmProvider,
         base_url: impl AsRef<str>,
         api_key: SecretString,
-        transport: JsonTransport,
+        transport: HttpClient,
     ) -> Result<Self, LlmError> {
         let codec = builtin_codec(provider)?;
         Self::with_codec(codec, base_url, api_key, transport)
@@ -138,7 +138,7 @@ impl LlmClient {
         codec: Arc<dyn LlmWireCodec>,
         base_url: impl AsRef<str>,
         api_key: SecretString,
-        transport: JsonTransport,
+        transport: HttpClient,
     ) -> Result<Self, LlmError> {
         let clean_base =
             HttpBaseUrl::parse(base_url.as_ref().trim()).map_err(ProtocolError::from)?;
@@ -150,10 +150,10 @@ impl LlmClient {
             base_url: clean_base,
             endpoint_url,
             api_key,
-            timeout: cfg.total_wall_timeout,
-            first_byte_timeout: Some(cfg.first_byte_timeout),
-            chunk_idle_timeout: Some(cfg.chunk_idle_timeout),
-            max_response_bytes: cfg.max_response_bytes,
+            timeout: cfg.total_wall_timeout(),
+            first_byte_timeout: Some(cfg.first_byte_timeout()),
+            chunk_idle_timeout: Some(cfg.chunk_idle_timeout()),
+            max_response_bytes: cfg.max_response_bytes(),
         })
     }
 
@@ -198,9 +198,9 @@ impl LlmClient {
         self.codec.provider_name()
     }
 
-    /// Returns a reference to the underlying [`JsonTransport`].
+    /// Returns a reference to the underlying [`HttpClient`].
     #[must_use]
-    pub const fn transport(&self) -> &JsonTransport {
+    pub const fn transport(&self) -> &HttpClient {
         &self.transport
     }
 
@@ -371,7 +371,7 @@ mod tests {
     use axum::routing::post;
     use bytes::Bytes;
     use serde_json::{Value, json};
-    use svrkit_http_client::TransportConfig;
+    use svrkit_http_client::HttpClientConfig;
     use tokio::sync::mpsc;
 
     use super::*;
@@ -459,7 +459,8 @@ mod tests {
             }),
         );
 
-        let transport = JsonTransport::from_router(TransportConfig::default(), router);
+        let transport =
+            svrkit_testing::http_client_from_router(HttpClientConfig::default(), router);
         let client = LlmClient::with_transport(
             LlmProvider::OpenAiChat,
             "https://api.example.com/v1",
@@ -490,7 +491,8 @@ mod tests {
             }),
         );
 
-        let transport = JsonTransport::from_router(TransportConfig::default(), router);
+        let transport =
+            svrkit_testing::http_client_from_router(HttpClientConfig::default(), router);
         let client = LlmClient::with_transport(
             LlmProvider::OpenAiChat,
             "https://api.example.com/v1",
@@ -519,7 +521,8 @@ mod tests {
             post(move || async move { (StatusCode::TOO_MANY_REQUESTS, secret_body) }),
         );
 
-        let transport = JsonTransport::from_router(TransportConfig::default(), err_router);
+        let transport =
+            svrkit_testing::http_client_from_router(HttpClientConfig::default(), err_router);
         let client = LlmClient::with_transport(
             LlmProvider::OpenAiChat,
             "https://api.example.com/v1",
@@ -544,7 +547,8 @@ mod tests {
                 "{}"
             }),
         );
-        let fast_transport = JsonTransport::from_router(TransportConfig::default(), slow_router);
+        let fast_transport =
+            svrkit_testing::http_client_from_router(HttpClientConfig::default(), slow_router);
         let fast_client = LlmClient::with_transport(
             LlmProvider::OpenAiChat,
             "https://api.example.com/v1",
@@ -598,7 +602,7 @@ mod tests {
             }),
         );
         let openai_transport =
-            JsonTransport::from_router(TransportConfig::default(), openai_router);
+            svrkit_testing::http_client_from_router(HttpClientConfig::default(), openai_router);
 
         let openai_client = LlmClient::with_transport(
             LlmProvider::OpenAiChat,
@@ -700,7 +704,7 @@ mod tests {
                 }),
             );
         let gemini_transport =
-            JsonTransport::from_router(TransportConfig::default(), gemini_router);
+            svrkit_testing::http_client_from_router(HttpClientConfig::default(), gemini_router);
 
         let gemini_client = LlmClient::with_transport(
             LlmProvider::Gemini,
@@ -819,7 +823,8 @@ mod tests {
             }),
         );
 
-        let transport = JsonTransport::from_router(TransportConfig::default(), router);
+        let transport =
+            svrkit_testing::http_client_from_router(HttpClientConfig::default(), router);
         let client = LlmClient::with_codec(
             Arc::new(EchoCodec),
             "https://custom.example.com",
@@ -862,7 +867,8 @@ mod tests {
                 )
             }),
         );
-        let transport = JsonTransport::from_router(TransportConfig::default(), router);
+        let transport =
+            svrkit_testing::http_client_from_router(HttpClientConfig::default(), router);
 
         let client = LlmClient::with_transport(
             LlmProvider::OpenAiChat,
@@ -927,7 +933,8 @@ mod tests {
             }),
         );
 
-        let transport = JsonTransport::from_router(TransportConfig::default(), router);
+        let transport =
+            svrkit_testing::http_client_from_router(HttpClientConfig::default(), router);
         let client = LlmClient::with_transport(
             LlmProvider::Gemini,
             "https://generativelanguage.googleapis.com",

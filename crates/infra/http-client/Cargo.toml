@@ -3,7 +3,7 @@ name = "svrkit-http-client"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Outbound bounded HTTP/JSON transport, strict syntactic URL hygiene, and HTTP retry classification for svrkit"
+description = "Outbound bounded HTTP/JSON client, DNS-rebinding & redirect guards, and HTTP retry classification for svrkit"
 
 [package.metadata.svrkit]
 role = "infra"
@@ -13,12 +13,10 @@ pure_modules = ["retry"]
 [features]
 default = []
 oidc = ["dep:oauth2"]
-router = ["dep:axum", "dep:http-body-util", "dep:tower"]
 
 [dependencies]
-axum = { workspace = true, optional = true }
 bytes.workspace = true
-http-body-util = { workspace = true, optional = true }
+http.workspace = true
 oauth2 = { workspace = true, optional = true }
 reqwest.workspace = true
 rustls.workspace = true
@@ -29,12 +27,10 @@ svrkit-http.workspace = true
 svrkit-runtime = { workspace = true, features = ["tokio"] }
 thiserror.workspace = true
 tokio.workspace = true
-tower = { workspace = true, optional = true, features = ["util"] }
 url.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
-futures-core.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

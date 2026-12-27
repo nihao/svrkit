@@ -113,7 +113,7 @@ async fn server_runs_after_drain_before_supervisor_join_all() {
                             if let Ok(mut log) = events_hook.lock() {
                                 log.push("after_drain");
                             }
-                            hook_done_signal.notify_waiters();
+                            hook_done_signal.notify_one();
                         }),
                     )
                 },

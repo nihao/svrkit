@@ -29,7 +29,7 @@ svrkit-runtime = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum.workspace = true
-svrkit-http-client = { workspace = true, features = ["router"] }
+svrkit-testing.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]

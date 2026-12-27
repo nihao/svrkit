@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use svrkit_core::SecretString;
-use svrkit_http_client::{HttpBaseUrl, JsonTransport, RequestOptions};
+use svrkit_http_client::{HttpBaseUrl, HttpClient, RequestOptions};
 
 use crate::OutboundUrlPolicy;
 use crate::message::{
@@ -115,7 +115,7 @@ impl EmailApiCodec for PostmarkEmailCodec {
 /// Outbound HTTP Email channel parameterized by any [`EmailApiCodec`].
 #[derive(Clone)]
 pub struct HttpEmailChannel {
-    transport: JsonTransport,
+    transport: HttpClient,
     endpoint: HttpBaseUrl,
     policy: OutboundUrlPolicy,
     from: String,
@@ -126,7 +126,7 @@ pub struct HttpEmailChannel {
 impl HttpEmailChannel {
     /// Constructs a policy-checked HTTP email channel using `codec`.
     pub fn new(
-        transport: JsonTransport,
+        transport: HttpClient,
         endpoint: HttpBaseUrl,
         policy: OutboundUrlPolicy,
         from: impl Into<String>,
@@ -154,7 +154,7 @@ impl HttpEmailChannel {
 
     /// Convenience constructor for the built-in [`ResendEmailCodec`].
     pub fn resend(
-        transport: JsonTransport,
+        transport: HttpClient,
         endpoint: HttpBaseUrl,
         policy: OutboundUrlPolicy,
         from: impl Into<String>,
@@ -172,7 +172,7 @@ impl HttpEmailChannel {
 
     /// Convenience constructor for the built-in [`PostmarkEmailCodec`].
     pub fn postmark(
-        transport: JsonTransport,
+        transport: HttpClient,
         endpoint: HttpBaseUrl,
         policy: OutboundUrlPolicy,
         from: impl Into<String>,
@@ -229,7 +229,7 @@ mod tests {
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::post;
     use svrkit_core::EpochMs;
-    use svrkit_http_client::TransportConfig;
+    use svrkit_http_client::HttpClientConfig;
 
     use super::*;
 
@@ -249,7 +249,7 @@ mod tests {
             ),
         );
 
-        let transport = JsonTransport::from_router(TransportConfig::default(), app);
+        let transport = svrkit_testing::http_client_from_router(HttpClientConfig::default(), app);
         let endpoint = HttpBaseUrl::parse("https://api.resend.com/emails").expect("url");
         let policy = OutboundUrlPolicy::default().allow_host("api.resend.com");
         let channel = HttpEmailChannel::new(

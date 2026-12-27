@@ -1,4 +1,4 @@
-//! Transport configuration, per-request options, HTTP methods, and sanitized error types.
+//! HTTP client configuration, per-request options, and sanitized error types.
 
 use std::fmt;
 use std::time::Duration;
@@ -17,32 +17,65 @@ pub const DEFAULT_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_TOTAL_WALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default upper bound on total response body bytes (`4 MiB`).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Default maximum HTTP redirects followed automatically (`0`, disabled).
+pub const DEFAULT_MAX_REDIRECTS: usize = 0;
 
-/// Configuration for [`super::JsonTransport`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TransportConfig {
-    pub first_byte_timeout: Duration,
-    pub chunk_idle_timeout: Duration,
-    pub total_wall_timeout: Duration,
-    pub max_response_bytes: usize,
-    pub no_proxy: bool,
-    pub outbound_policy: Option<OutboundUrlPolicy>,
+/// Encapsulated configuration for [`super::HttpClient`].
+///
+/// Secure defaults:
+/// - `no_proxy = true` so ambient `HTTP_PROXY`/`HTTPS_PROXY` environment variables cannot
+///   silently hijack server egress unless explicitly opted in.
+/// - `max_redirects = 0` (redirects disabled unless explicitly bounded).
+#[derive(Clone, PartialEq, Eq)]
+pub struct HttpClientConfig {
+    first_byte_timeout: Duration,
+    chunk_idle_timeout: Duration,
+    total_wall_timeout: Duration,
+    max_response_bytes: usize,
+    no_proxy: bool,
+    max_redirects: usize,
+    outbound_policy: Option<OutboundUrlPolicy>,
+    root_ca_pems: Vec<Vec<u8>>,
 }
 
-impl Default for TransportConfig {
+impl fmt::Debug for HttpClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpClientConfig")
+            .field("first_byte_timeout", &self.first_byte_timeout)
+            .field("chunk_idle_timeout", &self.chunk_idle_timeout)
+            .field("total_wall_timeout", &self.total_wall_timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("no_proxy", &self.no_proxy)
+            .field("max_redirects", &self.max_redirects)
+            .field("has_outbound_policy", &self.outbound_policy.is_some())
+            .field("root_ca_pem_count", &self.root_ca_pems.len())
+            .finish()
+    }
+}
+
+impl Default for HttpClientConfig {
     fn default() -> Self {
         Self {
             first_byte_timeout: DEFAULT_FIRST_BYTE_TIMEOUT,
             chunk_idle_timeout: DEFAULT_CHUNK_IDLE_TIMEOUT,
             total_wall_timeout: DEFAULT_TOTAL_WALL_TIMEOUT,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-            no_proxy: false,
+            no_proxy: true,
+            max_redirects: DEFAULT_MAX_REDIRECTS,
             outbound_policy: None,
+            root_ca_pems: Vec::new(),
         }
     }
 }
 
-impl TransportConfig {
+impl HttpClientConfig {
+    /// Creates an [`HttpClientConfig`] with secure defaults (`no_proxy = true`,
+    /// `max_redirects = 0`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// Sets the timeout waiting for response status and headers (first byte).
     #[must_use]
     pub const fn with_first_byte_timeout(mut self, timeout: Duration) -> Self {
@@ -71,18 +104,84 @@ impl TransportConfig {
         self
     }
 
-    /// Disables system/environment HTTP proxy resolution on the underlying `reqwest` client.
+    /// Controls whether system/environment HTTP proxy discovery is disabled (default: `true`).
     #[must_use]
     pub const fn with_no_proxy(mut self, no_proxy: bool) -> Self {
         self.no_proxy = no_proxy;
         self
     }
 
-    /// Attaches an [`OutboundUrlPolicy`] enforced on every outbound request prior to network I/O.
+    /// Configures a bounded maximum number of HTTP redirects to follow (default: `0`, disabled).
+    ///
+    /// When `max_redirects > 0`, every hop is re-validated through [`OutboundUrlPolicy`],
+    /// `https -> http` downgrades are blocked, and cross-origin redirects never leak credentials.
+    #[must_use]
+    pub const fn with_max_redirects(mut self, max_redirects: usize) -> Self {
+        self.max_redirects = max_redirects;
+        self
+    }
+
+    /// Attaches an [`OutboundUrlPolicy`] enforced on every outbound request, redirect hop, and
+    /// post-DNS resolved socket IP prior to network I/O.
     #[must_use]
     pub fn with_outbound_policy(mut self, policy: OutboundUrlPolicy) -> Self {
         self.outbound_policy = Some(policy);
         self
+    }
+
+    /// Appends a PEM-encoded custom root CA certificate trusted in addition to `webpki-roots`.
+    #[must_use]
+    pub fn with_root_ca_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
+        self.root_ca_pems.push(pem.into());
+        self
+    }
+
+    /// Returns the first-byte timeout.
+    #[must_use]
+    pub const fn first_byte_timeout(&self) -> Duration {
+        self.first_byte_timeout
+    }
+
+    /// Returns the chunk idle timeout.
+    #[must_use]
+    pub const fn chunk_idle_timeout(&self) -> Duration {
+        self.chunk_idle_timeout
+    }
+
+    /// Returns the total end-to-end wall timeout.
+    #[must_use]
+    pub const fn total_wall_timeout(&self) -> Duration {
+        self.total_wall_timeout
+    }
+
+    /// Returns the maximum allowed response body size in bytes.
+    #[must_use]
+    pub const fn max_response_bytes(&self) -> usize {
+        self.max_response_bytes
+    }
+
+    /// Returns whether ambient proxy environment variables are ignored.
+    #[must_use]
+    pub const fn no_proxy(&self) -> bool {
+        self.no_proxy
+    }
+
+    /// Returns the maximum number of HTTP redirects followed (`0` means disabled).
+    #[must_use]
+    pub const fn max_redirects(&self) -> usize {
+        self.max_redirects
+    }
+
+    /// Returns the configured [`OutboundUrlPolicy`], if any.
+    #[must_use]
+    pub const fn outbound_policy(&self) -> Option<&OutboundUrlPolicy> {
+        self.outbound_policy.as_ref()
+    }
+
+    /// Returns the configured custom root CA PEM bundles.
+    #[must_use]
+    pub fn root_ca_pems(&self) -> &[Vec<u8>] {
+        &self.root_ca_pems
     }
 }
 
@@ -97,7 +196,7 @@ pub enum TransportFailureKind {
     Body,
     Decode,
     Request,
-    Router,
+    Exchange,
     Other,
 }
 
@@ -110,14 +209,14 @@ impl fmt::Display for TransportFailureKind {
             Self::Body => "response body stream failed",
             Self::Decode => "response body decode failed",
             Self::Request => "request dispatch failed",
-            Self::Router => "in-memory router failed",
+            Self::Exchange => "custom outbound exchange failed",
             Self::Other => "transport error",
         };
         f.write_str(label)
     }
 }
 
-/// Errors returned by [`super::JsonTransport`] and [`super::StreamResponse`].
+/// Errors returned by [`super::HttpClient`] and [`super::StreamResponse`].
 ///
 /// Both `Display` and `Debug` are structurally guaranteed never to echo credentials, raw URLs,
 /// sensitive query parameters, or raw upstream response bodies.
@@ -219,16 +318,6 @@ impl From<TransportError> for ApplicationError {
     }
 }
 
-/// HTTP method supported by [`super::JsonTransport`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HttpMethod {
-    Get,
-    Post,
-    Put,
-    Patch,
-    Delete,
-}
-
 /// Per-request headers, credentials, query pairs, cancellation token, and budget overrides.
 #[derive(Clone, Default)]
 pub struct RequestOptions {
@@ -279,7 +368,7 @@ impl fmt::Debug for RequestOptions {
 }
 
 impl RequestOptions {
-    /// Creates default options inheriting budgets from [`TransportConfig`].
+    /// Creates default options inheriting budgets from [`HttpClientConfig`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -350,6 +439,26 @@ impl RequestOptions {
         self.max_response_bytes = Some(max_bytes);
         self
     }
+
+    /// Returns `true` when this request carries custom credential headers that `reqwest` does not
+    /// strip automatically on cross-origin redirects (such as `x-api-key` or `x-goog-api-key`).
+    pub(crate) fn has_custom_credential_headers(&self) -> bool {
+        let is_reqwest_auto_stripped = |name: &str| {
+            name.eq_ignore_ascii_case("authorization")
+                || name.eq_ignore_ascii_case("proxy-authorization")
+                || name.eq_ignore_ascii_case("cookie")
+                || name.eq_ignore_ascii_case("cookie2")
+                || name.eq_ignore_ascii_case("www-authenticate")
+        };
+
+        self.secret_headers
+            .iter()
+            .any(|(k, _)| !is_reqwest_auto_stripped(k))
+            || self
+                .headers
+                .iter()
+                .any(|(k, _)| is_sensitive_header_name(k) && !is_reqwest_auto_stripped(k))
+    }
 }
 
 pub(crate) fn has_header(
@@ -361,14 +470,6 @@ pub(crate) fn has_header(
         || secret_headers
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case(name))
-}
-
-#[cfg(feature = "router")]
-pub(crate) fn parse_content_length_header(headers: &[(String, String)]) -> Option<u64> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
 }
 
 pub(crate) fn is_sensitive_header_name(name: &str) -> bool {

@@ -6,7 +6,7 @@
 //!   + [`ChannelRouter`].
 //! - **Optional HTTP providers** (`http` feature): [`WebhookChannel`], [`ImWebhookChannel`]
 //!   (Slack / Feishu / WeCom / DingTalk), and [`HttpEmailChannel`] (pluggable [`EmailApiCodec`]
-//!   with built-in Resend and Postmark codecs) over `svrkit-http-client::JsonTransport`.
+//!   with built-in Resend and Postmark codecs) over `svrkit-http-client::HttpClient`.
 
 mod message;
 pub mod port;

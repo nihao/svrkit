@@ -1,21 +1,28 @@
-//! Bounded HTTP/JSON transport dispatch (`reqwest` and optional in-memory `axum::Router`).
+//! Bounded HTTP/JSON client dispatch (`reqwest` with DNS-rebinding/redirect hardening and
+//! transport-agnostic [`OutboundExchange`] adapters).
 
 use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
+use http::Method;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use svrkit_runtime::cancel::CancellationToken;
 
 use crate::url::HttpBaseUrl;
 
+#[cfg(test)]
+use super::client::build_hardened_reqwest_client_with_resolver;
 use super::client::{HardenedClientConfig, build_hardened_reqwest_client, classify_reqwest_error};
-use super::config::{HttpMethod, RequestOptions, TransportConfig, TransportError, has_header};
-#[cfg(feature = "router")]
-use super::config::{TransportFailureKind, parse_content_length_header};
-use super::stream::{RawChunkSource, RawResponseHead, StreamResponse, wait_for_cancel};
+use super::config::{
+    HttpClientConfig, RequestOptions, TransportError, has_header, is_sensitive_header_name,
+};
+use super::stream::{
+    OutboundExchange, RawChunkSource, RawResponseHead, StreamResponse, wait_for_cancel,
+};
 
-/// Bounded raw HTTP response returned by [`JsonTransport::send_raw`].
+/// Bounded raw HTTP response returned by [`HttpClient::send_raw`].
 ///
 /// Covers all received HTTP status codes (including non-2xx) so signed gateway adapters can
 /// inspect provider error codes and verify response signature headers over exact body bytes.
@@ -79,84 +86,112 @@ impl RawHttpResponse {
 
 #[derive(Clone)]
 enum TransportBackend {
-    Reqwest(reqwest::Client),
-    #[cfg(feature = "router")]
-    Router(axum::Router),
+    Reqwest {
+        client: reqwest::Client,
+        /// Lazily initialized same-origin-only redirect client used only when `max_redirects > 0`
+        /// AND a request carries custom non-standard credential headers (e.g. `x-api-key`) that
+        /// `reqwest` does not automatically strip on cross-origin redirects.
+        same_origin_client: Arc<OnceLock<reqwest::Client>>,
+    },
+    Exchange(Arc<dyn OutboundExchange>),
 }
 
-/// Bounded HTTP/JSON transport supporting real `reqwest` 0.13 (local `rustls` ring + `webpki-roots`)
-/// and optional zero-port `axum::Router` dispatch (`from_router`, behind the `router` feature).
+/// Hardened bounded outbound HTTP/JSON client backed by local `rustls` (`ring` + `webpki-roots`),
+/// post-DNS socket IP verification (DNS-rebinding defense), per-hop redirect validation, 3-tier
+/// timeouts, and transport-agnostic [`OutboundExchange`] hooks.
 #[derive(Clone)]
-pub struct JsonTransport {
+pub struct HttpClient {
     backend: TransportBackend,
-    config: TransportConfig,
+    config: HttpClientConfig,
 }
 
-impl fmt::Debug for JsonTransport {
+impl fmt::Debug for HttpClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let backend_name = match &self.backend {
-            TransportBackend::Reqwest(_) => "reqwest",
-            #[cfg(feature = "router")]
-            TransportBackend::Router(_) => "router",
+            TransportBackend::Reqwest { .. } => "reqwest",
+            TransportBackend::Exchange(_) => "exchange",
         };
-        f.debug_struct("JsonTransport")
+        f.debug_struct("HttpClient")
             .field("backend", &backend_name)
             .field("config", &self.config)
             .finish()
     }
 }
 
-impl JsonTransport {
-    /// Builds a real `reqwest` 0.13 transport using an explicit local `rustls` `ring`
-    /// `CryptoProvider` and Mozilla `webpki-roots` trust anchors.
-    ///
-    /// Never installs a process-global `CryptoProvider`, disables HTTP redirects and automatic
-    /// retries, and honors `config.no_proxy`.
-    pub fn new(config: TransportConfig) -> Result<Self, TransportError> {
-        let client_cfg = HardenedClientConfig::new().with_no_proxy(config.no_proxy);
+fn hardened_config_from_http_config(
+    config: &HttpClientConfig,
+    same_origin_only: bool,
+) -> HardenedClientConfig {
+    let mut cfg = HardenedClientConfig::new()
+        .with_no_proxy(config.no_proxy())
+        .with_max_redirects(config.max_redirects())
+        .with_same_origin_redirects_only(same_origin_only);
+    if let Some(policy) = config.outbound_policy() {
+        cfg = cfg.with_outbound_policy(policy.clone());
+    }
+    for pem in config.root_ca_pems() {
+        cfg = cfg.with_root_ca_pem(pem.clone());
+    }
+    cfg
+}
+
+impl HttpClient {
+    /// Builds a hardened `reqwest` 0.13 [`HttpClient`] using an explicit local `rustls` `ring`
+    /// `CryptoProvider`, Mozilla `webpki-roots` trust anchors (+ optional custom root CA PEMs),
+    /// post-DNS IP verification against `outbound_policy`, and bounded redirect guards.
+    pub fn new(config: HttpClientConfig) -> Result<Self, TransportError> {
+        let client_cfg = hardened_config_from_http_config(&config, false);
         let client = build_hardened_reqwest_client(&client_cfg)?;
         Ok(Self {
-            backend: TransportBackend::Reqwest(client),
+            backend: TransportBackend::Reqwest {
+                client,
+                same_origin_client: Arc::new(OnceLock::new()),
+            },
             config,
         })
     }
 
-    /// Builds a real `reqwest` 0.13 transport with [`TransportConfig::default`].
+    /// Builds a hardened [`HttpClient`] with [`HttpClientConfig::default`] (`no_proxy = true`,
+    /// redirects disabled).
     pub fn with_defaults() -> Result<Self, TransportError> {
-        Self::new(TransportConfig::default())
+        Self::new(HttpClientConfig::default())
     }
 
-    /// Builds a zero-port in-memory transport dispatching directly into an [`axum::Router`].
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-    /// use axum::Json;
-    /// use axum::routing::get;
-    /// use serde_json::{Value, json};
-    /// use svrkit_http_client::{HttpBaseUrl, JsonTransport, RequestOptions, TransportConfig};
-    ///
-    /// let app = axum::Router::new().route("/v1/health", get(|| async { Json(json!({ "ok": true })) }));
-    /// let transport = JsonTransport::from_router(TransportConfig::default(), app);
-    ///
-    /// let url = HttpBaseUrl::parse("https://api.example.com/v1/health").unwrap();
-    /// let body: Value = transport.get(&url, &RequestOptions::new()).await.unwrap();
-    /// assert_eq!(body["ok"], true);
-    /// # });
-    /// ```
-    #[cfg(feature = "router")]
+    /// Builds an [`HttpClient`] backed by a custom [`OutboundExchange`] implementation
+    /// (such as `svrkit_testing::http_client_from_router` for zero-port in-memory testing).
     #[must_use]
-    pub fn from_router(config: TransportConfig, router: axum::Router) -> Self {
+    pub fn from_exchange<E>(config: HttpClientConfig, exchange: E) -> Self
+    where
+        E: OutboundExchange + 'static,
+    {
         Self {
-            backend: TransportBackend::Router(router),
+            backend: TransportBackend::Exchange(Arc::new(exchange)),
             config,
         }
     }
 
-    /// Returns the transport's default configuration.
+    #[cfg(test)]
+    pub(crate) fn with_dns_resolver<R>(
+        config: HttpClientConfig,
+        inner_resolver: R,
+    ) -> Result<Self, TransportError>
+    where
+        R: reqwest::dns::Resolve + 'static,
+    {
+        let client_cfg = hardened_config_from_http_config(&config, false);
+        let client = build_hardened_reqwest_client_with_resolver(&client_cfg, inner_resolver)?;
+        Ok(Self {
+            backend: TransportBackend::Reqwest {
+                client,
+                same_origin_client: Arc::new(OnceLock::new()),
+            },
+            config,
+        })
+    }
+
+    /// Returns the client's default configuration.
     #[must_use]
-    pub const fn config(&self) -> &TransportConfig {
+    pub const fn config(&self) -> &HttpClientConfig {
         &self.config
     }
 
@@ -166,9 +201,7 @@ impl JsonTransport {
         url: &HttpBaseUrl,
         options: &RequestOptions,
     ) -> Result<T, TransportError> {
-        let stream = self
-            .dispatch(HttpMethod::Get, url, None, options, true)
-            .await?;
+        let stream = self.dispatch(Method::GET, url, None, options, true).await?;
         stream.into_json().await
     }
 
@@ -178,9 +211,7 @@ impl JsonTransport {
         url: &HttpBaseUrl,
         options: &RequestOptions,
     ) -> Result<String, TransportError> {
-        let stream = self
-            .dispatch(HttpMethod::Get, url, None, options, true)
-            .await?;
+        let stream = self.dispatch(Method::GET, url, None, options, true).await?;
         stream.into_string().await
     }
 
@@ -193,13 +224,7 @@ impl JsonTransport {
     ) -> Result<T, TransportError> {
         let payload = serde_json::to_vec(body).map_err(|_| TransportError::RequestSerialization)?;
         let stream = self
-            .dispatch(
-                HttpMethod::Post,
-                url,
-                Some(Bytes::from(payload)),
-                options,
-                true,
-            )
+            .dispatch(Method::POST, url, Some(Bytes::from(payload)), options, true)
             .await?;
         stream.into_json().await
     }
@@ -213,13 +238,7 @@ impl JsonTransport {
     ) -> Result<String, TransportError> {
         let payload = serde_json::to_vec(body).map_err(|_| TransportError::RequestSerialization)?;
         let stream = self
-            .dispatch(
-                HttpMethod::Post,
-                url,
-                Some(Bytes::from(payload)),
-                options,
-                true,
-            )
+            .dispatch(Method::POST, url, Some(Bytes::from(payload)), options, true)
             .await?;
         stream.into_string().await
     }
@@ -236,14 +255,8 @@ impl JsonTransport {
         options: &RequestOptions,
     ) -> Result<StreamResponse, TransportError> {
         let payload = serde_json::to_vec(body).map_err(|_| TransportError::RequestSerialization)?;
-        self.dispatch(
-            HttpMethod::Post,
-            url,
-            Some(Bytes::from(payload)),
-            options,
-            true,
-        )
-        .await
+        self.dispatch(Method::POST, url, Some(Bytes::from(payload)), options, true)
+            .await
     }
 
     /// Sends an HTTP `PUT` request with a JSON body and deserializes a bounded JSON response.
@@ -255,13 +268,7 @@ impl JsonTransport {
     ) -> Result<T, TransportError> {
         let payload = serde_json::to_vec(body).map_err(|_| TransportError::RequestSerialization)?;
         let stream = self
-            .dispatch(
-                HttpMethod::Put,
-                url,
-                Some(Bytes::from(payload)),
-                options,
-                true,
-            )
+            .dispatch(Method::PUT, url, Some(Bytes::from(payload)), options, true)
             .await?;
         stream.into_json().await
     }
@@ -276,7 +283,7 @@ impl JsonTransport {
         let payload = serde_json::to_vec(body).map_err(|_| TransportError::RequestSerialization)?;
         let stream = self
             .dispatch(
-                HttpMethod::Patch,
+                Method::PATCH,
                 url,
                 Some(Bytes::from(payload)),
                 options,
@@ -293,7 +300,7 @@ impl JsonTransport {
         options: &RequestOptions,
     ) -> Result<String, TransportError> {
         let stream = self
-            .dispatch(HttpMethod::Delete, url, None, options, true)
+            .dispatch(Method::DELETE, url, None, options, true)
             .await?;
         stream.into_string().await
     }
@@ -305,7 +312,7 @@ impl JsonTransport {
         options: &RequestOptions,
     ) -> Result<T, TransportError> {
         let stream = self
-            .dispatch(HttpMethod::Delete, url, None, options, true)
+            .dispatch(Method::DELETE, url, None, options, true)
             .await?;
         stream.into_json().await
     }
@@ -321,7 +328,7 @@ impl JsonTransport {
     ) -> Result<StreamResponse, TransportError> {
         let payload = serde_json::to_vec(body).map_err(|_| TransportError::RequestSerialization)?;
         self.dispatch(
-            HttpMethod::Post,
+            Method::POST,
             url,
             Some(Bytes::from(payload)),
             options,
@@ -337,7 +344,7 @@ impl JsonTransport {
     /// [`TransportError`].
     pub async fn send_raw(
         &self,
-        method: HttpMethod,
+        method: Method,
         url: &HttpBaseUrl,
         body: Option<Bytes>,
         options: &RequestOptions,
@@ -353,7 +360,7 @@ impl JsonTransport {
 
     async fn dispatch(
         &self,
-        method: HttpMethod,
+        method: Method,
         url: &HttpBaseUrl,
         body: Option<Bytes>,
         options: &RequestOptions,
@@ -363,7 +370,7 @@ impl JsonTransport {
         if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
             return Err(TransportError::Cancelled);
         }
-        if let Some(policy) = &self.config.outbound_policy
+        if let Some(policy) = self.config.outbound_policy()
             && let Err(err) = policy.check_url(url.as_str())
         {
             return Err(TransportError::from_outbound_policy_error(&err));
@@ -371,16 +378,16 @@ impl JsonTransport {
 
         let first_byte_timeout = options
             .first_byte_timeout
-            .unwrap_or(self.config.first_byte_timeout);
+            .unwrap_or_else(|| self.config.first_byte_timeout());
         let chunk_idle_timeout = options
             .chunk_idle_timeout
-            .unwrap_or(self.config.chunk_idle_timeout);
+            .unwrap_or_else(|| self.config.chunk_idle_timeout());
         let total_wall_timeout = options
             .total_wall_timeout
-            .unwrap_or(self.config.total_wall_timeout);
+            .unwrap_or_else(|| self.config.total_wall_timeout());
         let max_response_bytes = options
             .max_response_bytes
-            .unwrap_or(self.config.max_response_bytes);
+            .unwrap_or_else(|| self.config.max_response_bytes());
 
         let started_at = tokio::time::Instant::now();
         let wall_deadline = svrkit_runtime::checked_deadline(started_at, total_wall_timeout);
@@ -432,7 +439,7 @@ impl JsonTransport {
 
     async fn send_backend(
         &self,
-        method: HttpMethod,
+        method: Method,
         url: &HttpBaseUrl,
         body: Option<Bytes>,
         options: &RequestOptions,
@@ -441,9 +448,12 @@ impl JsonTransport {
             has_header(&options.headers, &options.secret_headers, "content-type");
         let has_accept = has_header(&options.headers, &options.secret_headers, "accept");
 
-        let default_ct =
-            (body.is_some() && !has_content_type).then_some(("content-type", "application/json"));
-        let default_accept = (!has_accept).then_some(("accept", "application/json"));
+        let default_ct = (body.is_some() && !has_content_type).then_some((
+            "content-type",
+            "application/json",
+            false,
+        ));
+        let default_accept = (!has_accept).then_some(("accept", "application/json", false));
         let all_headers = default_ct
             .into_iter()
             .chain(default_accept)
@@ -451,37 +461,51 @@ impl JsonTransport {
                 options
                     .headers
                     .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str())),
+                    .map(|(k, v)| (k.as_str(), v.as_str(), is_sensitive_header_name(k))),
             )
             .chain(
                 options
                     .secret_headers
                     .iter()
-                    .map(|(k, v)| (k.as_str(), v.expose_secret())),
+                    .map(|(k, v)| (k.as_str(), v.expose_secret(), true)),
             );
 
         match &self.backend {
-            TransportBackend::Reqwest(client) => {
-                let target_url = url.with_query_pairs(&options.query);
-                let mut req = match method {
-                    HttpMethod::Get => client.get(target_url),
-                    HttpMethod::Post => client.post(target_url),
-                    HttpMethod::Put => client.put(target_url),
-                    HttpMethod::Patch => client.patch(target_url),
-                    HttpMethod::Delete => client.delete(target_url),
-                };
+            TransportBackend::Reqwest {
+                client,
+                same_origin_client,
+            } => {
+                let effective_client =
+                    if self.config.max_redirects() > 0 && options.has_custom_credential_headers() {
+                        if let Some(existing) = same_origin_client.get() {
+                            existing
+                        } else {
+                            let cfg = hardened_config_from_http_config(&self.config, true);
+                            let built = build_hardened_reqwest_client(&cfg)?;
+                            let _ = same_origin_client.set(built);
+                            same_origin_client.get().unwrap_or(client)
+                        }
+                    } else {
+                        client
+                    };
 
-                for (name, value) in all_headers {
+                let target_url = url.with_query_pairs(&options.query);
+                let mut req = effective_client.request(method, target_url);
+
+                for (name, value, is_sensitive) in all_headers {
                     let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
                         .map_err(|_| TransportError::InvalidRequest {
                             reason: "invalid header name",
                         })?;
-                    let header_value =
+                    let mut header_value =
                         reqwest::header::HeaderValue::from_str(value).map_err(|_| {
                             TransportError::InvalidRequest {
                                 reason: "invalid header value",
                             }
                         })?;
+                    if is_sensitive {
+                        header_value.set_sensitive(true);
+                    }
                     req = req.header(header_name, header_value);
                 }
 
@@ -509,70 +533,52 @@ impl JsonTransport {
                     source: RawChunkSource::Reqwest(resp),
                 })
             }
-            #[cfg(feature = "router")]
-            TransportBackend::Router(router) => {
-                use tower::ServiceExt as _;
-
+            TransportBackend::Exchange(exchange) => {
                 let path_and_query = url.canonical_path_and_query(&options.query);
-                let uri: axum::http::Uri =
+                let uri: http::Uri =
                     path_and_query
                         .parse()
                         .map_err(|_| TransportError::InvalidRequest {
-                            reason: "invalid router request URI",
+                            reason: "invalid exchange request URI",
                         })?;
 
-                let mut builder = axum::http::Request::builder()
-                    .method(match method {
-                        HttpMethod::Get => axum::http::Method::GET,
-                        HttpMethod::Post => axum::http::Method::POST,
-                        HttpMethod::Put => axum::http::Method::PUT,
-                        HttpMethod::Patch => axum::http::Method::PATCH,
-                        HttpMethod::Delete => axum::http::Method::DELETE,
-                    })
-                    .uri(uri);
+                let mut builder = http::Request::builder().method(method).uri(uri);
 
                 if !has_header(&options.headers, &options.secret_headers, "host") {
                     let host_header = match url.port() {
                         Some(port) => format!("{}:{port}", url.host()),
                         None => url.host().to_owned(),
                     };
-                    builder = builder.header(axum::http::header::HOST, host_header);
+                    builder = builder.header(http::header::HOST, host_header);
                 }
 
-                for (name, value) in all_headers {
-                    let header_name = axum::http::header::HeaderName::from_bytes(name.as_bytes())
+                for (name, value, is_sensitive) in all_headers {
+                    let header_name = http::header::HeaderName::from_bytes(name.as_bytes())
                         .map_err(|_| TransportError::InvalidRequest {
-                        reason: "invalid header name",
-                    })?;
-                    let header_value =
-                        axum::http::header::HeaderValue::from_str(value).map_err(|_| {
+                            reason: "invalid header name",
+                        })?;
+                    let mut header_value =
+                        http::header::HeaderValue::from_str(value).map_err(|_| {
                             TransportError::InvalidRequest {
                                 reason: "invalid header value",
                             }
                         })?;
+                    if is_sensitive {
+                        header_value.set_sensitive(true);
+                    }
                     builder = builder.header(header_name, header_value);
                 }
 
-                let axum_body = match body {
-                    Some(bytes) => axum::body::Body::from(bytes),
-                    None => axum::body::Body::empty(),
-                };
-                let http_req =
-                    builder
-                        .body(axum_body)
-                        .map_err(|_| TransportError::InvalidRequest {
-                            reason: "failed to construct router request",
-                        })?;
-
-                let resp = router.clone().oneshot(http_req).await.map_err(|_| {
-                    TransportError::Transport {
-                        kind: TransportFailureKind::Router,
+                let http_req = builder.body(body.unwrap_or_default()).map_err(|_| {
+                    TransportError::InvalidRequest {
+                        reason: "failed to construct exchange request",
                     }
                 })?;
 
-                let status = resp.status().as_u16();
+                let resp = exchange.exchange(http_req).await?;
+                let status = resp.status.as_u16();
                 let headers: Vec<(String, String)> = resp
-                    .headers()
+                    .headers
                     .iter()
                     .filter_map(|(k, v)| {
                         v.to_str()
@@ -580,14 +586,18 @@ impl JsonTransport {
                             .map(|val| (k.as_str().to_owned(), val.to_owned()))
                     })
                     .collect();
-                let content_length = parse_content_length_header(&headers);
-                let body = resp.into_body();
+                let content_length = resp.content_length.or_else(|| {
+                    resp.headers
+                        .get(http::header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                });
 
                 Ok(RawResponseHead {
                     status,
                     headers,
                     content_length,
-                    source: RawChunkSource::Axum(body),
+                    source: RawChunkSource::Exchange(resp.body),
                 })
             }
         }

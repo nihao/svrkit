@@ -1,17 +1,94 @@
-//! Truly incremental bounded HTTP response streaming with 3-tier timeout and
-//! `CancellationToken` preemption.
+//! Truly incremental bounded HTTP response streaming and transport-agnostic
+//! [`OutboundExchange`] abstraction with 3-tier timeouts and `CancellationToken` preemption.
 
 use std::fmt;
 use std::time::Duration;
 
 use bytes::Bytes;
+use http::{HeaderMap, Request, Response, StatusCode};
 use serde::de::DeserializeOwned;
+use svrkit_core::BoxFuture;
 use svrkit_runtime::cancel::CancellationToken;
 
 use super::client::classify_reqwest_error;
 use super::config::TransportError;
-#[cfg(feature = "router")]
-use super::config::TransportFailureKind;
+
+/// Incremental body chunk stream returned by a custom [`OutboundExchange`].
+pub trait OutboundBodyStream: Send {
+    /// Reads the next chunk from the stream, or `Ok(None)` at EOF.
+    fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, TransportError>>;
+}
+
+pub(crate) enum ExchangeBody {
+    Buffered(Option<Bytes>),
+    Stream(Box<dyn OutboundBodyStream>),
+}
+
+/// Response head and body returned by a custom [`OutboundExchange`].
+pub struct ExchangeResponse {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: HeaderMap,
+    pub(crate) content_length: Option<u64>,
+    pub(crate) body: ExchangeBody,
+}
+
+impl fmt::Debug for ExchangeResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExchangeResponse")
+            .field("status", &self.status)
+            .field("header_count", &self.headers.len())
+            .field("content_length", &self.content_length)
+            .finish()
+    }
+}
+
+impl ExchangeResponse {
+    /// Constructs a buffered [`ExchangeResponse`] from a standard [`http::Response<Bytes>`].
+    #[must_use]
+    pub fn from_http(response: Response<Bytes>) -> Self {
+        let (parts, body) = response.into_parts();
+        let content_length = parts
+            .headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        Self {
+            status: parts.status,
+            headers: parts.headers,
+            content_length,
+            body: ExchangeBody::Buffered(if body.is_empty() { None } else { Some(body) }),
+        }
+    }
+
+    /// Constructs a streaming [`ExchangeResponse`] yielding incremental chunks from `stream`.
+    #[must_use]
+    pub fn streaming<S>(
+        status: StatusCode,
+        headers: HeaderMap,
+        content_length: Option<u64>,
+        stream: S,
+    ) -> Self
+    where
+        S: OutboundBodyStream + 'static,
+    {
+        Self {
+            status,
+            headers,
+            content_length,
+            body: ExchangeBody::Stream(Box::new(stream)),
+        }
+    }
+}
+
+/// Transport-agnostic outbound HTTP exchange hook for custom or in-memory test adapters
+/// (such as `svrkit_testing::http_client_from_router`).
+pub trait OutboundExchange: Send + Sync {
+    /// Dispatches an outbound [`http::Request<Bytes>`] and returns the response head + body stream.
+    fn exchange(
+        &self,
+        request: Request<Bytes>,
+    ) -> BoxFuture<'_, Result<ExchangeResponse, TransportError>>;
+}
 
 pub(crate) struct RawResponseHead {
     pub(crate) status: u16,
@@ -22,36 +99,15 @@ pub(crate) struct RawResponseHead {
 
 pub(crate) enum RawChunkSource {
     Reqwest(reqwest::Response),
-    #[cfg(feature = "router")]
-    Axum(axum::body::Body),
+    Exchange(ExchangeBody),
 }
 
 impl RawChunkSource {
     async fn next_raw_chunk(&mut self) -> Result<Option<Bytes>, TransportError> {
         match self {
             Self::Reqwest(resp) => resp.chunk().await.map_err(classify_reqwest_error),
-            #[cfg(feature = "router")]
-            Self::Axum(body) => {
-                use http_body_util::BodyExt as _;
-
-                loop {
-                    match body.frame().await {
-                        Some(Ok(frame)) => {
-                            if let Ok(data) = frame.into_data()
-                                && !data.is_empty()
-                            {
-                                return Ok(Some(data));
-                            }
-                        }
-                        Some(Err(_)) => {
-                            return Err(TransportError::Transport {
-                                kind: TransportFailureKind::Body,
-                            });
-                        }
-                        None => return Ok(None),
-                    }
-                }
-            }
+            Self::Exchange(ExchangeBody::Buffered(slot)) => Ok(slot.take()),
+            Self::Exchange(ExchangeBody::Stream(stream)) => stream.next_chunk().await,
         }
     }
 }

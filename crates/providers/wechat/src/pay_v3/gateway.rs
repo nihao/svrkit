@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use svrkit_core::{Clock as _, EpochMs, SecretString};
 use svrkit_http::{OutboundUrlError, WebhookHeaders};
 use svrkit_http_client::{
-    HttpBaseUrl, HttpMethod, JsonTransport, RawHttpResponse, RequestOptions, TransportError,
+    HttpBaseUrl, HttpClient, Method, RawHttpResponse, RequestOptions, TransportError,
 };
 use svrkit_payment::{
     ChargeCreated, CreateChargeRequest, CreateRefundRequest, GatewayError, NextAction,
@@ -41,7 +41,7 @@ struct WechatApiErrorBody {
 /// WeChat Pay v3 JSAPI / MiniProgram implementation of [`PaymentGateway`].
 ///
 /// Reuses `svrkit_http::OutboundUrlPolicy`, `HttpBaseUrl::canonical_path_and_query`, and
-/// `JsonTransport::send_raw` so request signing and wire dispatch share the exact canonical URL,
+/// `HttpClient::send_raw` so request signing and wire dispatch share the exact canonical URL,
 /// while timeouts/network drops during mutating calls map strictly to
 /// [`GatewayError::UnknownOutcome`].
 #[derive(Debug, Clone)]
@@ -50,7 +50,7 @@ pub struct WechatPayGateway {
     base_url: HttpBaseUrl,
     signer: WechatMerchantSigner,
     key_ring: WechatPlatformKeyRing,
-    transport: JsonTransport,
+    transport: HttpClient,
     clock: EpochClock,
 }
 
@@ -58,7 +58,7 @@ impl WechatPayGateway {
     /// Constructs a validated WeChat Pay v3 gateway adapter backed by `transport` and `clock`.
     pub fn new(
         config: WechatPayConfig,
-        transport: JsonTransport,
+        transport: HttpClient,
         clock: EpochClock,
     ) -> Result<Self, String> {
         if config.app_id.trim().is_empty()
@@ -134,7 +134,7 @@ impl WechatPayGateway {
 
     async fn send_signed(
         &self,
-        method: HttpMethod,
+        method: Method,
         path: &str,
         query: &[(String, String)],
         body_json: Option<&Value>,
@@ -161,7 +161,7 @@ impl WechatPayGateway {
         let now_ms = self.clock.now_ms();
         let ts_secs = now_ms.as_millis() / 1_000;
         let nonce = random_nonce_hex(16).map_err(crypto_to_gateway_error)?;
-        let method_str = http_method_str(method);
+        let method_str = method.as_str();
         let auth_header = self
             .signer
             .try_build_authorization_header(&WechatSigningRequest {
@@ -280,7 +280,7 @@ impl PaymentGateway for WechatPayGateway {
 
         let response = self
             .send_signed(
-                HttpMethod::Post,
+                Method::POST,
                 "/v3/pay/transactions/jsapi",
                 &[],
                 Some(&payload),
@@ -324,7 +324,7 @@ impl PaymentGateway for WechatPayGateway {
         let query = vec![("mchid".to_owned(), self.config.mch_id.clone())];
 
         let response = self
-            .send_signed(HttpMethod::Get, &path, &query, None, false)
+            .send_signed(Method::GET, &path, &query, None, false)
             .await?;
 
         let tx: WechatTransactionResource =
@@ -387,7 +387,7 @@ impl PaymentGateway for WechatPayGateway {
 
         let response = self
             .send_signed(
-                HttpMethod::Post,
+                Method::POST,
                 "/v3/refund/domestic/refunds",
                 &[],
                 Some(&payload),
@@ -422,7 +422,7 @@ impl PaymentGateway for WechatPayGateway {
         let path = format!("/v3/refund/domestic/refunds/{refund_no}");
 
         let response = self
-            .send_signed(HttpMethod::Get, &path, &[], None, false)
+            .send_signed(Method::GET, &path, &[], None, false)
             .await?;
 
         let rf: WechatRefundResource = response.json().map_err(|_| GatewayError::Transient {
@@ -442,16 +442,6 @@ impl PaymentGateway for WechatPayGateway {
             code: "WECHAT_INVALID_REFUND_STATE",
             detail,
         })
-    }
-}
-
-const fn http_method_str(method: HttpMethod) -> &'static str {
-    match method {
-        HttpMethod::Get => "GET",
-        HttpMethod::Post => "POST",
-        HttpMethod::Put => "PUT",
-        HttpMethod::Patch => "PATCH",
-        HttpMethod::Delete => "DELETE",
     }
 }
 

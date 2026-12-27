@@ -14,10 +14,14 @@ default = []
 
 [dependencies]
 axum.workspace = true
+http.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 serde.workspace = true
 svrkit-runtime = { workspace = true, features = ["tokio"] }
 thiserror.workspace = true
 tokio.workspace = true
+tower = { workspace = true, features = ["util"] }
 tracing.workspace = true
 
 [dev-dependencies]

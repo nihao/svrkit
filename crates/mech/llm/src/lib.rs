@@ -23,7 +23,7 @@
 //! use axum::routing::post;
 //! use serde_json::json;
 //! use svrkit_core::SecretString;
-//! use svrkit_http_client::{JsonTransport, TransportConfig};
+//! use svrkit_http_client::HttpClientConfig;
 //! use svrkit_llm::{ChatCompletionRequest, ChatMessage, LlmClient, LlmProvider};
 //!
 //! let router = axum::Router::new().route(
@@ -32,7 +32,7 @@
 //!         Json(json!({ "choices": [{ "message": { "content": "pong" } }] }))
 //!     }),
 //! );
-//! let transport = JsonTransport::from_router(TransportConfig::default(), router);
+//! let transport = svrkit_testing::http_client_from_router(HttpClientConfig::default(), router);
 //!
 //! let client = LlmClient::with_transport(
 //!     LlmProvider::OpenAiChat,

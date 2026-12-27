@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 use svrkit_core::{Clock as _, SecretString, is_valid_visible_token as is_valid_token};
-use svrkit_http_client::{HttpBaseUrl, JsonTransport, RequestOptions};
+use svrkit_http_client::{HttpBaseUrl, HttpClient, RequestOptions};
 use svrkit_runtime::EpochClock;
 
 use crate::OutboundUrlPolicy;
@@ -43,10 +43,10 @@ impl ImWebhookFormat {
     }
 }
 
-/// Outbound IM bot webhook channel backed by [`JsonTransport`] and [`OutboundUrlPolicy`].
+/// Outbound IM bot webhook channel backed by [`HttpClient`] and [`OutboundUrlPolicy`].
 #[derive(Clone)]
 pub struct ImWebhookChannel {
-    transport: JsonTransport,
+    transport: HttpClient,
     endpoint: HttpBaseUrl,
     policy: OutboundUrlPolicy,
     format: ImWebhookFormat,
@@ -56,7 +56,7 @@ pub struct ImWebhookChannel {
 impl ImWebhookChannel {
     /// Constructs a policy-checked IM webhook channel.
     pub fn new(
-        transport: JsonTransport,
+        transport: HttpClient,
         endpoint: HttpBaseUrl,
         policy: OutboundUrlPolicy,
         format: ImWebhookFormat,
@@ -345,7 +345,7 @@ mod tests {
     use axum::http::StatusCode;
     use axum::routing::post;
     use svrkit_core::EpochMs;
-    use svrkit_http_client::TransportConfig;
+    use svrkit_http_client::HttpClientConfig;
 
     use super::*;
 
@@ -374,7 +374,7 @@ mod tests {
             }),
         );
 
-        let transport = JsonTransport::from_router(TransportConfig::default(), app);
+        let transport = svrkit_testing::http_client_from_router(HttpClientConfig::default(), app);
         let endpoint = HttpBaseUrl::parse("https://open.feishu.cn/bot").expect("url");
         let policy = OutboundUrlPolicy::default().allow_host("open.feishu.cn");
         let channel = ImWebhookChannel::new(
@@ -422,7 +422,8 @@ mod tests {
                     )
                 }),
             );
-        let feishu_transport = JsonTransport::from_router(TransportConfig::default(), feishu_app);
+        let feishu_transport =
+            svrkit_testing::http_client_from_router(HttpClientConfig::default(), feishu_app);
         let feishu_policy = OutboundUrlPolicy::default().allow_host("open.feishu.cn");
 
         let feishu_auth = ImWebhookChannel::new(
@@ -470,7 +471,8 @@ mod tests {
                     )
                 }),
             );
-        let dt_transport = JsonTransport::from_router(TransportConfig::default(), dt_app);
+        let dt_transport =
+            svrkit_testing::http_client_from_router(HttpClientConfig::default(), dt_app);
         let dt_policy = OutboundUrlPolicy::default().allow_host("oapi.dingtalk.com");
 
         let dt_auth = ImWebhookChannel::new(
@@ -518,7 +520,8 @@ mod tests {
                     )
                 }),
             );
-        let wecom_transport = JsonTransport::from_router(TransportConfig::default(), wecom_app);
+        let wecom_transport =
+            svrkit_testing::http_client_from_router(HttpClientConfig::default(), wecom_app);
         let wecom_policy = OutboundUrlPolicy::default().allow_host("qyapi.weixin.qq.com");
 
         let wecom_auth = ImWebhookChannel::new(
@@ -549,7 +552,8 @@ mod tests {
                 "/fail",
                 post(|| async { (StatusCode::OK, r#"{"ok":false,"error":"ratelimited"}"#) }),
             );
-        let slack_transport = JsonTransport::from_router(TransportConfig::default(), slack_app);
+        let slack_transport =
+            svrkit_testing::http_client_from_router(HttpClientConfig::default(), slack_app);
         let slack_policy = OutboundUrlPolicy::default().allow_host("hooks.slack.com");
 
         let slack_ok = ImWebhookChannel::new(

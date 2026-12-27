@@ -1,5 +1,5 @@
 //! Async WeChat Mini Program OpenAPI & `jscode2session` HTTP client backed by
-//! `svrkit-http-client` (`JsonTransport` + `SingleflightTokenCache`).
+//! `svrkit-http-client` (`HttpClient` + `SingleflightTokenCache`).
 
 use std::fmt;
 use std::sync::{Arc, OnceLock};
@@ -8,8 +8,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use svrkit_core::{BoxFuture, SecretString};
 use svrkit_http_client::{
-    FetchedToken, HttpBaseUrl, JsonTransport, RequestOptions, SingleflightTokenCache,
-    TransportConfig, TransportError,
+    FetchedToken, HttpBaseUrl, HttpClient, HttpClientConfig, RequestOptions,
+    SingleflightTokenCache, TransportError,
 };
 use svrkit_runtime::EpochClock;
 
@@ -64,8 +64,8 @@ pub struct HttpWechatMiniAppClient {
     app_id: String,
     app_secret: Option<SecretString>,
     timeout: Duration,
-    transport_override: Option<JsonTransport>,
-    cached_transport: Arc<OnceLock<JsonTransport>>,
+    transport_override: Option<HttpClient>,
+    cached_transport: Arc<OnceLock<HttpClient>>,
     token_cache: SingleflightTokenCache,
 }
 
@@ -117,23 +117,23 @@ impl HttpWechatMiniAppClient {
         self
     }
 
-    /// Injects a custom [`JsonTransport`] (for example `JsonTransport::from_router` in tests or a
+    /// Injects a custom [`HttpClient`] (for example `svrkit_testing::http_client_from_router` in tests or a
     /// transport carrying a strict `OutboundUrlPolicy`).
     #[must_use]
-    pub fn with_transport(mut self, transport: JsonTransport) -> Self {
+    pub fn with_transport(mut self, transport: HttpClient) -> Self {
         self.transport_override = Some(transport);
         self
     }
 
-    fn build_transport(&self) -> Result<JsonTransport, WechatApiError> {
+    fn build_transport(&self) -> Result<HttpClient, WechatApiError> {
         if let Some(transport) = &self.transport_override {
             return Ok(transport.clone());
         }
         if let Some(cached) = self.cached_transport.get() {
             return Ok(cached.clone());
         }
-        let created = JsonTransport::new(
-            TransportConfig::default()
+        let created = HttpClient::new(
+            HttpClientConfig::default()
                 .with_first_byte_timeout(self.timeout)
                 .with_total_wall_timeout(self.timeout)
                 .with_max_response_bytes(MAX_WECHAT_RESPONSE_BYTES)

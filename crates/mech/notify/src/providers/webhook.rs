@@ -3,7 +3,7 @@
 use serde::Serialize;
 use svrkit_core::{Clock as _, SecretString};
 use svrkit_http::webhook::sign_hmac_webhook_payload;
-use svrkit_http_client::{HttpBaseUrl, JsonTransport, RequestOptions};
+use svrkit_http_client::{HttpBaseUrl, HttpClient, RequestOptions};
 use svrkit_runtime::EpochClock;
 
 use crate::OutboundUrlPolicy;
@@ -72,7 +72,7 @@ impl WebhookChannelConfig {
 /// (`X-Webhook-Timestamp` + `X-Webhook-Signature`) and `Idempotency-Key` forwarding.
 #[derive(Clone)]
 pub struct WebhookChannel {
-    transport: JsonTransport,
+    transport: HttpClient,
     config: WebhookChannelConfig,
 }
 
@@ -90,7 +90,7 @@ struct WebhookEnvelope<'a> {
 
 impl WebhookChannel {
     #[must_use]
-    pub const fn new(transport: JsonTransport, config: WebhookChannelConfig) -> Self {
+    pub const fn new(transport: HttpClient, config: WebhookChannelConfig) -> Self {
         Self { transport, config }
     }
 }
@@ -145,7 +145,7 @@ impl NotificationChannel for WebhookChannel {
         let resp = self
             .transport
             .send_raw(
-                svrkit_http_client::HttpMethod::Post,
+                svrkit_http_client::Method::POST,
                 &self.config.endpoint,
                 Some(payload_bytes.into()),
                 &opts,
@@ -172,7 +172,7 @@ mod tests {
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::post;
     use svrkit_core::{EpochMs, EpochSecs};
-    use svrkit_http_client::TransportConfig;
+    use svrkit_http_client::HttpClientConfig;
 
     use super::*;
     use svrkit_http::webhook::{
@@ -216,7 +216,7 @@ mod tests {
             }),
         );
 
-        let transport = JsonTransport::from_router(TransportConfig::default(), app);
+        let transport = svrkit_testing::http_client_from_router(HttpClientConfig::default(), app);
         let secret = SecretString::from_str_value("whsec_demo_secret");
         let url = HttpBaseUrl::parse("https://hooks.example.com/hook").expect("url");
         let policy = OutboundUrlPolicy::default().allow_host("hooks.example.com");

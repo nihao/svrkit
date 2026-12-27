@@ -1,5 +1,5 @@
 //! Optional HTTP-backed notification channel providers (`http` feature) reusing
-//! `svrkit-http-client::JsonTransport` with fail-closed [`crate::OutboundUrlPolicy`].
+//! `svrkit-http-client::HttpClient` with fail-closed [`crate::OutboundUrlPolicy`].
 
 pub mod email;
 mod error;

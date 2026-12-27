@@ -58,6 +58,7 @@ pub mod client;
 pub mod context;
 pub mod cookies;
 pub mod csrf;
+pub mod http_client;
 pub mod response;
 pub mod sse;
 
@@ -67,6 +68,7 @@ pub use client::{
 pub use context::TestContext;
 pub use cookies::{CookieJar, StoredCookie};
 pub use csrf::TestCsrfConfig;
+pub use http_client::{RouterExchange, http_client_from_router};
 pub use response::{
     DEFAULT_MAX_RESPONSE_BYTES, TestAssertionError, TestResponse, TestResponseError,
     TestStreamError, TestStreamResponse,

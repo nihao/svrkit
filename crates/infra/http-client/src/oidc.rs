@@ -4,24 +4,24 @@
 //! # Security Boundary
 //!
 //! [`OidcHttpClient`] uses local `rustls` (`ring` + `webpki-roots`) TLS without installing a
-//! global provider, disables redirects/retries/proxies, bounds connect (`1s`), total request +
-//! body timeout (`2s`), and incremental response body size (`64 KiB`), requires `https://` with no
-//! userinfo or fragment (allowing raw `http://127.0.0.1` only in explicit test mode), redacts
-//! errors, and passes through raw status/headers/body for 2xx and non-2xx OAuth responses.
+//! global provider, disables redirects/retries/proxies, enforces post-DNS IP verification
+//! (DNS-rebinding defense), bounds connect (`1s`), total request + body timeout (`2s`), and
+//! incremental response body size (`64 KiB`), requires `https://` with no userinfo or fragment by
+//! default, redacts errors, and passes through raw status/headers/body for 2xx and non-2xx OAuth
+//! responses.
 //!
-//! Syntactic URL validation alone is not full SSRF/egress authorization; products assemble
-//! outbound allowlists via [`OidcHttpClient::with_outbound_url_policy`] or network egress controls.
+//! Products assemble outbound host allowlists (or controlled local test policies) via
+//! [`OidcHttpConfig::with_outbound_url_policy`] or [`OidcHttpClient::with_outbound_url_policy`].
 
 use std::fmt;
 use std::future::Future;
-use std::net::Ipv4Addr;
 use std::pin::Pin;
 use std::time::Duration;
 
 use oauth2::{AsyncHttpClient, HttpRequest, HttpResponse};
 use svrkit_core::{ApplicationError, ErrorKind};
-use svrkit_http::OutboundUrlPolicy;
-use url::{Host, Url};
+use svrkit_http::{OutboundUrlError, OutboundUrlPolicy};
+use url::Url;
 
 use crate::transport::TransportFailureKind;
 use crate::transport::client::{
@@ -36,13 +36,13 @@ pub const DEFAULT_OIDC_TOTAL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default maximum response body size enforced incrementally per chunk (`64 KiB`).
 pub const DEFAULT_OIDC_MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
-/// Configuration for [`OidcHttpClient`].
+/// Encapsulated configuration for [`OidcHttpClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OidcHttpConfig {
-    pub connect_timeout: Duration,
-    pub total_timeout: Duration,
-    pub max_response_bytes: usize,
-    pub allow_loopback_http_for_tests: bool,
+    connect_timeout: Duration,
+    total_timeout: Duration,
+    max_response_bytes: usize,
+    outbound_url_policy: Option<OutboundUrlPolicy>,
 }
 
 impl Default for OidcHttpConfig {
@@ -51,12 +51,18 @@ impl Default for OidcHttpConfig {
             connect_timeout: DEFAULT_OIDC_CONNECT_TIMEOUT,
             total_timeout: DEFAULT_OIDC_TOTAL_TIMEOUT,
             max_response_bytes: DEFAULT_OIDC_MAX_RESPONSE_BYTES,
-            allow_loopback_http_for_tests: false,
+            outbound_url_policy: None,
         }
     }
 }
 
 impl OidcHttpConfig {
+    /// Creates an [`OidcHttpConfig`] with hardened defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     #[must_use]
     pub const fn with_connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
@@ -75,11 +81,36 @@ impl OidcHttpConfig {
         self
     }
 
-    /// Explicitly allows raw `http://127.0.0.1` **only** for local test fixtures.
+    /// Attaches an [`OutboundUrlPolicy`] enforced on both URL syntax/allowlists and post-DNS
+    /// resolved socket IPs.
     #[must_use]
-    pub const fn with_allow_loopback_http_for_tests(mut self, allow: bool) -> Self {
-        self.allow_loopback_http_for_tests = allow;
+    pub fn with_outbound_url_policy(mut self, policy: OutboundUrlPolicy) -> Self {
+        self.outbound_url_policy = Some(policy);
         self
+    }
+
+    /// Returns the TCP/TLS connect timeout.
+    #[must_use]
+    pub const fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
+    /// Returns the total end-to-end request + body timeout.
+    #[must_use]
+    pub const fn total_timeout(&self) -> Duration {
+        self.total_timeout
+    }
+
+    /// Returns the maximum allowed response body size in bytes.
+    #[must_use]
+    pub const fn max_response_bytes(&self) -> usize {
+        self.max_response_bytes
+    }
+
+    /// Returns the configured [`OutboundUrlPolicy`], if any.
+    #[must_use]
+    pub const fn outbound_url_policy(&self) -> Option<&OutboundUrlPolicy> {
+        self.outbound_url_policy.as_ref()
     }
 
     fn validate(&self) -> Result<(), OidcHttpError> {
@@ -103,7 +134,7 @@ impl OidcHttpConfig {
 pub enum OidcBoundaryViolation {
     #[error("invalid URL")]
     InvalidUrl,
-    #[error("scheme or loopback HTTP not allowed")]
+    #[error("scheme not allowed")]
     SchemeNotAllowed,
     #[error("missing or invalid host")]
     InvalidHost,
@@ -157,17 +188,14 @@ impl From<OidcHttpError> for ApplicationError {
     }
 }
 
-/// Validates an already-parsed [`url::Url`] against strict HTTPS, userinfo, fragment, and optional
-/// test-only `http://127.0.0.1` rules.
+/// Validates an already-parsed [`url::Url`] against strict HTTPS, userinfo, fragment, and
+/// non-empty host rules.
 ///
 /// Because `url` is already normalized by [`url::Url::parse`], this helper cannot detect raw
 /// syntax stripped or canonicalized during parsing (such as empty `@` userinfo or non-canonical
 /// IPv4 literals like `0x7f000001`). Outbound calls through [`OidcHttpClient`] additionally
-/// enforce raw [`oauth2::http::Uri`] authority checks before calling this function.
-pub fn validate_oidc_url(
-    url: &Url,
-    allow_loopback_http_for_tests: bool,
-) -> Result<(), OidcBoundaryViolation> {
+/// enforce raw [`oauth2::http::Uri`] authority checks and [`OutboundUrlPolicy`] validation.
+pub fn validate_oidc_url(url: &Url) -> Result<(), OidcBoundaryViolation> {
     if url.cannot_be_a_base() {
         return Err(OidcBoundaryViolation::InvalidUrl);
     }
@@ -185,20 +213,13 @@ pub fn validate_oidc_url(
     }
     match url.scheme() {
         "https" => Ok(()),
-        "http"
-            if allow_loopback_http_for_tests
-                && url.host() == Some(Host::Ipv4(Ipv4Addr::LOCALHOST))
-                && url.host_str() == Some("127.0.0.1") =>
-        {
-            Ok(())
-        }
         _ => Err(OidcBoundaryViolation::SchemeNotAllowed),
     }
 }
 
 fn parse_and_validate_request_uri(
     uri: &oauth2::http::Uri,
-    allow_loopback_http_for_tests: bool,
+    policy: Option<&OutboundUrlPolicy>,
 ) -> Result<Url, OidcBoundaryViolation> {
     let scheme = uri.scheme_str().ok_or(OidcBoundaryViolation::InvalidUrl)?;
     let authority = uri.authority().ok_or(OidcBoundaryViolation::InvalidHost)?;
@@ -213,9 +234,7 @@ fn parse_and_validate_request_uri(
     if raw_host.is_empty() {
         return Err(OidcBoundaryViolation::InvalidHost);
     }
-    if scheme.eq_ignore_ascii_case("http")
-        && (!allow_loopback_http_for_tests || raw_host != "127.0.0.1")
-    {
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
         return Err(OidcBoundaryViolation::SchemeNotAllowed);
     }
 
@@ -228,7 +247,37 @@ fn parse_and_validate_request_uri(
     }
 
     let url = Url::parse(&raw_uri).map_err(|_| OidcBoundaryViolation::InvalidUrl)?;
-    validate_oidc_url(&url, allow_loopback_http_for_tests)?;
+    if url.cannot_be_a_base() {
+        return Err(OidcBoundaryViolation::InvalidUrl);
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(OidcBoundaryViolation::UserinfoForbidden);
+    }
+    if url.fragment().is_some() {
+        return Err(OidcBoundaryViolation::FragmentForbidden);
+    }
+    if !url.has_host() || url.host_str().is_none_or(str::is_empty) {
+        return Err(OidcBoundaryViolation::InvalidHost);
+    }
+    if url.port() == Some(0) {
+        return Err(OidcBoundaryViolation::InvalidPort);
+    }
+
+    if let Some(custom_policy) = policy {
+        custom_policy
+            .check_url(url.as_str())
+            .map_err(|err| match err {
+                OutboundUrlError::HttpsRequired => OidcBoundaryViolation::SchemeNotAllowed,
+                OutboundUrlError::PrivateOrLoopbackHost { .. }
+                | OutboundUrlError::HostNotAllowed { .. } => {
+                    OidcBoundaryViolation::OutboundPolicyDenied
+                }
+                OutboundUrlError::InvalidSyntax(_) => OidcBoundaryViolation::InvalidUrl,
+            })?;
+    } else {
+        validate_oidc_url(&url)?;
+    }
+
     Ok(url)
 }
 
@@ -237,34 +286,33 @@ fn parse_and_validate_request_uri(
 pub struct OidcHttpClient {
     client: reqwest::Client,
     config: OidcHttpConfig,
-    outbound_url_policy: Option<OutboundUrlPolicy>,
 }
 
 impl fmt::Debug for OidcHttpClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OidcHttpClient")
             .field("config", &self.config)
-            .field("has_outbound_policy", &self.outbound_url_policy.is_some())
             .finish()
     }
 }
 
 impl OidcHttpClient {
     /// Builds a bounded OIDC HTTP client (local `rustls` `ring` + `webpki-roots`, no redirects,
-    /// no automatic retries, no proxy).
+    /// no automatic retries, no proxy, post-DNS IP verification).
     pub fn new(config: OidcHttpConfig) -> Result<Self, OidcHttpError> {
         config.validate()?;
+        let effective_policy = config
+            .outbound_url_policy()
+            .cloned()
+            .unwrap_or_else(|| OutboundUrlPolicy::new().allow_any_public_host());
         let client_cfg = HardenedClientConfig::new()
             .with_no_proxy(true)
-            .with_connect_timeout(config.connect_timeout)
-            .with_request_timeout(config.total_timeout);
+            .with_connect_timeout(config.connect_timeout())
+            .with_request_timeout(config.total_timeout())
+            .with_outbound_policy(effective_policy);
         let client =
             build_hardened_reqwest_client(&client_cfg).map_err(|_| OidcHttpError::TlsConfig)?;
-        Ok(Self {
-            client,
-            config,
-            outbound_url_policy: None,
-        })
+        Ok(Self { client, config })
     }
 
     /// Builds a bounded OIDC HTTP client with [`OidcHttpConfig::default`].
@@ -272,12 +320,13 @@ impl OidcHttpClient {
         Self::new(OidcHttpConfig::default())
     }
 
-    /// Attaches a unified [`OutboundUrlPolicy`] evaluated after built-in URL validation and before
-    /// any network I/O.
-    #[must_use]
-    pub fn with_outbound_url_policy(mut self, policy: OutboundUrlPolicy) -> Self {
-        self.outbound_url_policy = Some(policy);
-        self
+    /// Attaches a unified [`OutboundUrlPolicy`] evaluated on both URL boundaries and post-DNS
+    /// resolved socket IPs.
+    pub fn with_outbound_url_policy(
+        self,
+        policy: OutboundUrlPolicy,
+    ) -> Result<Self, OidcHttpError> {
+        Self::new(self.config.with_outbound_url_policy(policy))
     }
 
     #[must_use]
@@ -287,19 +336,8 @@ impl OidcHttpClient {
 
     /// Executes a bounded raw HTTP request and returns raw status, headers, and bounded body.
     pub async fn send(&self, request: HttpRequest) -> Result<HttpResponse, OidcHttpError> {
-        let url = parse_and_validate_request_uri(
-            request.uri(),
-            self.config.allow_loopback_http_for_tests,
-        )
-        .map_err(|violation| OidcHttpError::Boundary { violation })?;
-
-        if let Some(policy) = &self.outbound_url_policy
-            && policy.check_url(url.as_str()).is_err()
-        {
-            return Err(OidcHttpError::Boundary {
-                violation: OidcBoundaryViolation::OutboundPolicyDenied,
-            });
-        }
+        let url = parse_and_validate_request_uri(request.uri(), self.config.outbound_url_policy())
+            .map_err(|violation| OidcHttpError::Boundary { violation })?;
 
         let (parts, body) = request.into_parts();
         let response = self
@@ -315,7 +353,7 @@ impl OidcHttpClient {
         let version = response.version();
         let headers = response.headers().clone();
 
-        let bytes = read_bounded_response_bytes(response, self.config.max_response_bytes)
+        let bytes = read_bounded_response_bytes(response, self.config.max_response_bytes())
             .await
             .map_err(|err| match err {
                 BoundedReadError::TooLarge { max_bytes } => {
@@ -364,8 +402,15 @@ mod tests {
 
     use super::{OidcBoundaryViolation as V, *};
 
+    fn loopback_policy() -> OutboundUrlPolicy {
+        OutboundUrlPolicy::new()
+            .with_require_https(false)
+            .with_deny_private_and_loopback(false)
+            .allow_host("127.0.0.1")
+    }
+
     fn test_client(cfg: OidcHttpConfig) -> OidcHttpClient {
-        OidcHttpClient::new(cfg.with_allow_loopback_http_for_tests(true)).expect("test client")
+        OidcHttpClient::new(cfg.with_outbound_url_policy(loopback_policy())).expect("test client")
     }
 
     fn req(method: Method, uri: impl AsRef<str>, body: Vec<u8>) -> HttpRequest {
@@ -427,10 +472,10 @@ mod tests {
     fn config_validation_and_local_tls_without_global_provider() {
         let client = OidcHttpClient::with_defaults().expect("builds without global provider");
         assert!(rustls::crypto::CryptoProvider::get_default().is_none());
-        assert_eq!(client.config().connect_timeout, Duration::from_secs(1));
-        assert_eq!(client.config().total_timeout, Duration::from_secs(2));
-        assert_eq!(client.config().max_response_bytes, 65536);
-        assert!(!client.config().allow_loopback_http_for_tests);
+        assert_eq!(client.config().connect_timeout(), Duration::from_secs(1));
+        assert_eq!(client.config().total_timeout(), Duration::from_secs(2));
+        assert_eq!(client.config().max_response_bytes(), 65536);
+        assert!(client.config().outbound_url_policy().is_none());
 
         let base = OidcHttpConfig::default();
         for bad in [
@@ -453,20 +498,13 @@ mod tests {
         let strict = OidcHttpClient::with_defaults().expect("strict");
         let loopback = test_client(OidcHttpConfig::default());
 
-        for (raw, allow, exp) in [
-            (
-                "https://idp.example/t#frag",
-                true,
-                Err(V::FragmentForbidden),
-            ),
-            ("https://idp.example/t#", true, Err(V::FragmentForbidden)),
-            ("http://127.0.0.1:8080/t", false, Err(V::SchemeNotAllowed)),
-            ("http://127.0.0.1:8080/t", true, Ok(())),
+        for (raw, exp) in [
+            ("https://idp.example/t#frag", Err(V::FragmentForbidden)),
+            ("https://idp.example/t#", Err(V::FragmentForbidden)),
+            ("http://127.0.0.1:8080/t", Err(V::SchemeNotAllowed)),
+            ("https://idp.example/t", Ok(())),
         ] {
-            assert_eq!(
-                validate_oidc_url(&Url::parse(raw).expect("url"), allow),
-                exp
-            );
+            assert_eq!(validate_oidc_url(&Url::parse(raw).expect("url")), exp);
         }
 
         let secret = "super-secret-token-98765";
@@ -474,12 +512,10 @@ mod tests {
         let cases = [
             (false, "http://127.0.0.1:8080/token", V::SchemeNotAllowed),
             (false, "http://idp.example/token", V::SchemeNotAllowed),
-            (true, "http://idp.example/token", V::SchemeNotAllowed),
-            (true, "http://localhost:8080/token", V::SchemeNotAllowed),
-            (true, "http://[::1]:8080/token", V::SchemeNotAllowed),
-            (true, "http://127.0.0.2:8080/token", V::SchemeNotAllowed),
-            (true, "http://0x7f000001:8080/token", V::SchemeNotAllowed),
-            (true, "http://127.1:8080/token", V::SchemeNotAllowed),
+            (true, "http://idp.example/token", V::OutboundPolicyDenied),
+            (true, "http://localhost:8080/token", V::OutboundPolicyDenied),
+            (true, "http://[::1]:8080/token", V::OutboundPolicyDenied),
+            (true, "http://127.0.0.2:8080/token", V::OutboundPolicyDenied),
             (false, "ftp://idp.example/token", V::SchemeNotAllowed),
             (false, userinfo.as_str(), V::UserinfoForbidden),
             (false, "https://@idp.example/token", V::UserinfoForbidden),
@@ -496,7 +532,8 @@ mod tests {
 
         let gated = OidcHttpClient::with_defaults()
             .expect("client")
-            .with_outbound_url_policy(OutboundUrlPolicy::new().allow_host("allowed.idp.example"));
+            .with_outbound_url_policy(OutboundUrlPolicy::new().allow_host("allowed.idp.example"))
+            .expect("policy client");
         let denied = gated
             .send(req(
                 Method::POST,

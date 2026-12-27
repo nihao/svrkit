@@ -18,7 +18,7 @@ use axum::routing::post;
 use bytes::Bytes;
 use serde_json::{Value, json};
 use svrkit_core::SecretString;
-use svrkit_http_client::{HttpBaseUrlError, JsonTransport, TransportConfig, TransportError};
+use svrkit_http_client::{HttpBaseUrlError, HttpClientConfig, TransportError};
 use svrkit_llm::{
     ChatCompletionRequest, ChatMessage, DEFAULT_LLM_TIMEOUT, DEFAULT_MAX_RESPONSE_BYTES, LlmClient,
     LlmError, LlmEventStream, LlmProvider, ProtocolError, StreamEvent,
@@ -125,7 +125,7 @@ async fn complete_surfaces_structured_cancellation_and_protocol_errors() {
         }),
     );
 
-    let transport = JsonTransport::from_router(TransportConfig::default(), router);
+    let transport = svrkit_testing::http_client_from_router(HttpClientConfig::default(), router);
     let client = LlmClient::with_transport(
         LlmProvider::OpenAiChat,
         "https://api.example.com/v1",
@@ -204,8 +204,8 @@ async fn errors_redact_upstream_bodies_enforce_stream_timeouts_and_never_implici
         }),
     );
 
-    let transport = JsonTransport::from_router(
-        TransportConfig::default()
+    let transport = svrkit_testing::http_client_from_router(
+        HttpClientConfig::default()
             .with_first_byte_timeout(Duration::from_secs(2))
             .with_chunk_idle_timeout(Duration::from_secs(2))
             .with_total_wall_timeout(Duration::from_secs(4)),
