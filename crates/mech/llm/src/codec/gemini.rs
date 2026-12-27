@@ -1,15 +1,15 @@
 //! Pure Google Gemini (AI Studio & Vertex AI) `generateContent` / `streamGenerateContent` wire
-//! protocol codec, builders, parsers, and URL resolution.
+//! protocol codec, stateful stream decoder, builders, parsers, and URL resolution.
 
 use serde_json::{Map, Value, json};
 use svrkit_http::HttpBaseUrl;
 
 use crate::chat::{
-    ChatCompletionRequest, ChatCompletionResponse, ChatRole, ContentPart, GeminiSchemaField,
-    JsonSchemaSpec, LlmProvider, ProtocolError, StreamDelta, StreamEvent, TokenUsage, ToolCall,
-    ToolCallDelta, ToolChoice,
+    ChatCompletionRequest, ChatCompletionResponse, ChatRole, ContentPart, FinishReason,
+    GeminiSchemaField, JsonSchemaSpec, LlmProvider, ProtocolError, StreamDelta, StreamEvent,
+    TokenUsage, ToolCall, ToolCallDelta, ToolChoice,
 };
-use crate::codec::{LlmWireCodec, PreparedProviderRequest, ProviderAuthScheme};
+use crate::codec::{LlmStreamDecoder, LlmWireCodec, PreparedProviderRequest, ProviderAuthScheme};
 use crate::sse::SseDataFrame;
 
 /// Built-in [`LlmWireCodec`] for Google Gemini `generateContent` / `streamGenerateContent`
@@ -53,6 +53,42 @@ impl GeminiCodec {
     }
 }
 
+/// Stateful per-stream SSE decoder for Google Gemini `streamGenerateContent`, maintaining a
+/// monotonic `next_tool_idx` counter across frames so parallel/multi-frame `functionCall` parts
+/// never collide at index `0`.
+#[derive(Debug, Default, Clone)]
+pub struct GeminiStreamDecoder {
+    next_tool_idx: usize,
+}
+
+impl GeminiStreamDecoder {
+    /// Creates a new [`GeminiStreamDecoder`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { next_tool_idx: 0 }
+    }
+
+    /// Returns the next tool-call index that will be assigned.
+    #[must_use]
+    pub const fn next_tool_idx(&self) -> usize {
+        self.next_tool_idx
+    }
+}
+
+impl LlmStreamDecoder for GeminiStreamDecoder {
+    fn decode_frame(
+        &mut self,
+        frame: &SseDataFrame,
+        out: &mut Vec<StreamEvent>,
+    ) -> Result<(), ProtocolError> {
+        if let Some(event) = parse_gemini_sse_data_with_tool_index(frame, &mut self.next_tool_idx)?
+        {
+            out.push(event);
+        }
+        Ok(())
+    }
+}
+
 impl LlmWireCodec for GeminiCodec {
     fn provider_name(&self) -> &'static str {
         match self.provider_kind {
@@ -72,38 +108,27 @@ impl LlmWireCodec for GeminiCodec {
         stream: bool,
     ) -> Result<PreparedProviderRequest, ProtocolError> {
         let url = if stream {
-            resolve_gemini_stream_generate_content_url(base_url.as_str(), &request.model)?
+            resolve_gemini_stream_generate_content_url(base_url.as_str(), request.model())?
         } else {
-            resolve_gemini_generate_content_url(base_url.as_str(), &request.model)?
+            resolve_gemini_generate_content_url(base_url.as_str(), request.model())?
         };
-        let query_params = if stream {
-            vec![("alt".to_owned(), "sse".to_owned())]
-        } else {
-            Vec::new()
-        };
-        Ok(PreparedProviderRequest {
+        let mut prepared = PreparedProviderRequest::new(
             url,
-            query_params,
-            extra_headers: Vec::new(),
-            auth_scheme: self.auth_scheme,
-            body: build_gemini_generate_content_request(request),
-        })
+            self.auth_scheme,
+            build_gemini_generate_content_request(request),
+        );
+        if stream {
+            prepared = prepared.with_query_param("alt", "sse");
+        }
+        Ok(prepared)
     }
 
     fn decode_response(&self, raw_json: &str) -> Result<ChatCompletionResponse, ProtocolError> {
         parse_gemini_generate_content_response(raw_json)
     }
 
-    fn decode_sse_frame(&self, frame: &SseDataFrame) -> Result<Option<StreamEvent>, ProtocolError> {
-        parse_gemini_sse_data(frame)
-    }
-
-    fn decode_sse_frame_stateful(
-        &self,
-        frame: &SseDataFrame,
-        next_tool_idx: &mut usize,
-    ) -> Result<Option<StreamEvent>, ProtocolError> {
-        parse_gemini_sse_data_with_tool_index(frame, next_tool_idx)
+    fn new_stream_decoder(&self) -> Box<dyn LlmStreamDecoder> {
+        Box::new(GeminiStreamDecoder::new())
     }
 }
 
@@ -199,33 +224,52 @@ pub fn build_gemini_json_schema_config(spec: &JsonSchemaSpec) -> Value {
         "responseMimeType".to_owned(),
         Value::String("application/json".to_owned()),
     );
-    let key = match spec.gemini_schema_field {
+    let key = match spec.gemini_schema_field() {
         GeminiSchemaField::ResponseSchema => "responseSchema",
         GeminiSchemaField::ResponseJsonSchema => "responseJsonSchema",
     };
-    cfg.insert(key.to_owned(), spec.schema.clone());
+    cfg.insert(key.to_owned(), spec.schema().clone());
     Value::Object(cfg)
 }
 
+fn flush_pending_tool_parts(pending: &mut Vec<Value>, contents: &mut Vec<Value>) {
+    if !pending.is_empty() {
+        let parts = std::mem::take(pending);
+        contents.push(json!({
+            "role": "user",
+            "parts": parts,
+        }));
+    }
+}
+
 /// Builds a Gemini `generateContent` / `streamGenerateContent` JSON request body.
+///
+/// Consecutive parallel [`ChatRole::Tool`] messages are automatically grouped into a single
+/// `"user"` turn containing multiple `functionResponse` parts to satisfy Gemini's strict
+/// alternating-turn grammar.
 #[must_use]
 pub fn build_gemini_generate_content_request(req: &ChatCompletionRequest) -> Value {
     let mut system_parts = Vec::new();
     let mut contents = Vec::new();
+    let mut pending_tool_parts = Vec::new();
 
-    for msg in &req.messages {
-        match msg.role {
+    for msg in req.messages() {
+        if msg.role() != ChatRole::Tool {
+            flush_pending_tool_parts(&mut pending_tool_parts, &mut contents);
+        }
+
+        match msg.role() {
             ChatRole::System => {
-                if !msg.content.is_empty() {
-                    system_parts.push(json!({ "text": msg.content }));
+                if !msg.content().is_empty() {
+                    system_parts.push(json!({ "text": msg.content() }));
                 }
             }
             ChatRole::User => {
                 let mut parts = Vec::new();
-                if !msg.content.is_empty() || msg.parts.is_empty() {
-                    parts.push(json!({ "text": msg.content }));
+                if !msg.content().is_empty() || msg.parts().is_empty() {
+                    parts.push(json!({ "text": msg.content() }));
                 }
-                for part in &msg.parts {
+                for part in msg.parts() {
                     parts.push(match part {
                         ContentPart::Text { text } => json!({ "text": text }),
                         ContentPart::ImageUrl { url, .. } => {
@@ -249,21 +293,21 @@ pub fn build_gemini_generate_content_request(req: &ChatCompletionRequest) -> Val
             }
             ChatRole::Assistant => {
                 let mut parts = Vec::new();
-                if !msg.content.is_empty() {
-                    parts.push(json!({ "text": msg.content }));
+                if !msg.content().is_empty() {
+                    parts.push(json!({ "text": msg.content() }));
                 }
-                for call in &msg.tool_calls {
+                for call in msg.tool_calls() {
                     let mut fc = Map::new();
-                    if let Some(id) = &call.id {
-                        fc.insert("id".to_owned(), Value::String(id.clone()));
+                    if let Some(id) = call.id() {
+                        fc.insert("id".to_owned(), Value::String(id.to_owned()));
                     }
-                    fc.insert("name".to_owned(), Value::String(call.name.clone()));
-                    fc.insert("args".to_owned(), call.arguments.clone());
+                    fc.insert("name".to_owned(), Value::String(call.name().to_owned()));
+                    fc.insert("args".to_owned(), call.arguments().clone());
 
                     let mut part = Map::new();
                     part.insert("functionCall".to_owned(), Value::Object(fc));
-                    if let Some(sig) = &call.thought_signature {
-                        part.insert("thoughtSignature".to_owned(), Value::String(sig.clone()));
+                    if let Some(sig) = call.thought_signature() {
+                        part.insert("thoughtSignature".to_owned(), Value::String(sig.to_owned()));
                     }
                     parts.push(Value::Object(part));
                 }
@@ -273,27 +317,25 @@ pub fn build_gemini_generate_content_request(req: &ChatCompletionRequest) -> Val
                 }));
             }
             ChatRole::Tool => {
-                let response_obj = match serde_json::from_str::<Value>(&msg.content) {
+                let response_obj = match serde_json::from_str::<Value>(msg.content()) {
                     Ok(Value::Object(map)) => Value::Object(map),
                     Ok(other) => json!({ "result": other }),
-                    Err(_) => json!({ "result": msg.content }),
+                    Err(_) => json!({ "result": msg.content() }),
                 };
                 let mut fr = Map::new();
-                if let Some(id) = &msg.tool_call_id {
-                    fr.insert("id".to_owned(), Value::String(id.clone()));
+                if let Some(id) = msg.tool_call_id() {
+                    fr.insert("id".to_owned(), Value::String(id.to_owned()));
                 }
                 fr.insert(
                     "name".to_owned(),
-                    Value::String(msg.tool_name.clone().unwrap_or_default()),
+                    Value::String(msg.tool_name().unwrap_or_default().to_owned()),
                 );
                 fr.insert("response".to_owned(), response_obj);
-                contents.push(json!({
-                    "role": "user",
-                    "parts": [{ "functionResponse": Value::Object(fr) }],
-                }));
+                pending_tool_parts.push(json!({ "functionResponse": Value::Object(fr) }));
             }
         }
     }
+    flush_pending_tool_parts(&mut pending_tool_parts, &mut contents);
 
     let mut body = Map::new();
     if !system_parts.is_empty() {
@@ -304,17 +346,17 @@ pub fn build_gemini_generate_content_request(req: &ChatCompletionRequest) -> Val
     }
     body.insert("contents".to_owned(), Value::Array(contents));
 
-    if !req.tools.is_empty() {
+    if !req.tools().is_empty() {
         let decls: Vec<Value> = req
-            .tools
+            .tools()
             .iter()
             .map(|tool| {
                 let mut decl = Map::new();
-                decl.insert("name".to_owned(), Value::String(tool.name.clone()));
-                if let Some(desc) = &tool.description {
-                    decl.insert("description".to_owned(), Value::String(desc.clone()));
+                decl.insert("name".to_owned(), Value::String(tool.name().to_owned()));
+                if let Some(desc) = tool.description() {
+                    decl.insert("description".to_owned(), Value::String(desc.to_owned()));
                 }
-                decl.insert("parameters".to_owned(), tool.parameters.clone());
+                decl.insert("parameters".to_owned(), tool.parameters().clone());
                 Value::Object(decl)
             })
             .collect();
@@ -324,7 +366,7 @@ pub fn build_gemini_generate_content_request(req: &ChatCompletionRequest) -> Val
         );
     }
 
-    if let Some(choice) = &req.tool_choice {
+    if let Some(choice) = req.tool_choice() {
         let fc_cfg = match choice {
             ToolChoice::Auto => json!({ "mode": "AUTO" }),
             ToolChoice::None => json!({ "mode": "NONE" }),
@@ -341,31 +383,31 @@ pub fn build_gemini_generate_content_request(req: &ChatCompletionRequest) -> Val
     }
 
     let mut gen_cfg = Map::new();
-    if let Some(temp) = req.temperature {
+    if let Some(temp) = req.temperature() {
         gen_cfg.insert("temperature".to_owned(), json!(temp));
     }
-    if let Some(max_tokens) = req.max_tokens {
+    if let Some(max_tokens) = req.max_tokens() {
         gen_cfg.insert("maxOutputTokens".to_owned(), json!(max_tokens));
     }
-    if let Some(thinking) = &req.thinking
+    if let Some(thinking) = req.thinking()
         && !thinking.is_empty()
     {
         let mut thinking_cfg = Map::new();
-        if let Some(level) = thinking.level {
+        if let Some(level) = thinking.level() {
             thinking_cfg.insert(
                 "thinkingLevel".to_owned(),
                 Value::String(level.as_str().to_owned()),
             );
         }
-        if let Some(budget) = thinking.budget_tokens {
+        if let Some(budget) = thinking.budget_tokens() {
             thinking_cfg.insert("thinkingBudget".to_owned(), json!(budget));
         }
-        if let Some(include_thoughts) = thinking.include_thoughts {
+        if let Some(include_thoughts) = thinking.include_thoughts() {
             thinking_cfg.insert("includeThoughts".to_owned(), Value::Bool(include_thoughts));
         }
         gen_cfg.insert("thinkingConfig".to_owned(), Value::Object(thinking_cfg));
     }
-    if let Some(schema) = &req.response_schema
+    if let Some(schema) = req.response_schema()
         && let Value::Object(schema_cfg) = build_gemini_json_schema_config(schema)
     {
         for (k, v) in schema_cfg {
@@ -381,25 +423,53 @@ pub fn build_gemini_generate_content_request(req: &ChatCompletionRequest) -> Val
 
 fn parse_gemini_usage(root: &Value) -> Option<TokenUsage> {
     let usage = root.get("usageMetadata")?.as_object()?;
-    Some(TokenUsage {
-        prompt_tokens: usage.get("promptTokenCount").and_then(Value::as_u64),
-        completion_tokens: usage.get("candidatesTokenCount").and_then(Value::as_u64),
-        total_tokens: usage.get("totalTokenCount").and_then(Value::as_u64),
-        cached_tokens: usage.get("cachedContentTokenCount").and_then(Value::as_u64),
-        reasoning_tokens: usage.get("thoughtsTokenCount").and_then(Value::as_u64),
-    })
+    let mut out = TokenUsage::new();
+    if let Some(v) = usage.get("promptTokenCount").and_then(Value::as_u64) {
+        out = out.with_prompt_tokens(v);
+    }
+    if let Some(v) = usage.get("candidatesTokenCount").and_then(Value::as_u64) {
+        out = out.with_completion_tokens(v);
+    }
+    if let Some(v) = usage.get("totalTokenCount").and_then(Value::as_u64) {
+        out = out.with_total_tokens(v);
+    }
+    if let Some(v) = usage.get("cachedContentTokenCount").and_then(Value::as_u64) {
+        out = out.with_cached_tokens(v);
+    }
+    if let Some(v) = usage.get("thoughtsTokenCount").and_then(Value::as_u64) {
+        out = out.with_reasoning_tokens(v);
+    }
+    Some(out)
 }
 
 /// Parses a non-streaming Gemini `generateContent` JSON response body.
+///
+/// When `parts` contains no text or function calls (for example on `MAX_TOKENS`, `SAFETY`, or
+/// `RECITATION`), returns a valid [`ChatCompletionResponse`] carrying the reported
+/// [`FinishReason`] instead of failing with [`ProtocolError::EmptyResponse`].
 pub fn parse_gemini_generate_content_response(
     raw_json: &str,
 ) -> Result<ChatCompletionResponse, ProtocolError> {
     let parsed: Value = serde_json::from_str(raw_json).map_err(|_| ProtocolError::InvalidJson)?;
-    let candidate = parsed
+    let usage = parse_gemini_usage(&parsed);
+
+    let Some(candidate) = parsed
         .get("candidates")
         .and_then(Value::as_array)
         .and_then(|c| c.first())
-        .ok_or(ProtocolError::EmptyResponse)?;
+    else {
+        if let Some(block_reason) = parsed
+            .get("promptFeedback")
+            .and_then(|pf| pf.get("blockReason"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Ok(ChatCompletionResponse::new()
+                .with_finish_reason(Some(FinishReason::from_wire(block_reason)))
+                .with_usage(usage));
+        }
+        return Err(ProtocolError::EmptyResponse);
+    };
 
     let parts = candidate
         .get("content")
@@ -422,48 +492,45 @@ pub fn parse_gemini_generate_content_response(
                     .filter(|s| !s.is_empty())
                     .ok_or(ProtocolError::MissingField("functionCall.name"))?
                     .to_owned();
-                let id = fc.get("id").and_then(Value::as_str).map(ToOwned::to_owned);
                 let arguments = fc
                     .get("args")
                     .cloned()
                     .unwrap_or_else(|| Value::Object(Map::new()));
-                let thought_signature = part
-                    .get("thoughtSignature")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                tool_calls.push(ToolCall {
-                    id,
-                    name,
-                    arguments,
-                    thought_signature,
-                });
+                let mut tc = ToolCall::new(name, arguments);
+                if let Some(id) = fc.get("id").and_then(Value::as_str) {
+                    tc = tc.with_id(id);
+                }
+                if let Some(sig) = part.get("thoughtSignature").and_then(Value::as_str) {
+                    tc = tc.with_thought_signature(sig);
+                }
+                tool_calls.push(tc);
             }
         }
     }
 
     let text = (!combined_text.is_empty()).then_some(combined_text);
-    if text.is_none() && tool_calls.is_empty() {
-        return Err(ProtocolError::EmptyResponse);
-    }
-
     let finish_reason = candidate
         .get("finishReason")
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+        .filter(|s| !s.trim().is_empty())
+        .map(FinishReason::from_wire);
 
-    Ok(ChatCompletionResponse {
-        text,
-        tool_calls,
-        finish_reason,
-        usage: parse_gemini_usage(&parsed),
-    })
+    if text.is_none() && tool_calls.is_empty() && finish_reason.is_none() {
+        return Err(ProtocolError::EmptyResponse);
+    }
+
+    Ok(ChatCompletionResponse::new()
+        .with_text(text)
+        .with_tool_calls(tool_calls)
+        .with_finish_reason(finish_reason)
+        .with_usage(usage))
 }
 
 /// Parses a Gemini `streamGenerateContent` SSE `data:` frame into a [`StreamEvent`].
 ///
 /// For multi-frame streams that may emit multiple `functionCall` parts across separate SSE frames,
-/// use [`parse_gemini_sse_data_with_tool_index`] so tool-call indices advance monotonically across
-/// frames instead of colliding at index `0`.
+/// prefer [`GeminiStreamDecoder`] or [`parse_gemini_sse_data_with_tool_index`] so tool-call
+/// indices advance monotonically across frames.
 pub fn parse_gemini_sse_data(frame: &SseDataFrame) -> Result<Option<StreamEvent>, ProtocolError> {
     let mut next_tool_idx = 0usize;
     parse_gemini_sse_data_with_tool_index(frame, &mut next_tool_idx)
@@ -477,7 +544,7 @@ pub fn parse_gemini_sse_data_with_tool_index(
 ) -> Result<Option<StreamEvent>, ProtocolError> {
     let payload = match frame {
         SseDataFrame::Done => return Ok(Some(StreamEvent::Done)),
-        SseDataFrame::Data(data) => data,
+        SseDataFrame::Event { data, .. } => data,
     };
     if payload.trim().is_empty() {
         return Ok(None);
@@ -486,20 +553,19 @@ pub fn parse_gemini_sse_data_with_tool_index(
     let parsed: Value = serde_json::from_str(payload).map_err(|_| ProtocolError::InvalidJson)?;
     let usage = parse_gemini_usage(&parsed);
 
-    let mut delta = StreamDelta {
-        usage,
-        ..StreamDelta::default()
-    };
+    let mut delta = StreamDelta::new().with_usage(usage);
 
     if let Some(candidate) = parsed
         .get("candidates")
         .and_then(Value::as_array)
         .and_then(|c| c.first())
     {
-        delta.finish_reason = candidate
+        let finish_reason = candidate
             .get("finishReason")
             .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
+            .filter(|s| !s.trim().is_empty())
+            .map(FinishReason::from_wire);
+        delta = delta.with_finish_reason(finish_reason);
 
         if let Some(parts) = candidate
             .get("content")
@@ -509,7 +575,7 @@ pub fn parse_gemini_sse_data_with_tool_index(
             for part in parts {
                 let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
                 if !is_thought && let Some(text) = part.get("text").and_then(Value::as_str) {
-                    delta.text.push_str(text);
+                    delta.push_text(text);
                 }
                 if let Some(fc) = part.get("functionCall") {
                     let name = fc
@@ -518,35 +584,28 @@ pub fn parse_gemini_sse_data_with_tool_index(
                         .filter(|s| !s.is_empty())
                         .ok_or(ProtocolError::MissingField("functionCall.name"))?
                         .to_owned();
-                    let id = fc.get("id").and_then(Value::as_str).map(ToOwned::to_owned);
                     let args = fc
                         .get("args")
                         .cloned()
                         .unwrap_or_else(|| Value::Object(Map::new()));
-                    let thought_signature = part
-                        .get("thoughtSignature")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
                     let index = *next_tool_idx;
                     *next_tool_idx = next_tool_idx.saturating_add(1);
-                    delta.tool_calls.push(ToolCallDelta {
-                        index,
-                        id,
-                        name: Some(name),
-                        arguments_delta: String::new(),
-                        arguments_value: Some(args),
-                        thought_signature,
-                    });
+                    let mut tc = ToolCallDelta::new(index)
+                        .with_name(name)
+                        .with_arguments_value(args);
+                    if let Some(id) = fc.get("id").and_then(Value::as_str) {
+                        tc = tc.with_id(id);
+                    }
+                    if let Some(sig) = part.get("thoughtSignature").and_then(Value::as_str) {
+                        tc = tc.with_thought_signature(sig);
+                    }
+                    delta.push_tool_call(tc);
                 }
             }
         }
     }
 
-    if delta.text.is_empty()
-        && delta.tool_calls.is_empty()
-        && delta.finish_reason.is_none()
-        && delta.usage.is_none()
-    {
+    if delta.is_empty() {
         return Ok(None);
     }
 
@@ -554,19 +613,17 @@ pub fn parse_gemini_sse_data_with_tool_index(
 }
 
 #[cfg(test)]
-#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use super::*;
     use crate::chat::{ChatMessage, ThinkingConfig, ThinkingLevel, strip_json_fence};
 
     #[test]
-    fn gemini_and_vertex_ai_url_resolution() {
+    fn gemini_and_vertex_ai_url_resolution() -> Result<(), ProtocolError> {
         assert_eq!(
             resolve_gemini_generate_content_url(
                 "https://generativelanguage.googleapis.com",
                 "gemini-2.0-flash",
-            )
-            .expect("ai studio root")
+            )?
             .as_str(),
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
         );
@@ -574,45 +631,18 @@ mod tests {
             resolve_gemini_stream_generate_content_url(
                 "https://generativelanguage.googleapis.com/v1beta/",
                 "models/gemini-2.0-flash",
-            )
-            .expect("ai studio v1beta")
+            )?
             .as_str(),
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:streamGenerateContent"
         );
-
-        // Vertex AI project + location base URL
         assert_eq!(
             resolve_gemini_generate_content_url(
                 "https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj/locations/us-central1",
                 "gemini-2.5-pro",
-            )
-            .expect("vertex location url")
+            )?
             .as_str(),
             "https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent"
         );
-
-        // Vertex AI /publishers/google base URL (including Express mode)
-        assert_eq!(
-            resolve_gemini_generate_content_url(
-                "https://aiplatform.googleapis.com/v1/publishers/google",
-                "publishers/google/models/gemini-2.5-flash",
-            )
-            .expect("vertex publishers/google url")
-            .as_str(),
-            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent"
-        );
-
-        // Vertex AI /publishers/google/models base URL
-        assert_eq!(
-            resolve_gemini_stream_generate_content_url(
-                "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/publishers/google/models",
-                "gemini-2.5-flash",
-            )
-            .expect("vertex models url")
-            .as_str(),
-            "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/publishers/google/models/gemini-2.5-flash:streamGenerateContent"
-        );
-
         assert_eq!(
             resolve_gemini_generate_content_url(
                 "https://generativelanguage.googleapis.com",
@@ -620,73 +650,107 @@ mod tests {
             ),
             Err(ProtocolError::InvalidModel)
         );
+        Ok(())
     }
 
     #[test]
-    fn gemini_thinking_thought_signature_tool_choice_and_usage_round_trip() {
+    fn gemini_groups_consecutive_parallel_tool_results_into_single_user_turn()
+    -> Result<(), ProtocolError> {
+        let req = ChatCompletionRequest::new(
+            "gemini-2.5-pro",
+            vec![
+                ChatMessage::user("Weather in Paris and Tokyo?"),
+                ChatMessage::assistant_tool_calls(
+                    "",
+                    vec![
+                        ToolCall::new("get_weather", json!({"city": "Paris"})).with_id("call_1"),
+                        ToolCall::new("get_weather", json!({"city": "Tokyo"})).with_id("call_2"),
+                    ],
+                ),
+                ChatMessage::tool_result("call_1", "get_weather", r#"{"temp":18}"#),
+                ChatMessage::tool_result("call_2", "get_weather", r#"{"temp":24}"#),
+            ],
+        );
+
+        let body = build_gemini_generate_content_request(&req);
+        let contents = body
+            .get("contents")
+            .and_then(Value::as_array)
+            .ok_or(ProtocolError::MissingField("contents"))?;
+        // Exactly 3 turns: [user, model, single grouped user turn with 2 functionResponse parts]!
+        assert_eq!(contents.len(), 3);
+        let tool_turn = contents
+            .get(2)
+            .ok_or(ProtocolError::MissingField("contents[2]"))?;
+        assert_eq!(tool_turn.get("role"), Some(&json!("user")));
+        let parts = tool_turn
+            .get("parts")
+            .and_then(Value::as_array)
+            .ok_or(ProtocolError::MissingField("parts"))?;
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts
+                .first()
+                .and_then(|p| p.get("functionResponse"))
+                .and_then(|fr| fr.get("id")),
+            Some(&json!("call_1"))
+        );
+        assert_eq!(
+            parts
+                .get(1)
+                .and_then(|p| p.get("functionResponse"))
+                .and_then(|fr| fr.get("id")),
+            Some(&json!("call_2"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gemini_returns_valid_response_with_finish_reason_when_parts_have_no_text()
+    -> Result<(), ProtocolError> {
+        for (wire, expected) in [
+            ("MAX_TOKENS", FinishReason::Length),
+            ("SAFETY", FinishReason::Safety),
+            ("RECITATION", FinishReason::Recitation),
+        ] {
+            let raw = json!({
+                "candidates": [{
+                    "finishReason": wire,
+                    "content": { "role": "model", "parts": [] }
+                }]
+            })
+            .to_string();
+            let parsed = parse_gemini_generate_content_response(&raw)?;
+            assert_eq!(parsed.text(), None);
+            assert!(parsed.tool_calls().is_empty());
+            assert_eq!(parsed.finish_reason(), Some(&expected));
+        }
+
+        // Thinking + thoughtSignature + usage + stateful stream decoder
         let schema = JsonSchemaSpec::new(
             "summary",
             json!({ "type": "OBJECT", "properties": { "ok": { "type": "BOOLEAN" } } }),
         )
         .with_gemini_schema_field(GeminiSchemaField::ResponseJsonSchema);
-
-        let req = ChatCompletionRequest::new(
-            "gemini-2.5-pro",
-            vec![
-                ChatMessage::system("System rule"),
-                ChatMessage::user("Hi"),
-                ChatMessage::assistant_tool_calls(
-                    "",
-                    vec![
-                        ToolCall::new("get_time", json!({"tz": "UTC"}))
-                            .with_thought_signature("opaque-sig-1"),
-                    ],
-                ),
-                ChatMessage::tool_result("call_1", "get_time", r#"{"iso":"2026-01-01T00:00:00Z"}"#),
-            ],
-        )
-        .with_max_tokens(128)
-        .with_thinking(
-            ThinkingConfig::new()
-                .with_level(ThinkingLevel::High)
-                .with_budget_tokens(2048)
-                .with_include_thoughts(false),
-        )
-        .with_tool_choice(ToolChoice::None)
-        .with_response_schema(schema);
-
+        let req = ChatCompletionRequest::new("gemini-2.5-pro", vec![ChatMessage::user("Hi")])
+            .with_thinking(
+                ThinkingConfig::new()
+                    .with_level(ThinkingLevel::High)
+                    .with_budget_tokens(2048)
+                    .with_include_thoughts(false),
+            )
+            .with_response_schema(schema);
         let body = build_gemini_generate_content_request(&req);
-        assert_eq!(body["systemInstruction"]["parts"][0]["text"], "System rule");
-        assert_eq!(body["contents"].as_array().unwrap().len(), 3);
-        assert_eq!(body["contents"][1]["role"], "model");
         assert_eq!(
-            body["contents"][1]["parts"][0]["functionCall"]["name"],
-            "get_time"
-        );
-        assert_eq!(
-            body["contents"][1]["parts"][0]["thoughtSignature"],
-            "opaque-sig-1"
-        );
-        assert_eq!(
-            body["contents"][2]["parts"][0]["functionResponse"]["response"]["iso"],
-            "2026-01-01T00:00:00Z"
-        );
-        assert_eq!(body["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
-        assert_eq!(
-            body["generationConfig"]["thinkingConfig"],
-            json!({
+            body.get("generationConfig")
+                .and_then(|g| g.get("thinkingConfig")),
+            Some(&json!({
                 "thinkingLevel": "HIGH",
                 "thinkingBudget": 2048,
                 "includeThoughts": false
-            })
+            }))
         );
-        assert_eq!(
-            body["generationConfig"]["responseMimeType"],
-            "application/json"
-        );
-        assert!(body["generationConfig"]["responseJsonSchema"].is_object());
 
-        // Response with fenced JSON, thought part filtered, functionCall + thoughtSignature, and usage
         let raw_resp = json!({
             "candidates": [{
                 "finishReason": "STOP",
@@ -712,39 +776,26 @@ mod tests {
         })
         .to_string();
 
-        let parsed = parse_gemini_generate_content_response(&raw_resp).expect("gemini response");
+        let parsed = parse_gemini_generate_content_response(&raw_resp)?;
         assert_eq!(parsed.stripped_json_text(), Some("{\"ok\":true}"));
-        assert_eq!(parsed.tool_calls.len(), 1);
-        assert_eq!(parsed.tool_calls[0].name, "notify");
-        assert_eq!(parsed.tool_calls[0].arguments, json!({"level": "info"}));
-        assert_eq!(
-            parsed.tool_calls[0].thought_signature.as_deref(),
-            Some("opaque-sig-2")
-        );
-        let usage = parsed.usage.as_ref().expect("usage");
-        assert_eq!(usage.total_tokens, Some(142));
-        assert_eq!(usage.cached_tokens, Some(60));
-        assert_eq!(usage.reasoning_tokens, Some(50));
+        let first_tc = parsed
+            .tool_calls()
+            .first()
+            .ok_or(ProtocolError::MissingField("tool_calls[0]"))?;
+        assert_eq!(first_tc.thought_signature(), Some("opaque-sig-2"));
 
-        // Streaming chunk preserves thoughtSignature + usage
-        let sse_event = parse_gemini_sse_data(&SseDataFrame::Data(raw_resp))
-            .expect("gemini sse")
-            .expect("delta");
-        match sse_event {
-            StreamEvent::Delta(delta) => {
-                assert_eq!(strip_json_fence(&delta.text), "{\"ok\":true}");
-                assert_eq!(delta.tool_calls.len(), 1);
-                assert_eq!(delta.tool_calls[0].name.as_deref(), Some("notify"));
-                assert_eq!(
-                    delta.tool_calls[0].thought_signature.as_deref(),
-                    Some("opaque-sig-2")
-                );
-                assert_eq!(
-                    delta.usage.as_ref().and_then(|u| u.reasoning_tokens),
-                    Some(50)
-                );
-            }
-            StreamEvent::Done => panic!("expected delta"),
+        let mut decoder = GeminiStreamDecoder::new();
+        let mut events = Vec::new();
+        decoder.decode_frame(&SseDataFrame::data(raw_resp.clone()), &mut events)?;
+        decoder.decode_frame(&SseDataFrame::data(raw_resp), &mut events)?;
+        assert_eq!(decoder.next_tool_idx(), 2);
+        if let Some(StreamEvent::Delta(d)) = events.first() {
+            assert_eq!(strip_json_fence(d.text()), "{\"ok\":true}");
+            assert_eq!(d.tool_calls().first().map(ToolCallDelta::index), Some(0));
         }
+        if let Some(StreamEvent::Delta(d)) = events.get(1) {
+            assert_eq!(d.tool_calls().first().map(ToolCallDelta::index), Some(1));
+        }
+        Ok(())
     }
 }

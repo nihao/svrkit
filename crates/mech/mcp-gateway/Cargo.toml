@@ -13,6 +13,7 @@ io_modules = ["gateway", "jsonrpc", "metadata"]
 [features]
 default = []
 rmcp = ["dep:rmcp"]
+utoipa = ["dep:utoipa"]
 axum = [
     "rmcp",
     "dep:axum",
@@ -34,6 +35,7 @@ svrkit-core.workspace = true
 svrkit-http.workspace = true
 thiserror.workspace = true
 tower = { workspace = true, optional = true }
+utoipa = { workspace = true, optional = true }
 
 [dev-dependencies]
 bytes.workspace = true

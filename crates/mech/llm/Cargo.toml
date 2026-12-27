@@ -3,7 +3,7 @@ name = "svrkit-llm"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Multi-protocol streaming LLM client (OpenAI Chat Completions & Google Gemini) for svrkit"
+description = "Multi-protocol streaming LLM client (OpenAI Chat/Responses, Google Gemini/Vertex, Anthropic Messages) for svrkit"
 
 [package.metadata.svrkit]
 role = "mechanism"
@@ -12,7 +12,7 @@ io_modules = ["client"]
 
 [features]
 default = []
-http-client = ["dep:svrkit-http-client", "dep:svrkit-runtime"]
+http-client = ["dep:svrkit-http-client", "dep:svrkit-runtime", "dep:tokio"]
 
 [dependencies]
 serde.workspace = true
@@ -22,6 +22,7 @@ svrkit-http.workspace = true
 svrkit-http-client = { workspace = true, optional = true }
 svrkit-runtime = { workspace = true, features = ["tokio"], optional = true }
 thiserror.workspace = true
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum.workspace = true

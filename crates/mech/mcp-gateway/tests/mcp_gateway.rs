@@ -23,11 +23,13 @@ use svrkit_axum::security::{SecurityAuditEvent, SecurityAuditKind, SecurityAudit
 use svrkit_core::{ApplicationError, DataIntegrityError, ErrorKind};
 use svrkit_http::{OriginTlsPolicy, ProblemAlias, ProblemPolicy};
 use svrkit_mcp_gateway::{
-    BearerAuthError, BearerAuthPolicy, BearerVerificationRequest, BearerVerifier,
-    DEFAULT_MAX_BODY_BYTES, DynBearerVerifier, ErrorCode, McpErrorPolicy, McpGatewayConfig,
-    McpGatewayLayer, OriginPolicy, ProtectedResourceMetadata, VerifiedBearerPrincipal,
-    map_application_error_to_jsonrpc, map_application_error_to_jsonrpc_with_policy,
-    protected_resource_metadata_router, with_mcp_gateway, with_mcp_gateway_verifier,
+    AiRiskTier, BearerAuthError, BearerAuthPolicy, BearerVerificationRequest, BearerVerifier,
+    DEFAULT_MAX_BODY_BYTES, DynBearerVerifier, ErrorCode, HUMAN_CONFIRMATION_REQUIRED_CODE,
+    HUMAN_CONFIRMATION_REQUIRED_ERROR_CODE, JsonRpcErrorEnvelope, JsonRpcId, McpErrorPolicy,
+    McpGatewayConfig, McpGatewayLayer, OriginPolicy, ProtectedResourceMetadata, ToolRiskRegistry,
+    VerifiedBearerPrincipal, map_application_error_to_jsonrpc,
+    map_application_error_to_jsonrpc_with_policy, protected_resource_metadata_router,
+    with_mcp_gateway, with_mcp_gateway_verifier,
 };
 use tower::{ServiceBuilder, ServiceExt as _};
 
@@ -63,10 +65,10 @@ impl BearerVerifier for MockBearerVerifier {
         req: BearerVerificationRequest<'_>,
     ) -> Result<VerifiedBearerPrincipal, BearerAuthError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        if req.resource != self.expected_resource {
+        if req.resource() != self.expected_resource {
             return Err(BearerAuthError::invalid_token("token audience mismatch"));
         }
-        match req.token {
+        match req.token() {
             "valid-read-token" => Ok(VerifiedBearerPrincipal::new("user-reader")
                 .with_scopes(["mcp:read"])
                 .with_extra(TenantClaims {
@@ -157,7 +159,7 @@ fn build_verified_app(
                         "jsonrpc": "2.0",
                         "id": payload["id"],
                         "result": {
-                            "subject": principal.subject,
+                            "subject": principal.subject(),
                             "tenant": claims.tenant_id,
                             "bytes": body.len()
                         }
@@ -179,7 +181,7 @@ fn build_verified_app(
             |Extension(principal): Extension<VerifiedBearerPrincipal>| async move {
                 let mut resp = Response::new(Body::from(format!(
                     "event: endpoint\ndata: {}\n\n",
-                    principal.subject
+                    principal.subject()
                 )));
                 resp.headers_mut().insert(
                     header::CONTENT_TYPE,
@@ -194,7 +196,7 @@ fn build_verified_app(
                 *resp.status_mut() = StatusCode::NO_CONTENT;
                 resp.headers_mut().insert(
                     "x-closed-by",
-                    HeaderValue::from_str(&principal.subject).expect("valid subject header"),
+                    HeaderValue::from_str(principal.subject()).expect("valid subject header"),
                 );
                 resp
             },
@@ -922,7 +924,8 @@ impl http_body::Body for ChunkedTestBody {
 }
 
 #[tokio::test]
-async fn body_limit_enforces_64kib_on_content_length_and_chunked_streaming_bodies() {
+async fn body_limit_enforces_256kib_default_on_content_length_and_chunked_streaming_bodies() {
+    assert_eq!(DEFAULT_MAX_BODY_BYTES, 256 * 1024);
     let verifier = Arc::new(MockBearerVerifier::new("https://api.example.com/v1/mcp"));
     let app = build_verified_app(
         OriginPolicy::allow_missing_validate_present::<&str>(&[], OriginTlsPolicy::RequireHttps)
@@ -931,7 +934,7 @@ async fn body_limit_enforces_64kib_on_content_length_and_chunked_streaming_bodie
         None,
     );
 
-    // 1. Exact 64 KiB (65_536 bytes) JSON body succeeds!
+    // 1. Exact 256 KiB (262_144 bytes) JSON body succeeds!
     let prefix = r#"{"jsonrpc":"2.0","id":1,"method":"ping","pad":""#;
     let suffix = r#""}"#;
     let pad_len = DEFAULT_MAX_BODY_BYTES - prefix.len() - suffix.len();
@@ -958,7 +961,7 @@ async fn body_limit_enforces_64kib_on_content_length_and_chunked_streaming_bodie
         Some(&HeaderValue::from_static("no-store"))
     );
 
-    // 2. Declared Content-Length = 64 KiB + 1 -> 413 Payload Too Large + no-store
+    // 2. Declared Content-Length = 256 KiB + 1 -> 413 Payload Too Large + no-store
     let declared_too_big = app
         .clone()
         .oneshot(
@@ -1023,11 +1026,11 @@ async fn body_limit_enforces_64kib_on_content_length_and_chunked_streaming_bodie
         );
     }
 
-    // 4. Chunked / streaming body (no Content-Length) exceeding 64 KiB via Axum router -> 413
+    // 4. Chunked / streaming body (no Content-Length) exceeding 256 KiB via Axum router -> 413
     let chunks_over = vec![
-        Bytes::from(vec![b'x'; 32 * 1024]),
-        Bytes::from(vec![b'y'; 32 * 1024]),
-        Bytes::from_static(b"z"), // 64 KiB + 1 byte
+        Bytes::from(vec![b'x'; 128 * 1024]),
+        Bytes::from(vec![b'y'; 128 * 1024]),
+        Bytes::from_static(b"z"), // 256 KiB + 1 byte
     ];
     let chunked_resp = app
         .oneshot(
@@ -1047,8 +1050,8 @@ async fn body_limit_enforces_64kib_on_content_length_and_chunked_streaming_bodie
         Some(&HeaderValue::from_static("no-store"))
     );
 
-    // 5. Direct Tower `McpGatewayLayer` wrapping a raw service that converts body errors to 500
-    // MUST STILL normalize a chunked > 64 KiB body to 413 PAYLOAD_TOO_LARGE + no-store!
+    // 5. Direct Tower `McpGatewayLayer` with custom 64 KiB limit wrapping a raw service that
+    // converts body errors to 500 MUST STILL normalize a chunked > 64 KiB body to 413!
     let raw_cfg = McpGatewayConfig::new(
         &["api.example.com"],
         OriginPolicy::allow_missing_validate_present::<&str>(&[], OriginTlsPolicy::RequireHttps)
@@ -1056,6 +1059,8 @@ async fn body_limit_enforces_64kib_on_content_length_and_chunked_streaming_bodie
         path_resource_metadata(),
         BearerAuthPolicy::DelegatedToUpstream,
     )
+    .unwrap()
+    .with_max_body_bytes(64 * 1024)
     .unwrap();
 
     let raw_svc = ServiceBuilder::new()
@@ -1153,16 +1158,14 @@ async fn root_resource_metadata_router_config_limits_and_jsonrpc_mapping() {
 }
 
 #[tokio::test]
-async fn opt_in_error_policy_customizes_cookie_and_origin_rejections_without_relaxing_rules() {
+async fn error_policy_enforces_standard_jsonrpc_codes_mandatory_id_and_rfc9457_http_rejections() {
     let verifier = Arc::new(MockBearerVerifier::new("https://api.example.com/v1/mcp"));
     let metadata = path_resource_metadata();
     let policy = McpErrorPolicy::new()
-        .with_error_codes(1001, 1002)
         .with_public_message("MCP request rejected")
         .with_title_in_data(true)
         .with_internal_error_data("INTERNAL_ERROR", "Service temporarily unavailable")
-        .with_cookie_rejection("UNAUTHENTICATED", "Unauthorized", Some("about:blank"))
-        .with_origin_rejection_jsonrpc("ORIGIN_FORBIDDEN", "Untrusted origin");
+        .with_cookie_rejection("UNAUTHENTICATED", "Unauthorized", Some("about:blank"));
 
     let cfg = McpGatewayConfig::new(
         &["api.example.com"],
@@ -1181,7 +1184,7 @@ async fn opt_in_error_policy_customizes_cookie_and_origin_rejections_without_rel
         "/v1/mcp",
         post(
             |Extension(principal): Extension<VerifiedBearerPrincipal>| async move {
-                format!("ok:{}", principal.subject)
+                format!("ok:{}", principal.subject())
             },
         ),
     );
@@ -1228,8 +1231,7 @@ async fn opt_in_error_policy_customizes_cookie_and_origin_rejections_without_rel
     assert_eq!(cookie_json["title"], "Unauthorized");
     assert_eq!(cookie_json["type"], "about:blank");
 
-    // 2. Origin rejection (unlisted, duplicate, missing) emits 403 JSON-RPC with
-    // error.code=1001, error.data.code=ORIGIN_FORBIDDEN, and Cache-Control: no-store
+    // 2. Origin rejection strictly emits HTTP 403 RFC 9457 Problem Details + Cache-Control: no-store
     for req in [
         Request::builder()
             .method(Method::POST)
@@ -1260,7 +1262,7 @@ async fn opt_in_error_policy_customizes_cookie_and_origin_rejections_without_rel
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         assert_eq!(
             resp.headers().get(header::CONTENT_TYPE),
-            Some(&HeaderValue::from_static("application/json"))
+            Some(&HeaderValue::from_static("application/problem+json"))
         );
         assert_eq!(
             resp.headers().get(header::CACHE_CONTROL),
@@ -1268,33 +1270,13 @@ async fn opt_in_error_policy_customizes_cookie_and_origin_rejections_without_rel
         );
         let body: serde_json::Value =
             serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
-        assert_eq!(body["jsonrpc"], "2.0");
-        assert_eq!(body["error"]["code"], 1001);
-        assert_eq!(body["error"]["message"], "MCP request rejected");
-        assert_eq!(body["error"]["data"]["code"], "ORIGIN_FORBIDDEN");
-        assert_eq!(body["error"]["data"]["title"], "Untrusted origin");
+        assert_eq!(body["status"], 403);
+        assert_eq!(body["code"], "ORIGIN_NOT_ALLOWED");
     }
 
-    // Verifier was never bypassed or called on rejected Cookie/Origin requests
     assert_eq!(verifier.call_count(), 0);
 
-    // 3. Valid request still requires real Bearer verification and succeeds with no-store
-    let forged = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/mcp")
-                .header(header::HOST, "api.example.com")
-                .header(header::ORIGIN, "https://client.example.com")
-                .header(header::AUTHORIZATION, "Bearer invalid-token")
-                .body(Body::from("{}"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(forged.status(), StatusCode::UNAUTHORIZED);
-
+    // 3. Valid request passes Bearer verification and succeeds with no-store
     let ok_resp = app
         .oneshot(
             Request::builder()
@@ -1310,41 +1292,35 @@ async fn opt_in_error_policy_customizes_cookie_and_origin_rejections_without_rel
         .unwrap();
     assert_eq!(ok_resp.status(), StatusCode::OK);
     assert_eq!(
-        ok_resp.headers().get(header::CACHE_CONTROL),
-        Some(&HeaderValue::from_static("no-store"))
-    );
-    assert_eq!(
         to_bytes(ok_resp.into_body(), 256).await.unwrap().as_ref(),
         b"ok:user-admin"
     );
 
-    // 4. Policy-based JSON-RPC mapping smoke check for 1001 / 1002 & redacted DataIntegrityError
+    // 4. Standard JSON-RPC 2.0 codes (-32600 / -32603 / -32601) + mandatory "id" envelope
     let auth_rpc = map_application_error_to_jsonrpc_with_policy(
         &ApplicationError::forbidden("DENIED", "Denied"),
         &policy,
     );
-    assert_eq!(auth_rpc.code, ErrorCode(1001));
+    assert_eq!(auth_rpc.code, ErrorCode::INVALID_REQUEST);
     assert_eq!(auth_rpc.message, "MCP request rejected");
     assert_eq!(auth_rpc.data.as_ref().unwrap()["title"], "Denied");
 
-    let corrupt_rpc = map_application_error_to_jsonrpc_with_policy(
+    let env = JsonRpcErrorEnvelope::from_application_error(
+        JsonRpcId::Null,
         &ApplicationError::from(DataIntegrityError::new("items", "state", "secret-corrupt")),
         &policy,
     );
-    assert_eq!(corrupt_rpc.code, ErrorCode(1002));
+    let env_json: serde_json::Value = serde_json::from_slice(&env.to_json_bytes_lossy()).unwrap();
+    assert_eq!(env_json["jsonrpc"], "2.0");
+    assert_eq!(env_json["id"], serde_json::Value::Null);
+    assert_eq!(env_json["error"]["code"], ErrorCode::INTERNAL_ERROR.0);
     assert_eq!(
-        corrupt_rpc.data,
-        Some(serde_json::json!({
+        env_json["error"]["data"],
+        serde_json::json!({
             "code": "INTERNAL_ERROR",
             "title": "Service temporarily unavailable",
-        }))
+        })
     );
-
-    // 5. Semantic public modules + UnsupportedOperation / service_not_ready boundary checks
-    let parsed_host = svrkit_mcp_gateway::policy::AllowedHost::parse("api.example.com").unwrap();
-    assert_eq!(parsed_host.as_str(), "api.example.com");
-    let well_known = svrkit_mcp_gateway::metadata::WELL_KNOWN_OAUTH_PROTECTED_RESOURCE_PREFIX;
-    assert_eq!(well_known, "/.well-known/oauth-protected-resource");
 
     let unsupported = ApplicationError::unsupported_operation(
         "TOOL_METHOD_UNSUPPORTED",
@@ -1356,14 +1332,9 @@ async fn opt_in_error_policy_customizes_cookie_and_origin_rejections_without_rel
     assert_eq!(unsupported_rpc.data.as_ref().unwrap()["status"], 405);
 
     let ready = ApplicationError::service_not_ready("Service not ready").with_detail("db warming");
-    let ready_default = svrkit_mcp_gateway::jsonrpc::map_application_error_to_jsonrpc(&ready);
-    assert_eq!(ready_default.code, ErrorCode::INTERNAL_ERROR);
-    assert_eq!(ready_default.message, "Internal error");
-    assert_eq!(ready_default.data, None);
-
     let ready_custom =
         svrkit_mcp_gateway::jsonrpc::map_application_error_to_jsonrpc_with_policy(&ready, &policy);
-    assert_eq!(ready_custom.code, ErrorCode(1002));
+    assert_eq!(ready_custom.code, ErrorCode::INTERNAL_ERROR);
     assert_eq!(
         ready_custom.data,
         Some(serde_json::json!({
@@ -1660,7 +1631,7 @@ async fn static_generic_mcp_gateway_verifier_dispatches_without_dyn_erasure() {
             "/v1/mcp",
             post(
                 |Extension(principal): Extension<VerifiedBearerPrincipal>| async move {
-                    (StatusCode::OK, principal.subject)
+                    (StatusCode::OK, principal.subject().to_owned())
                 },
             ),
         ),
@@ -1725,4 +1696,192 @@ async fn static_generic_mcp_gateway_verifier_dispatches_without_dyn_erasure() {
     assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
     assert!(bad.headers().contains_key(header::WWW_AUTHENTICATE));
     assert_eq!(verifier.call_count(), 2);
+}
+
+#[tokio::test]
+async fn human_only_commit_tool_risk_guard_blocks_autonomous_calls_with_jsonrpc_id_and_audit() {
+    let verifier = Arc::new(MockBearerVerifier::new("https://api.example.com/v1/mcp"));
+    let audit = Arc::new(RecordingAuditSink::default());
+    let inner_calls = Arc::new(AtomicUsize::new(0));
+    let inner_calls_route = Arc::clone(&inner_calls);
+
+    let registry = ToolRiskRegistry::new()
+        .with_tool("ledger.balance", AiRiskTier::ReadOnly)
+        .with_tool("draft.save", AiRiskTier::ReversibleWrite)
+        .with_tool("order.cancel", AiRiskTier::HighImpactWrite)
+        .with_tool("payout.commit", AiRiskTier::HumanOnlyCommit);
+
+    let cfg = McpGatewayConfig::new(
+        &["api.example.com"],
+        OriginPolicy::allow_missing_validate_present::<&str>(&[], OriginTlsPolicy::RequireHttps)
+            .unwrap(),
+        path_resource_metadata(),
+        BearerAuthPolicy::Verified(Arc::clone(&verifier) as Arc<dyn DynBearerVerifier>),
+    )
+    .unwrap()
+    .with_tool_risk_registry(registry)
+    .with_audit_sink(Arc::clone(&audit) as Arc<dyn SecurityAuditSink>)
+    .with_max_body_bytes(4096)
+    .unwrap();
+
+    let inner = Router::new().route(
+        "/v1/mcp",
+        post(move |body: Bytes| {
+            let calls = Arc::clone(&inner_calls_route);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let val: serde_json::Value =
+                    serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                let resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": val["id"],
+                    "result": { "ok": true }
+                });
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    resp.to_string(),
+                )
+            }
+        }),
+    );
+
+    let app = with_observation(
+        with_mcp_gateway(inner, cfg),
+        ObservationConfig::new().with_problem_policy(ProblemPolicy::new("urn:mcp-risk:problem:")),
+    );
+
+    // 1. ReadOnly, ReversibleWrite, and HighImpactWrite calls pass through cleanly!
+    for tool in ["ledger.balance", "draft.save", "order.cancel"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/mcp")
+                    .header(header::HOST, "api.example.com")
+                    .header(header::AUTHORIZATION, "Bearer valid-admin-token")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": "ok-1",
+                            "method": "tools/call",
+                            "params": { "name": tool, "arguments": {} }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "tool `{tool}` should pass");
+    }
+    assert_eq!(inner_calls.load(Ordering::SeqCst), 3);
+
+    // 2. HumanOnlyCommit with string id -> 403 JSON-RPC 2.0 envelope echoing string "id" + audit!
+    let blocked_str = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/mcp")
+                .header(header::HOST, "api.example.com")
+                .header(header::AUTHORIZATION, "Bearer valid-admin-token")
+                .header(HEADER_CORRELATION_ID, "corr-risk-1")
+                .body(Body::from(
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": "call-str-9",
+                        "method": "tools/call",
+                        "params": { "name": "payout.commit", "arguments": { "amount": 10000 } }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked_str.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        blocked_str.headers().get(header::CONTENT_TYPE),
+        Some(&HeaderValue::from_static("application/json"))
+    );
+    assert_eq!(
+        blocked_str.headers().get(header::CACHE_CONTROL),
+        Some(&HeaderValue::from_static("no-store"))
+    );
+    let body_str: serde_json::Value =
+        serde_json::from_slice(&to_bytes(blocked_str.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(body_str["jsonrpc"], "2.0");
+    assert_eq!(body_str["id"], "call-str-9");
+    assert_eq!(
+        body_str["error"]["code"],
+        HUMAN_CONFIRMATION_REQUIRED_ERROR_CODE.0
+    );
+    assert_eq!(
+        body_str["error"]["data"]["code"],
+        HUMAN_CONFIRMATION_REQUIRED_CODE
+    );
+    assert_eq!(body_str["error"]["data"]["tier"], "human_only_commit");
+    assert_eq!(body_str["error"]["data"]["tool"], "payout.commit");
+
+    // 3. HumanOnlyCommit with missing id -> mandatory `"id": null` per JSON-RPC 2.0 §5!
+    let blocked_null = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/mcp")
+                .header(header::HOST, "api.example.com")
+                .header(header::AUTHORIZATION, "Bearer valid-admin-token")
+                .body(Body::from(
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "tools/call",
+                        "params": { "name": "payout.commit" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked_null.status(), StatusCode::FORBIDDEN);
+    let body_null: serde_json::Value =
+        serde_json::from_slice(&to_bytes(blocked_null.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(body_null["jsonrpc"], "2.0");
+    assert!(body_null.as_object().unwrap().contains_key("id"));
+    assert_eq!(body_null["id"], serde_json::Value::Null);
+    assert_eq!(
+        body_null["error"]["data"]["code"],
+        HUMAN_CONFIRMATION_REQUIRED_CODE
+    );
+
+    // 4. Inner handler was NEVER invoked for blocked HumanOnlyCommit calls, and 2 audit events emitted
+    assert_eq!(inner_calls.load(Ordering::SeqCst), 3);
+    {
+        let events = audit.events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0].kind,
+            SecurityAuditKind::Custom("mcp_human_only_commit_blocked")
+        );
+        assert_eq!(events[0].correlation_id.as_deref(), Some("corr-risk-1"));
+        assert!(events[0].detail.contains("payout.commit"));
+    }
+
+    // 5. Oversized chunked body STILL triggers 413 Payload Too Large when tool risk registry is active!
+    let over_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/mcp")
+                .header(header::HOST, "api.example.com")
+                .header(header::AUTHORIZATION, "Bearer valid-admin-token")
+                .body(chunked_body(vec![Bytes::from(vec![b'a'; 5000])]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(over_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }

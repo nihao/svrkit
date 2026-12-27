@@ -1,11 +1,18 @@
-//! Provider-neutral conversation types, tool-call assembly, reasoning/thinking configuration,
-//! JSON Schema specs, stream events, and pure protocol errors shared across LLM wire codecs.
+//! Provider-neutral conversation types, bounded tool-call assembly, reasoning/thinking
+//! configuration, JSON Schema specs, stream events, and pure protocol errors shared across LLM
+//! wire codecs.
 
-use std::collections::BTreeMap;
+mod tools;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use svrkit_http::HttpBaseUrlError;
+
+pub use tools::{
+    DEFAULT_MAX_TOOL_ARGUMENTS_BYTES_PER_CALL, DEFAULT_MAX_TOOL_CALLS,
+    DEFAULT_MAX_TOTAL_TOOL_ARGUMENTS_BYTES, ToolCall, ToolCallAccumulator, ToolCallDelta,
+    ToolChoice, ToolDefinition,
+};
 
 /// Supported built-in upstream LLM wire protocols.
 ///
@@ -15,8 +22,10 @@ use svrkit_http::HttpBaseUrlError;
 #[serde(rename_all = "snake_case")]
 pub enum LlmProvider {
     OpenAiChat,
+    OpenAiResponses,
     Gemini,
     VertexGemini,
+    Anthropic,
     Custom,
 }
 
@@ -28,6 +37,59 @@ pub enum ChatRole {
     User,
     Assistant,
     Tool,
+}
+
+/// Normalized provider-neutral completion termination reason.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishReason {
+    /// Model completed its turn naturally (`stop`, `STOP`, `end_turn`, `stop_sequence`, `completed`).
+    Stop,
+    /// Output stopped due to token limit (`length`, `MAX_TOKENS`, `max_tokens`, `max_output_tokens`).
+    Length,
+    /// Model stopped to invoke one or more tools (`tool_calls`, `function_call`, `tool_use`).
+    ToolCalls,
+    /// Output was withheld or refused by content policy (`content_filter`, `refusal`).
+    ContentFilter,
+    /// Output was blocked by provider safety filters (`SAFETY`, `PROHIBITED_CONTENT`, `BLOCKLIST`, `SPII`).
+    Safety,
+    /// Output was blocked due to recitation/copyright filter (`RECITATION`).
+    Recitation,
+    /// Unrecognized provider-specific finish reason preserved verbatim.
+    Other(String),
+}
+
+impl FinishReason {
+    /// Parses a provider wire-format finish/stop reason string into a normalized [`FinishReason`].
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        match trimmed {
+            "stop" | "STOP" | "end_turn" | "stop_sequence" | "completed" => Self::Stop,
+            "length" | "MAX_TOKENS" | "max_tokens" | "max_output_tokens" | "incomplete" => {
+                Self::Length
+            }
+            "tool_calls" | "function_call" | "tool_use" => Self::ToolCalls,
+            "content_filter" | "CONTENT_FILTER" | "refusal" => Self::ContentFilter,
+            "SAFETY" | "safety" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" => Self::Safety,
+            "RECITATION" | "recitation" => Self::Recitation,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+
+    /// Returns a canonical snake_case string representation of this finish reason.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Stop => "stop",
+            Self::Length => "length",
+            Self::ToolCalls => "tool_calls",
+            Self::ContentFilter => "content_filter",
+            Self::Safety => "safety",
+            Self::Recitation => "recitation",
+            Self::Other(raw) => raw.as_str(),
+        }
+    }
 }
 
 /// Reasoning effort level for reasoning-capable OpenAI-compatible models.
@@ -81,15 +143,15 @@ impl ThinkingLevel {
     }
 }
 
-/// Thinking configuration for Gemini thinking models (`generationConfig.thinkingConfig`).
+/// Thinking configuration for Gemini and Anthropic thinking models.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThinkingConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub level: Option<ThinkingLevel>,
+    level: Option<ThinkingLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget_tokens: Option<u32>,
+    budget_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub include_thoughts: Option<bool>,
+    include_thoughts: Option<bool>,
 }
 
 impl ThinkingConfig {
@@ -110,7 +172,7 @@ impl ThinkingConfig {
         self
     }
 
-    /// Configures an explicit thinking token budget (`thinkingBudget`).
+    /// Configures an explicit thinking token budget (`thinkingBudget` / `budget_tokens`).
     #[must_use]
     pub const fn with_budget_tokens(mut self, budget_tokens: u32) -> Self {
         self.budget_tokens = Some(budget_tokens);
@@ -124,93 +186,25 @@ impl ThinkingConfig {
         self
     }
 
-    /// Returns `true` when no thinking fields are configured.
+    #[must_use]
+    pub const fn level(&self) -> Option<ThinkingLevel> {
+        self.level
+    }
+
+    #[must_use]
+    pub const fn budget_tokens(&self) -> Option<u32> {
+        self.budget_tokens
+    }
+
+    #[must_use]
+    pub const fn include_thoughts(&self) -> Option<bool> {
+        self.include_thoughts
+    }
+
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.level.is_none() && self.budget_tokens.is_none() && self.include_thoughts.is_none()
     }
-}
-
-/// Controls how the model selects among declared function tools.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolChoice {
-    /// Model decides whether to call a tool or reply directly.
-    Auto,
-    /// Forbids tool calls on this turn (useful for final synthesis turns).
-    None,
-    /// Requires the model to invoke at least one declared tool.
-    Required,
-    /// Forces the model to invoke the specifically named tool.
-    Named(String),
-}
-
-/// A single function/tool invocation produced or supplied in a conversation turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolCall {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    pub name: String,
-    pub arguments: Value,
-    /// Opaque provider thought signature attached to a tool call (required by Gemini thinking
-    /// models when replaying multi-turn function calls).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thought_signature: Option<String>,
-}
-
-impl ToolCall {
-    /// Creates a [`ToolCall`] with `name` and structured `arguments`.
-    #[must_use]
-    pub fn new(name: impl Into<String>, arguments: Value) -> Self {
-        Self {
-            id: None,
-            name: name.into(),
-            arguments,
-            thought_signature: None,
-        }
-    }
-
-    /// Attaches an optional provider call identifier.
-    #[must_use]
-    pub fn with_id(mut self, id: impl Into<String>) -> Self {
-        self.id = Some(id.into());
-        self
-    }
-
-    /// Attaches an opaque provider thought signature for multi-turn replay.
-    #[must_use]
-    pub fn with_thought_signature(mut self, signature: impl Into<String>) -> Self {
-        self.thought_signature = Some(signature.into());
-        self
-    }
-}
-
-/// An incremental tool-call chunk emitted by an SSE stream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolCallDelta {
-    pub index: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Incremental JSON arguments text fragment (OpenAI streaming style).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub arguments_delta: String,
-    /// Complete structured arguments value when emitted atomically (Gemini streaming style).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub arguments_value: Option<Value>,
-    /// Opaque provider thought signature attached to this tool-call part.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thought_signature: Option<String>,
-}
-
-/// Function/tool schema declaration passed to a model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolDefinition {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    pub parameters: Value,
 }
 
 /// Target field name when attaching a JSON Schema to Gemini `generationConfig`.
@@ -225,14 +219,14 @@ pub enum GeminiSchemaField {
 /// Structured JSON Schema specification for constrained JSON output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsonSchemaSpec {
-    pub name: String,
+    name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    pub schema: Value,
+    description: Option<String>,
+    schema: Value,
     #[serde(default = "default_strict")]
-    pub strict: bool,
+    strict: bool,
     #[serde(default)]
-    pub gemini_schema_field: GeminiSchemaField,
+    gemini_schema_field: GeminiSchemaField,
 }
 
 const fn default_strict() -> bool {
@@ -252,41 +246,62 @@ impl JsonSchemaSpec {
         }
     }
 
-    /// Sets an optional schema description.
     #[must_use]
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
         self
     }
 
-    /// Controls OpenAI `strict` schema adherence.
     #[must_use]
     pub const fn with_strict(mut self, strict: bool) -> Self {
         self.strict = strict;
         self
     }
 
-    /// Selects which Gemini `generationConfig` schema key to emit.
     #[must_use]
     pub const fn with_gemini_schema_field(mut self, field: GeminiSchemaField) -> Self {
         self.gemini_schema_field = field;
         self
     }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
+    }
+
+    #[must_use]
+    pub const fn schema(&self) -> &Value {
+        &self.schema
+    }
+
+    #[must_use]
+    pub const fn is_strict(&self) -> bool {
+        self.strict
+    }
+
+    #[must_use]
+    pub const fn gemini_schema_field(&self) -> GeminiSchemaField {
+        self.gemini_schema_field
+    }
 }
 
-/// Multimodal content part carried inside [`ChatMessage::parts`].
+/// Multimodal content part carried inside [`ChatMessage`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentPart {
-    /// Plain text segment.
-    Text { text: String },
-    /// Remote or `data:` image URL (OpenAI `image_url` / Gemini `fileData`).
+    Text {
+        text: String,
+    },
     ImageUrl {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
-    /// Base64-encoded inline binary payload (Gemini `inlineData` / OpenAI `data:` URI).
     InlineData {
         mime_type: String,
         data_base64: String,
@@ -294,13 +309,11 @@ pub enum ContentPart {
 }
 
 impl ContentPart {
-    /// Creates a plain-text content part.
     #[must_use]
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text { text: text.into() }
     }
 
-    /// Creates an image-URL content part.
     #[must_use]
     pub fn image_url(url: impl Into<String>) -> Self {
         Self::ImageUrl {
@@ -309,7 +322,6 @@ impl ContentPart {
         }
     }
 
-    /// Creates an image-URL content part with explicit detail hint (e.g. `"low"` / `"high"`).
     #[must_use]
     pub fn image_url_with_detail(url: impl Into<String>, detail: impl Into<String>) -> Self {
         Self::ImageUrl {
@@ -318,7 +330,6 @@ impl ContentPart {
         }
     }
 
-    /// Creates an inline Base64 multimodal data part (e.g. `"image/jpeg"`).
     #[must_use]
     pub fn inline_data(mime_type: impl Into<String>, data_base64: impl Into<String>) -> Self {
         Self::InlineData {
@@ -331,20 +342,19 @@ impl ContentPart {
 /// Provider-neutral conversation message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
-    pub role: ChatRole,
-    pub content: String,
+    role: ChatRole,
+    content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub parts: Vec<ContentPart>,
+    parts: Vec<ContentPart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<String>,
+    tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_name: Option<String>,
+    tool_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tool_calls: Vec<ToolCall>,
+    tool_calls: Vec<ToolCall>,
 }
 
 impl ChatMessage {
-    /// Creates a system instruction message.
     #[must_use]
     pub fn system(content: impl Into<String>) -> Self {
         Self {
@@ -357,7 +367,6 @@ impl ChatMessage {
         }
     }
 
-    /// Creates a user text message.
     #[must_use]
     pub fn user(content: impl Into<String>) -> Self {
         Self {
@@ -370,7 +379,6 @@ impl ChatMessage {
         }
     }
 
-    /// Creates a multimodal user message carrying explicit [`ContentPart`] items.
     #[must_use]
     pub fn user_parts(parts: Vec<ContentPart>) -> Self {
         Self {
@@ -383,14 +391,12 @@ impl ChatMessage {
         }
     }
 
-    /// Attaches multimodal [`ContentPart`] items to this message.
     #[must_use]
     pub fn with_parts(mut self, parts: Vec<ContentPart>) -> Self {
         self.parts = parts;
         self
     }
 
-    /// Creates an assistant text message.
     #[must_use]
     pub fn assistant(content: impl Into<String>) -> Self {
         Self {
@@ -403,7 +409,6 @@ impl ChatMessage {
         }
     }
 
-    /// Creates an assistant message carrying tool calls and optional accompanying text.
     #[must_use]
     pub fn assistant_tool_calls(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
         Self {
@@ -416,7 +421,6 @@ impl ChatMessage {
         }
     }
 
-    /// Creates a tool result message bound to a prior tool invocation.
     #[must_use]
     pub fn tool_result(
         tool_call_id: impl Into<String>,
@@ -432,33 +436,62 @@ impl ChatMessage {
             tool_calls: Vec::new(),
         }
     }
+
+    #[must_use]
+    pub const fn role(&self) -> ChatRole {
+        self.role
+    }
+
+    #[must_use]
+    pub fn content(&self) -> &str {
+        &self.content
+    }
+
+    #[must_use]
+    pub fn parts(&self) -> &[ContentPart] {
+        &self.parts
+    }
+
+    #[must_use]
+    pub fn tool_call_id(&self) -> Option<&str> {
+        self.tool_call_id.as_deref()
+    }
+
+    #[must_use]
+    pub fn tool_name(&self) -> Option<&str> {
+        self.tool_name.as_deref()
+    }
+
+    #[must_use]
+    pub fn tool_calls(&self) -> &[ToolCall] {
+        &self.tool_calls
+    }
 }
 
 /// Provider-neutral chat/content generation request specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatCompletionRequest {
-    pub model: String,
-    pub messages: Vec<ChatMessage>,
+    model: String,
+    messages: Vec<ChatMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f64>,
+    temperature: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<u32>,
+    max_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tools: Vec<ToolDefinition>,
+    tools: Vec<ToolDefinition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_choice: Option<ToolChoice>,
+    tool_choice: Option<ToolChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub response_schema: Option<JsonSchemaSpec>,
+    response_schema: Option<JsonSchemaSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<ReasoningEffort>,
+    reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking: Option<ThinkingConfig>,
+    thinking: Option<ThinkingConfig>,
     #[serde(default)]
-    pub stream: bool,
+    stream: bool,
 }
 
 impl ChatCompletionRequest {
-    /// Creates a non-streaming request for `model` and `messages`.
     #[must_use]
     pub fn new(model: impl Into<String>, messages: Vec<ChatMessage>) -> Self {
         Self {
@@ -475,86 +508,252 @@ impl ChatCompletionRequest {
         }
     }
 
-    /// Sets sampling temperature.
     #[must_use]
     pub const fn with_temperature(mut self, temperature: f64) -> Self {
         self.temperature = Some(temperature);
         self
     }
 
-    /// Sets maximum output tokens.
     #[must_use]
     pub const fn with_max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = Some(max_tokens);
         self
     }
 
-    /// Declares available function tools.
     #[must_use]
     pub fn with_tools(mut self, tools: Vec<ToolDefinition>) -> Self {
         self.tools = tools;
         self
     }
 
-    /// Controls tool selection behavior (e.g. [`ToolChoice::None`] on a final synthesis turn).
     #[must_use]
     pub fn with_tool_choice(mut self, choice: ToolChoice) -> Self {
         self.tool_choice = Some(choice);
         self
     }
 
-    /// Attaches a structured JSON Schema constraint.
     #[must_use]
     pub fn with_response_schema(mut self, schema: JsonSchemaSpec) -> Self {
         self.response_schema = Some(schema);
         self
     }
 
-    /// Configures OpenAI-compatible reasoning effort (`reasoning_effort`).
     #[must_use]
     pub const fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
         self.reasoning_effort = Some(effort);
         self
     }
 
-    /// Configures Gemini thinking behavior (`generationConfig.thinkingConfig`).
     #[must_use]
     pub const fn with_thinking(mut self, thinking: ThinkingConfig) -> Self {
         self.thinking = Some(thinking);
         self
     }
 
-    /// Enables or disables streaming mode on the request specification.
     #[must_use]
     pub const fn with_stream(mut self, stream: bool) -> Self {
         self.stream = stream;
         self
+    }
+
+    #[must_use]
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    #[must_use]
+    pub fn messages(&self) -> &[ChatMessage] {
+        &self.messages
+    }
+
+    #[must_use]
+    pub const fn temperature(&self) -> Option<f64> {
+        self.temperature
+    }
+
+    #[must_use]
+    pub const fn max_tokens(&self) -> Option<u32> {
+        self.max_tokens
+    }
+
+    #[must_use]
+    pub fn tools(&self) -> &[ToolDefinition] {
+        &self.tools
+    }
+
+    #[must_use]
+    pub const fn tool_choice(&self) -> Option<&ToolChoice> {
+        self.tool_choice.as_ref()
+    }
+
+    #[must_use]
+    pub const fn response_schema(&self) -> Option<&JsonSchemaSpec> {
+        self.response_schema.as_ref()
+    }
+
+    #[must_use]
+    pub const fn reasoning_effort(&self) -> Option<ReasoningEffort> {
+        self.reasoning_effort
+    }
+
+    #[must_use]
+    pub const fn thinking(&self) -> Option<&ThinkingConfig> {
+        self.thinking.as_ref()
+    }
+
+    #[must_use]
+    pub const fn is_stream(&self) -> bool {
+        self.stream
     }
 }
 
 /// Token usage counts parsed from provider metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
-    pub prompt_tokens: Option<u64>,
-    pub completion_tokens: Option<u64>,
-    pub total_tokens: Option<u64>,
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    total_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cached_tokens: Option<u64>,
+    cached_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+}
+
+impl TokenUsage {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+            cached_tokens: None,
+            reasoning_tokens: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_prompt_tokens(mut self, count: u64) -> Self {
+        self.prompt_tokens = Some(count);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_completion_tokens(mut self, count: u64) -> Self {
+        self.completion_tokens = Some(count);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_total_tokens(mut self, count: u64) -> Self {
+        self.total_tokens = Some(count);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_cached_tokens(mut self, count: u64) -> Self {
+        self.cached_tokens = Some(count);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_reasoning_tokens(mut self, count: u64) -> Self {
+        self.reasoning_tokens = Some(count);
+        self
+    }
+
+    #[must_use]
+    pub const fn prompt_tokens(&self) -> Option<u64> {
+        self.prompt_tokens
+    }
+
+    #[must_use]
+    pub const fn completion_tokens(&self) -> Option<u64> {
+        self.completion_tokens
+    }
+
+    #[must_use]
+    pub const fn total_tokens(&self) -> Option<u64> {
+        self.total_tokens
+    }
+
+    #[must_use]
+    pub const fn cached_tokens(&self) -> Option<u64> {
+        self.cached_tokens
+    }
+
+    #[must_use]
+    pub const fn reasoning_tokens(&self) -> Option<u64> {
+        self.reasoning_tokens
+    }
 }
 
 /// Provider-neutral non-streaming completion response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatCompletionResponse {
-    pub text: Option<String>,
-    pub tool_calls: Vec<ToolCall>,
-    pub finish_reason: Option<String>,
-    pub usage: Option<TokenUsage>,
+    text: Option<String>,
+    tool_calls: Vec<ToolCall>,
+    finish_reason: Option<FinishReason>,
+    usage: Option<TokenUsage>,
 }
 
+/// Ergonomic alias for [`ChatCompletionResponse`].
+pub type ChatResponse = ChatCompletionResponse;
+
 impl ChatCompletionResponse {
-    /// Returns the text content with optional Markdown JSON code fences stripped.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            text: None,
+            tool_calls: Vec::new(),
+            finish_reason: None,
+            usage: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_text(mut self, text: Option<String>) -> Self {
+        self.text = text;
+        self
+    }
+
+    #[must_use]
+    pub fn with_tool_calls(mut self, tool_calls: Vec<ToolCall>) -> Self {
+        self.tool_calls = tool_calls;
+        self
+    }
+
+    #[must_use]
+    pub fn with_finish_reason(mut self, finish_reason: Option<FinishReason>) -> Self {
+        self.finish_reason = finish_reason;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_usage(mut self, usage: Option<TokenUsage>) -> Self {
+        self.usage = usage;
+        self
+    }
+
+    #[must_use]
+    pub fn text(&self) -> Option<&str> {
+        self.text.as_deref()
+    }
+
+    #[must_use]
+    pub fn tool_calls(&self) -> &[ToolCall] {
+        &self.tool_calls
+    }
+
+    #[must_use]
+    pub const fn finish_reason(&self) -> Option<&FinishReason> {
+        self.finish_reason.as_ref()
+    }
+
+    #[must_use]
+    pub const fn usage(&self) -> Option<&TokenUsage> {
+        self.usage.as_ref()
+    }
+
     #[must_use]
     pub fn stripped_json_text(&self) -> Option<&str> {
         self.text
@@ -564,13 +763,85 @@ impl ChatCompletionResponse {
     }
 }
 
-/// Provider-neutral streaming delta extracted from an SSE `data:` frame.
+/// Provider-neutral streaming delta extracted from an SSE event.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamDelta {
-    pub text: String,
-    pub tool_calls: Vec<ToolCallDelta>,
-    pub finish_reason: Option<String>,
-    pub usage: Option<TokenUsage>,
+    text: String,
+    tool_calls: Vec<ToolCallDelta>,
+    finish_reason: Option<FinishReason>,
+    usage: Option<TokenUsage>,
+}
+
+impl StreamDelta {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            text: String::new(),
+            tool_calls: Vec::new(),
+            finish_reason: None,
+            usage: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_text(mut self, text: impl Into<String>) -> Self {
+        self.text = text.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_tool_calls(mut self, tool_calls: Vec<ToolCallDelta>) -> Self {
+        self.tool_calls = tool_calls;
+        self
+    }
+
+    pub fn push_tool_call(&mut self, delta: ToolCallDelta) {
+        self.tool_calls.push(delta);
+    }
+
+    pub fn push_text(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+
+    #[must_use]
+    pub fn with_finish_reason(mut self, finish_reason: Option<FinishReason>) -> Self {
+        self.finish_reason = finish_reason;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_usage(mut self, usage: Option<TokenUsage>) -> Self {
+        self.usage = usage;
+        self
+    }
+
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    #[must_use]
+    pub fn tool_calls(&self) -> &[ToolCallDelta] {
+        &self.tool_calls
+    }
+
+    #[must_use]
+    pub const fn finish_reason(&self) -> Option<&FinishReason> {
+        self.finish_reason.as_ref()
+    }
+
+    #[must_use]
+    pub const fn usage(&self) -> Option<&TokenUsage> {
+        self.usage.as_ref()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+            && self.tool_calls.is_empty()
+            && self.finish_reason.is_none()
+            && self.usage.is_none()
+    }
 }
 
 /// Provider-neutral streaming event yielded while consuming an SSE response.
@@ -595,12 +866,16 @@ pub enum ProtocolError {
     SseEventTooLarge { max_bytes: usize },
     #[error("upstream payload is not valid JSON")]
     InvalidJson,
-    #[error("upstream payload contained no text or tool calls")]
+    #[error("upstream payload contained no text, tool calls, or finish reason")]
     EmptyResponse,
     #[error("upstream payload is missing required field `{0}`")]
     MissingField(&'static str),
     #[error("tool call arguments are not valid JSON")]
     InvalidToolArguments,
+    #[error("tool call accumulator limit exceeded ({reason}; limit={limit})")]
+    ToolCallLimitExceeded { reason: &'static str, limit: usize },
+    #[error("upstream SSE stream reported a provider error event")]
+    UpstreamStreamError,
 }
 
 impl From<ProtocolError> for svrkit_core::ApplicationError {
@@ -616,7 +891,9 @@ impl From<ProtocolError> for svrkit_core::ApplicationError {
             | ProtocolError::InvalidJson
             | ProtocolError::EmptyResponse
             | ProtocolError::MissingField(_)
-            | ProtocolError::InvalidToolArguments => Self::new(
+            | ProtocolError::InvalidToolArguments
+            | ProtocolError::ToolCallLimitExceeded { .. }
+            | ProtocolError::UpstreamStreamError => Self::new(
                 ErrorKind::BadGateway,
                 "LLM_PROTOCOL_ERROR",
                 "Upstream LLM returned an invalid response",
@@ -651,78 +928,7 @@ pub fn strip_json_fence(raw: &str) -> &str {
     inner.trim()
 }
 
-/// Pure accumulator that stitches streaming [`ToolCallDelta`] chunks into finalized [`ToolCall`]s.
-#[derive(Debug, Default, Clone)]
-pub struct ToolCallAccumulator {
-    entries: BTreeMap<usize, PendingToolCall>,
-}
-
-#[derive(Debug, Default, Clone)]
-struct PendingToolCall {
-    id: Option<String>,
-    name: String,
-    arguments_buf: String,
-    arguments_value: Option<Value>,
-    thought_signature: Option<String>,
-}
-
-impl ToolCallAccumulator {
-    /// Creates an empty accumulator.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            entries: BTreeMap::new(),
-        }
-    }
-
-    /// Merges a streaming [`ToolCallDelta`] into its indexed slot.
-    pub fn push(&mut self, delta: ToolCallDelta) {
-        let entry = self.entries.entry(delta.index).or_default();
-        if let Some(id) = delta.id {
-            entry.id = Some(id);
-        }
-        if let Some(name) = delta.name {
-            entry.name.push_str(&name);
-        }
-        if !delta.arguments_delta.is_empty() {
-            entry.arguments_buf.push_str(&delta.arguments_delta);
-        }
-        if let Some(val) = delta.arguments_value {
-            entry.arguments_value = Some(val);
-        }
-        if let Some(sig) = delta.thought_signature {
-            entry.thought_signature = Some(sig);
-        }
-    }
-
-    /// Consumes the accumulator and parses all accumulated tool calls into [`ToolCall`]s.
-    pub fn finish(self) -> Result<Vec<ToolCall>, ProtocolError> {
-        let mut calls = Vec::with_capacity(self.entries.len());
-        for (_, pending) in self.entries {
-            if pending.name.is_empty() {
-                return Err(ProtocolError::MissingField("tool_calls[].function.name"));
-            }
-            let arguments = if let Some(val) = pending.arguments_value {
-                val
-            } else if pending.arguments_buf.trim().is_empty() {
-                Value::Object(Map::new())
-            } else {
-                serde_json::from_str::<Value>(&pending.arguments_buf)
-                    .map_err(|_| ProtocolError::InvalidToolArguments)?
-            };
-            calls.push(ToolCall {
-                id: pending.id,
-                name: pending.name,
-                arguments,
-                thought_signature: pending.thought_signature,
-            });
-        }
-        Ok(calls)
-    }
-}
-
 #[cfg(test)]
-#[expect(clippy::indexing_slicing, reason = "unit test assertions")]
 mod tests {
     use super::*;
 
@@ -738,18 +944,39 @@ mod tests {
     }
 
     #[test]
-    fn tool_call_accumulator_preserves_thought_signature() {
-        let mut acc = ToolCallAccumulator::new();
-        acc.push(ToolCallDelta {
-            index: 0,
-            id: Some("call_1".to_owned()),
-            name: Some("lookup".to_owned()),
-            arguments_delta: String::new(),
-            arguments_value: Some(serde_json::json!({ "id": 7 })),
-            thought_signature: Some("sig-abc-123".to_owned()),
-        });
-        let calls = acc.finish().expect("finish");
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].thought_signature.as_deref(), Some("sig-abc-123"));
+    fn finish_reason_normalizes_all_provider_wire_values() {
+        assert_eq!(FinishReason::from_wire("stop"), FinishReason::Stop);
+        assert_eq!(FinishReason::from_wire("STOP"), FinishReason::Stop);
+        assert_eq!(FinishReason::from_wire("end_turn"), FinishReason::Stop);
+        assert_eq!(FinishReason::from_wire("completed"), FinishReason::Stop);
+        assert_eq!(FinishReason::from_wire("length"), FinishReason::Length);
+        assert_eq!(FinishReason::from_wire("MAX_TOKENS"), FinishReason::Length);
+        assert_eq!(FinishReason::from_wire("max_tokens"), FinishReason::Length);
+        assert_eq!(
+            FinishReason::from_wire("max_output_tokens"),
+            FinishReason::Length
+        );
+        assert_eq!(
+            FinishReason::from_wire("tool_calls"),
+            FinishReason::ToolCalls
+        );
+        assert_eq!(FinishReason::from_wire("tool_use"), FinishReason::ToolCalls);
+        assert_eq!(
+            FinishReason::from_wire("content_filter"),
+            FinishReason::ContentFilter
+        );
+        assert_eq!(
+            FinishReason::from_wire("refusal"),
+            FinishReason::ContentFilter
+        );
+        assert_eq!(FinishReason::from_wire("SAFETY"), FinishReason::Safety);
+        assert_eq!(
+            FinishReason::from_wire("RECITATION"),
+            FinishReason::Recitation
+        );
+        assert_eq!(
+            FinishReason::from_wire("custom_reason"),
+            FinishReason::Other("custom_reason".to_owned())
+        );
     }
 }
