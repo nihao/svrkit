@@ -175,9 +175,14 @@ fn classify_application_error_checked(err: &ApplicationError, phase: CommitPhase
             | ErrorKind::Unavailable
             | ErrorKind::GatewayTimeout,
         ) => RetryClass::Transient,
-        (_, ErrorKind::Internal) => err.source().map_or(RetryClass::Permanent, |src| {
-            classify_error_chain_checked(src, phase)
-        }),
+        (_, ErrorKind::Internal) => {
+            if let Some(class) = err.retry_snapshot(phase) {
+                return class;
+            }
+            err.source().map_or(RetryClass::Permanent, |src| {
+                classify_error_chain_checked(src, phase)
+            })
+        }
         (
             _,
             ErrorKind::BadRequest
@@ -584,5 +589,82 @@ mod tests {
         // serde_json error is permanent.
         let json_err = serde_json::from_str::<serde_json::Value>("{bad").unwrap_err();
         assert_eq!(json_err.retry_class(), RetryClass::Permanent);
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("synthetic diagnostic error")]
+    struct SyntheticDiagnosticError {
+        before: RetryClass,
+        during: RetryClass,
+        #[source]
+        source: Option<Box<dyn Error + Send + Sync + 'static>>,
+    }
+
+    impl SafeDiagnosticError for SyntheticDiagnosticError {
+        fn retry_class(&self, phase: CommitPhase) -> RetryClass {
+            match phase {
+                CommitPhase::BeforeCommit => self.before,
+                CommitPhase::DuringCommit => self.during,
+            }
+        }
+    }
+
+    #[test]
+    fn internal_with_diagnostic_preserves_retry_snapshot_and_honors_corrupt_fact_override() {
+        let diag = SyntheticDiagnosticError {
+            before: RetryClass::Transient,
+            during: RetryClass::UnknownOutcome,
+            source: None,
+        };
+        let app_err = ApplicationError::internal_with_diagnostic(diag);
+        assert_eq!(
+            SafeDiagnosticError::retry_class(&app_err, CommitPhase::BeforeCommit),
+            RetryClass::Transient
+        );
+        assert_eq!(
+            SafeDiagnosticError::retry_class(&app_err, CommitPhase::DuringCommit),
+            RetryClass::UnknownOutcome
+        );
+
+        // Nested inside a wrapper error, classify_error_chain_in_phase still honors the snapshot.
+        let wrapped = Wrapper(Box::new(app_err));
+        assert_eq!(
+            classify_error_chain_in_phase(&wrapped, CommitPhase::BeforeCommit),
+            RetryClass::Transient
+        );
+        assert_eq!(
+            classify_error_chain_in_phase(&wrapped, CommitPhase::DuringCommit),
+            RetryClass::UnknownOutcome
+        );
+
+        // Replacing source with `with_source` clears the stale snapshot.
+        let replaced = ApplicationError::internal_with_diagnostic(SyntheticDiagnosticError {
+            before: RetryClass::Transient,
+            during: RetryClass::Transient,
+            source: None,
+        })
+        .with_source(io::Error::new(io::ErrorKind::InvalidInput, "bad input"));
+        assert_eq!(
+            SafeDiagnosticError::retry_class(&replaced, CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
+
+        // DataIntegrityError inside a diagnostic source ALWAYS overrides to Permanent.
+        let corrupt_diag = ApplicationError::internal_with_diagnostic(SyntheticDiagnosticError {
+            before: RetryClass::Transient,
+            during: RetryClass::UnknownOutcome,
+            source: Some(Box::new(DataIntegrityError::new(
+                "orders", "amount", "negative",
+            ))),
+        });
+        assert_eq!(
+            SafeDiagnosticError::retry_class(&corrupt_diag, CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
+        assert_eq!(
+            SafeDiagnosticError::retry_class(&corrupt_diag, CommitPhase::DuringCommit),
+            RetryClass::Permanent
+        );
+        assert!(corrupt_diag.is_corrupt_fact());
     }
 }

@@ -9,6 +9,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::id::IdFormatError;
+use crate::retry::{CommitPhase, RetryClass, SafeDiagnosticError};
 
 type BoxError = Box<dyn Error + Send + Sync + 'static>;
 
@@ -550,6 +551,7 @@ struct ApplicationErrorInner {
     invalid_parameters: Vec<InvalidParameter>,
     source: Option<BoxError>,
     exposure: InternalExposure,
+    retry_snapshot: Option<[RetryClass; 2]>,
 }
 
 /// Pointer-sized protocol-agnostic application error carrying semantic [`ErrorKind`], machine
@@ -589,6 +591,7 @@ impl ApplicationError {
                 invalid_parameters: Vec::new(),
                 source: None,
                 exposure: InternalExposure::Redacted,
+                retry_snapshot: None,
             }),
         }
     }
@@ -615,6 +618,7 @@ impl ApplicationError {
                 invalid_parameters: Vec::new(),
                 source: None,
                 exposure,
+                retry_snapshot: None,
             }),
         }
     }
@@ -743,6 +747,20 @@ impl ApplicationError {
         .with_source(source)
     }
 
+    /// Creates a redacted [`ErrorKind::Internal`] error attaching a [`SafeDiagnosticError`]
+    /// source and snapshotting its phase-aware [`RetryClass`] for both [`CommitPhase`]s so retry
+    /// classifiers preserve transient and unknown-outcome semantics across type erasure.
+    #[must_use]
+    pub fn internal_with_diagnostic(source: impl SafeDiagnosticError) -> Self {
+        let snapshot = [
+            source.retry_class(CommitPhase::BeforeCommit),
+            source.retry_class(CommitPhase::DuringCommit),
+        ];
+        let mut err = Self::internal_with_source(source);
+        err.inner.retry_snapshot = Some(snapshot);
+        err
+    }
+
     #[must_use]
     pub fn bad_gateway(
         code: impl Into<Cow<'static, str>>,
@@ -780,6 +798,7 @@ impl ApplicationError {
                 invalid_parameters: Vec::new(),
                 source: None,
                 exposure,
+                retry_snapshot: None,
             }),
         }
     }
@@ -811,6 +830,7 @@ impl ApplicationError {
                 invalid_parameters: Vec::new(),
                 source: Some(Box::new(fact)),
                 exposure: InternalExposure::DataIntegrityError,
+                retry_snapshot: None,
             }),
         }
     }
@@ -842,6 +862,7 @@ impl ApplicationError {
     #[must_use]
     pub fn with_source(mut self, source: impl Error + Send + Sync + 'static) -> Self {
         self.inner.source = Some(Box::new(source));
+        self.inner.retry_snapshot = None;
         self
     }
 
@@ -930,6 +951,14 @@ impl ApplicationError {
     #[must_use]
     pub fn diagnostic_source(&self) -> Option<&(dyn Error + Send + Sync + 'static)> {
         self.inner.source.as_deref()
+    }
+
+    pub(crate) fn retry_snapshot(&self, phase: CommitPhase) -> Option<RetryClass> {
+        let [before, during] = self.inner.retry_snapshot?;
+        Some(match phase {
+            CommitPhase::BeforeCommit => before,
+            CommitPhase::DuringCommit => during,
+        })
     }
 }
 

@@ -162,16 +162,118 @@ impl From<PgError> for ApplicationError {
     fn from(err: PgError) -> Self {
         match err {
             PgError::DataIntegrity(fact) => Self::corrupt_fact(fact),
-            other => Self::internal_with_source(other),
+            other => Self::internal_with_diagnostic(other),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+    use std::fmt;
     use std::io;
 
+    use sqlx::error::{DatabaseError, ErrorKind as SqlxErrorKind};
+
     use super::*;
+
+    #[derive(Debug)]
+    struct MockPgDbError {
+        code: &'static str,
+    }
+
+    impl fmt::Display for MockPgDbError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "mock pg error {}", self.code)
+        }
+    }
+
+    impl std::error::Error for MockPgDbError {}
+
+    impl DatabaseError for MockPgDbError {
+        fn message(&self) -> &str {
+            "mock pg error"
+        }
+
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed(self.code))
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> SqlxErrorKind {
+            SqlxErrorKind::Other
+        }
+    }
+
+    #[test]
+    fn application_error_conversion_preserves_pg_retry_class_across_phases() {
+        let serialization: ApplicationError =
+            PgError::Database(sqlx::Error::Database(Box::new(MockPgDbError {
+                code: "40001",
+            })))
+            .into();
+        assert_eq!(
+            serialization.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Transient
+        );
+        assert_eq!(
+            serialization.retry_class(CommitPhase::DuringCommit),
+            RetryClass::Transient
+        );
+
+        let deadlock: ApplicationError =
+            PgError::Database(sqlx::Error::Database(Box::new(MockPgDbError {
+                code: "40P01",
+            })))
+            .into();
+        assert_eq!(
+            deadlock.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Transient
+        );
+
+        let shutdown: ApplicationError =
+            PgError::Database(sqlx::Error::Database(Box::new(MockPgDbError {
+                code: "57P01",
+            })))
+            .into();
+        assert_eq!(
+            shutdown.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Transient
+        );
+        assert_eq!(
+            shutdown.retry_class(CommitPhase::DuringCommit),
+            RetryClass::UnknownOutcome
+        );
+
+        let unique: ApplicationError =
+            PgError::Database(sqlx::Error::Database(Box::new(MockPgDbError {
+                code: "23505",
+            })))
+            .into();
+        assert_eq!(
+            unique.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
+
+        let corrupt: ApplicationError =
+            PgError::DataIntegrity(DataIntegrityError::new("orders", "amount", "negative")).into();
+        assert_eq!(
+            corrupt.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
+        assert!(corrupt.is_corrupt_fact());
+    }
 
     #[test]
     fn classify_pg_error_escalates_commit_io_to_unknown_outcome() {

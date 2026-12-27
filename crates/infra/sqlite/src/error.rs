@@ -156,16 +156,109 @@ impl From<SqliteError> for ApplicationError {
     fn from(err: SqliteError) -> Self {
         match err {
             SqliteError::DataIntegrity(fact) => Self::corrupt_fact(fact),
-            other => Self::internal_with_source(other),
+            other => Self::internal_with_diagnostic(other),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+    use std::fmt;
     use std::io;
 
+    use sqlx::error::{DatabaseError, ErrorKind as SqlxErrorKind};
+
     use super::*;
+
+    #[derive(Debug)]
+    struct MockSqliteDbError {
+        code: &'static str,
+    }
+
+    impl fmt::Display for MockSqliteDbError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "mock sqlite error {}", self.code)
+        }
+    }
+
+    impl std::error::Error for MockSqliteDbError {}
+
+    impl DatabaseError for MockSqliteDbError {
+        fn message(&self) -> &str {
+            "mock sqlite error"
+        }
+
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed(self.code))
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> SqlxErrorKind {
+            SqlxErrorKind::Other
+        }
+    }
+
+    #[test]
+    fn application_error_conversion_preserves_sqlite_retry_class_across_phases() {
+        let busy: ApplicationError =
+            SqliteError::Database(sqlx::Error::Database(Box::new(MockSqliteDbError {
+                code: "5",
+            })))
+            .into();
+        assert_eq!(
+            busy.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Transient
+        );
+        assert_eq!(
+            busy.retry_class(CommitPhase::DuringCommit),
+            RetryClass::Transient
+        );
+
+        let locked: ApplicationError =
+            SqliteError::Database(sqlx::Error::Database(Box::new(MockSqliteDbError {
+                code: "6",
+            })))
+            .into();
+        assert_eq!(
+            locked.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Transient
+        );
+
+        let ioerr: ApplicationError =
+            SqliteError::Database(sqlx::Error::Database(Box::new(MockSqliteDbError {
+                code: "10",
+            })))
+            .into();
+        assert_eq!(
+            ioerr.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
+        assert_eq!(
+            ioerr.retry_class(CommitPhase::DuringCommit),
+            RetryClass::UnknownOutcome
+        );
+
+        let corrupt: ApplicationError =
+            SqliteError::DataIntegrity(DataIntegrityError::new("tasks", "priority", "negative"))
+                .into();
+        assert_eq!(
+            corrupt.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
+        assert!(corrupt.is_corrupt_fact());
+    }
 
     #[test]
     fn classify_sqlite_error_escalates_commit_io_to_unknown_outcome() {

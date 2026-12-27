@@ -32,7 +32,6 @@ use svrkit_iam::axum::{
     with_identity_auth,
 };
 use svrkit_iam::identity::OwnedIdentityBinding;
-use svrkit_kit_sqlite::manage_sqlite_pool;
 use svrkit_kit_sqlite::prelude::*;
 use svrkit_outbox::{
     OutboxDispatchOutcome, OutboxJob, OutboxJobSpec, OutboxTopic, OutboxWakeup, OutboxWorker,
@@ -280,6 +279,62 @@ async fn task_stats(
     })))
 }
 
+async fn assemble_service(
+    rt: &RuntimeScope,
+    db_uri: String,
+    secret: Vec<u8>,
+    clock: EpochClock,
+) -> Result<ServerParts<BoxError>, BoxError> {
+    let pool = rt.manage_without_probe(
+        SqlitePoolHandle::connect(SqlitePoolConfig::new(db_uri).with_clock(clock.clone())).await?,
+        |pool| async move {
+            pool.close().await;
+        },
+    );
+    let codec = SignedTokenCodec::new("SQL1", secret)?;
+    let wakeup = OutboxWakeup::new();
+
+    let app = SqliteServiceApp::new("lightweight-sqlite-service", "0.7.0", pool.clone())
+        .with_extra_migrations([sqlite_outbox_migration(2)])
+        .with_module(TasksModule {
+            codec,
+            clock: clock.clone(),
+        })
+        .with_request_context(
+            RequestContextConfig::new()
+                .with_clock(clock.clone())
+                .with_problem_policy(ProblemPolicy::new(PROBLEM_BASE_URI)),
+        );
+    app.run_migrations().await?;
+
+    let worker = OutboxWorker::new(
+        SqliteOutboxStore::new(pool.clone()),
+        |job: OutboxJob| async move {
+            tracing::info!(
+                job_id = %job.id,
+                topic = %job.topic.as_str(),
+                "processed outbox task"
+            );
+            OutboxDispatchOutcome::Ack
+        },
+        clock,
+        OutboxWorkerConfig::new("sqlite-edge-worker")?.with_batch_size(16),
+    )
+    .with_wakeup(wakeup.clone());
+
+    let mut supervisor = rt.supervisor::<BoxError>();
+    rt.spawn_worker(
+        &mut supervisor,
+        "outbox-worker",
+        move |shutdown| async move {
+            worker.run_until_shutdown(shutdown).await;
+        },
+    );
+
+    let router = app.build_router_with_readiness(TaskState { pool, wakeup }, &rt.readiness)?;
+    Ok(ServerParts::new(router, supervisor))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
     let db_uri = std::env::var("SQLITE_URI").unwrap_or_else(|_| ":memory:".to_owned());
@@ -296,55 +351,7 @@ async fn main() -> Result<(), BoxError> {
     tracing::info!(%bind, "starting lightweight-sqlite-service");
     server
         .run(move |rt: RuntimeScope| async move {
-            let pool = manage_sqlite_pool(
-                &rt,
-                SqlitePoolHandle::connect(SqlitePoolConfig::new(db_uri).with_clock(clock.clone()))
-                    .await?,
-                Duration::from_secs(2),
-            )?;
-            let codec = SignedTokenCodec::new("SQL1", secret.into_bytes())?;
-            let wakeup = OutboxWakeup::new();
-
-            let app = SqliteServiceApp::new("lightweight-sqlite-service", "0.7.0", pool.clone())
-                .with_extra_migrations([sqlite_outbox_migration(2)])
-                .with_module(TasksModule {
-                    codec,
-                    clock: clock.clone(),
-                })
-                .with_request_context(
-                    RequestContextConfig::new()
-                        .with_clock(clock.clone())
-                        .with_problem_policy(ProblemPolicy::new(PROBLEM_BASE_URI)),
-                );
-            app.run_migrations().await?;
-
-            let worker = OutboxWorker::new(
-                SqliteOutboxStore::new(pool.clone()),
-                |job: OutboxJob| async move {
-                    tracing::info!(
-                        job_id = %job.id,
-                        topic = %job.topic.as_str(),
-                        "processed outbox task"
-                    );
-                    OutboxDispatchOutcome::Ack
-                },
-                clock,
-                OutboxWorkerConfig::new("sqlite-edge-worker")?.with_batch_size(16),
-            )
-            .with_wakeup(wakeup.clone());
-
-            let mut supervisor = rt.supervisor::<BoxError>();
-            rt.spawn_worker(
-                &mut supervisor,
-                "outbox-worker",
-                move |shutdown| async move {
-                    worker.run_until_shutdown(shutdown).await;
-                },
-            );
-
-            let router =
-                app.build_router_with_readiness(TaskState { pool, wakeup }, &rt.readiness)?;
-            Ok(ServerParts::new(router, supervisor))
+            assemble_service(&rt, db_uri, secret.into_bytes(), clock).await
         })
         .await?;
     Ok(())
@@ -546,6 +553,35 @@ mod tests {
             .check_problem(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_NOT_READY")?;
 
         pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_assembly_registers_single_sqlite_probe_and_ready_check_passes()
+    -> Result<(), BoxError> {
+        let now = EpochMs::from_millis(1_760_000_000_000);
+        let clock = EpochClock::fixed(now);
+        let rt = RuntimeScope::new();
+
+        let mut parts = assemble_service(
+            &rt,
+            ":memory:".to_owned(),
+            b"sqlite-smoke-signing-secret-32b!".to_vec(),
+            clock,
+        )
+        .await?;
+        let report = rt.readiness.refresh_all().await;
+        assert!(report.public.ready);
+
+        let client = TestClient::with_clock(parts.router, now);
+        client
+            .get("/health/ready")
+            .send()
+            .await
+            .check_status(StatusCode::OK)?;
+
+        rt.lifecycle.begin_shutdown();
+        let _ = parts.supervisor.join_all().await;
         Ok(())
     }
 }
