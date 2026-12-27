@@ -571,7 +571,7 @@ impl<'a> TestRequestBuilder<'a> {
                 self
             }
             Err(err) => {
-                self.record_error(TestResponseError::Csrf(err));
+                self.record_error(TestResponseError::Csrf(err.to_string()));
                 self
             }
         }

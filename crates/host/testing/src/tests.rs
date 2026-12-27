@@ -664,18 +664,23 @@ async fn csrf_explicit_header_and_custom_policy_strategy_work_without_auth_featu
         .assert_problem(StatusCode::FORBIDDEN, "CSRF_MISMATCH");
 
     // 2. Custom policy strategy with custom header name, auto-attached cookie, and error path.
-    let custom_client = client.with_csrf_config(
-        TestCsrfConfig::custom(|c| {
-            if c.is_empty() {
-                Err("empty cookie binding".to_owned())
-            } else {
-                Ok(format!("sig:{c}"))
-            }
-        })
-        .with_header_name(HeaderName::from_static("x-custom-csrf"))
-        .with_session_cookie("sid")
-        .with_origin("https://app.example.com"),
+    let custom_cfg = TestCsrfConfig::custom(|c| {
+        if c.is_empty() {
+            Err("empty cookie binding".to_owned())
+        } else {
+            Ok(format!("sig:{c}"))
+        }
+    })
+    .with_header_name(HeaderName::from_static("x-custom-csrf"))
+    .with_session_cookie("sid")
+    .with_origin("https://app.example.com");
+    assert_eq!(
+        custom_cfg.derive_header_value(""),
+        Err(crate::TestCsrfError::DerivationFailed(
+            "empty cookie binding".to_owned()
+        ))
     );
+    let custom_client = client.with_csrf_config(custom_cfg);
 
     let err = custom_client
         .post("/submit")

@@ -8,6 +8,14 @@ use svrkit_axum::security::{CsrfPolicy, DEFAULT_CSRF_HEADER, derive_csrf_token};
 
 type CustomDeriver = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
+/// Error returned when deriving a CSRF header value in [`TestCsrfConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TestCsrfError {
+    /// Failed to derive a CSRF token using the configured policy or custom callback.
+    #[error("csrf derivation failed: {0}")]
+    DerivationFailed(String),
+}
+
 #[derive(Clone)]
 enum CsrfDeriveMode {
     /// Sends the passed token/cookie directly in the configured CSRF header.
@@ -133,13 +141,12 @@ impl TestCsrfConfig {
     }
 
     /// Derives the CSRF header value from `cookie` according to this strategy.
-    pub fn derive_header_value(&self, cookie: &str) -> Result<String, String> {
+    pub fn derive_header_value(&self, cookie: &str) -> Result<String, TestCsrfError> {
         match &self.mode {
             CsrfDeriveMode::ExplicitHeader => Ok(cookie.to_owned()),
-            CsrfDeriveMode::Policy(policy) => {
-                derive_csrf_token(policy, cookie).map_err(|err| err.to_string())
-            }
-            CsrfDeriveMode::Custom(func) => func(cookie),
+            CsrfDeriveMode::Policy(policy) => derive_csrf_token(policy, cookie)
+                .map_err(|err| TestCsrfError::DerivationFailed(err.to_string())),
+            CsrfDeriveMode::Custom(func) => func(cookie).map_err(TestCsrfError::DerivationFailed),
         }
     }
 }

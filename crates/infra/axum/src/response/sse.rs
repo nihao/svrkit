@@ -195,20 +195,13 @@ impl SseTimer {
 /// Configuration for [`spawn_sse_response`] and [`spawn_sequenced_sse_response`].
 #[derive(Debug, Clone)]
 pub struct SseConfig {
-    /// Bounded channel queue capacity (clamped to `>= 1`).
-    pub capacity: usize,
-    /// Backpressure behavior when the bounded queue reaches `capacity`.
-    pub backpressure: SseBackpressure,
-    /// Optional keep-alive comment heartbeat interval.
-    pub heartbeat: Option<Duration>,
-    /// Comment text emitted for keep-alive heartbeats (default `"keep-alive"`).
-    pub heartbeat_comment: Cow<'static, str>,
-    /// Optional idle timeout closing the stream when no data frames arrive in this window.
-    pub idle_timeout: Option<Duration>,
-    /// Clock driving heartbeat and idle timeout timers.
-    pub clock: SseClock,
-    /// Optional external shutdown token (e.g. from host `before_drain`) closing active streams.
-    pub shutdown: Option<CancellationToken>,
+    capacity: usize,
+    backpressure: SseBackpressure,
+    heartbeat: Option<Duration>,
+    heartbeat_comment: Cow<'static, str>,
+    idle_timeout: Option<Duration>,
+    clock: SseClock,
+    shutdown: Option<CancellationToken>,
 }
 
 impl Default for SseConfig {
@@ -275,6 +268,48 @@ impl SseConfig {
     pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
         self.shutdown = Some(shutdown);
         self
+    }
+
+    /// Returns the bounded channel queue capacity (`>= 1`).
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Returns the configured [`SseBackpressure`] policy.
+    #[must_use]
+    pub const fn backpressure(&self) -> SseBackpressure {
+        self.backpressure
+    }
+
+    /// Returns the optional keep-alive comment heartbeat interval.
+    #[must_use]
+    pub const fn heartbeat(&self) -> Option<Duration> {
+        self.heartbeat
+    }
+
+    /// Returns the keep-alive comment text.
+    #[must_use]
+    pub fn heartbeat_comment(&self) -> &str {
+        self.heartbeat_comment.as_ref()
+    }
+
+    /// Returns the optional idle timeout duration.
+    #[must_use]
+    pub const fn idle_timeout(&self) -> Option<Duration> {
+        self.idle_timeout
+    }
+
+    /// Returns the configured timer [`SseClock`].
+    #[must_use]
+    pub const fn clock(&self) -> &SseClock {
+        &self.clock
+    }
+
+    /// Returns the optional external shutdown [`CancellationToken`].
+    #[must_use]
+    pub const fn shutdown(&self) -> Option<&CancellationToken> {
+        self.shutdown.as_ref()
     }
 
     #[must_use]

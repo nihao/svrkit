@@ -221,11 +221,11 @@ pub struct OutboxFailure<'a> {
 /// Retry, backoff, and lease parameters for outbox job delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutboxRetryPolicy {
-    pub max_attempts: u32,
-    pub initial_backoff: Duration,
-    pub max_backoff: Duration,
-    pub lease_duration: Duration,
-    pub jitter_ratio_pct: u8,
+    max_attempts: u32,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    lease_duration: Duration,
+    jitter_ratio_pct: u8,
 }
 
 impl Default for OutboxRetryPolicy {
@@ -269,6 +269,36 @@ impl OutboxRetryPolicy {
     pub const fn with_jitter_ratio_pct(mut self, pct: u8) -> Self {
         self.jitter_ratio_pct = if pct > 50 { 50 } else { pct };
         self
+    }
+
+    /// Returns the maximum delivery attempts before dead-lettering (`>= 1`).
+    #[must_use]
+    pub const fn max_attempts(&self) -> u32 {
+        self.max_attempts
+    }
+
+    /// Returns the base backoff duration after the first failed attempt.
+    #[must_use]
+    pub const fn initial_backoff(&self) -> Duration {
+        self.initial_backoff
+    }
+
+    /// Returns the upper bound for exponential retry backoff.
+    #[must_use]
+    pub const fn max_backoff(&self) -> Duration {
+        self.max_backoff
+    }
+
+    /// Returns the worker lease duration granted when claiming a job.
+    #[must_use]
+    pub const fn lease_duration(&self) -> Duration {
+        self.lease_duration
+    }
+
+    /// Returns the deterministic jitter ratio percentage (`0..=50`).
+    #[must_use]
+    pub const fn jitter_ratio_pct(&self) -> u8 {
+        self.jitter_ratio_pct
     }
 }
 

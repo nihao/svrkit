@@ -1,5 +1,6 @@
 //! AST audits: `SK-AR-02` purity, core/DB protocol isolation, `R5` DDL allowlist,
-//! PG `<schema>.` hygiene, `SK-AR-07` product neutrality (tokens + doc comments), and `<= 1,100` SLOC.
+//! PG `<schema>.` hygiene, `SK-AR-07` product neutrality, `*Config`/`*Policy` private fields,
+//! and `<= 1,100` SLOC.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -60,15 +61,12 @@ const NEUTRALITY_TERMS: &[&str] = &[
 pub fn audit_workspace_sources(root: &Path, metadata: &CargoMetadata) -> Result<(), String> {
     let mut errors = Vec::new();
     for pkg in workspace_packages(metadata) {
-        let Some(meta) = package_meta(pkg) else {
+        let (Some(meta), Some(crate_dir)) = (package_meta(pkg), pkg.manifest_path.parent()) else {
             continue;
         };
         if meta.role.as_deref() == Some("tooling") {
             continue;
         }
-        let Some(crate_dir) = pkg.manifest_path.parent() else {
-            continue;
-        };
         let src_dir = crate_dir.join("src");
         let mut rs_files = Vec::new();
         collect_files_with_ext(&src_dir, "rs", &mut rs_files)?;
@@ -238,6 +236,24 @@ impl<'ast> Visit<'ast> for FileAuditor<'_> {
         }
     }
 
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        let name = item.ident.to_string();
+        if matches!(item.vis, syn::Visibility::Public(_))
+            && (name.ends_with("Config") || name.ends_with("Policy"))
+            && let syn::Fields::Named(fields) = &item.fields
+        {
+            for f in &fields.named {
+                if matches!(f.vis, syn::Visibility::Public(_))
+                    && let Some(id) = &f.ident
+                {
+                    let line = id.span().start().line;
+                    self.push_err("Private-Fields", line, format!("`{name}.{id}` is pub"));
+                }
+            }
+        }
+        visit::visit_item_struct(self, item);
+    }
+
     fn visit_path(&mut self, path: &'ast SynPath) {
         let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
         let line = path
@@ -273,23 +289,15 @@ impl<'ast> Visit<'ast> for FileAuditor<'_> {
 
 impl FileAuditor<'_> {
     fn push_err(&mut self, tag: &str, line: usize, detail: impl std::fmt::Display) {
-        self.errors.push(format!(
-            "{tag}: {}:{line} {detail}",
-            self.rel_path.display()
-        ));
+        let p = self.rel_path.display();
+        self.errors.push(format!("{tag}: {p}:{line} {detail}"));
     }
 
     fn audit_str_lit(&mut self, val: &str, line: usize) {
         check_neutrality(val, self.rel_path, line, "literal", self.errors);
         if self.is_infra_db || self.is_pg_hygiene {
-            check_sql_hygiene(
-                val,
-                self.rel_path,
-                line,
-                self.is_infra_db,
-                self.is_pg_hygiene,
-                self.errors,
-            );
+            let (infra, pg) = (self.is_infra_db, self.is_pg_hygiene);
+            check_sql_hygiene(val, self.rel_path, line, infra, pg, self.errors);
         }
     }
 
@@ -324,11 +332,8 @@ impl FileAuditor<'_> {
             }
         }
         if self.is_core && CORE_FORBIDDEN.contains(&first) {
-            self.push_err(
-                "Core-Isolation",
-                line,
-                format!("uses `{}`", segs.join("::")),
-            );
+            let joined = segs.join("::");
+            self.push_err("Core-Isolation", line, format!("uses `{joined}`"));
         }
         if self.is_infra_db && DB_FORBIDDEN.contains(&first) {
             self.push_err("DB-Isolation", line, format!("uses `{}`", segs.join("::")));
@@ -372,13 +377,10 @@ fn check_doc_attr(attr: &Attribute, rel: &Path, errors: &mut Vec<String>) {
 
 fn check_neutrality(text: &str, rel: &Path, line: usize, kind: &str, errors: &mut Vec<String>) {
     let lower = text.to_ascii_lowercase();
+    let loc = rel.display();
     for &term in NEUTRALITY_TERMS {
         if lower.contains(term) {
-            errors.push(format!(
-                "SK-AR-07: {}:{} ({kind}) contains `{term}`",
-                rel.display(),
-                line
-            ));
+            errors.push(format!("SK-AR-07: {loc}:{line} ({kind}) contains `{term}`"));
         }
     }
     let bytes = lower.as_bytes();
@@ -389,9 +391,7 @@ fn check_neutrality(text: &str, rel: &Path, line: usize, kind: &str, errors: &mu
         let right_ok = !bytes.get(start + 5).is_some_and(u8::is_ascii_alphanumeric);
         if left_ok && right_ok {
             errors.push(format!(
-                "SK-AR-07: {}:{} ({kind}) contains word `sport`",
-                rel.display(),
-                line
+                "SK-AR-07: {loc}:{line} ({kind}) contains word `sport`"
             ));
             break;
         }

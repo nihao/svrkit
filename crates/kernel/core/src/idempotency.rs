@@ -39,9 +39,9 @@ pub enum IdempotencyKeyCharset {
 /// overrides (`required`, `max_len`, and `charset`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IdempotencyPolicy {
-    pub required: bool,
-    pub max_len: usize,
-    pub charset: IdempotencyKeyCharset,
+    required: bool,
+    max_len: usize,
+    charset: IdempotencyKeyCharset,
 }
 
 impl IdempotencyPolicy {
@@ -66,10 +66,17 @@ impl IdempotencyPolicy {
         self
     }
 
-    /// Overrides the maximum permitted key length in bytes for a specific operation.
+    /// Overrides the maximum permitted key length in bytes for a specific operation
+    /// (clamped to `1..=MAX_SAFE_IDEMPOTENCY_KEY_LEN`).
     #[must_use]
     pub const fn with_max_len(mut self, max_len: usize) -> Self {
-        self.max_len = max_len;
+        self.max_len = if max_len == 0 {
+            1
+        } else if max_len > MAX_SAFE_IDEMPOTENCY_KEY_LEN {
+            MAX_SAFE_IDEMPOTENCY_KEY_LEN
+        } else {
+            max_len
+        };
         self
     }
 
@@ -78,6 +85,24 @@ impl IdempotencyPolicy {
     pub const fn with_charset(mut self, charset: IdempotencyKeyCharset) -> Self {
         self.charset = charset;
         self
+    }
+
+    /// Returns whether an idempotency key is required under this policy.
+    #[must_use]
+    pub const fn is_required(&self) -> bool {
+        self.required
+    }
+
+    /// Returns the maximum permitted key length in bytes (`1..=MAX_SAFE_IDEMPOTENCY_KEY_LEN`).
+    #[must_use]
+    pub const fn max_len(&self) -> usize {
+        self.max_len
+    }
+
+    /// Returns the allowed character set under this policy.
+    #[must_use]
+    pub const fn charset(&self) -> IdempotencyKeyCharset {
+        self.charset
     }
 
     /// Parses a raw key string under this policy.
@@ -809,6 +834,14 @@ mod tests {
             .with_required(false)
             .with_max_len(32)
             .with_charset(IdempotencyKeyCharset::AsciiSafe);
+        assert!(!op_policy.is_required());
+        assert_eq!(op_policy.max_len(), 32);
+        assert_eq!(op_policy.charset(), IdempotencyKeyCharset::AsciiSafe);
+        assert_eq!(op_policy.with_max_len(0).max_len(), 1);
+        assert_eq!(
+            op_policy.with_max_len(999).max_len(),
+            MAX_SAFE_IDEMPOTENCY_KEY_LEN
+        );
         assert_eq!(op_policy.parse_optional_key(None), Ok(None));
         assert_eq!(
             op_policy.parse_optional_key(Some("")),

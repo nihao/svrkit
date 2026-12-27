@@ -399,7 +399,7 @@ where
             .claim_batch(
                 &self.config.worker_id,
                 self.config.batch_size,
-                self.config.retry_policy.lease_duration,
+                self.config.retry_policy.lease_duration(),
                 now,
             )
             .await?;
@@ -476,7 +476,7 @@ where
 
     async fn execute_job_with_heartbeat(&self, job: OutboxJob) -> OutboxDispatchOutcome {
         let job_id = job.id.clone();
-        let lease_duration = self.config.retry_policy.lease_duration;
+        let lease_duration = self.config.retry_policy.lease_duration();
         let renew_every = lease_duration
             .checked_div(3)
             .unwrap_or(Duration::from_secs(1))

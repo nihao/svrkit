@@ -55,11 +55,8 @@ pub fn clear_host_cookie_header(
 /// Policy defining conflicting browser/API authentication credentials that must be rejected.
 #[derive(Debug, Clone, Default)]
 pub struct CredentialConflictPolicy {
-    /// When `Some`, conflicts trigger when `Authorization` and this specific `__Host-` cookie
-    /// appear together. When `None`, any `Cookie` header alongside `Authorization` conflicts.
-    pub session_cookie_name: Option<String>,
-    /// Additional headers that conflict with `Authorization` or session cookies.
-    pub forbidden_headers: Vec<HeaderName>,
+    session_cookie_name: Option<String>,
+    forbidden_headers: Vec<HeaderName>,
 }
 
 impl CredentialConflictPolicy {
@@ -87,6 +84,20 @@ impl CredentialConflictPolicy {
     pub fn with_forbidden_header(mut self, name: HeaderName) -> Self {
         self.forbidden_headers.push(name);
         self
+    }
+
+    /// Returns the configured `__Host-` session cookie name, or `None` when any `Cookie` header
+    /// conflicts with `Authorization`.
+    #[must_use]
+    pub fn session_cookie_name(&self) -> Option<&str> {
+        self.session_cookie_name.as_deref()
+    }
+
+    /// Returns additional headers configured as conflicting with `Authorization` or session
+    /// cookies.
+    #[must_use]
+    pub fn forbidden_headers(&self) -> &[HeaderName] {
+        &self.forbidden_headers
     }
 }
 

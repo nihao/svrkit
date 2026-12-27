@@ -52,14 +52,13 @@ use crate::cancel::{CancellationToken, CancelledError};
 /// Configuration for [`BlockingExecutor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockingExecutorConfig {
-    /// Maximum concurrent blocking closures allowed to execute simultaneously.
-    pub max_concurrency: usize,
-    /// Optional default timeout while waiting in the semaphore queue for a permit.
-    pub default_acquire_timeout: Option<Duration>,
+    max_concurrency: usize,
+    default_acquire_timeout: Option<Duration>,
 }
 
 impl BlockingExecutorConfig {
-    /// Creates a [`BlockingExecutorConfig`] allowing `max_concurrency` simultaneous blocking tasks.
+    /// Creates a [`BlockingExecutorConfig`] allowing `max_concurrency` simultaneous blocking tasks
+    /// (clamped to `1..=Semaphore::MAX_PERMITS`).
     #[must_use]
     pub fn new(max_concurrency: usize) -> Self {
         Self {
@@ -68,11 +67,38 @@ impl BlockingExecutorConfig {
         }
     }
 
+    /// Overrides the maximum concurrent blocking closures allowed to execute simultaneously
+    /// (clamped to `1..=Semaphore::MAX_PERMITS`).
+    #[must_use]
+    pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.max_concurrency = max_concurrency.clamp(1, Semaphore::MAX_PERMITS);
+        self
+    }
+
     /// Sets the default queue wait timeout for [`BlockingExecutor::run`].
     #[must_use]
     pub const fn with_acquire_timeout(mut self, timeout: Duration) -> Self {
         self.default_acquire_timeout = Some(timeout);
         self
+    }
+
+    /// Sets the default queue wait timeout for [`BlockingExecutor::run`].
+    #[must_use]
+    pub const fn with_default_acquire_timeout(mut self, timeout: Duration) -> Self {
+        self.default_acquire_timeout = Some(timeout);
+        self
+    }
+
+    /// Returns the configured maximum concurrency limit (`>= 1`).
+    #[must_use]
+    pub const fn max_concurrency(&self) -> usize {
+        self.max_concurrency
+    }
+
+    /// Returns the optional default permit-queue acquire timeout.
+    #[must_use]
+    pub const fn default_acquire_timeout(&self) -> Option<Duration> {
+        self.default_acquire_timeout
     }
 }
 

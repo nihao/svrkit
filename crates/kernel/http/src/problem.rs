@@ -149,10 +149,10 @@ impl ProblemAlias {
 /// Value-typed rendering policy controlling RFC 9457 [`ProblemDetails`] shape per application.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProblemPolicy {
-    pub urn_prefix: Cow<'static, str>,
-    pub include_request_id: bool,
-    pub fallback_5xx_title: Cow<'static, str>,
-    pub aliases: &'static [ProblemAlias],
+    urn_prefix: Cow<'static, str>,
+    include_request_id: bool,
+    fallback_5xx_title: Cow<'static, str>,
+    aliases: &'static [ProblemAlias],
 }
 
 impl Default for ProblemPolicy {
@@ -194,6 +194,30 @@ impl ProblemPolicy {
     pub const fn with_aliases(mut self, aliases: &'static [ProblemAlias]) -> Self {
         self.aliases = aliases;
         self
+    }
+
+    /// Returns the configured RFC 9457 problem type URN prefix.
+    #[must_use]
+    pub fn urn_prefix(&self) -> &str {
+        self.urn_prefix.as_ref()
+    }
+
+    /// Returns whether `requestId` is included in rendered problem details.
+    #[must_use]
+    pub const fn include_request_id(&self) -> bool {
+        self.include_request_id
+    }
+
+    /// Returns the fail-closed fallback title used for redacted `5xx` responses.
+    #[must_use]
+    pub fn fallback_5xx_title(&self) -> &str {
+        self.fallback_5xx_title.as_ref()
+    }
+
+    /// Returns the configured static post-sanitization error code aliases.
+    #[must_use]
+    pub const fn aliases(&self) -> &'static [ProblemAlias] {
+        self.aliases
     }
 }
 
