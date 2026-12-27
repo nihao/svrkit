@@ -1,15 +1,19 @@
-//! AST audits: `SK-AR-02` purity, core/DB protocol isolation, `R5` DDL allowlist,
-//! PG `<schema>.` hygiene, `SK-AR-07` product neutrality, `*Config`/`*Policy` private fields,
-//! and `<= 1,100` SLOC.
+//! AST & layout audits:
+//! - `SK-AR-02` purity, core/DB protocol isolation, DDL allowlist, PG `<schema>.` hygiene
+//! - `SK-AR-07` product neutrality
+//! - Dual-class `*Config` / `*Policy` encapsulation (`#[non_exhaustive]` + `impl Default` for pub-field `*Config`)
+//! - `G2` thin `mod.rs` and `G7` single module layout (forbid `<topic>.rs` + `<topic>/`)
+//! - Intra-crate module direction (`svrkit-web`, `svrkit-db`) & single import path
+//! - `<= 1,100` production SLOC per file
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens as _;
 use syn::visit::{self, Visit};
-use syn::{Attribute, Expr, ExprLit, Item, Lit, Meta, Path as SynPath, UseTree};
+use syn::{Attribute, Expr, ExprLit, Item, Lit, Meta, Path as SynPath, Type, UseTree};
 
 use crate::arch::{
     CargoMetadata, SvrkitMetadata, collect_files_with_ext, finish, package_meta, workspace_packages,
@@ -36,6 +40,7 @@ const CORE_FORBIDDEN: &[&str] = &[
 const DB_FORBIDDEN: &[&str] = &[
     "svrkit_http",
     "svrkit_axum",
+    "svrkit_web",
     "axum",
     "ProblemDetails",
     "ProblemPolicy",
@@ -46,6 +51,7 @@ const INFRA_TABLES: &[&str] = &[
     "_schema_migrations",
     "idempotency_receipts",
     "audit_log_entries",
+    "outbox_jobs",
 ];
 const NEUTRALITY_TERMS: &[&str] = &[
     "tproject",
@@ -67,33 +73,62 @@ pub fn audit_workspace_sources(root: &Path, metadata: &CargoMetadata) -> Result<
             continue;
         }
         let src_dir = crate_dir.join("src");
+        check_g7_dual_layout(root, &src_dir, &mut errors)?;
+
         let mut rs_files = Vec::new();
         collect_files_with_ext(&src_dir, "rs", &mut rs_files)?;
         let is_core = pkg.name == "svrkit-core";
-        let is_infra_db = matches!(pkg.name.as_str(), "svrkit-pg" | "svrkit-sqlite");
-        let is_pg_pkg = pkg.name == "svrkit-pg";
+        let is_infra_db = matches!(
+            pkg.name.as_str(),
+            "svrkit-pg" | "svrkit-sqlite" | "svrkit-db"
+        );
+
+        // Parse crate files once to support crate-wide Default impl & single-import-path checks.
+        let mut parsed_files: Vec<(PathBuf, PathBuf, syn::File)> = Vec::new();
+        let mut default_impl_structs: BTreeSet<String> = BTreeSet::new();
+        let mut pub_field_configs: Vec<(String, PathBuf, usize, bool)> = Vec::new();
 
         for file in rs_files {
             if file.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
                 continue;
             }
-            let rel_src = file.strip_prefix(&src_dir).unwrap_or(&file);
-            let rel_root = file.strip_prefix(root).unwrap_or(&file);
+            let rel_src = file.strip_prefix(&src_dir).unwrap_or(&file).to_path_buf();
+            let rel_root = file.strip_prefix(root).unwrap_or(&file).to_path_buf();
             let content = fs::read_to_string(&file)
                 .map_err(|e| format!("read {}: {e}", rel_root.display()))?;
             let parsed = syn::parse_file(&content)
                 .map_err(|e| format!("parse {}: {e}", rel_root.display()))?;
+            collect_default_impls(&parsed, &mut default_impl_structs);
+            parsed_files.push((rel_src, rel_root, parsed));
+        }
+
+        for (rel_src, rel_root, parsed) in &parsed_files {
             for attr in &parsed.attrs {
                 check_doc_attr(attr, rel_root, &mut errors);
             }
+
+            if rel_src.file_name().and_then(|n| n.to_str()) == Some("mod.rs") {
+                check_g2_thin_mod(rel_root, parsed, &mut errors);
+            }
+            if rel_src == Path::new("lib.rs") {
+                check_single_import_path(rel_root, parsed, &mut errors);
+            }
+
+            let top_mod = top_module_name(rel_src);
+            let is_pg_hygiene = pkg.name == "svrkit-pg"
+                || (pkg.name == "svrkit-outbox" && rel_src == Path::new("pg.rs"))
+                || (pkg.name == "svrkit-db" && top_mod == "pg");
+
             let mut sloc = BTreeSet::new();
             let mut visitor = FileAuditor {
+                pkg_name: pkg.name.as_str(),
+                top_mod,
                 rel_path: rel_root,
                 is_pure: is_module_pure(meta, rel_src),
                 is_core,
                 is_infra_db,
-                is_pg_hygiene: is_pg_pkg
-                    || (pkg.name == "svrkit-outbox" && rel_src == Path::new("pg.rs")),
+                is_pg_hygiene,
+                pub_field_configs: &mut pub_field_configs,
                 errors: &mut errors,
             };
             for item in &parsed.items {
@@ -111,8 +146,202 @@ pub fn audit_workspace_sources(root: &Path, metadata: &CargoMetadata) -> Result<
                 ));
             }
         }
+
+        for (name, rel_root, line, has_non_exhaustive) in pub_field_configs {
+            if !has_non_exhaustive {
+                errors.push(format!(
+                    "Config-DualClass: {}:{} pub-field `{name}` must have `#[non_exhaustive]`",
+                    rel_root.display(),
+                    line
+                ));
+            }
+            if !default_impl_structs.contains(&name) {
+                errors.push(format!(
+                    "Config-DualClass: {}:{} pub-field `{name}` must implement `Default`",
+                    rel_root.display(),
+                    line
+                ));
+            }
+        }
     }
     finish(errors)
+}
+
+fn top_module_name(rel_src: &Path) -> &str {
+    rel_src
+        .components()
+        .next()
+        .and_then(|c| c.as_os_str().to_str())
+        .map(|s| s.strip_suffix(".rs").unwrap_or(s))
+        .unwrap_or("")
+}
+
+fn check_g7_dual_layout(root: &Path, dir: &Path, errors: &mut Vec<String>) -> Result<(), String> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let mut dirs = BTreeSet::new();
+    let mut rs_stems = BTreeSet::new();
+    let mut subdirs = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))? {
+        let path = entry.map_err(|e| format!("dir entry: {e}"))?.path();
+        if path.is_dir() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                dirs.insert(name.to_owned());
+            }
+            subdirs.push(path);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs")
+            && let Some(stem) = path.file_stem().and_then(|n| n.to_str())
+        {
+            rs_stems.insert(stem.to_owned());
+        }
+    }
+    for dup in dirs.intersection(&rs_stems) {
+        let rel = dir.strip_prefix(root).unwrap_or(dir);
+        errors.push(format!(
+            "G7-Dual-Layout: {}/{dup}.rs coexists with {}/{dup}/",
+            rel.display(),
+            rel.display()
+        ));
+    }
+    for sub in subdirs {
+        check_g7_dual_layout(root, &sub, errors)?;
+    }
+    Ok(())
+}
+
+fn check_g2_thin_mod(rel_root: &Path, parsed: &syn::File, errors: &mut Vec<String>) {
+    for item in &parsed.items {
+        if has_cfg_test_attr(item) {
+            continue;
+        }
+        let ok = match item {
+            Item::Use(_) => true,
+            Item::Mod(m) => m.content.is_none(),
+            _ => false,
+        };
+        if !ok {
+            let line = item_first_line(item);
+            errors.push(format!(
+                "G2-Thin-Mod: {}:{} mod.rs may only contain `mod` declarations and `use`/`pub use` re-exports",
+                rel_root.display(),
+                line
+            ));
+            break;
+        }
+    }
+}
+
+fn check_single_import_path(rel_root: &Path, parsed: &syn::File, errors: &mut Vec<String>) {
+    let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for item in &parsed.items {
+        if has_cfg_test_attr(item) {
+            continue;
+        }
+        let Item::Use(u) = item else { continue };
+        if !matches!(u.vis, syn::Visibility::Public(_)) {
+            continue;
+        }
+        let cfg_key = cfg_signature(&u.attrs);
+        let line = u.use_token.span.start().line;
+        let mut names = Vec::new();
+        collect_exported_use_names(&u.tree, &mut names);
+        for name in names {
+            if name == "_" || name == "*" {
+                continue;
+            }
+            if let Some(prev) = seen.insert((cfg_key.clone(), name.clone()), line) {
+                errors.push(format!(
+                    "Single-Import-Path: {}:{} duplicate `pub use` export `{name}` (previously at line {prev})",
+                    rel_root.display(),
+                    line
+                ));
+            }
+        }
+    }
+}
+
+fn cfg_signature(attrs: &[Attribute]) -> String {
+    attrs
+        .iter()
+        .filter(|a| a.path().is_ident("cfg"))
+        .map(|a| {
+            a.meta
+                .to_token_stream()
+                .to_string()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn collect_exported_use_names(tree: &UseTree, out: &mut Vec<String>) {
+    match tree {
+        UseTree::Path(p) => collect_exported_use_names(&p.tree, out),
+        UseTree::Name(n) => out.push(n.ident.to_string()),
+        UseTree::Rename(r) => out.push(r.rename.to_string()),
+        UseTree::Glob(_) => out.push("*".to_owned()),
+        UseTree::Group(g) => {
+            for item in &g.items {
+                collect_exported_use_names(item, out);
+            }
+        }
+    }
+}
+
+fn collect_default_impls(parsed: &syn::File, out: &mut BTreeSet<String>) {
+    for item in &parsed.items {
+        if has_cfg_test_attr(item) {
+            continue;
+        }
+        match item {
+            Item::Struct(s) => {
+                if has_derive_default(&s.attrs) {
+                    out.insert(s.ident.to_string());
+                }
+            }
+            Item::Impl(imp) => {
+                if let Some((_, trait_path, _)) = &imp.trait_
+                    && trait_path
+                        .segments
+                        .last()
+                        .is_some_and(|seg| seg.ident == "Default")
+                    && let Type::Path(tp) = imp.self_ty.as_ref()
+                    && let Some(seg) = tp.path.segments.last()
+                {
+                    out.insert(seg.ident.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn has_derive_default(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("derive") {
+            return false;
+        }
+        let tokens = attr.meta.to_token_stream().to_string();
+        tokens
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|tok| tok == "Default")
+    })
+}
+
+fn has_non_exhaustive(attrs: &[Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("non_exhaustive"))
+}
+
+fn item_first_line(item: &Item) -> usize {
+    item.to_token_stream()
+        .into_iter()
+        .next()
+        .map_or(1, |tt| tt.span().start().line)
 }
 
 fn is_module_pure(meta: &SvrkitMetadata, rel_src: &Path) -> bool {
@@ -195,11 +424,14 @@ fn collect_stream_lines(stream: TokenStream, lines: &mut BTreeSet<usize>) {
 }
 
 struct FileAuditor<'a> {
+    pkg_name: &'a str,
+    top_mod: &'a str,
     rel_path: &'a Path,
     is_pure: bool,
     is_core: bool,
     is_infra_db: bool,
     is_pg_hygiene: bool,
+    pub_field_configs: &'a mut Vec<(String, PathBuf, usize, bool)>,
     errors: &'a mut Vec<String>,
 }
 
@@ -235,20 +467,61 @@ impl<'ast> Visit<'ast> for FileAuditor<'_> {
 
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
         let name = item.ident.to_string();
+        let line = item.ident.span().start().line;
+        if self.pkg_name == "svrkit-db"
+            && self.top_mod == "shared"
+            && matches!(item.vis, syn::Visibility::Public(_))
+            && matches!(name.as_str(), "Db" | "DbTx" | "DbQuery" | "DbRow")
+        {
+            self.push_err(
+                "DB-No-Erasure",
+                line,
+                format!("`shared` must not define backend-erasing `{name}`"),
+            );
+        }
         if matches!(item.vis, syn::Visibility::Public(_))
-            && (name.ends_with("Config") || name.ends_with("Policy"))
             && let syn::Fields::Named(fields) = &item.fields
         {
-            for f in &fields.named {
-                if matches!(f.vis, syn::Visibility::Public(_))
-                    && let Some(id) = &f.ident
-                {
-                    let line = id.span().start().line;
-                    self.push_err("Private-Fields", line, format!("`{name}.{id}` is pub"));
+            let pub_fields: Vec<&syn::Ident> = fields
+                .named
+                .iter()
+                .filter(|f| matches!(f.vis, syn::Visibility::Public(_)))
+                .filter_map(|f| f.ident.as_ref())
+                .collect();
+            if name.ends_with("Policy") {
+                for id in pub_fields {
+                    self.push_err(
+                        "Private-Fields",
+                        id.span().start().line,
+                        format!("`{name}.{id}` is pub"),
+                    );
                 }
+            } else if name.ends_with("Config") && !pub_fields.is_empty() {
+                self.pub_field_configs.push((
+                    name,
+                    self.rel_path.to_path_buf(),
+                    line,
+                    has_non_exhaustive(&item.attrs),
+                ));
             }
         }
         visit::visit_item_struct(self, item);
+    }
+
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        let name = item.ident.to_string();
+        if self.pkg_name == "svrkit-db"
+            && self.top_mod == "shared"
+            && matches!(item.vis, syn::Visibility::Public(_))
+            && name.starts_with("Db")
+        {
+            self.push_err(
+                "DB-No-Erasure",
+                item.ident.span().start().line,
+                format!("`shared` must not define backend-erasing enum `{name}`"),
+            );
+        }
+        visit::visit_item_enum(self, item);
     }
 
     fn visit_path(&mut self, path: &'ast SynPath) {
@@ -334,6 +607,114 @@ impl FileAuditor<'_> {
         }
         if self.is_infra_db && DB_FORBIDDEN.contains(&first) {
             self.push_err("DB-Isolation", line, format!("uses `{}`", segs.join("::")));
+        }
+        self.check_intra_crate_direction(first, second, segs, line);
+    }
+
+    fn check_intra_crate_direction(
+        &mut self,
+        first: &str,
+        second: &str,
+        segs: &[String],
+        line: usize,
+    ) {
+        if self.pkg_name == "svrkit-web" {
+            match self.top_mod {
+                "protocol" => {
+                    if first == "crate"
+                        && matches!(
+                            second,
+                            "layer" | "extract" | "response" | "server" | "routing"
+                        )
+                    {
+                        self.push_err(
+                            "Module-Direction",
+                            line,
+                            format!("web::protocol must not reference `{}`", segs.join("::")),
+                        );
+                    }
+                    if matches!(first, "axum" | "tower" | "hyper" | "tokio") {
+                        self.push_err(
+                            "Module-Direction",
+                            line,
+                            format!("web::protocol must not use `{first}`"),
+                        );
+                    }
+                }
+                "layer" => {
+                    if first == "crate"
+                        && matches!(second, "extract" | "response" | "server" | "routing")
+                    {
+                        self.push_err(
+                            "Module-Direction",
+                            line,
+                            format!("web::layer must not reference `{}`", segs.join("::")),
+                        );
+                    }
+                    if first == "axum" {
+                        self.push_err("Module-Direction", line, "web::layer must not use `axum`");
+                    }
+                }
+                "extract" | "response" | "routing" if first == "crate" && second == "server" => {
+                    self.push_err(
+                        "Module-Direction",
+                        line,
+                        format!("web::{} must not reference `crate::server`", self.top_mod),
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        if self.pkg_name == "svrkit-db" {
+            match self.top_mod {
+                "shared" => {
+                    if first == "crate" && matches!(second, "pg" | "sqlite") {
+                        self.push_err(
+                            "Module-Direction",
+                            line,
+                            format!("db::shared must not reference `{}`", segs.join("::")),
+                        );
+                    }
+                    if first == "sqlx"
+                        && matches!(
+                            second,
+                            "Postgres"
+                                | "PgPool"
+                                | "PgConnection"
+                                | "postgres"
+                                | "Sqlite"
+                                | "SqlitePool"
+                                | "SqliteConnection"
+                                | "sqlite"
+                        )
+                    {
+                        self.push_err(
+                            "DB-No-Erasure",
+                            line,
+                            format!(
+                                "db::shared must not reference backend `{}`",
+                                segs.join("::")
+                            ),
+                        );
+                    }
+                }
+                "pg" if first == "crate" && second == "sqlite" => {
+                    self.push_err(
+                        "Module-Direction",
+                        line,
+                        "db::pg must not reference `crate::sqlite`",
+                    );
+                }
+                "sqlite" if first == "crate" && second == "pg" => {
+                    self.push_err(
+                        "Module-Direction",
+                        line,
+                        "db::sqlite must not reference `crate::pg`",
+                    );
+                }
+                _ => {}
+            }
         }
     }
 }

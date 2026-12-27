@@ -1,29 +1,29 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/kernel/core",
-    "crates/kernel/config",
-    "crates/kernel/runtime",
-    "crates/kernel/http",
-    "crates/infra/pg",
-    "crates/infra/sqlite",
-    "crates/infra/outbox",
-    "crates/infra/object-store",
-    "crates/infra/tower",
-    "crates/infra/axum",
-    "crates/infra/authn",
-    "crates/infra/http-client",
-    "crates/infra/openapi",
-    "crates/host/server",
-    "crates/host/kit-pg",
-    "crates/host/kit-sqlite",
-    "crates/host/testing",
+    "crates/core",
+    "crates/config",
+    "crates/runtime",
+    "crates/http",
+    "crates/pg",
+    "crates/sqlite",
+    "crates/outbox",
+    "crates/object-store",
+    "crates/tower",
+    "crates/axum",
+    "crates/authn",
+    "crates/http-client",
+    "crates/openapi",
+    "crates/server",
+    "crates/kit-pg",
+    "crates/kit-sqlite",
+    "crates/testing",
     "examples/lightweight-sqlite-service",
     "xtask",
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.101"
 
@@ -97,21 +97,21 @@ utoipa = "6"
 uuid = { version = "1", default-features = false, features = ["serde"] }
 webpki-roots = "1"
 
-svrkit-authn = { path = "crates/infra/authn", version = "0.7.0", default-features = false }
-svrkit-axum = { path = "crates/infra/axum", version = "0.7.0" }
-svrkit-config = { path = "crates/kernel/config", version = "0.7.0" }
-svrkit-core = { path = "crates/kernel/core", version = "0.7.0" }
-svrkit-http = { path = "crates/kernel/http", version = "0.7.0" }
-svrkit-http-client = { path = "crates/infra/http-client", version = "0.7.0" }
-svrkit-kit-sqlite = { path = "crates/host/kit-sqlite", version = "0.7.0" }
-svrkit-openapi = { path = "crates/infra/openapi", version = "0.7.0" }
-svrkit-outbox = { path = "crates/infra/outbox", version = "0.7.0", default-features = false }
-svrkit-pg = { path = "crates/infra/pg", version = "0.7.0" }
-svrkit-runtime = { path = "crates/kernel/runtime", version = "0.7.0", default-features = false }
-svrkit-server = { path = "crates/host/server", version = "0.7.0" }
-svrkit-sqlite = { path = "crates/infra/sqlite", version = "0.7.0" }
-svrkit-testing = { path = "crates/host/testing", version = "0.7.0" }
-svrkit-tower = { path = "crates/infra/tower", version = "0.7.0" }
+svrkit-authn = { path = "crates/authn", version = "0.8.0", default-features = false }
+svrkit-axum = { path = "crates/axum", version = "0.8.0" }
+svrkit-config = { path = "crates/config", version = "0.8.0" }
+svrkit-core = { path = "crates/core", version = "0.8.0" }
+svrkit-http = { path = "crates/http", version = "0.8.0" }
+svrkit-http-client = { path = "crates/http-client", version = "0.8.0" }
+svrkit-kit-sqlite = { path = "crates/kit-sqlite", version = "0.8.0" }
+svrkit-openapi = { path = "crates/openapi", version = "0.8.0" }
+svrkit-outbox = { path = "crates/outbox", version = "0.8.0", default-features = false }
+svrkit-pg = { path = "crates/pg", version = "0.8.0" }
+svrkit-runtime = { path = "crates/runtime", version = "0.8.0", default-features = false }
+svrkit-server = { path = "crates/server", version = "0.8.0" }
+svrkit-sqlite = { path = "crates/sqlite", version = "0.8.0" }
+svrkit-testing = { path = "crates/testing", version = "0.8.0" }
+svrkit-tower = { path = "crates/tower", version = "0.8.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -1,0 +1,58 @@
+[package]
+name = "svrkit-object-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure synchronous SigV4 presigning and orthogonal local-fs / s3 object storage providers for svrkit"
+
+[package.metadata.svrkit]
+role = "capability"
+pure_default = true
+io_modules = ["handle", "providers", "storage"]
+
+[features]
+default = []
+local-fs = [
+    "dep:bytes",
+    "dep:futures-core",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:svrkit-config",
+    "dep:svrkit-runtime",
+    "dep:tokio",
+    "svrkit-runtime/tokio",
+]
+s3 = [
+    "dep:bytes",
+    "dep:futures-core",
+    "dep:http",
+    "dep:quick-xml",
+    "dep:serde",
+    "dep:sha2",
+    "dep:svrkit-config",
+    "dep:svrkit-http-client",
+    "dep:svrkit-runtime",
+    "dep:tokio",
+    "svrkit-runtime/tokio",
+]
+
+[dependencies]
+svrkit-core.workspace = true
+svrkit-http.workspace = true
+thiserror.workspace = true
+
+bytes = { workspace = true, optional = true }
+futures-core = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+quick-xml = { workspace = true, default-features = false, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+svrkit-config = { workspace = true, optional = true }
+svrkit-http-client = { workspace = true, optional = true }
+svrkit-runtime = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[lints]
+workspace = true

@@ -130,7 +130,7 @@ xtask                      (xtask)                               → 无工作�
 响应完成（至多 1 个 http.request Span，许可与取消守卫由 RAII Drop 闭合）
 ```
 
-### 3.2 `svrkit-server` `hyper-util` 硬化与四阶段 LIFO 停机（[crates/host/server/src/server.rs](../crates/host/server/src/server.rs)）
+### 3.2 `svrkit-server` `hyper-util` 硬化与四阶段 LIFO 停机（[crates/host/server/src/server.rs](../crates/server/src/server.rs)）
 
 `svrkit-server` 直接基于 `hyper` 1 + `hyper-util` `auto::Builder` 接管连接层防护，不依赖 `svrkit-axum`：
 - **HTTP/1.1 Slowloris 防护**：强制配置 `http1_header_read_timeout`（默认 `10s`）与有界 `http1_max_buf_size`（默认 `64 KiB`）；
@@ -147,7 +147,7 @@ xtask                      (xtask)                               → 无工作�
 
 ## 4. 原生 PostgreSQL / SQLite 存储不变量
 
-### 4.1 PostgreSQL `CatalogOnly` 与 `<schema>.` 全限定卫生（[crates/infra/pg/src/lib.rs](../crates/infra/pg/src/lib.rs)）
+### 4.1 PostgreSQL `CatalogOnly` 与 `<schema>.` 全限定卫生（[crates/infra/pg/src/lib.rs](../crates/pg/src/lib.rs)）
 
 - **`CatalogOnly` 默认搜索路径**：`PgPoolConfig` 强制在每条连接建立时执行 `SET search_path = pg_catalog`（`PgSearchPath::CatalogOnly`），消除 `public` schema 劫持风险，并钳制 `statement_timeout`、`lock_timeout`、`idle_in_transaction_session_timeout` 且消除多余的 `after_release` 网络 RTT。
 - **全限定 SQL 卫生门禁**：`PgSchema` 与 `QualifiedTable` 在构造期严格校验标识符；`xtask` AST 门禁扫描 `crates/infra/pg/src/**` 与全部机制包 PG 源码，强制所有 DDL/DML 均带 `"{schema}".<table>` 前缀，禁止任何裸表名。
@@ -167,7 +167,7 @@ xtask                      (xtask)                               → 无工作�
 - **心跳 Outbox（`"{schema}".outbox_jobs`）**：针对待领取队列与已锁租约分别建立两个部分索引（`WHERE status = 'pending'` 与 `WHERE status = 'processing'`），结合 `FOR UPDATE SKIP LOCKED` 实现无锁竞争领取；`OutboxWorker` 周期调用 `renew_lease` 续期心跳，防止长任务被误判超时重投。
 - **SHA-256 哈希链审计账本（`"{schema}".audit_log_entries`）**：按顺序号递增写入，每条记录基于 `prev_hash` 与规范化负载计算 SHA-256 链哈希（创世哈希 `AUDIT_GENESIS_PREV_HASH`）；提供纯无 I/O 的 `verify_audit_chain` / `verify_audit_chain_segment` 离线验真函数，任何历史记录篡改或跳号均触发 `AuditChainTamperError`。
 
-### 4.4 SQLite 1W+NR 池与共享内存隔离（[crates/infra/sqlite/src/lib.rs](../crates/infra/sqlite/src/lib.rs)）
+### 4.4 SQLite 1W+NR 池与共享内存隔离（[crates/infra/sqlite/src/lib.rs](../crates/sqlite/src/lib.rs)）
 
 - 文件模式自动拆分 `1` 专用 `BEGIN IMMEDIATE` 写连接池 + `N` 只读 `PRAGMA query_only = ON` WAL 读连接池，双池均接线 `acquire_timeout` 与 `busy_timeout`；
 - 内存测试模式使用隔离命名共享缓存 URI（`file:svrkit_mem_<id>?mode=memory&cache=shared`），彻底消除写锁与读连接自死锁；纯 `uri` 模块拒绝矛盾或危险 URI 标志。
@@ -182,7 +182,7 @@ xtask                      (xtask)                               → 无工作�
 | **Fail-Closed 纯核 AST（`SK-AR-02`）** | 校验纯核 crate/模块零 Tokio、零网络/文件/环境变量 I/O、零 `SystemTime`/`Instant`、零隐式 RNG（含 `cargo tree -e normal` 二次验证）。 | [xtask/src/ast.rs](../xtask/src/ast.rs) + [xtask/src/arch.rs](../xtask/src/arch.rs) |
 | **协议纯洁性与 PG `<schema>.` 卫生（`R5`）** | `svrkit-core` 零 HTTP/SQL 符号；`svrkit-pg`/`svrkit-sqlite` 零 HTTP/Axum/Problem 符号且仅允许基础设施 DDL；PG 源码禁止裸 SQL 表名。 | [xtask/src/ast.rs](../xtask/src/ast.rs) |
 | **单文件 SLOC & 领域中立（`SK-AR-07`）** | 单个生产 `.rs` 文件去注释/测试后 AST SLOC `<= 1,100`；生产代码与 `#[doc]` 注释禁止下游产品词。 | [xtask/src/ast.rs](../xtask/src/ast.rs) |
-| **类型不变量与指针大小错误（`SK-AR-04`/`06`）** | `Id<Tag>`、`EpochMs`、`PgSchema`、`HttpBaseUrl`、`WebOrigin`、聚合根均隐藏字段并在构造期校验；`size_of::<ApplicationError>() == size_of::<usize>()`；`DataIntegrityError` 强制 `500 DATA_INTEGRITY_VIOLATION` 且不可降级。 | 边界单测 + [crates/kernel/core/src/error.rs](../crates/kernel/core/src/error.rs) |
+| **类型不变量与指针大小错误（`SK-AR-04`/`06`）** | `Id<Tag>`、`EpochMs`、`PgSchema`、`HttpBaseUrl`、`WebOrigin`、聚合根均隐藏字段并在构造期校验；`size_of::<ApplicationError>() == size_of::<usize>()`；`DataIntegrityError` 强制 `500 DATA_INTEGRITY_VIOLATION` 且不可降级。 | 边界单测 + [crates/kernel/core/src/error.rs](../crates/core/src/error.rs) |
 | **零 Unsafe 与严苛 Clippy/Rustdoc（`SK-AR-08`）** | `#![forbid(unsafe_code)]`、`deny` `unwrap_used`/`expect_used`/`indexing_slicing`/`panic`/`async_fn_in_trait`/`await_holding_lock`/`allow_attributes`、`RUSTDOCFLAGS="-D warnings"` 零死链。 | [Cargo.toml](../Cargo.toml) + [xtask/src/verify.rs](../xtask/src/verify.rs) |
 | **文档链接完整性** | 审计 `README.md` 与 `docs/**/*.md` 全部相对链接零漂移。 | [xtask/src/arch.rs](../xtask/src/arch.rs) |
 | **条件 PG 一次性库契约门禁** | 设置 `SVRKIT_TEST_PG_URL` 时通过表驱动 `PG_GATE_TARGETS` 运行 7 个真实 PG 契约测试（`svrkit-pg`、`svrkit-outbox`、`svrkit-iam`、`svrkit-ledger`、`svrkit-payment`、`svrkit-workflow`、`svrkit-kit-pg`）；未设置时显式报告 `skipped`。 | [xtask/src/verify.rs](../xtask/src/verify.rs) |

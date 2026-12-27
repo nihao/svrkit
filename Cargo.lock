@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "lightweight-sqlite-service"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "axum",
  "serde",
@@ -2266,7 +2266,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "svrkit-authn"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "argon2",
  "axum",
@@ -2288,7 +2288,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-axum"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2312,7 +2312,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-config"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "dotenvy",
  "serde",
@@ -2325,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "hmac",
@@ -2342,7 +2342,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-http"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "http",
  "percent-encoding",
@@ -2357,7 +2357,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-http-client"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bytes",
  "http",
@@ -2377,7 +2377,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-kit-pg"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "axum",
  "serde",
@@ -2402,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-kit-sqlite"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "axum",
  "serde",
@@ -2425,7 +2425,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-object-store"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bytes",
  "futures-core",
@@ -2445,7 +2445,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-openapi"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "axum",
  "http-body-util",
@@ -2461,7 +2461,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-outbox"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2479,7 +2479,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-pg"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "rust_decimal",
  "serde",
@@ -2496,7 +2496,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-runtime"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ring",
  "serde",
@@ -2512,7 +2512,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-server"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "axum",
  "http",
@@ -2531,7 +2531,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-sqlite"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2546,7 +2546,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-testing"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2570,7 +2570,7 @@ dependencies = [
 
 [[package]]
 name = "svrkit-tower"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bytes",
  "http",
@@ -3490,7 +3490,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "proc-macro2",
  "quote",

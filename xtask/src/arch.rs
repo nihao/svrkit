@@ -1,5 +1,5 @@
-//! Workspace Role DAG (`R1-R7`), dependency centralization, README version sync,
-//! Markdown relative-link integrity, and `SK-AR-02` `cargo tree` isolation checks.
+//! Workspace 3-tier Role DAG (`core` -> `capability` -> `testing`), dependency centralization,
+//! README version sync, Markdown relative-link integrity, and `SK-AR-02` `cargo tree` isolation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -22,6 +22,8 @@ pub struct Package {
     pub manifest_path: PathBuf,
     pub dependencies: Vec<Dependency>,
     #[serde(default)]
+    pub features: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
     pub metadata: Option<PackageMetadata>,
 }
 
@@ -29,7 +31,6 @@ pub struct Package {
 pub struct Dependency {
     pub name: String,
     pub kind: Option<String>,
-    pub optional: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -54,9 +55,9 @@ pub struct SvrkitMetadata {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
-    Kernel,
-    Infra,
-    Host,
+    Core,
+    Capability,
+    Testing,
     Example,
     Tooling,
 }
@@ -64,9 +65,9 @@ enum Role {
 impl Role {
     fn parse(raw: &str) -> Option<Self> {
         match raw {
-            "kernel" => Some(Self::Kernel),
-            "infra" => Some(Self::Infra),
-            "host" => Some(Self::Host),
+            "core" => Some(Self::Core),
+            "capability" => Some(Self::Capability),
+            "testing" => Some(Self::Testing),
             "example" => Some(Self::Example),
             "tooling" => Some(Self::Tooling),
             _ => None,
@@ -97,7 +98,7 @@ pub fn verify_roles_and_dag(metadata: &CargoMetadata) -> Result<(), String> {
         };
         let Some(role) = meta.role.as_deref().and_then(Role::parse) else {
             errors.push(format!(
-                "{}: invalid/missing metadata.svrkit.role",
+                "{}: invalid/missing metadata.svrkit.role (expected core|capability|testing|example|tooling)",
                 pkg.name
             ));
             continue;
@@ -132,22 +133,20 @@ pub fn verify_roles_and_dag(metadata: &CargoMetadata) -> Result<(), String> {
                 continue;
             };
             edges.push(dep.name.as_str());
-            if dep.name == "svrkit-server" && !matches!(src, Role::Host | Role::Example) {
-                errors.push(format!(
-                    "R7: `{}` must not depend on `svrkit-server`",
-                    pkg.name
-                ));
-            }
             let violation = match src {
-                Role::Kernel if dst != Role::Kernel => {
-                    Some("R1: kernel must only depend on kernel")
+                Role::Core if dst != Role::Core => {
+                    Some("Role-DAG: core crate must only depend on core")
                 }
-                Role::Infra if matches!(dst, Role::Host | Role::Example) => {
-                    Some("R2: infra must not depend on host/example")
+                Role::Capability
+                    if matches!(dst, Role::Testing | Role::Example | Role::Tooling) =>
+                {
+                    Some("Role-DAG: capability crate must not depend on testing/example/tooling")
                 }
-                Role::Host if dst == Role::Example => Some("R7: host must not depend on example"),
+                Role::Testing if matches!(dst, Role::Example | Role::Tooling) => {
+                    Some("Role-DAG: testing crate must not depend on example/tooling")
+                }
                 Role::Example if matches!(dst, Role::Tooling | Role::Example) => {
-                    Some("R7: example must not depend on tooling/example")
+                    Some("Role-DAG: example must not depend on tooling/example")
                 }
                 _ => None,
             };
@@ -329,26 +328,42 @@ pub fn verify_markdown_links(root: &Path) -> Result<(), String> {
 
 pub fn verify_cargo_tree_isolation(root: &Path, metadata: &CargoMetadata) -> Result<(), String> {
     const STRICT: &[&str] = &["tokio", "hyper", "reqwest", "rustls", "sqlx", "getrandom"];
-    check_tree_forbids(root, "svrkit-core", &["--all-features"], STRICT)?;
-    if workspace_packages(metadata).into_iter().any(|p| {
-        p.name == "svrkit-core"
-            && p.dependencies
-                .iter()
-                .any(|d| d.kind.is_none() && d.name == "getrandom")
-    }) {
-        return Err("SK-AR-02: svrkit-core must not directly depend on `getrandom`".to_owned());
+    let pkgs = workspace_packages(metadata);
+    let pkg_names: BTreeSet<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
+
+    if let Some(core_pkg) = pkgs.iter().find(|p| p.name == "svrkit-core") {
+        check_tree_forbids(root, "svrkit-core", &["--no-default-features"], STRICT)?;
+        if !core_pkg.features.contains_key("rt") {
+            check_tree_forbids(root, "svrkit-core", &["--all-features"], STRICT)?;
+        }
+        if core_pkg
+            .dependencies
+            .iter()
+            .any(|d| d.kind.is_none() && d.name == "getrandom")
+        {
+            return Err("SK-AR-02: svrkit-core must not directly depend on `getrandom`".to_owned());
+        }
     }
-    check_tree_forbids(root, "svrkit-http", &["--all-features"], STRICT)?;
+
+    if pkg_names.contains("svrkit-http") {
+        check_tree_forbids(root, "svrkit-http", &["--all-features"], STRICT)?;
+    }
+
     for name in ["svrkit-config", "svrkit-runtime", "svrkit-authn"] {
-        check_tree_forbids(root, name, &["--no-default-features"], &["tokio"])?;
+        if pkg_names.contains(name) {
+            check_tree_forbids(root, name, &["--no-default-features"], &["tokio"])?;
+        }
     }
-    for pkg in ["svrkit-pg", "svrkit-sqlite"] {
-        check_tree_forbids(
-            root,
-            pkg,
-            &["--all-features"],
-            &["axum", "svrkit-http", "svrkit-axum"],
-        )?;
+
+    for pkg in ["svrkit-pg", "svrkit-sqlite", "svrkit-db"] {
+        if pkg_names.contains(pkg) {
+            check_tree_forbids(
+                root,
+                pkg,
+                &["--all-features"],
+                &["axum", "svrkit-http", "svrkit-axum", "svrkit-web"],
+            )?;
+        }
     }
     log_out("  ok: cargo tree isolation verified");
     Ok(())

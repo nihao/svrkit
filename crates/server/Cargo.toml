@@ -1,0 +1,33 @@
+[package]
+name = "svrkit-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Graceful Axum HTTP server host, bootstrap context, and two-phase drain lifecycle for svrkit"
+
+[package.metadata.svrkit]
+role = "capability"
+pure = false
+
+[features]
+default = []
+
+[dependencies]
+axum.workspace = true
+http.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+svrkit-config.workspace = true
+svrkit-runtime = { workspace = true, features = ["tokio", "telemetry"] }
+thiserror.workspace = true
+tokio.workspace = true
+tower = { workspace = true, features = ["util"] }
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+svrkit-axum.workspace = true
+
+[lints]
+workspace = true

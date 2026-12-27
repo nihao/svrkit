@@ -56,7 +56,7 @@ pub fn run_check_arch(skip_tree: bool) -> Result<(PathBuf, arch::CargoMetadata),
     arch::verify_readme_version(&root)?;
 
     log_out(
-        "==> [AST] Auditing SK-AR-02 purity, protocol/DB isolation, PG hygiene, SK-AR-07, and <=1100 SLOC",
+        "==> [AST] Auditing SK-AR-02 purity, isolation, PG hygiene, G2/G7 layout, dual-class Config, module direction, and <=1100 SLOC",
     );
     ast::audit_workspace_sources(&root, &metadata)?;
 

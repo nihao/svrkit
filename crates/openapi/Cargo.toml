@@ -1,0 +1,36 @@
+[package]
+name = "svrkit-openapi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "OpenAPI 3.1 JSON-AST audit kernel and optional framework adapters for svrkit"
+
+[package.metadata.svrkit]
+role = "capability"
+pure_default = true
+io_modules = ["axum_route", "export", "scalar", "schemars_adapter", "utoipa_adapter"]
+
+[features]
+default = []
+fs = []
+axum = ["dep:axum"]
+utoipa = ["dep:utoipa"]
+schemars = ["dep:schemars"]
+scalar = ["axum"]
+
+[dependencies]
+axum = { workspace = true, optional = true }
+schemars = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+svrkit-core.workspace = true
+thiserror.workspace = true
+utoipa = { workspace = true, optional = true }
+
+[dev-dependencies]
+http-body-util.workspace = true
+tokio.workspace = true
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

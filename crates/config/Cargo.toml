@@ -1,0 +1,30 @@
+[package]
+name = "svrkit-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Config-first settings loader, AST env interpolation, and secret guardrails for svrkit"
+
+[package.metadata.svrkit]
+role = "core"
+pure_default = true
+io_modules = ["env", "loader"]
+
+[features]
+default = []
+dotenv = []
+toml = ["dep:toml"]
+
+[dependencies]
+dotenvy.workspace = true
+serde.workspace = true
+svrkit-core.workspace = true
+thiserror.workspace = true
+toml = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
