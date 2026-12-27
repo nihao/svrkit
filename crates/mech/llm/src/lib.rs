@@ -73,7 +73,8 @@ pub use client::{
 pub use codec::gemini::{
     build_gemini_generate_content_request, build_gemini_json_schema_config,
     parse_gemini_generate_content_response, parse_gemini_sse_data,
-    resolve_gemini_generate_content_url, resolve_gemini_stream_generate_content_url,
+    parse_gemini_sse_data_with_tool_index, resolve_gemini_generate_content_url,
+    resolve_gemini_stream_generate_content_url,
 };
 pub use codec::openai::{
     build_openai_chat_request, build_openai_json_schema_response_format,

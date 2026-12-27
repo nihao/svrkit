@@ -229,8 +229,14 @@ pub fn sign_hmac_webhook_payload(
     out
 }
 
+/// Maximum number of `v1=` signature candidates accepted in a single header.
+const MAX_HMAC_V1_CANDIDATES: usize = 16;
+
 /// Verifies a `t=<unix_secs>,v1=<hex>` webhook signature header in constant time against one or
 /// more active secrets and a [`ReplayWindow`], returning the parsed timestamp on success.
+///
+/// Rejects duplicate `t=` fields fail-closed and supports multiple `v1=` candidates in a single
+/// header (for example during rolling secret rotation).
 pub fn verify_hmac_webhook_header(
     secrets: &[SecretString],
     header_name: &'static str,
@@ -240,41 +246,64 @@ pub fn verify_hmac_webhook_header(
     replay_window: ReplayWindow,
 ) -> Result<EpochMs, WebhookVerificationError> {
     let mut parsed_ts: Option<i64> = None;
-    let mut parsed_v1: Option<&str> = None;
+    let mut presented_macs: Vec<[u8; 32]> = Vec::new();
 
     for part in header_value.split(',') {
         let part = part.trim();
         if let Some(ts) = part.strip_prefix("t=") {
-            parsed_ts = ts.parse::<i64>().ok();
+            if parsed_ts.is_some() {
+                return Err(WebhookVerificationError::MalformedHeader {
+                    header: header_name,
+                });
+            }
+            let ts_val =
+                ts.parse::<i64>()
+                    .map_err(|_| WebhookVerificationError::MalformedHeader {
+                        header: header_name,
+                    })?;
+            parsed_ts = Some(ts_val);
         } else if let Some(sig) = part.strip_prefix("v1=") {
-            parsed_v1 = Some(sig);
+            if presented_macs.len() >= MAX_HMAC_V1_CANDIDATES {
+                return Err(WebhookVerificationError::MalformedHeader {
+                    header: header_name,
+                });
+            }
+            let mac = decode_hex_32(sig).ok_or(WebhookVerificationError::MalformedHeader {
+                header: header_name,
+            })?;
+            presented_macs.push(mac);
         }
     }
 
-    let (Some(ts), Some(sig_hex)) = (parsed_ts, parsed_v1) else {
+    let Some(ts) = parsed_ts else {
         return Err(WebhookVerificationError::MalformedHeader {
             header: header_name,
         });
     };
-    let Some(presented_mac) = decode_hex_32(sig_hex) else {
+    if presented_macs.is_empty() {
         return Err(WebhookVerificationError::MalformedHeader {
             header: header_name,
         });
-    };
+    }
 
     let ts_secs = EpochSecs::from_secs(ts);
     replay_window.check_epoch_secs(ts_secs, now)?;
 
     let ts_str = ts_secs.as_secs().to_string();
     let parts: [&[u8]; 3] = [ts_str.as_bytes(), b".", payload];
+    let mut matched = false;
     for secret in secrets {
         let expected_mac = hmac_sha256_slices(secret.expose_secret().as_bytes(), &parts);
-        if constant_time_eq(&presented_mac, &expected_mac) {
-            return Ok(ts_secs.to_ms());
+        for presented_mac in &presented_macs {
+            matched |= constant_time_eq(presented_mac, &expected_mac);
         }
     }
 
-    Err(WebhookVerificationError::InvalidSignature)
+    if matched {
+        Ok(ts_secs.to_ms())
+    } else {
+        Err(WebhookVerificationError::InvalidSignature)
+    }
 }
 
 fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
@@ -464,5 +493,48 @@ mod tests {
         let dbg = format!("{verifier:?}");
         assert!(!dbg.contains("whsec_primary_key"));
         assert!(!dbg.contains("whsec_old_key"));
+    }
+
+    #[test]
+    fn hmac_webhook_rejects_duplicate_timestamp_and_supports_multiple_v1_signatures() {
+        let primary = SecretString::from_str_value("whsec_primary_key");
+        let rotated = SecretString::from_str_value("whsec_new_key");
+        let other = SecretString::from_str_value("whsec_unrelated_key");
+        let ts = EpochSecs::from_secs(1_700_000_000);
+        let now = EpochMs::from_millis(1_700_000_010_000);
+        let body = br#"{"event":"order.paid"}"#;
+
+        let valid_sig = sign_hmac_webhook_payload(&rotated, ts, body);
+        let valid_v1 = valid_sig.split("v1=").nth(1).unwrap_or_default();
+        let unrelated_sig = sign_hmac_webhook_payload(&other, ts, body);
+        let unrelated_v1 = unrelated_sig.split("v1=").nth(1).unwrap_or_default();
+
+        // Multiple v1= entries: succeeds when any valid v1= matches an active secret.
+        let multi_v1 = format!("t={},v1={unrelated_v1},v1={valid_v1}", ts.as_secs());
+        let verified = verify_hmac_webhook_header(
+            &[primary.clone(), rotated.clone()],
+            DEFAULT_WEBHOOK_SIGNATURE_HEADER,
+            &multi_v1,
+            body,
+            now,
+            ReplayWindow::from_secs(300),
+        );
+        assert_eq!(verified, Ok(ts.to_ms()));
+
+        // Duplicate t= fields are rejected fail-closed as MalformedHeader.
+        let dup_ts = format!("t={},t={},v1={valid_v1}", ts.as_secs(), ts.as_secs());
+        assert_eq!(
+            verify_hmac_webhook_header(
+                &[primary, rotated],
+                DEFAULT_WEBHOOK_SIGNATURE_HEADER,
+                &dup_ts,
+                body,
+                now,
+                ReplayWindow::from_secs(300),
+            ),
+            Err(WebhookVerificationError::MalformedHeader {
+                header: DEFAULT_WEBHOOK_SIGNATURE_HEADER,
+            })
+        );
     }
 }

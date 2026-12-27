@@ -30,7 +30,8 @@ pub use pay_v3::{
     WechatPlatformKeyRing, WechatRefundAmount, WechatRefundResource, WechatSigningRequest,
     WechatTransactionAmount, WechatTransactionResource, WechatWebhookEnvelope, WechatWebhookEvent,
     WechatWebhookVerifier, decrypt_wechat_v3_resource, default_wechat_pay_outbound_policy,
-    encrypt_wechat_v3_resource, parse_and_decrypt_wechat_webhook, random_nonce_hex,
-    refund_to_snapshot, transaction_to_snapshot, verify_wechat_v3_headers,
-    wechat_refund_status_to_status, wechat_trade_state_to_status,
+    encrypt_wechat_v3_resource, parse_and_decrypt_wechat_webhook,
+    parse_and_decrypt_wechat_webhook_for_merchant, random_nonce_hex, refund_to_snapshot,
+    transaction_to_snapshot, verify_wechat_v3_headers, wechat_refund_status_to_status,
+    wechat_trade_state_to_status,
 };

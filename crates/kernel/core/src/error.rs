@@ -576,15 +576,12 @@ impl ApplicationError {
 
     /// Creates an [`ApplicationError`] from a static [`ErrorDefinition`].
     ///
-    /// Static [`ErrorDefinition`] entries with [`ErrorKind::Unavailable`], code
-    /// `"SERVICE_NOT_READY"`, and a non-blank static `title` receive
-    /// [`ErrorExposure::ServiceNotReady`].
+    /// Only the canonical [`ErrorDefinition::SERVICE_NOT_READY`] receives
+    /// [`ErrorExposure::ServiceNotReady`]; caller-constructed definitions with arbitrary titles
+    /// remain fail-closed [`ErrorExposure::RedactedInternal`].
     #[must_use]
     pub fn from_definition(def: ErrorDefinition) -> Self {
-        let exposure = if def.kind == ErrorKind::Unavailable
-            && def.code == "SERVICE_NOT_READY"
-            && !def.title.trim().is_empty()
-        {
+        let exposure = if def == ErrorDefinition::SERVICE_NOT_READY {
             InternalExposure::ServiceNotReady
         } else {
             InternalExposure::Redacted
@@ -748,11 +745,24 @@ impl ApplicationError {
     /// is safe to expose publicly while still stripping any `detail`, `hint`, or `source`.
     #[must_use]
     pub fn service_not_ready(title: &'static str) -> Self {
-        Self::from_definition(ErrorDefinition::new(
-            ErrorKind::Unavailable,
-            "SERVICE_NOT_READY",
-            title,
-        ))
+        let def = ErrorDefinition::new(ErrorKind::Unavailable, "SERVICE_NOT_READY", title);
+        let exposure = if !title.trim().is_empty() {
+            InternalExposure::ServiceNotReady
+        } else {
+            InternalExposure::Redacted
+        };
+        Self {
+            inner: Box::new(ApplicationErrorInner {
+                definition: def,
+                code: Cow::Borrowed(def.code),
+                title: Cow::Borrowed(def.title),
+                detail: None,
+                hint: None,
+                invalid_parameters: Vec::new(),
+                source: None,
+                exposure,
+            }),
+        }
     }
 
     #[must_use]
@@ -914,9 +924,19 @@ impl From<IdFormatError> for ApplicationError {
 
 impl fmt::Display for ApplicationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.detail() {
-            Some(detail) => write!(f, "[{}] {}: {}", self.code(), self.title(), detail),
-            None => write!(f, "[{}] {}", self.code(), self.title()),
+        match self.exposure() {
+            ErrorExposure::Public => match self.detail() {
+                Some(detail) => write!(f, "[{}] {}: {}", self.code(), self.title(), detail),
+                None => write!(f, "[{}] {}", self.code(), self.title()),
+            },
+            ErrorExposure::ServiceNotReady => {
+                write!(f, "[{}] {}", self.code(), self.title())
+            }
+            ErrorExposure::CorruptFact => f.write_str("[CORRUPT_FACT] Data integrity error"),
+            ErrorExposure::RedactedInternal => {
+                let kind = self.kind();
+                write!(f, "[{}] {}", kind.default_code(), kind.default_title())
+            }
         }
     }
 }
@@ -1154,6 +1174,46 @@ mod tests {
 
         let from_def = ApplicationError::from_definition(ErrorDefinition::SERVICE_NOT_READY);
         assert_eq!(from_def.exposure(), ErrorExposure::ServiceNotReady);
+
+        // Forged ErrorDefinition with custom title must NOT gain ServiceNotReady exposure.
+        let forged_def = ApplicationError::from_definition(ErrorDefinition::new(
+            ErrorKind::Unavailable,
+            "SERVICE_NOT_READY",
+            "leaked db secret",
+        ));
+        assert_eq!(forged_def.exposure(), ErrorExposure::RedactedInternal);
+        assert_eq!(
+            forged_def.to_string(),
+            "[SERVICE_UNAVAILABLE] Service Unavailable"
+        );
+        assert!(!forged_def.to_string().contains("leaked db secret"));
+
+        // Display redacts internal code, title, and detail while preserving public errors.
+        let internal_leak =
+            ApplicationError::internal("RAW_SQL_ERR", "postgres://user:pass@10.0.0.1/prod")
+                .with_detail("SELECT * FROM secrets");
+        assert_eq!(
+            internal_leak.to_string(),
+            "[INTERNAL_ERROR] Internal Server Error"
+        );
+        assert!(!internal_leak.to_string().contains("RAW_SQL_ERR"));
+        assert!(!internal_leak.to_string().contains("postgres://"));
+        assert!(!internal_leak.to_string().contains("secrets"));
+
+        let ready_with_detail = ApplicationError::service_not_ready("Service not ready")
+            .with_detail("internal warm-up host=10.0.0.2");
+        assert_eq!(
+            ready_with_detail.to_string(),
+            "[SERVICE_NOT_READY] Service not ready"
+        );
+        assert!(!ready_with_detail.to_string().contains("10.0.0.2"));
+
+        let public_err = ApplicationError::bad_request("INVALID_EMAIL", "Invalid email")
+            .with_detail("missing @");
+        assert_eq!(
+            public_err.to_string(),
+            "[INVALID_EMAIL] Invalid email: missing @"
+        );
 
         // Blank static title on SERVICE_NOT_READY fails closed to RedactedInternal.
         let blank_ready = ApplicationError::service_not_ready("   ");

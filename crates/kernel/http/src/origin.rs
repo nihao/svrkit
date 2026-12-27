@@ -110,6 +110,10 @@ impl WebOrigin {
         }
 
         let scheme_canonical = if is_https { "https" } else { "http" };
+        let normalized_port = match (is_https, port) {
+            (true, Some(443)) | (false, Some(80)) => None,
+            (_, other) => other,
+        };
         let host_canonical = host.to_ascii_lowercase();
         let host_start = scheme_canonical.len() + 3;
         let host_end = host_start + host_canonical.len();
@@ -117,7 +121,7 @@ impl WebOrigin {
         raw.push_str(scheme_canonical);
         raw.push_str("://");
         raw.push_str(&host_canonical);
-        if let Some(p) = port {
+        if let Some(p) = normalized_port {
             raw.push(':');
             raw.push_str(&p.to_string());
         }
@@ -127,7 +131,7 @@ impl WebOrigin {
             is_https,
             host_start,
             host_end,
-            port,
+            port: normalized_port,
         })
     }
 
@@ -677,6 +681,24 @@ mod tests {
             evaluate_origin_allowlist(Some("HTTPS://App.Example.COM"), &allowed, true),
             Ok(())
         );
+        assert_eq!(
+            evaluate_origin_allowlist(Some("https://app.example.com:443"), &allowed, true),
+            Ok(())
+        );
+        let default_https =
+            WebOrigin::parse("https://app.example.com:443", OriginTlsPolicy::RequireHttps).unwrap();
+        assert_eq!(default_https.as_str(), "https://app.example.com");
+        assert_eq!(default_https.port(), None);
+
+        let default_http =
+            WebOrigin::parse("http://app.example.com:80", OriginTlsPolicy::AllowHttp).unwrap();
+        assert_eq!(default_http.as_str(), "http://app.example.com");
+        assert_eq!(default_http.port(), None);
+
+        let non_default_https =
+            WebOrigin::parse("https://app.example.com:80", OriginTlsPolicy::RequireHttps).unwrap();
+        assert_eq!(non_default_https.as_str(), "https://app.example.com:80");
+        assert_eq!(non_default_https.port(), Some(80));
         assert_eq!(
             evaluate_origin_allowlist(None, &allowed, true),
             Err(OriginCheckError::MissingOrigin)

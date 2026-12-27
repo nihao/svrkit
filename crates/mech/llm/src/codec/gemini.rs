@@ -97,6 +97,14 @@ impl LlmWireCodec for GeminiCodec {
     fn decode_sse_frame(&self, frame: &SseDataFrame) -> Result<Option<StreamEvent>, ProtocolError> {
         parse_gemini_sse_data(frame)
     }
+
+    fn decode_sse_frame_stateful(
+        &self,
+        frame: &SseDataFrame,
+        next_tool_idx: &mut usize,
+    ) -> Result<Option<StreamEvent>, ProtocolError> {
+        parse_gemini_sse_data_with_tool_index(frame, next_tool_idx)
+    }
 }
 
 /// Validates a Gemini model identifier (accepting `"gemini-2.5-flash"`, `"models/gemini-2.5-flash"`,
@@ -452,7 +460,21 @@ pub fn parse_gemini_generate_content_response(
 }
 
 /// Parses a Gemini `streamGenerateContent` SSE `data:` frame into a [`StreamEvent`].
+///
+/// For multi-frame streams that may emit multiple `functionCall` parts across separate SSE frames,
+/// use [`parse_gemini_sse_data_with_tool_index`] so tool-call indices advance monotonically across
+/// frames instead of colliding at index `0`.
 pub fn parse_gemini_sse_data(frame: &SseDataFrame) -> Result<Option<StreamEvent>, ProtocolError> {
+    let mut next_tool_idx = 0usize;
+    parse_gemini_sse_data_with_tool_index(frame, &mut next_tool_idx)
+}
+
+/// Parses a Gemini `streamGenerateContent` SSE `data:` frame into a [`StreamEvent`], advancing
+/// `next_tool_idx` for every emitted `functionCall` across the lifetime of the stream.
+pub fn parse_gemini_sse_data_with_tool_index(
+    frame: &SseDataFrame,
+    next_tool_idx: &mut usize,
+) -> Result<Option<StreamEvent>, ProtocolError> {
     let payload = match frame {
         SseDataFrame::Done => return Ok(Some(StreamEvent::Done)),
         SseDataFrame::Data(data) => data,
@@ -484,7 +506,6 @@ pub fn parse_gemini_sse_data(frame: &SseDataFrame) -> Result<Option<StreamEvent>
             .and_then(|c| c.get("parts"))
             .and_then(Value::as_array)
         {
-            let mut next_tool_idx = 0usize;
             for part in parts {
                 let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
                 if !is_thought && let Some(text) = part.get("text").and_then(Value::as_str) {
@@ -506,15 +527,16 @@ pub fn parse_gemini_sse_data(frame: &SseDataFrame) -> Result<Option<StreamEvent>
                         .get("thoughtSignature")
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned);
+                    let index = *next_tool_idx;
+                    *next_tool_idx = next_tool_idx.saturating_add(1);
                     delta.tool_calls.push(ToolCallDelta {
-                        index: next_tool_idx,
+                        index,
                         id,
                         name: Some(name),
                         arguments_delta: String::new(),
                         arguments_value: Some(args),
                         thought_signature,
                     });
-                    next_tool_idx += 1;
                 }
             }
         }

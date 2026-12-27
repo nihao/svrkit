@@ -249,6 +249,7 @@ impl LlmClient {
             stream,
             decoder: SseDataDecoder::new(),
             pending: VecDeque::new(),
+            next_tool_idx: 0,
             eof: false,
         })
     }
@@ -297,6 +298,7 @@ pub struct LlmEventStream {
     stream: StreamResponse,
     decoder: SseDataDecoder,
     pending: VecDeque<StreamEvent>,
+    next_tool_idx: usize,
     eof: bool,
 }
 
@@ -344,7 +346,10 @@ impl LlmEventStream {
 
     fn enqueue_frames(&mut self, frames: Vec<SseDataFrame>) -> Result<(), LlmError> {
         for frame in frames {
-            if let Some(event) = self.codec.decode_sse_frame(&frame)? {
+            if let Some(event) = self
+                .codec
+                .decode_sse_frame_stateful(&frame, &mut self.next_tool_idx)?
+            {
                 self.pending.push_back(event);
             }
         }
@@ -891,5 +896,67 @@ mod tests {
             .expect_err("stream must cancel on token");
         assert!(err.is_cancelled());
         assert_eq!(err, LlmError::Transport(TransportError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn gemini_multi_frame_streaming_tool_calls_preserve_distinct_indices()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let router = axum::Router::new().route(
+            "/v1beta/models/gemini-2.5-flash:streamGenerateContent",
+            post(|| async {
+                let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                tokio::spawn(async move {
+                    let frame1 = concat!(
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[",
+                        "{\"functionCall\":{\"id\":\"fc-1\",\"name\":\"fn1\",\"args\":{\"x\":1}}}",
+                        "]}}]}\n\n"
+                    );
+                    let frame2 = concat!(
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[",
+                        "{\"functionCall\":{\"id\":\"fc-2\",\"name\":\"fn2\",\"args\":{\"y\":2}}}",
+                        "]},\"finishReason\":\"STOP\"}]}\n\n"
+                    );
+                    let _ = tx.send(Ok(Bytes::from_static(frame1.as_bytes()))).await;
+                    let _ = tx.send(Ok(Bytes::from_static(frame2.as_bytes()))).await;
+                });
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(ReceiverStream(rx)),
+                )
+            }),
+        );
+
+        let transport = JsonTransport::from_router(TransportConfig::default(), router);
+        let client = LlmClient::with_transport(
+            LlmProvider::Gemini,
+            "https://generativelanguage.googleapis.com",
+            SecretString::from_str_value("gk-test"),
+            transport,
+        )?;
+        let req = ChatCompletionRequest::new("gemini-2.5-flash", vec![ChatMessage::user("run")]);
+        let mut stream = client.stream_complete(&req, None).await?;
+
+        let mut acc = ToolCallAccumulator::new();
+        let mut observed_indices = Vec::new();
+        while let Some(ev) = stream.next_event().await? {
+            if let StreamEvent::Delta(delta) = ev {
+                for tc in delta.tool_calls {
+                    observed_indices.push(tc.index);
+                    acc.push(tc);
+                }
+            }
+        }
+
+        assert_eq!(observed_indices, vec![0, 1]);
+        let calls = acc.finish()?;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id.as_deref(), Some("fc-1"));
+        assert_eq!(calls[0].name, "fn1");
+        assert_eq!(calls[0].arguments, json!({ "x": 1 }));
+        assert_eq!(calls[1].id.as_deref(), Some("fc-2"));
+        assert_eq!(calls[1].name, "fn2");
+        assert_eq!(calls[1].arguments, json!({ "y": 2 }));
+        Ok(())
     }
 }

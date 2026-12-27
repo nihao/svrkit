@@ -8,7 +8,7 @@ use svrkit_core::outbox::{
     OutboxBatchSummary, OutboxDispatchOutcome, OutboxFailureAction, OutboxJob, OutboxRetryPolicy,
     OutboxValidationError, validate_outbox_owner,
 };
-use svrkit_core::{BoxFuture, EpochMs, RetryClass};
+use svrkit_core::{BoxFuture, DiagnosticRedactor, EpochMs, RetryClass, SafeDiagnostic};
 
 use crate::clamp_timer_duration;
 use crate::clock::EpochClock;
@@ -244,6 +244,7 @@ pub struct OutboxWorker<S, H> {
     handler: H,
     clock: EpochClock,
     config: OutboxWorkerConfig,
+    diagnostic_redactor: Option<DiagnosticRedactor>,
 }
 
 impl<S, H> OutboxWorker<S, H> {
@@ -254,7 +255,15 @@ impl<S, H> OutboxWorker<S, H> {
             handler,
             clock,
             config,
+            diagnostic_redactor: None,
         }
+    }
+
+    /// Attaches an optional [`DiagnosticRedactor`] used when logging redacted store poll errors.
+    #[must_use]
+    pub const fn with_diagnostic_redactor(mut self, redactor: DiagnosticRedactor) -> Self {
+        self.diagnostic_redactor = Some(redactor);
+        self
     }
 
     #[must_use]
@@ -352,9 +361,10 @@ where
             let drain_more = match self.run_once().await {
                 Ok(summary) => summary.claimed >= self.config.batch_size,
                 Err(err) => {
+                    let diagnostic = SafeDiagnostic::new(&err, self.diagnostic_redactor);
                     tracing::error!(
                         worker_id = %self.config.worker_id,
-                        error = %err,
+                        error = %diagnostic,
                         "outbox worker poll iteration failed"
                     );
                     false

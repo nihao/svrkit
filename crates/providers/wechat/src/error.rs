@@ -139,6 +139,10 @@ pub enum WechatCryptoError {
     AeadEncryptionFailed,
     #[error("CSPRNG nonce generation failed")]
     RngFailed,
+    #[error("WeChat Pay authorization header parameter contains forbidden characters")]
+    InvalidHeaderParameter,
+    #[error("WeChat Pay RSA-SHA256 signing operation failed")]
+    SigningFailed,
 }
 
 impl From<WechatCryptoError> for ApplicationError {
@@ -151,7 +155,8 @@ impl From<WechatCryptoError> for ApplicationError {
             | WechatCryptoError::InvalidIv
             | WechatCryptoError::InvalidCiphertextBase64
             | WechatCryptoError::GroupPayloadDecryptionFailed
-            | WechatCryptoError::InvalidGroupPayloadJson => {
+            | WechatCryptoError::InvalidGroupPayloadJson
+            | WechatCryptoError::InvalidHeaderParameter => {
                 Self::bad_request("WECHAT_CRYPTO_INVALID_INPUT", err.to_string())
             }
             WechatCryptoError::InvalidMerchantPrivateKey
@@ -161,7 +166,8 @@ impl From<WechatCryptoError> for ApplicationError {
             | WechatCryptoError::InvalidNonceLength
             | WechatCryptoError::AeadDecryptionFailed
             | WechatCryptoError::AeadEncryptionFailed
-            | WechatCryptoError::RngFailed => Self::new(
+            | WechatCryptoError::RngFailed
+            | WechatCryptoError::SigningFailed => Self::new(
                 ErrorKind::Internal,
                 "WECHAT_CRYPTO_ERROR",
                 "WeChat cryptographic operation failed",

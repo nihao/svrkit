@@ -21,6 +21,7 @@ pub use gateway::WechatPayGateway;
 pub use webhook::{
     WechatEncryptedResource, WechatRefundAmount, WechatRefundResource, WechatTransactionAmount,
     WechatTransactionResource, WechatWebhookEnvelope, WechatWebhookEvent,
-    parse_and_decrypt_wechat_webhook, refund_to_snapshot, transaction_to_snapshot,
-    wechat_refund_status_to_status, wechat_trade_state_to_status,
+    parse_and_decrypt_wechat_webhook, parse_and_decrypt_wechat_webhook_for_merchant,
+    refund_to_snapshot, transaction_to_snapshot, wechat_refund_status_to_status,
+    wechat_trade_state_to_status,
 };

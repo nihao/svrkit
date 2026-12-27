@@ -1,12 +1,15 @@
 //! Fail-closed syntactic outbound URL policy for webhook and external provider delivery.
 //!
 //! This policy guards against accidental plaintext HTTP, embedded credentials (`userinfo@`),
-//! loopback/private IP literals, and unapproved hostnames before any outbound HTTP call is made.
+//! backslash/parser smuggling, obfuscated IP literals, non-global/reserved IPv4 & IPv6 ranges,
+//! and unapproved hostnames before any outbound HTTP call is made.
 //! Note: DNS-rebinding defenses at socket connect time remain the responsibility of network
 //! egress controls or a resolving connector.
 
 use core::net::{Ipv4Addr, Ipv6Addr};
 use std::collections::BTreeSet;
+
+use url::{Host, Url};
 
 /// Errors returned when an outbound URL violates [`OutboundUrlPolicy`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -25,7 +28,8 @@ pub enum OutboundUrlError {
 ///
 /// By default (`OutboundUrlPolicy::default()`):
 /// - Requires `https://`.
-/// - Rejects loopback, link-local, private, and unspecified IP literals plus `localhost`/`.local`.
+/// - Rejects loopback, link-local, private, and reserved/non-global IP literals plus
+///   `localhost`/`.local`/`.internal`.
 /// - Denies all hosts unless explicitly added via [`Self::allow_host`],
 ///   [`Self::allow_host_suffix`], or [`Self::allow_any_public_host`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,13 +112,34 @@ impl OutboundUrlPolicy {
                 "URL must be non-empty and contain no control characters",
             ));
         }
+        if raw_url.contains('\\') {
+            return Err(OutboundUrlError::InvalidSyntax(
+                "URL must not contain backslashes",
+            ));
+        }
 
-        let (scheme, rest) = raw_url
-            .split_once("://")
-            .ok_or(OutboundUrlError::InvalidSyntax("missing scheme://"))?;
+        // Require explicit `scheme://` authority separator (reject WHATWG scheme-relative
+        // repair like `https:host/path`) and reject raw bare userinfo (`https://@host`) or `%`
+        // in the raw authority before WHATWG normalization.
+        let Some((_, rest)) = raw_url.split_once("://") else {
+            return Err(OutboundUrlError::InvalidSyntax("missing scheme://"));
+        };
+        let raw_authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if raw_authority.contains('@') {
+            return Err(OutboundUrlError::InvalidSyntax(
+                "embedded userinfo is forbidden",
+            ));
+        }
+        if raw_authority.contains('%') {
+            return Err(OutboundUrlError::InvalidSyntax(
+                "percent-encoding or IPv6 zone IDs are forbidden in host authority",
+            ));
+        }
 
-        let scheme_lower = scheme.to_ascii_lowercase();
-        match scheme_lower.as_str() {
+        let parsed =
+            Url::parse(raw_url).map_err(|_| OutboundUrlError::InvalidSyntax("malformed URL"))?;
+
+        match parsed.scheme() {
             "https" => {}
             "http" => {
                 if self.require_https {
@@ -128,24 +153,55 @@ impl OutboundUrlPolicy {
             }
         }
 
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if authority.is_empty() {
-            return Err(OutboundUrlError::InvalidSyntax("missing authority host"));
+        if parsed.cannot_be_a_base() {
+            return Err(OutboundUrlError::InvalidSyntax(
+                "opaque URLs without authority are forbidden",
+            ));
         }
-        if authority.contains('@') {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err(OutboundUrlError::InvalidSyntax(
                 "embedded userinfo is forbidden",
             ));
         }
-
-        let host = extract_host(authority)?;
-        if host.is_empty() {
-            return Err(OutboundUrlError::InvalidSyntax("empty host"));
+        if parsed.port() == Some(0) {
+            return Err(OutboundUrlError::InvalidSyntax("port 0 is forbidden"));
         }
 
-        if self.deny_private_and_loopback && is_private_or_loopback_host(&host) {
-            return Err(OutboundUrlError::PrivateOrLoopbackHost { host });
-        }
+        let Some(parsed_host) = parsed.host() else {
+            return Err(OutboundUrlError::InvalidSyntax("missing host"));
+        };
+
+        let host = match parsed_host {
+            Host::Ipv4(ip) => {
+                let host_str = ip.to_string();
+                if self.deny_private_and_loopback && is_non_public_v4(ip) {
+                    return Err(OutboundUrlError::PrivateOrLoopbackHost { host: host_str });
+                }
+                host_str
+            }
+            Host::Ipv6(ip) => {
+                let host_str = ip.to_string();
+                if self.deny_private_and_loopback && is_non_public_v6(ip) {
+                    return Err(OutboundUrlError::PrivateOrLoopbackHost { host: host_str });
+                }
+                host_str
+            }
+            Host::Domain(domain) => {
+                if domain.contains('%') {
+                    return Err(OutboundUrlError::InvalidSyntax(
+                        "percent-encoded hostnames are forbidden",
+                    ));
+                }
+                let host_str = domain.trim_end_matches('.').to_ascii_lowercase();
+                if host_str.is_empty() {
+                    return Err(OutboundUrlError::InvalidSyntax("empty host"));
+                }
+                if self.deny_private_and_loopback && is_private_or_loopback_domain(&host_str) {
+                    return Err(OutboundUrlError::PrivateOrLoopbackHost { host: host_str });
+                }
+                host_str
+            }
+        };
 
         let allowed = self.allow_any_public
             || self.allowed_hosts.contains(&host)
@@ -164,65 +220,20 @@ impl OutboundUrlPolicy {
     }
 }
 
-fn extract_host(authority: &str) -> Result<String, OutboundUrlError> {
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        let Some((addr, after)) = bracketed.split_once(']') else {
-            return Err(OutboundUrlError::InvalidSyntax("unclosed IPv6 bracket"));
-        };
-        if !after.is_empty() {
-            let Some(port_str) = after.strip_prefix(':') else {
-                return Err(OutboundUrlError::InvalidSyntax("invalid IPv6 authority"));
-            };
-            if port_str.parse::<u16>().is_err() {
-                return Err(OutboundUrlError::InvalidSyntax("invalid port"));
-            }
-        }
-        return Ok(addr.to_ascii_lowercase());
-    }
-
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (authority, None),
-    };
-    if let Some(port_str) = port
-        && port_str.parse::<u16>().is_err()
-    {
-        return Err(OutboundUrlError::InvalidSyntax("invalid port"));
-    }
-    Ok(host.trim_end_matches('.').to_ascii_lowercase())
-}
-
-fn is_private_or_loopback_host(host: &str) -> bool {
-    if host == "localhost"
+fn is_private_or_loopback_domain(host: &str) -> bool {
+    host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
         || host.ends_with(".internal")
-    {
-        return true;
-    }
-    if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        return is_non_public_v4(ip);
-    }
-    if let Ok(ip) = host.parse::<Ipv6Addr>() {
-        if let Some(mapped) = ip.to_ipv4_mapped() {
-            return is_non_public_v4(mapped);
-        }
-        let seg0 = ip.segments()[0];
-        let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
-        let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-        return ip.is_loopback()
-            || ip.is_unspecified()
-            || ip.is_multicast()
-            || is_unique_local
-            || is_link_local;
-    }
-    false
 }
 
 const fn is_non_public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
-    let is_cgnat = a == 100 && (b & 0b1100_0000) == 64;
+    let [a, b, c, _] = ip.octets();
     let is_current_net = a == 0;
+    let is_cgnat = a == 100 && (b & 0b1100_0000) == 64;
+    let is_ietf_protocol = a == 192 && b == 0 && c == 0;
+    let is_benchmarking = a == 198 && (b == 18 || b == 19);
+    let is_reserved_future = a >= 240;
     ip.is_private()
         || ip.is_loopback()
         || ip.is_link_local()
@@ -230,8 +241,46 @@ const fn is_non_public_v4(ip: Ipv4Addr) -> bool {
         || ip.is_documentation()
         || ip.is_multicast()
         || ip.is_unspecified()
-        || is_cgnat
         || is_current_net
+        || is_cgnat
+        || is_ietf_protocol
+        || is_benchmarking
+        || is_reserved_future
+}
+
+const fn is_non_public_v6(ip: Ipv6Addr) -> bool {
+    let [s0, s1, s2, s3, s4, s5, _, _] = ip.segments();
+    let is_unique_local = (s0 & 0xfe00) == 0xfc00;
+    let is_link_local = (s0 & 0xffc0) == 0xfe80;
+    let is_site_local = (s0 & 0xffc0) == 0xfec0;
+    let is_ipv4_mapped = s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0xffff;
+    let is_ipv4_compatible = s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0;
+    let is_ipv4_translated = s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0xffff && s5 == 0;
+    let is_nat64_well_known =
+        s0 == 0x0064 && s1 == 0xff9b && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0;
+    let is_nat64_local = s0 == 0x0064 && s1 == 0xff9b && s2 == 0x0001;
+    let is_discard_only = s0 == 0x0100 && s1 == 0 && s2 == 0 && s3 == 0;
+    let is_teredo = s0 == 0x2001 && s1 == 0x0000;
+    let is_benchmarking = s0 == 0x2001 && s1 == 0x0002 && s2 == 0;
+    let is_documentation = s0 == 0x2001 && s1 == 0x0db8;
+    let is_6to4 = s0 == 0x2002;
+
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_unique_local
+        || is_link_local
+        || is_site_local
+        || is_ipv4_mapped
+        || is_ipv4_compatible
+        || is_ipv4_translated
+        || is_nat64_well_known
+        || is_nat64_local
+        || is_discard_only
+        || is_teredo
+        || is_benchmarking
+        || is_documentation
+        || is_6to4
 }
 
 #[cfg(test)]
@@ -283,5 +332,71 @@ mod tests {
             policy.check_url("https://user:pass@hooks.slack.com/x"),
             Err(OutboundUrlError::InvalidSyntax(_))
         ));
+    }
+
+    #[test]
+    fn blocks_obfuscated_ips_backslashes_zone_ids_and_reserved_cidrs() {
+        let policy = OutboundUrlPolicy::default().allow_any_public_host();
+
+        // Syntax smuggling / userinfo / port 0 / zone IDs
+        for invalid in [
+            "https://hooks.slack.com\\@127.0.0.1/x",
+            "https://@hooks.slack.com/x",
+            "https://hooks.slack.com:0/x",
+            "https://[fe80::1%25eth0]/x",
+            "https://[fe80::1%eth0]/x",
+            "https:hooks.slack.com/x",
+        ] {
+            assert!(
+                matches!(
+                    policy.check_url(invalid),
+                    Err(OutboundUrlError::InvalidSyntax(_))
+                ),
+                "expected InvalidSyntax for {invalid}"
+            );
+        }
+
+        // Obfuscated loopback and non-global IPv4/IPv6 ranges
+        for blocked in [
+            "https://0x7f000001/hook",
+            "https://2130706433/hook",
+            "https://0177.0.0.1/hook",
+            "https://127.1/hook",
+            "https://100.64.0.1/hook",
+            "https://192.0.0.1/hook",
+            "https://198.18.0.1/hook",
+            "https://192.0.2.1/hook",
+            "https://198.51.100.1/hook",
+            "https://203.0.113.1/hook",
+            "https://240.0.0.1/hook",
+            "https://255.255.255.255/hook",
+            "https://[::ffff:127.0.0.1]/hook",
+            "https://[::ffff:8.8.8.8]/hook",
+            "https://[fc00::1]/hook",
+            "https://[fe80::1]/hook",
+            "https://[2001:db8::1]/hook",
+            "https://[64:ff9b::127.0.0.1]/hook",
+            "https://[64:ff9b:1::1]/hook",
+            "https://[2002:7f00:0001::1]/hook",
+            "https://[2001::1]/hook",
+        ] {
+            assert!(
+                matches!(
+                    policy.check_url(blocked),
+                    Err(OutboundUrlError::PrivateOrLoopbackHost { .. })
+                ),
+                "expected PrivateOrLoopbackHost for {blocked}"
+            );
+        }
+
+        // Legitimate public IPv4 & IPv6 still allowed under allow_any_public_host
+        assert_eq!(
+            policy.check_url("https://93.184.216.34/hook"),
+            Ok("93.184.216.34".to_owned())
+        );
+        assert_eq!(
+            policy.check_url("https://[2606:2800:220:1:248:1893:25c8:1946]/hook"),
+            Ok("2606:2800:220:1:248:1893:25c8:1946".to_owned())
+        );
     }
 }

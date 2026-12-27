@@ -65,4 +65,15 @@ pub trait LlmWireCodec: Debug + Send + Sync {
 
     /// Decodes a single SSE `data:` frame into an optional [`StreamEvent`].
     fn decode_sse_frame(&self, frame: &SseDataFrame) -> Result<Option<StreamEvent>, ProtocolError>;
+
+    /// Decodes a single SSE `data:` frame while preserving a stream-scoped tool-call index
+    /// counter across frames (used by codecs such as Gemini where each streaming frame omits
+    /// an explicit global tool-call index).
+    fn decode_sse_frame_stateful(
+        &self,
+        frame: &SseDataFrame,
+        _next_tool_idx: &mut usize,
+    ) -> Result<Option<StreamEvent>, ProtocolError> {
+        self.decode_sse_frame(frame)
+    }
 }
