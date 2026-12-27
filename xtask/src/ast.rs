@@ -78,7 +78,7 @@ pub fn audit_workspace_sources(root: &Path, metadata: &CargoMetadata) -> Result<
             pkg.name.as_str(),
             "svrkit-db" | "svrkit-pg" | "svrkit-sqlite"
         );
-        let is_infra_pg = pkg.name == "svrkit-pg";
+        let is_pg_hygiene = matches!(pkg.name.as_str(), "svrkit-pg" | "svrkit-workflow");
 
         for file in rs_files {
             if file.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
@@ -99,7 +99,7 @@ pub fn audit_workspace_sources(root: &Path, metadata: &CargoMetadata) -> Result<
                 is_pure: is_module_pure(meta, rel_src),
                 is_core,
                 is_infra_db,
-                is_infra_pg,
+                is_pg_hygiene,
                 errors: &mut errors,
             };
             for item in &parsed.items {
@@ -205,7 +205,7 @@ struct FileAuditor<'a> {
     is_pure: bool,
     is_core: bool,
     is_infra_db: bool,
-    is_infra_pg: bool,
+    is_pg_hygiene: bool,
     errors: &'a mut Vec<String>,
 }
 
@@ -273,8 +273,15 @@ impl<'ast> Visit<'ast> for FileAuditor<'_> {
             let val = lit.value();
             let line = lit.span().start().line;
             check_neutrality(&val, self.rel_path, line, "literal", self.errors);
-            if self.is_infra_db {
-                check_infra_db_sql(&val, self.rel_path, line, self.is_infra_pg, self.errors);
+            if self.is_infra_db || self.is_pg_hygiene {
+                check_sql_hygiene(
+                    &val,
+                    self.rel_path,
+                    line,
+                    self.is_infra_db,
+                    self.is_pg_hygiene,
+                    self.errors,
+                );
             }
         }
         visit::visit_expr_lit(self, expr_lit);
@@ -390,7 +397,14 @@ fn check_neutrality(text: &str, rel: &Path, line: usize, kind: &str, errors: &mu
     }
 }
 
-fn check_infra_db_sql(sql: &str, rel: &Path, line: usize, is_pg: bool, errors: &mut Vec<String>) {
+fn check_sql_hygiene(
+    sql: &str,
+    rel: &Path,
+    line: usize,
+    enforce_infra_table_allowlist: bool,
+    is_pg: bool,
+    errors: &mut Vec<String>,
+) {
     let toks: Vec<&str> = sql.split_whitespace().collect();
     for i in 0..toks.len() {
         let kw = toks.get(i).copied().unwrap_or("").to_ascii_uppercase();
@@ -414,7 +428,11 @@ fn check_infra_db_sql(sql: &str, rel: &Path, line: usize, is_pg: bool, errors: &
                     .next()
                     .unwrap_or(cleaned)
                     .trim_matches('"');
-                if !bare.is_empty() && !bare.starts_with('{') && !INFRA_TABLES.contains(&bare) {
+                if enforce_infra_table_allowlist
+                    && !bare.is_empty()
+                    && !bare.starts_with('{')
+                    && !INFRA_TABLES.contains(&bare)
+                {
                     errors.push(format!(
                         "R5: {}:{} infra DB creates `{cleaned}`",
                         rel.display(),

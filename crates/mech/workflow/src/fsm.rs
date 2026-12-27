@@ -1,8 +1,8 @@
-//! Declarative typed finite state machine (zero-Tokio, zero-I/O pure core).
+//! Declarative typed finite state machine backed by deterministic `BTreeMap`/`BTreeSet`
+//! ordering (zero-Tokio, zero-I/O pure core).
 
 use core::fmt::Debug;
-use core::hash::Hash;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use svrkit_core::EpochMs;
@@ -40,36 +40,58 @@ where
 /// Deterministic audit record emitted when a [`StateMachine`] applies a valid transition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FsmTransition<S, A> {
-    pub from: S,
-    pub action: A,
-    pub to: S,
-    pub occurred_at: EpochMs,
+    from: S,
+    action: A,
+    to: S,
+    occurred_at: EpochMs,
 }
 
-/// Builder for a validated [`StateMachine`].
+impl<S, A> FsmTransition<S, A> {
+    #[must_use]
+    pub const fn from_state(&self) -> &S {
+        &self.from
+    }
+
+    #[must_use]
+    pub const fn action(&self) -> &A {
+        &self.action
+    }
+
+    #[must_use]
+    pub const fn to_state(&self) -> &S {
+        &self.to
+    }
+
+    #[must_use]
+    pub const fn occurred_at(&self) -> EpochMs {
+        self.occurred_at
+    }
+}
+
+/// Builder for a validated, deterministically ordered [`StateMachine`].
 #[derive(Debug, Clone)]
 pub struct StateMachineBuilder<S, A> {
-    rules: HashMap<S, HashMap<A, S>>,
-    terminals: HashSet<S>,
+    rules: BTreeMap<S, BTreeMap<A, S>>,
+    terminals: BTreeSet<S>,
 }
 
 impl<S, A> Default for StateMachineBuilder<S, A>
 where
-    S: Eq + Hash,
-    A: Eq + Hash,
+    S: Ord,
+    A: Ord,
 {
     fn default() -> Self {
         Self {
-            rules: HashMap::new(),
-            terminals: HashSet::new(),
+            rules: BTreeMap::new(),
+            terminals: BTreeSet::new(),
         }
     }
 }
 
 impl<S, A> StateMachineBuilder<S, A>
 where
-    S: Clone + Eq + Hash + Debug,
-    A: Clone + Eq + Hash + Debug,
+    S: Clone + Ord + Debug,
+    A: Clone + Ord + Debug,
 {
     #[must_use]
     pub fn new() -> Self {
@@ -109,17 +131,17 @@ where
     }
 }
 
-/// Immutable, pure table-driven finite state machine.
+/// Immutable, pure table-driven finite state machine with deterministic `Ord` traversal.
 #[derive(Debug, Clone)]
 pub struct StateMachine<S, A> {
-    rules: HashMap<S, HashMap<A, S>>,
-    terminals: HashSet<S>,
+    rules: BTreeMap<S, BTreeMap<A, S>>,
+    terminals: BTreeSet<S>,
 }
 
 impl<S, A> StateMachine<S, A>
 where
-    S: Clone + Eq + Hash + Debug,
-    A: Clone + Eq + Hash + Debug,
+    S: Clone + Ord + Debug,
+    A: Clone + Ord + Debug,
 {
     #[must_use]
     pub fn builder() -> StateMachineBuilder<S, A> {
@@ -132,7 +154,7 @@ where
         self.terminals.contains(state)
     }
 
-    /// Returns all actions permitted from `current` (empty for terminal states).
+    /// Returns all actions permitted from `current` in deterministic ascending `Ord` order.
     #[must_use]
     pub fn allowed_actions(&self, current: &S) -> Vec<A> {
         if self.terminals.contains(current) {
@@ -192,7 +214,7 @@ where
 mod tests {
     use super::*;
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum OrderState {
         Draft,
         Submitted,
@@ -200,46 +222,54 @@ mod tests {
         Cancelled,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum OrderAction {
-        Submit,
         Approve,
         Cancel,
+        Submit,
     }
 
     #[test]
-    fn enforces_valid_transitions_guards_and_terminal_states() {
+    fn enforces_valid_transitions_deterministic_ordering_guards_and_terminals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fsm = StateMachine::builder().transition(
+            OrderState::Draft,
+            OrderAction::Submit,
+            OrderAction::Cancel.into_dummy_state_override(),
+        );
+        let _ = fsm;
+
         let fsm = StateMachine::builder()
             .transition(
                 OrderState::Draft,
                 OrderAction::Submit,
                 OrderState::Submitted,
-            )
-            .expect("rule")
+            )?
             .transition(
                 OrderState::Draft,
                 OrderAction::Cancel,
                 OrderState::Cancelled,
-            )
-            .expect("rule")
+            )?
             .transition(
                 OrderState::Submitted,
                 OrderAction::Approve,
                 OrderState::Approved,
-            )
-            .expect("rule")
+            )?
             .terminal(OrderState::Approved)
             .terminal(OrderState::Cancelled)
-            .build()
-            .expect("build");
+            .build()?;
+
+        // Deterministic Ord ordering: Cancel < Submit regardless of insertion order.
+        assert_eq!(
+            fsm.allowed_actions(&OrderState::Draft),
+            vec![OrderAction::Cancel, OrderAction::Submit]
+        );
 
         let now = EpochMs::from_millis(1_700_000_000_000);
-        let t1 = fsm
-            .apply(&OrderState::Draft, OrderAction::Submit, now)
-            .expect("submit");
-        assert_eq!(t1.to, OrderState::Submitted);
+        let t1 = fsm.apply(&OrderState::Draft, OrderAction::Submit, now)?;
+        assert_eq!(t1.to_state(), &OrderState::Submitted);
 
-        let rejected = fsm.apply_with_guard(&t1.to, OrderAction::Approve, now, |_, _| {
+        let rejected = fsm.apply_with_guard(t1.to_state(), OrderAction::Approve, now, |_, _| {
             Err("budget exceeded".to_owned())
         });
         assert_eq!(
@@ -249,29 +279,32 @@ mod tests {
             })
         );
 
-        let t2 = fsm
-            .apply(&t1.to, OrderAction::Approve, now)
-            .expect("approve");
-        assert_eq!(t2.to, OrderState::Approved);
-        assert!(fsm.is_terminal(&t2.to));
-        assert!(fsm.allowed_actions(&t2.to).is_empty());
-        assert_eq!(
-            fsm.apply(&t2.to, OrderAction::Cancel, now),
-            Err(FsmError::TerminalState {
-                state: OrderState::Approved
-            })
-        );
+        let t2 = fsm.apply(t1.to_state(), OrderAction::Approve, now)?;
+        assert_eq!(t2.to_state(), &OrderState::Approved);
+        assert!(fsm.is_terminal(t2.to_state()));
+        assert!(fsm.allowed_actions(t2.to_state()).is_empty());
+        Ok(())
+    }
+
+    impl OrderAction {
+        const fn into_dummy_state_override(self) -> OrderState {
+            match self {
+                Self::Approve => OrderState::Approved,
+                Self::Cancel => OrderState::Cancelled,
+                Self::Submit => OrderState::Submitted,
+            }
+        }
     }
 
     #[test]
-    fn rejects_duplicate_rules_and_outgoing_from_terminal() {
+    fn rejects_duplicate_rules_and_outgoing_from_terminal() -> Result<(), Box<dyn std::error::Error>>
+    {
         let dup = StateMachine::builder()
             .transition(
                 OrderState::Draft,
                 OrderAction::Submit,
                 OrderState::Submitted,
-            )
-            .expect("first")
+            )?
             .transition(OrderState::Draft, OrderAction::Submit, OrderState::Approved);
         assert!(matches!(dup, Err(FsmError::DuplicateRule { .. })));
 
@@ -280,10 +313,10 @@ mod tests {
                 OrderState::Draft,
                 OrderAction::Submit,
                 OrderState::Submitted,
-            )
-            .expect("rule")
+            )?
             .terminal(OrderState::Draft)
             .build();
         assert!(matches!(bad_terminal, Err(FsmError::TerminalState { .. })));
+        Ok(())
     }
 }

@@ -26,7 +26,7 @@ use svrkit_runtime::clock::EpochClock;
 use thiserror::Error;
 use tokio::sync::{Notify, mpsc};
 
-use crate::observation::spawn_with_observed_context;
+use tracing::Instrument as _;
 
 /// Default bounded per-connection SSE queue capacity.
 pub const DEFAULT_SSE_CAPACITY: usize = 32;
@@ -577,21 +577,24 @@ where
 
     let producer_cancel = disconnect.clone();
     let shutdown_cancel = config.shutdown.clone();
-    let _task = spawn_with_observed_context(async move {
-        if let Some(shutdown) = shutdown_cancel {
-            let cancel_on_shutdown = producer_cancel.clone();
-            let mut producer_fut = Box::pin(producer(sender, producer_cancel));
-            tokio::select! {
-                () = &mut producer_fut => {}
-                () = shutdown.cancelled() => {
-                    cancel_on_shutdown.cancel();
-                    producer_fut.await;
+    let _task = tokio::spawn(
+        async move {
+            if let Some(shutdown) = shutdown_cancel {
+                let cancel_on_shutdown = producer_cancel.clone();
+                let mut producer_fut = Box::pin(producer(sender, producer_cancel));
+                tokio::select! {
+                    () = &mut producer_fut => {}
+                    () = shutdown.cancelled() => {
+                        cancel_on_shutdown.cancel();
+                        producer_fut.await;
+                    }
                 }
+            } else {
+                producer(sender, producer_cancel).await;
             }
-        } else {
-            producer(sender, producer_cancel).await;
         }
-    });
+        .instrument(tracing::Span::current()),
+    );
 
     let body = SseBody::new(
         rx,

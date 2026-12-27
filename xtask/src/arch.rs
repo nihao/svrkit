@@ -134,7 +134,7 @@ pub fn verify_roles_and_dag(metadata: &CargoMetadata) -> Result<(), String> {
                 continue;
             };
             edges.push(dep.name.as_str());
-            if dep.name == "svrkit-server" {
+            if dep.name == "svrkit-server" && src != Role::Host {
                 errors.push(format!(
                     "R7: `{}` must not depend on `svrkit-server`",
                     pkg.name
@@ -157,6 +157,12 @@ pub fn verify_roles_and_dag(metadata: &CargoMetadata) -> Result<(), String> {
                     Some("R6: provider must not depend on host/tooling")
                 }
                 Role::Host if dst == Role::Provider => Some("R7: host must not depend on provider"),
+                Role::Host
+                    if matches!(pkg.name.as_str(), "svrkit-kit-pg" | "svrkit-kit-sqlite")
+                        && dst == Role::Mechanism =>
+                {
+                    Some("R7: lean host kit must not depend on mechanism")
+                }
                 _ => None,
             };
             if let Some(msg) = violation {

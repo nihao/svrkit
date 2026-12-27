@@ -122,9 +122,10 @@ async fn enforce_body_limit(max_bytes: usize, req: Request, next: Next) -> Respo
 /// `application/problem+json` (default `408 REQUEST_TIMEOUT`).
 ///
 /// This timeout bounds time-to-response-headers (`next.run(req)`), not post-header response body
-/// streaming duration. For SSE / long-lived streaming endpoints, disable group request timeouts
-/// via `RouteGroup::with_request_timeout(None)` or size this duration for handshake only, and
-/// enforce post-header idle limits via [`crate::response::SseConfig::with_idle_timeout`].
+/// streaming duration. For SSE / long-lived streaming endpoints, disable per-router request
+/// timeouts via [`crate::routing::HttpPolicyConfig::with_request_timeout`] (`None`) or size this
+/// duration for handshake only, and enforce post-header idle limits via
+/// [`crate::response::SseConfig::with_idle_timeout`].
 pub fn apply_timeout_layer<S>(
     router: Router<S>,
     status: StatusCode,

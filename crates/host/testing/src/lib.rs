@@ -12,7 +12,7 @@
 //! use axum::http::StatusCode;
 //! use axum::routing::get;
 //! use serde_json::{Value, json};
-//! use svrkit_axum::observation::ObservedContext;
+//! use svrkit_axum::observation::RequestContext;
 //! use svrkit_core::Clock as _;
 //! use svrkit_runtime::clock::EpochClock;
 //! use svrkit_testing::TestContext;
@@ -29,10 +29,10 @@
 //!     };
 //!     let app = app.route(
 //!         "/time",
-//!         get(|State(state): State<AppState>, Extension(obs): Extension<ObservedContext>| async move {
+//!         get(|State(state): State<AppState>, Extension(obs): Extension<RequestContext>| async move {
 //!             Json(json!({
 //!                 "app_ms": state.clock.now_ms().as_millis(),
-//!                 "observed_ms": obs.started_at_ms,
+//!                 "observed_ms": obs.started_at_ms(),
 //!             }))
 //!         }),
 //!     );

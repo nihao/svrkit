@@ -3,13 +3,13 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::routing::get;
-use svrkit_axum::observation::ObservationConfig;
+use svrkit_axum::observation::RequestContextConfig;
 use svrkit_axum::response::{SseConfig, SseFrame, spawn_sse_response};
-use svrkit_axum::routing::{RouteGroup, RouterBuilder};
-use svrkit_axum::stack::HttpDefaults;
+use svrkit_axum::routing::{HttpPolicyConfig, RouterPolicyExt as _};
 use tower::ServiceExt as _;
 
 thread_local! {
@@ -104,127 +104,45 @@ fn counter() -> &'static Arc<GlobalSpanCounter> {
 }
 
 #[tokio::test]
-async fn router_builder_emits_at_most_one_http_request_span_across_new_default_bare_and_sse() {
+async fn router_policy_ext_emits_at_most_one_http_request_span_and_propagates_to_sse()
+-> Result<(), Box<dyn std::error::Error>> {
     let c = counter();
 
-    // 1. RouterBuilder::new() and ::default() enable single http.request trace out of the box.
-    for app in [
-        RouterBuilder::new()
-            .route("/ping", get(|| async { "pong" }))
-            .build(),
-        RouterBuilder::default()
-            .route("/ping", get(|| async { "pong" }))
-            .build(),
-    ] {
-        c.http_request_spans.store(0, Ordering::SeqCst);
-        let r = app
-            .oneshot(Request::builder().uri("/ping").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::OK);
-        assert_eq!(c.http_request_spans.load(Ordering::SeqCst), 1);
-    }
-
-    // 2. RouterBuilder::bare() emits 0 http.request spans by default.
-    let app_bare = RouterBuilder::bare()
+    // 1. HttpPolicyConfig::default() emits exactly one http.request span.
+    let app_default = Router::new()
         .route("/ping", get(|| async { "pong" }))
-        .build();
+        .with_http_policy(HttpPolicyConfig::default());
+    c.http_request_spans.store(0, Ordering::SeqCst);
+    let r = app_default
+        .oneshot(Request::builder().uri("/ping").body(Body::empty())?)
+        .await?;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(c.http_request_spans.load(Ordering::SeqCst), 1);
 
+    // 2. Bare router emits 0 http.request spans.
+    let app_bare = Router::new().route("/ping", get(|| async { "pong" }));
     c.http_request_spans.store(0, Ordering::SeqCst);
     let r = app_bare
-        .oneshot(Request::builder().uri("/ping").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+        .oneshot(Request::builder().uri("/ping").body(Body::empty())?)
+        .await?;
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(c.http_request_spans.load(Ordering::SeqCst), 0);
 
-    // 3. Both HttpDefaults::default() (trace: true) AND ObservationConfig::with_http_trace(true):
-    // MUST emit EXACTLY ONE `http.request` span!
-    let app_both = RouterBuilder::new()
-        .group(RouteGroup::new("/api").route("/ping", get(|| async { "pong" })))
-        .with_defaults(HttpDefaults::default())
-        .with_observation(ObservationConfig::new().with_http_trace(true))
-        .build();
-
-    c.http_request_spans.store(0, Ordering::SeqCst);
-    let r = app_both
-        .oneshot(
-            Request::builder()
-                .uri("/api/ping")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    assert_eq!(c.http_request_spans.load(Ordering::SeqCst), 1);
-
-    // 4. RouterBuilder::new() + ObservationConfig::new() (without explicit with_http_trace):
-    // inherits defaults trace and emits EXACTLY ONE `http.request` span.
-    let app_new_with_obs = RouterBuilder::new()
+    // 3. Disabling trace via with_trace(false) emits 0 spans.
+    let app_no_trace = Router::new()
         .route("/ping", get(|| async { "pong" }))
-        .with_observation(ObservationConfig::new())
-        .build();
-
+        .with_http_policy(HttpPolicyConfig::default().with_trace(false));
     c.http_request_spans.store(0, Ordering::SeqCst);
-    let r = app_new_with_obs
-        .oneshot(Request::builder().uri("/ping").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let r = app_no_trace
+        .oneshot(Request::builder().uri("/ping").body(Body::empty())?)
+        .await?;
     assert_eq!(r.status(), StatusCode::OK);
-    assert_eq!(c.http_request_spans.load(Ordering::SeqCst), 1);
+    assert_eq!(c.http_request_spans.load(Ordering::SeqCst), 0);
 
-    // 5. Disabling trace via HttpDefaults::default().with_trace(false) (with or without
-    // ObservationConfig) emits 0 `http.request` spans.
-    for app in [
-        RouterBuilder::new()
-            .route("/ping", get(|| async { "pong" }))
-            .with_defaults(HttpDefaults::default().with_trace(false))
-            .build(),
-        RouterBuilder::new()
-            .route("/ping", get(|| async { "pong" }))
-            .with_defaults(HttpDefaults::default().with_trace(false))
-            .with_observation(ObservationConfig::new().with_http_trace(false))
-            .build(),
-        RouterBuilder::bare()
-            .route("/ping", get(|| async { "pong" }))
-            .with_observation(ObservationConfig::new())
-            .build(),
-    ] {
-        c.http_request_spans.store(0, Ordering::SeqCst);
-        let r = app
-            .oneshot(Request::builder().uri("/ping").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::OK);
-        assert_eq!(c.http_request_spans.load(Ordering::SeqCst), 0);
-    }
-
-    // 6. Opt-in observation trace on bare() or trace(false) defaults emits EXACTLY ONE span.
-    for app in [
-        RouterBuilder::bare()
-            .route("/ping", get(|| async { "pong" }))
-            .with_observation(ObservationConfig::new().with_http_trace(true))
-            .build(),
-        RouterBuilder::new()
-            .route("/ping", get(|| async { "pong" }))
-            .with_defaults(HttpDefaults::default().with_trace(false))
-            .with_observation(ObservationConfig::new().with_http_trace(true))
-            .build(),
-    ] {
-        c.http_request_spans.store(0, Ordering::SeqCst);
-        let r = app
-            .oneshot(Request::builder().uri("/ping").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::OK);
-        assert_eq!(c.http_request_spans.load(Ordering::SeqCst), 1);
-    }
-
-    // 7. SSE producer inherits the active single `http.request` tracing::Span!
+    // 4. SSE producer inherits the active single `http.request` tracing::Span!
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let done_tx = Arc::new(Mutex::new(Some(done_tx)));
-    let app_sse = RouterBuilder::new()
+    let app_sse = Router::new()
         .route(
             "/sse",
             get(move || {
@@ -242,17 +160,17 @@ async fn router_builder_emits_at_most_one_http_request_span_across_new_default_b
                 }
             }),
         )
-        .with_observation(ObservationConfig::new().with_http_trace(true))
-        .build();
+        .with_request_context(RequestContextConfig::new().with_http_trace(true));
 
     c.http_request_spans.store(0, Ordering::SeqCst);
     let resp = app_sse
-        .oneshot(Request::builder().uri("/sse").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+        .oneshot(Request::builder().uri("/sse").body(Body::empty())?)
+        .await?;
     assert_eq!(resp.status(), StatusCode::OK);
-    done_rx.await.unwrap();
-    assert_eq!(*c.sse_probe_parent.lock().unwrap(), Some("http.request"));
+    done_rx.await?;
+    let parent = *c.sse_probe_parent.lock().map_err(|_| "lock poisoned")?;
+    assert_eq!(parent, Some("http.request"));
     assert_eq!(c.http_request_spans.load(Ordering::SeqCst), 1);
     drop(resp);
+    Ok(())
 }

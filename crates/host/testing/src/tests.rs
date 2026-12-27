@@ -13,17 +13,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use svrkit_axum::headers::{HEADER_IDEMPOTENCY_KEY, cookie_value, extract_optional_bearer_str};
 use svrkit_axum::health::{HealthRoutes, health_router, liveness_router};
-use svrkit_axum::observation::{ObservationConfig, ObservedContext};
+use svrkit_axum::observation::{ObservationConfig, RequestContext};
 use svrkit_axum::request::PreconditionHeaders;
 use svrkit_axum::response::{
     ApiError, ManualSseClock, ReplyWithEtag, SequencedSseHub, SseClock, SseConfig, SseFrame,
     conditional_immutable_response, spawn_sequenced_sse_response, spawn_sse_response,
 };
-use svrkit_axum::routing::RouterBuilder;
+use svrkit_axum::routing::{HttpPolicyConfig, RouterPolicyExt as _};
 use svrkit_axum::security::{
     DEFAULT_CSRF_HEADER, clear_host_cookie_header, set_host_cookie_header,
 };
-use svrkit_axum::stack::HttpDefaults;
 use svrkit_core::{ApplicationError, Clock as _};
 use svrkit_http::{HostCookieAttributes, ProblemPolicy};
 use svrkit_iam::{ExpiringClaims, SignedTokenCodec, SignedTokenError};
@@ -95,7 +94,7 @@ async fn rich_test_client_supports_clock_builders_and_json_responses() {
         msg: String,
     }
 
-    let app = RouterBuilder::new()
+    let app = Router::new()
         .route(
             "/echo",
             post(
@@ -118,9 +117,10 @@ async fn rich_test_client_supports_clock_builders_and_json_responses() {
                 },
             ),
         )
-        .merge_stateless(liveness_router("echo-svc", "0.3.0"))
-        .with_observation(ObservationConfig::new())
-        .build();
+        .merge(liveness_router("echo-svc", "0.3.0"))
+        .with_http_policy(
+            HttpPolicyConfig::default().with_request_context(Some(ObservationConfig::new())),
+        );
 
     let client = TestClient::with_clock(app, 1_760_000_000_000);
     assert_eq!(client.clock().now_ms().as_millis(), 1_760_000_000_000);
@@ -199,24 +199,17 @@ async fn test_context_synchronizes_business_clock_observation_readiness_stalenes
         })
         .expect("register auth-db");
 
-    let client = ctx.build_app(|ctx, app| {
+    let client = ctx.build_router(|ctx, obs| {
         let state = AuthAppState {
             clock: ctx.clock().clone(),
             codec: codec.clone(),
         };
-        let app = app
-            .with_problem_policy(ProblemPolicy::new("urn:test:problem:"))
-            .with_defaults(HttpDefaults::default().with_trace(true))
-            .module(HealthRoutes::new(
-                "auth-api",
-                "1.0.0",
-                ctx.readiness().clone(),
-            ))
+        Router::new()
             .route(
                 "/protected",
                 get(
                     |State(state): State<AuthAppState>,
-                     Extension(obs): Extension<ObservedContext>,
+                     Extension(obs): Extension<RequestContext>,
                      headers: HeaderMap| async move {
                         let bearer = extract_optional_bearer_str(&headers)
                             .ok()
@@ -246,13 +239,20 @@ async fn test_context_synchronizes_business_clock_observation_readiness_stalenes
                         Ok::<_, ApiError>(Json(json!({
                             "sub": claims.sub,
                             "business_ms": state.clock.now_ms().as_millis(),
-                            "observed_started_at_ms": obs.started_at_ms,
+                            "observed_started_at_ms": obs.started_at_ms(),
                             "now_secs": now_secs,
                         })))
                     },
                 ),
-            );
-        (state, app)
+            )
+            .with_state(state)
+            .merge(HealthRoutes::new("auth-api", "1.0.0", ctx.readiness().clone()).into_router())
+            .with_http_policy(
+                HttpPolicyConfig::default().with_request_context(Some(
+                    obs.with_problem_policy(ProblemPolicy::new("urn:test:problem:"))
+                        .with_http_trace(true),
+                )),
+            )
     });
 
     // Initial request at t=0: token valid (exp = t + 60s), business and observation clocks agree.
@@ -729,11 +729,10 @@ async fn csrf_auth_policy_strategy_and_cookie_jar_pass_csrf_origin_guard_end_to_
                 resp
             }),
         );
-        RouterBuilder::new()
+        Router::new()
             .merge(login)
             .merge(guarded)
-            .with_observation(obs)
-            .build()
+            .with_http_policy(HttpPolicyConfig::default().with_request_context(Some(obs)))
     });
 
     // Login stores `__Host-session` in CookieJar.
@@ -1134,7 +1133,7 @@ async fn test_context_build_app_async_and_cookie_jar_host_expires_rules() {
             assert!(report.public.ready);
             let clock = ctx.clock().clone();
             let app = app
-                .merge_stateless(health_router("async-svc", "0.3.0", ctx.readiness().clone()))
+                .with_health_routes("async-svc", "0.3.0", ctx.readiness())
                 .route(
                     "/ts",
                     get(move || async move { clock.now_ms().as_millis().to_string() }),

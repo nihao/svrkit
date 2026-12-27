@@ -1,28 +1,32 @@
 #![forbid(unsafe_code)]
-//! Zero-Tokio, zero-I/O workflow primitives for `svrkit` with optional SQLite/PostgreSQL
-//! persistence adapters:
-//! - [`fsm`]: declarative typed finite state machine with guard predicates and terminal checks.
+//! Zero-Tokio, zero-I/O workflow primitives for `svrkit` with a blanket [`svrkit_pg::PgTxEnv`]
+//! PostgreSQL extension:
+//! - [`fsm`]: declarative typed finite state machine backed by deterministic `BTreeMap`/`BTreeSet`.
 //! - [`approval`]: multi-step, multi-mode (`AnyOf` / `AllOf` / `Quorum`) approval engine with
-//!   separation-of-duties defaults, delegation, withdrawal, rejection, pure deadline evaluation,
-//!   optimistic `version`, and structured [`ApprovalEvent`] audit trail.
-//! - [`sql`] (`sqlite` or `postgres` feature): unified SQLite/PostgreSQL persistence adapter.
+//!   upfront separation-of-duties deadlock detection, `(subject_version, content_sha256)` binding,
+//!   per-escalation `step_round` vote isolation, bounded comments, and cursor pagination.
+//! - [`pg`] (`postgres` feature): normalized schema-qualified PostgreSQL persistence via
+//!   [`PgWorkflowTxExt`] (`tx.workflow()`).
+//!
+//! # Non-Goals
+//! - Zero local `*Store` trait or `*PoolStore` / `MemoryWorkflowStore` boilerplate (`R3/R4`).
+//! - Zero dependency on `svrkit-db`, `sqlite`, or any other mechanism/provider crate.
 
 pub mod approval;
 pub mod fsm;
-pub mod port;
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub mod sql;
-#[cfg(feature = "testing")]
-pub mod testing;
+#[cfg(feature = "postgres")]
+pub mod pg;
 
 pub use approval::{
-    ApprovalCommand, ApprovalDecisionKind, ApprovalError, ApprovalEvent, ApprovalEventKind,
-    ApprovalInstance, ApprovalPolicy, ApprovalStatus, ApprovalStepMode, ApprovalStepSpec,
-    ApprovalTransition, RecordedApproval, TimeoutAction, WORKFLOW_EVENTS_TABLE,
-    WORKFLOW_INSTANCES_TABLE,
+    ApprovalCommand, ApprovalDecisionKind, ApprovalError, ApprovalEvent, ApprovalEventCursor,
+    ApprovalEventKind, ApprovalInstance, ApprovalPolicy, ApprovalStatus, ApprovalStepMode,
+    ApprovalStepSpec, ApprovalTransition, MAX_APPROVAL_COMMENT_LEN, PendingApprovalSummary,
+    RecordedApproval, SubjectBinding, TimeoutAction, WORKFLOW_ACTIVE_APPROVERS_TABLE,
+    WORKFLOW_EVENTS_TABLE, WORKFLOW_INSTANCES_TABLE,
 };
 pub use fsm::{FsmError, FsmTransition, StateMachine, StateMachineBuilder};
-pub use port::{WorkflowStore, WorkflowStoreError};
 
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub use sql::{SqlWorkflowError, SqlWorkflowPoolStore, SqlWorkflowStore, WORKFLOW_SCHEMA_DDL};
+#[cfg(feature = "postgres")]
+pub use pg::{
+    PgWorkflowRepo, PgWorkflowTxExt, WorkflowPgError, workflow_migration, workflow_schema_ddl,
+};

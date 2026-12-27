@@ -7,6 +7,7 @@ use crate::{PG_URL_ENV, log_out, owned, run_cargo_output, run_check_arch};
 
 const PG_GATE_TARGETS: &[(&str, &[&str], &str)] = &[
     ("svrkit-db", &["--all-features"], "postgres"),
+    ("svrkit-pg", &["--all-features"], "postgres"),
     (
         "svrkit-iam",
         &["--features", "identity,access,postgres,testing"],
@@ -24,9 +25,10 @@ const PG_GATE_TARGETS: &[(&str, &[&str], &str)] = &[
     ),
     (
         "svrkit-workflow",
-        &["--features", "postgres,testing"],
+        &["--features", "postgres"],
         "postgres_contracts",
     ),
+    ("svrkit-kit-pg", &["--all-features"], "vertical_slice"),
 ];
 
 pub fn run_verify(skip_matrix: bool) -> Result<(), String> {

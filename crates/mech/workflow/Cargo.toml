@@ -3,30 +3,31 @@ name = "svrkit-workflow"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Zero-Tokio pure finite state machine, multi-mode approval workflow engine, and optional SQL persistence adapters for svrkit"
+description = "Zero-Tokio deterministic finite state machine, multi-mode approval workflow engine, and PgTxEnv blanket PostgreSQL extension for svrkit"
 
 [package.metadata.svrkit]
 role = "mechanism"
 pure_default = true
-io_modules = ["sql", "testing"]
+io_modules = ["pg"]
 
 [features]
 default = []
-testing = []
-sqlite = ["dep:svrkit-db", "svrkit-db/sqlite"]
-postgres = ["dep:svrkit-db", "svrkit-db/postgres"]
+postgres = ["dep:svrkit-pg", "dep:sqlx"]
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 svrkit-core.workspace = true
 thiserror.workspace = true
+uuid.workspace = true
 
-svrkit-db = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true, features = ["postgres", "uuid", "json"] }
+svrkit-pg = { workspace = true, optional = true }
 
 [dev-dependencies]
-tempfile.workspace = true
+svrkit-runtime = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+uuid = { workspace = true, features = ["v7"] }
 
 [lints]
 workspace = true

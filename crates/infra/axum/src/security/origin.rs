@@ -15,6 +15,7 @@ use tower::{Layer, Service};
 
 use crate::headers::single_header;
 use crate::middleware::ResponseFuture;
+use crate::observation::RequestContext;
 use crate::response::ApiError;
 
 use super::{SecurityAuditKind, SecurityAuditSink, emit_audit};
@@ -80,6 +81,7 @@ pub fn verify_unsafe_origin(
         &config.allowed_origins,
         config.require_origin_on_unsafe,
         config.audit_sink.as_ref(),
+        None,
     )
 }
 
@@ -90,6 +92,7 @@ pub(super) fn verify_unsafe_origin_ref(
     allowed_origins: &[WebOrigin],
     require_origin_on_unsafe: bool,
     audit_sink: Option<&Arc<dyn SecurityAuditSink>>,
+    correlation_id: Option<&str>,
 ) -> Result<(), ApiError> {
     if is_safe_http_method(method.as_str()) {
         return Ok(());
@@ -103,6 +106,7 @@ pub(super) fn verify_unsafe_origin_ref(
                 SecurityAuditKind::OriginRejected,
                 method,
                 path,
+                correlation_id,
                 "invalid or duplicate Origin header",
             );
             return Err(ApiError::new(ApplicationError::forbidden(
@@ -126,6 +130,7 @@ pub(super) fn verify_unsafe_origin_ref(
             SecurityAuditKind::OriginRejected,
             method,
             path,
+            correlation_id,
             detail,
         );
         return Err(ApiError::new(ApplicationError::forbidden(
@@ -187,9 +192,19 @@ where
     }
 
     fn call(&mut self, req: axum::http::Request<ReqBody>) -> Self::Future {
-        if let Err(err) =
-            verify_unsafe_origin(req.method(), req.uri().path(), req.headers(), &self.config)
-        {
+        let corr = req
+            .extensions()
+            .get::<RequestContext>()
+            .map(RequestContext::correlation_id);
+        if let Err(err) = verify_unsafe_origin_ref(
+            req.method(),
+            req.uri().path(),
+            req.headers(),
+            &self.config.allowed_origins,
+            self.config.require_origin_on_unsafe,
+            self.config.audit_sink.as_ref(),
+            corr,
+        ) {
             let response = err.into_response_for_extensions(req.extensions());
             return ResponseFuture::immediate(Ok(response));
         }

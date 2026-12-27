@@ -72,7 +72,8 @@ impl CorsPolicy {
         }
     }
 
-    /// Creates a non-credentialed `POST`-only CORS policy for MCP endpoints.
+    /// Creates a non-credentialed `POST`-only CORS policy for standard MCP Streamable HTTP
+    /// endpoints (retaining only standard `Mcp-Protocol-Version` and `Mcp-Session-Id` headers).
     #[must_use]
     pub fn mcp(allowed_origins: &[String]) -> Self {
         Self {
@@ -84,10 +85,10 @@ impl CorsPolicy {
                 header::CONTENT_TYPE,
                 header::AUTHORIZATION,
                 HeaderName::from_static("mcp-protocol-version"),
-                HeaderName::from_static("mcp-method"),
-                HeaderName::from_static("mcp-name"),
+                HeaderName::from_static("mcp-session-id"),
             ],
             exposed_headers: vec![
+                HeaderName::from_static("mcp-session-id"),
                 HeaderName::from_static("x-request-id"),
                 HeaderName::from_static("x-correlation-id"),
             ],

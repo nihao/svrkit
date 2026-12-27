@@ -8,9 +8,9 @@ pub mod preconditions;
 
 pub use extractors::{Json, ParsedJson, Path, Query};
 pub use idempotency::{
-    CURRENT_IDEMPOTENCY_MISMATCH_POLICY, ExtractedIdempotencyKey, IdempotencyMismatchPolicyLayer,
+    ExtractedIdempotencyKey, ExtractedIdempotencyMismatchPolicy, IdempotencyMismatchPolicyLayer,
     IdempotencyPolicyLayer, OptionalIdempotencyKey, RequiredIdempotencyKey,
-    current_idempotency_mismatch_policy, extract_idempotency_key,
+    extract_idempotency_key,
 };
 pub use pagination::{CursorQuery, CursorRequest, NumberedQuery, NumberedRequest};
 pub use preconditions::PreconditionHeaders;

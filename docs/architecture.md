@@ -143,33 +143,32 @@ crates/mech/iam/src/
 
 ## 4. 全链路 Lifecycle
 
-### 4.1 HTTP 请求洋葱层与策略优先级（[crates/infra/axum/src/routing/builder.rs](../crates/infra/axum/src/routing/builder.rs)）
+### 4.1 HTTP 请求洋葱层与策略优先级（[crates/infra/axum/src/routing/mod.rs](../crates/infra/axum/src/routing/mod.rs)）
 
-`RouterBuilder::new()` 默认启用 `HttpDefaults::default()`（`1 MiB` 请求体上限、`512` 全局最大在途并发、`15s` `408` 头超时、`SecurityHeadersConfig::default()`、单 `http.request` Span）与统一 `404`/`405` Problem Details 回退；`RouterBuilder::bare()` 关闭全部推荐中间件与隐式回退。
+`RouterPolicyExt::with_http_policy(HttpPolicyConfig)` 直接作用于原生 `axum::Router<S>`，默认启用 `HttpDefaults::default()`（`1 MiB` 请求体上限、`512` 全局最大在途并发、`15s` `408` 头超时、`SecurityHeadersConfig::default()`、单 `http.request` Span）与统一 `404`/`405` Problem Details 回退，同时支持显式组合 `with_request_context` / `with_problem_fallbacks` 与 `utoipa_axum::OpenApiRouter`。
 
-`RouterBuilder::build_with_state` 按**最外层 → 最内层**装配：
+`RouterPolicyExt::with_http_policy` 按**最外层 → 最内层**装配：
 
 ```text
 客户端请求
   │
-  ▼ 1. ObservationConfig（外层唯一 `http.request` Span、x-correlation-id / x-request-id、
-  │    CURRENT_PROBLEM_POLICY & CURRENT_DIAGNOSTIC_REDACTOR 作用域、ObservationHook / HttpMetricsCollector）
-  │    ——未配 ObservationConfig 时，按需挂载独立 ProblemPolicyLayer 与单 `http.request` Span
-  ▼ 2. SecurityHeadersLayer（显式 with_security_headers / without_security_headers 优先于 HttpDefaults::security_headers）
+  ▼ 1. RequestContextLayer（来自 svrkit-tower，零 task_local!、零 Box::pin：外层唯一 `http.request` Span、
+  │    x-correlation-id / x-request-id、RequestContext / ProblemPolicy / DiagnosticRedactor 经 Request::extensions 注入、
+  │    5xx 单次脱敏日志与 RFC 9457 Problem Details 响应重渲染、RequestContextHook / HttpMetricsCollector）
+  ▼ 2. SecurityHeadersLayer（来自 svrkit-tower，显式配置优先于 HttpDefaults::security_headers）
   ▼ 3. CorsLayer（来自 HttpDefaults::cors）
   ▼ 4. 全局并发护栏（HttpDefaults::max_in_flight，默认 Some(512)，立即拒绝返 503 SERVICE_NOT_READY + Retry-After: 1；
   │    RAII permit 随响应体生命周期或 Future drop 释放；GET/HEAD /health/live 与 /health/ready 探针豁免）
   ▼ 5. RateLimitLayer（有界 Keyed Token-Bucket，超限返 429 + Retry-After）
-  ▼ 6. with_problem_fallbacks（404 ROUTE_NOT_FOUND / 405 METHOD_NOT_ALLOWED + RFC 9110 Allow，保留非空自定义 fallback）
-  ▼ 7. 全局 IdempotencyPolicyLayer（可被 RouteGroup::with_idempotency_policy 覆盖）
-  ▼ 8. 未分组路由 & RouteGroup 隔离层（仅作用于所属组）：
-  │      响应体全生命周期 ConcurrencyBudget (503 + Retry-After: 1；确定性外置于头超时，避免排队窗口与 408 竞争)
-  │        → 请求头超时 (408；触发时标记立即释放外层并发许可)
-  │        → 请求体上限 (413，组级 Some/None 覆盖全局 HttpDefaults)
-  │        → 组级 IdempotencyPolicyLayer
-  │        → 组级自定义 `.layer(...)`（如 OriginGuard / CsrfOriginGuard / AuthenticateLayer / McpGatewayLayer）
-  ▼ 9. 提取器边界：Json / Query / Path / ParsedJson / IfMatchVersion / RequiredIdempotencyKey
-  ▼ 10. 业务外壳：加载事实 → 纯核决策 → 落库/副作用 → ApiError / ReplyWithEtag / 有界 SSE
+  ▼ 6. with_problem_fallbacks（404 ROUTE_NOT_FOUND / 405 METHOD_NOT_ALLOWED + RFC 9110 Allow）
+  ▼ 7. 全局 IdempotencyPolicyLayer（经 Request::extensions 注入策略，可按子路由 `.layer(...)` 覆盖）
+  ▼ 8. 路由级策略层：
+  │      响应体全生命周期 ConcurrencyBudget (503 + Retry-After: 1)
+  │        → 请求头超时 (408)
+  │        → 请求体上限 (413)
+  │        → 业务安全中间件（如 OriginGuard / CsrfOriginGuard / AuthenticateLayer / McpGatewayLayer）
+  ▼ 9. 提取器边界：Json / Query / Path / ParsedJson / IfMatchVersion / RequiredIdempotencyKey（脱敏客户端错误细节）
+  ▼ 10. 业务外壳：加载事实 → 纯核决策 → 落库/副作用 → Fail-Safe ApiError / ReplyWithEtag / 有界 SSE
   │
 响应返回（至多 1 个 `http.request` Span）
 ```

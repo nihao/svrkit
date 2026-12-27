@@ -16,7 +16,7 @@ use svrkit_axum::observation::ObservationConfig;
 use svrkit_axum::response::{
     SequencedSseHub, SseConfig, SseFrame, spawn_sequenced_sse_response, spawn_sse_response,
 };
-use svrkit_axum::routing::RouterBuilder;
+use svrkit_axum::routing::{HttpPolicyConfig, RouterPolicyExt as _};
 use svrkit_runtime::{
     CancellationToken, ReadinessCode, ReadinessRegistry, TaskSupervisionError, TaskSupervisor,
 };
@@ -779,10 +779,12 @@ async fn real_loopback_health_routes_use_startup_context_readiness_with_auto_ref
                         .expect("register database");
                     let _ = reg_tx.send(ctx.readiness.clone());
 
-                    let router = RouterBuilder::new()
-                        .module(HealthRoutes::new("orders-api", "2.4.1", ctx.readiness))
-                        .with_observation(ObservationConfig::new())
-                        .build();
+                    let router = HealthRoutes::new("orders-api", "2.4.1", ctx.readiness)
+                        .into_router()
+                        .with_http_policy(
+                            HttpPolicyConfig::default()
+                                .with_request_context(Some(ObservationConfig::new())),
+                        );
                     Ok::<_, String>(ServerParts::from_router(router, ctx.lifecycle))
                 },
             )

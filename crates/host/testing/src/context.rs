@@ -9,7 +9,7 @@ use std::time::Duration;
 use axum::Router;
 use svrkit_axum::middleware::{HttpMetricsCollector, HttpMetricsSnapshot};
 use svrkit_axum::observation::{ObservationConfig, ObservationHook};
-use svrkit_axum::routing::RouterBuilder;
+use svrkit_axum::routing::{HttpPolicyConfig, RouterPolicyExt as _};
 use svrkit_core::{Clock as _, EpochMs};
 use svrkit_runtime::clock::EpochClock;
 use svrkit_runtime::{
@@ -27,9 +27,9 @@ use crate::response::DEFAULT_MAX_RESPONSE_BYTES;
 /// and [`ObservationConfig`] are constructed.
 ///
 /// Calling [`TestContext::advance_clock`] advances the exact same clock seen by business handlers,
-/// `ObservationConfig` (`ObservedContext::started_at_ms`), [`ReadinessRegistry`] staleness checks,
+/// `ObservationConfig` (`RequestContext::started_at`), [`ReadinessRegistry`] staleness checks,
 /// cookie `Max-Age` expiration, and token/session expiry checks. Using
-/// [`TestContext::app_builder`] / [`TestContext::build_app`] wires [`ObservationConfig`] exactly
+/// [`TestContext::http_policy`] / [`TestContext::build_app`] wires [`ObservationConfig`] exactly
 /// once to prevent double observation layers.
 #[derive(Debug)]
 pub struct TestContext {
@@ -207,30 +207,25 @@ impl TestContext {
             .with_hook(Arc::clone(&self.metrics) as Arc<dyn ObservationHook>)
     }
 
-    /// Creates a fresh [`RouterBuilder<S>`] pre-configured with [`TestContext::observation_config`],
+    /// Builds an [`HttpPolicyConfig`] pre-configured with [`TestContext::observation_config`],
     /// guaranteeing a single observation layer.
     #[must_use]
-    pub fn app_builder<S>(&self) -> RouterBuilder<S>
-    where
-        S: Clone + Send + Sync + 'static,
-    {
-        RouterBuilder::new().with_observation(self.observation_config())
+    pub fn http_policy(&self) -> HttpPolicyConfig {
+        HttpPolicyConfig::default().with_request_context(Some(self.observation_config()))
     }
 
-    /// Builds a stateful application using `build(&ctx, app_builder) -> (state, app_builder)` and
-    /// wraps the resulting [`Router`] into a [`TestClient`] sharing this context's clock, metrics,
-    /// response byte limit, and optional CSRF/cookie configuration.
-    ///
-    /// Because `app_builder` is already pre-wired with [`TestContext::observation_config`] and
-    /// [`TestClient`] never adds a second observation layer, each request is observed exactly once.
+    /// Builds a stateful application using `build(&ctx, Router::new()) -> (state, router)`,
+    /// applies [`TestContext::http_policy`], and wraps the resulting [`Router`] into a
+    /// [`TestClient`] sharing this context's clock, metrics, response byte limit, and optional
+    /// CSRF/cookie configuration.
     #[must_use]
     pub fn build_app<S, F>(&self, build: F) -> TestClient
     where
         S: Clone + Send + Sync + 'static,
-        F: FnOnce(&Self, RouterBuilder<S>) -> (S, RouterBuilder<S>),
+        F: FnOnce(&Self, Router<S>) -> (S, Router<S>),
     {
-        let (state, app) = build(self, self.app_builder());
-        let router = app.build_with_state(state);
+        let (state, app) = build(self, Router::new());
+        let router = app.with_state(state).with_http_policy(self.http_policy());
         self.client_for_router(router)
     }
 
@@ -239,23 +234,23 @@ impl TestContext {
     pub async fn build_app_async<'a, S, F, Fut>(&'a self, build: F) -> TestClient
     where
         S: Clone + Send + Sync + 'static,
-        F: FnOnce(&'a Self, RouterBuilder<S>) -> Fut,
-        Fut: Future<Output = (S, RouterBuilder<S>)> + 'a,
+        F: FnOnce(&'a Self, Router<S>) -> Fut,
+        Fut: Future<Output = (S, Router<S>)> + 'a,
     {
-        let (state, app) = build(self, self.app_builder()).await;
-        let router = app.build_with_state(state);
+        let (state, app) = build(self, Router::new()).await;
+        let router = app.with_state(state).with_http_policy(self.http_policy());
         self.client_for_router(router)
     }
 
-    /// Builds a stateless [`RouterBuilder<()>`] application wired with this context's shared
-    /// [`ObservationConfig`].
+    /// Builds a stateless [`Router`] application wired with this context's shared
+    /// [`HttpPolicyConfig`] and [`ObservationConfig`].
     #[must_use]
     pub fn build_stateless_app<F>(&self, build: F) -> TestClient
     where
-        F: FnOnce(&Self, RouterBuilder<()>) -> RouterBuilder<()>,
+        F: FnOnce(&Self, Router) -> Router,
     {
-        let app = build(self, self.app_builder());
-        let router = app.build();
+        let app = build(self, Router::new());
+        let router = app.with_http_policy(self.http_policy());
         self.client_for_router(router)
     }
 

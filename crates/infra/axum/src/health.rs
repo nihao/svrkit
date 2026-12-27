@@ -12,7 +12,6 @@ use svrkit_http::ProblemPolicy;
 use svrkit_runtime::ReadinessRegistry;
 
 use crate::response::ApiError;
-use crate::routing::RouteModule;
 
 /// Default HTTP path for the liveness probe endpoint.
 pub const HEALTH_LIVE_PATH: &str = "/health/live";
@@ -143,9 +142,6 @@ pub fn readiness_response(
 
 /// Composable builder for standard `/health/live` and `/health/ready` routes backed by a single
 /// [`ReadinessRegistry`].
-///
-/// Implements [`RouteModule`] for direct registration via `RouterBuilder::module(...)` as well as
-/// [`HealthRoutes::into_router`] for standalone merging.
 #[derive(Debug, Clone)]
 pub struct HealthRoutes {
     info: HealthInfo,
@@ -189,8 +185,7 @@ impl HealthRoutes {
 
     /// Overrides the [`ProblemPolicy`] used to render `503 SERVICE_NOT_READY` responses.
     ///
-    /// When omitted, `/health/ready` inherits the active request task-local [`ProblemPolicy`]
-    /// configured on `RouterBuilder` / `ProblemPolicyLayer`.
+    /// When omitted, `/health/ready` delegates to the outer `RequestContextLayer` [`ProblemPolicy`].
     #[must_use]
     pub fn with_problem_policy(mut self, policy: ProblemPolicy) -> Self {
         self.problem_policy = Some(policy);
@@ -221,15 +216,6 @@ impl HealthRoutes {
                     async move { readiness_response(&info, &registry, policy.as_ref()) }
                 }),
             )
-    }
-}
-
-impl<S> RouteModule<S> for HealthRoutes
-where
-    S: Clone + Send + Sync + 'static,
-{
-    fn register(self, router: Router<S>) -> Router<S> {
-        router.merge(self.into_router().with_state(()))
     }
 }
 
@@ -285,8 +271,7 @@ mod tests {
     use tower::ServiceExt as _;
 
     use crate::headers::{HEADER_CORRELATION_ID, PROBLEM_JSON_CONTENT_TYPE};
-    use crate::observation::ObservationConfig;
-    use crate::routing::RouterBuilder;
+    use crate::routing::{HttpPolicyConfig, RouterPolicyExt as _};
 
     use super::*;
 
@@ -343,11 +328,9 @@ mod tests {
             .expect("register cache");
 
         let policy = ProblemPolicy::new("urn:example:problem:");
-        let app = RouterBuilder::new()
-            .module(HealthRoutes::new("demo-api", "1.2.3", registry.clone()))
-            .with_problem_policy(policy)
-            .with_observation(ObservationConfig::new())
-            .build();
+        let app = HealthRoutes::new("demo-api", "1.2.3", registry.clone())
+            .into_router()
+            .with_http_policy(HttpPolicyConfig::default().with_problem_policy(policy));
 
         // 1. /health/live always returns 200 SERVICE_LIVE with service + version + no-store.
         let (status, resp, json) = call_get(&app, "/health/live", Some("corr-live-1")).await;

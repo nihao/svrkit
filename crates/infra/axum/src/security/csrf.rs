@@ -17,6 +17,7 @@ pub use svrkit_http::csrf::{CsrfError, CsrfPolicy, derive_csrf_token, verify_csr
 
 use crate::headers::single_header;
 use crate::middleware::ResponseFuture;
+use crate::observation::RequestContext;
 use crate::response::ApiError;
 
 use super::cookie::{extract_host_cookie, reject_conflicting_credentials_ref};
@@ -157,6 +158,16 @@ pub fn verify_origin_and_csrf(
     headers: &HeaderMap,
     config: &CsrfOriginGuardConfig,
 ) -> Result<(), ApiError> {
+    verify_origin_and_csrf_with_correlation(method, path, headers, config, None)
+}
+
+fn verify_origin_and_csrf_with_correlation(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    config: &CsrfOriginGuardConfig,
+    correlation_id: Option<&str>,
+) -> Result<(), ApiError> {
     if config.reject_conflicting_credentials
         && let Err(err) = reject_conflicting_credentials_ref(
             headers,
@@ -169,6 +180,7 @@ pub fn verify_origin_and_csrf(
             SecurityAuditKind::ConflictingCredentials,
             method,
             path,
+            correlation_id,
             "conflicting authentication credentials rejected",
         );
         return Err(err);
@@ -186,6 +198,7 @@ pub fn verify_origin_and_csrf(
                 SecurityAuditKind::InvalidHostCookie,
                 method,
                 path,
+                correlation_id,
                 "invalid or duplicate __Host- session cookie",
             );
             return Err(err);
@@ -201,6 +214,7 @@ pub fn verify_origin_and_csrf(
                     SecurityAuditKind::CsrfRejected,
                     method,
                     path,
+                    correlation_id,
                     "missing __Host- session cookie for unsafe method",
                 );
                 Err(ApiError::new(ApplicationError::unauthenticated(
@@ -219,6 +233,7 @@ pub fn verify_origin_and_csrf(
         &config.allowed_origins,
         config.require_origin_on_unsafe,
         config.audit_sink.as_ref(),
+        correlation_id,
     )?;
 
     let csrf_header = match single_header(headers, &config.csrf_header_name) {
@@ -229,6 +244,7 @@ pub fn verify_origin_and_csrf(
                 SecurityAuditKind::CsrfRejected,
                 method,
                 path,
+                correlation_id,
                 "missing or invalid CSRF header",
             );
             return Err(ApiError::new(ApplicationError::forbidden(
@@ -245,6 +261,7 @@ pub fn verify_origin_and_csrf(
             SecurityAuditKind::CsrfRejected,
             method,
             path,
+            correlation_id,
             "CSRF token verification failed",
         );
         return Err(ApiError::new(ApplicationError::forbidden(
@@ -306,9 +323,17 @@ where
     }
 
     fn call(&mut self, req: axum::http::Request<ReqBody>) -> Self::Future {
-        if let Err(err) =
-            verify_origin_and_csrf(req.method(), req.uri().path(), req.headers(), &self.config)
-        {
+        let corr = req
+            .extensions()
+            .get::<RequestContext>()
+            .map(RequestContext::correlation_id);
+        if let Err(err) = verify_origin_and_csrf_with_correlation(
+            req.method(),
+            req.uri().path(),
+            req.headers(),
+            &self.config,
+            corr,
+        ) {
             let response = err.into_response_for_extensions(req.extensions());
             return ResponseFuture::immediate(Ok(response));
         }

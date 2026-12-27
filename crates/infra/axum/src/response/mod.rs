@@ -1,14 +1,13 @@
-//! Unified HTTP response primitives: RFC 9457 [`ApiError`], conditional/ETag responses,
-//! safe attachment downloads, and bounded backpressure SSE streaming.
+//! Unified HTTP response primitives: fail-safe RFC 9457 [`ApiError`], conditional/ETag
+//! responses, safe attachment downloads, and bounded backpressure SSE streaming.
 
 pub mod api_error;
 pub mod conditional;
 pub mod sse;
 
 pub use api_error::{
-    ApiError, CURRENT_DIAGNOSTIC_REDACTOR, CURRENT_PROBLEM_POLICY, IntoApiResult,
-    ProblemObservation, ProblemPolicyLayer, current_diagnostic_redactor, current_problem_policy,
-    scope_problem_policy, trace_ids_from_observed_context,
+    ApiError, DiagnosticErrorExtension, IntoApiResult, ProblemObservation, ProblemPolicyLayer,
+    trace_ids_from_request_context,
 };
 pub use conditional::{
     DEFAULT_COOKIE_CACHE_CONTROL, DEFAULT_IMMUTABLE_CACHE_CONTROL, ReplyWithEtag,

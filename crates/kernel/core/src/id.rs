@@ -419,7 +419,10 @@ pub trait IdGenerator: Send + Sync {
     }
 
     /// Generates a strongly typed [`Id<Tag>`] backed by an RFC 9562 UUIDv7 at `now`.
-    fn next_id<Tag>(&self, now: EpochMs) -> Id<Tag> {
+    fn next_id<Tag>(&self, now: EpochMs) -> Id<Tag>
+    where
+        Self: Sized,
+    {
         Id::from_uuid(self.next_uuid_v7(now))
     }
 }

@@ -1,21 +1,17 @@
-//! Correlation ID generation (RFC 9562 UUIDv7 via `uuid`), HTTP route inspection,
-//! `tokio::task_local!` request observation context, drop-safe completion hooks, and HTTP metrics
-//! collectors.
+//! Correlation ID generation, Axum route inspection, extension-based [`RequestContext`]
+//! propagation (zero `tokio::task_local!`), drop-safe completion hooks, and HTTP metrics.
 
 mod context;
 mod middleware;
 
 pub use crate::middleware::metrics::{HttpMetricsCollector, HttpMetricsSnapshot, LatencyBuckets};
 pub use context::{
-    CURRENT_OBSERVED_CONTEXT, CorrelationIdStrategy, HEADER_CORRELATION_ID, HEADER_REQUEST_ID,
-    MAX_CORRELATION_ID_LEN, ObservedContext, current_correlation_id, current_observed_context,
-    current_request_id, extract_sanitized_header, generate_correlation_id, generate_uuid_v7_bytes,
-    is_canonical_uuid, route_template, sanitize_request_id, scope_observed_context,
-    spawn_with_observed_context, target_uri,
+    CorrelationIdStrategy, HEADER_CORRELATION_ID, HEADER_REQUEST_ID, MAX_CORRELATION_ID_LEN,
+    RequestContext, extract_sanitized_header, generate_correlation_id, generate_uuid_v7_bytes,
+    is_canonical_uuid, route_template, sanitize_request_id, target_uri,
 };
 pub use middleware::{
-    ObservationConfig, ObservationHook, RequestCompletion, RequestOutcome, ResponseMetaSlot,
-    with_observation,
+    ObservationConfig, ObservationHook, RequestCompletion, RequestContextConfig,
+    RequestContextHook, RequestContextLayer, RequestContextService, RequestOutcome,
+    ResponseMetaSlot, with_observation, with_request_context,
 };
-
-pub(crate) use middleware::with_single_http_trace;

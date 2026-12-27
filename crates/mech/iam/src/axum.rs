@@ -30,8 +30,6 @@ use crate::execution::TaskDenyReason;
 use crate::port::{AuditSink, GrantStore};
 #[cfg(any(feature = "access", feature = "identity"))]
 use crate::principal::Principal;
-#[cfg(feature = "access")]
-use svrkit_axum::observation::current_correlation_id;
 #[cfg(any(feature = "access", feature = "identity"))]
 use svrkit_core::Clock;
 
@@ -196,9 +194,9 @@ pub fn task_deny_reason_to_api_error(reason: TaskDenyReason, policy: IamErrorPol
     ApiError::new(task_deny_reason_to_error(reason, policy)).with_no_store()
 }
 
-/// Evaluates authorization via [`AccessEngine::require_access`], automatically reading the active
-/// [`svrkit_axum::observation::current_correlation_id`] (if inside an observed request), generating
-/// a monotonic audit event identifier, persisting the audit record, and mapping denials into a
+/// Evaluates authorization via [`AccessEngine::require_access`], generating a monotonic audit
+/// event identifier using the explicit `correlation_id` (for example from
+/// `Extension<RequestContext>`), persisting the audit record, and mapping denials into a
 /// `Cache-Control: no-store` [`ApiError`] governed by `policy`.
 #[cfg(feature = "access")]
 pub async fn require_access_for_request<G, Au, C>(
@@ -207,6 +205,7 @@ pub async fn require_access_for_request<G, Au, C>(
     target: Scope<'_>,
     action: &str,
     oauth_allowed_actions: Option<&[&str]>,
+    correlation_id: Option<&str>,
     policy: IamErrorPolicy,
 ) -> Result<AuthzAuditRecord, ApiError>
 where
@@ -216,8 +215,7 @@ where
 {
     static EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let corr = current_correlation_id();
-    let event_id = match corr.as_deref() {
+    let event_id = match correlation_id {
         Some(c) => format!("authz-{c}-{seq}"),
         None => format!("authz-{seq}"),
     };
@@ -228,7 +226,7 @@ where
             target,
             action,
             oauth_allowed_actions,
-            corr.as_deref(),
+            correlation_id,
         )
         .await
     {

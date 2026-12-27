@@ -10,8 +10,8 @@ pub mod rate_limit;
 pub mod security_headers;
 
 pub use admission::{
-    AdmittedSlot, BodyReadError, BoundedJsonError, BoundedJsonWriter, BudgetAcquireError,
-    ConcurrencyBudget, ResponseSlot, is_length_limit_error, json_bytes_response, read_bounded_body,
+    AdmittedSlot, BodyReadError, BudgetAcquireError, ConcurrencyBudget, is_length_limit_error,
+    read_bounded_body,
 };
 pub use future::ResponseFuture;
 pub use limits::{
@@ -24,5 +24,6 @@ pub use rate_limit::{
     RateLimitKeyExtractor, RateLimitLayer, RateLimiter,
 };
 pub use security_headers::{
-    HstsConfig, SecurityHeadersConfig, SecurityHeadersLayer, with_security_headers,
+    HstsConfig, SecurityHeadersConfig, SecurityHeadersLayer, SecurityHeadersService,
+    with_security_headers,
 };

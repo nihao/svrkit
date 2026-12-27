@@ -1,0 +1,243 @@
+//! Hardened PostgreSQL pool handle ([`PgPoolHandle`]) with `after_connect` session pinning,
+//! zero extra `after_release` network RTT, startup-only 3-role verification, and lightweight
+//! readiness ping.
+
+use std::str::FromStr as _;
+use std::sync::Arc;
+use std::time::Duration;
+
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{ConnectOptions as _, Connection as _, Executor as _, PgPool};
+use svrkit_core::{IdGenerator, PrincipalId};
+use svrkit_runtime::{EpochClock, OsIdGenerator, ReadinessRegistrationError, ReadinessRegistry};
+
+use crate::config::PgPoolConfig;
+use crate::error::PgError;
+use crate::roles::{RuntimeRolePolicy, assert_runtime_role};
+use crate::schema::{PgSchema, PgSearchPath};
+use crate::tx::{PgTx, PgTxIsolation};
+
+/// Cloneable hardened PostgreSQL connection pool handle with injected [`EpochClock`] and
+/// [`IdGenerator`].
+#[derive(Clone)]
+pub struct PgPoolHandle {
+    pool: PgPool,
+    default_schema: PgSchema,
+    search_path: PgSearchPath,
+    clock: EpochClock,
+    id_generator: Arc<dyn IdGenerator>,
+}
+
+impl std::fmt::Debug for PgPoolHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgPoolHandle")
+            .field("default_schema", &self.default_schema)
+            .field("search_path", &self.search_path)
+            .finish()
+    }
+}
+
+impl PgPoolHandle {
+    /// Connects a hardened PostgreSQL pool using `database_url` and `config`.
+    pub async fn connect(database_url: &str, config: PgPoolConfig) -> Result<Self, PgError> {
+        config.validate()?;
+        let connect_options = PgConnectOptions::from_str(database_url)
+            .map_err(|err| PgError::InvalidConfig(format!("invalid PostgreSQL URL: {err}")))?;
+        Self::connect_with_options(connect_options, config).await
+    }
+
+    /// Connects a hardened PostgreSQL pool using pre-parsed [`PgConnectOptions`].
+    pub async fn connect_with_options(
+        mut connect_options: PgConnectOptions,
+        config: PgPoolConfig,
+    ) -> Result<Self, PgError> {
+        config.validate()?;
+        if let Some(app_name) = config.application_name() {
+            connect_options = connect_options.application_name(app_name);
+        }
+        if config.disable_statement_logging() {
+            connect_options = connect_options.disable_statement_logging();
+        }
+        let pool = build_pool_options(&config)?
+            .connect_with(connect_options)
+            .await
+            .map_err(PgError::Database)?;
+
+        Ok(Self {
+            pool,
+            default_schema: config.default_schema().clone(),
+            search_path: config.session().search_path().clone(),
+            clock: config.clock().clone(),
+            id_generator: Arc::new(OsIdGenerator::new()),
+        })
+    }
+
+    /// Connects a hardened PostgreSQL pool and executes startup-only 3-role `pg_catalog`
+    /// verification against `role_policy`, closing the pool immediately if verification fails.
+    pub async fn connect_with_role_check(
+        database_url: &str,
+        config: PgPoolConfig,
+        role_policy: &RuntimeRolePolicy,
+    ) -> Result<Self, PgError> {
+        let handle = Self::connect(database_url, config).await?;
+        let check = async {
+            let mut conn = handle.pool.acquire().await?;
+            assert_runtime_role(&mut conn, role_policy).await
+        }
+        .await;
+        if let Err(err) = check {
+            handle.pool.close().await;
+            return Err(err);
+        }
+        Ok(handle)
+    }
+
+    /// Wraps an already-constructed [`sqlx::PgPool`] into a [`PgPoolHandle`].
+    #[must_use]
+    pub fn from_pool(
+        pool: PgPool,
+        default_schema: PgSchema,
+        search_path: PgSearchPath,
+        clock: EpochClock,
+    ) -> Self {
+        Self {
+            pool,
+            default_schema,
+            search_path,
+            clock,
+            id_generator: Arc::new(OsIdGenerator::new()),
+        }
+    }
+
+    /// Overrides the [`IdGenerator`] injected into transactions opened from this handle.
+    #[must_use]
+    pub fn with_id_generator(mut self, id_generator: Arc<dyn IdGenerator>) -> Self {
+        self.id_generator = id_generator;
+        self
+    }
+
+    /// Borrows the underlying [`sqlx::PgPool`].
+    #[must_use]
+    pub const fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// Returns the default [`PgSchema`] configured for this pool.
+    #[must_use]
+    pub const fn default_schema(&self) -> &PgSchema {
+        &self.default_schema
+    }
+
+    /// Returns the hardened [`PgSearchPath`] configured for this pool.
+    #[must_use]
+    pub const fn search_path(&self) -> &PgSearchPath {
+        &self.search_path
+    }
+
+    /// Returns the injected [`EpochClock`].
+    #[must_use]
+    pub const fn clock(&self) -> &EpochClock {
+        &self.clock
+    }
+
+    /// Returns the injected [`IdGenerator`].
+    #[must_use]
+    pub fn id_generator(&self) -> &Arc<dyn IdGenerator> {
+        &self.id_generator
+    }
+
+    /// Begins a read-write [`PgTx`] at [`PgTxIsolation::ReadCommitted`].
+    pub async fn begin(&self) -> Result<PgTx<'static>, PgError> {
+        self.begin_with_isolation(PgTxIsolation::ReadCommitted, None, None)
+            .await
+    }
+
+    /// Begins a read-write [`PgTx`] at `isolation` with optional principal and correlation ID.
+    pub async fn begin_with_isolation(
+        &self,
+        isolation: PgTxIsolation,
+        principal: Option<PrincipalId>,
+        correlation_id: Option<&str>,
+    ) -> Result<PgTx<'static>, PgError> {
+        let tx = self.pool.begin_with(isolation.begin_write_sql()).await?;
+        let mut pg_tx = PgTx::new(
+            tx,
+            self.default_schema.clone(),
+            self.clock.clone(),
+            Arc::clone(&self.id_generator),
+        );
+        if let Some(p) = principal {
+            pg_tx = pg_tx.with_principal(p);
+        }
+        if let Some(corr) = correlation_id {
+            pg_tx = pg_tx.with_correlation_id(corr);
+        }
+        Ok(pg_tx)
+    }
+
+    /// Begins a `REPEATABLE READ READ ONLY` snapshot [`PgTx`].
+    pub async fn begin_read(&self) -> Result<PgTx<'static>, PgError> {
+        let tx = self
+            .pool
+            .begin_with(PgTxIsolation::RepeatableRead.begin_read_sql())
+            .await?;
+        Ok(PgTx::new(
+            tx,
+            self.default_schema.clone(),
+            self.clock.clone(),
+            Arc::clone(&self.id_generator),
+        ))
+    }
+
+    /// Lightweight readiness ping (`SELECT 1`) with zero `pg_catalog` role audit overhead.
+    pub async fn check_ready(&self) -> Result<(), PgError> {
+        let _: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Registers a critical lightweight readiness probe on `registry`.
+    pub fn register_readiness_probe(
+        &self,
+        registry: &ReadinessRegistry,
+        name: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<(), ReadinessRegistrationError> {
+        let handle = self.clone();
+        registry.register_critical(name, timeout, move || {
+            let handle = handle.clone();
+            async move { handle.check_ready().await }
+        })
+    }
+
+    /// Gracefully closes the underlying pool.
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+}
+
+/// Builds hardened [`PgPoolOptions`] with `after_connect` session pinning (`pg_catalog` first +
+/// clamped timeouts) and **zero extra `after_release` network RTT** (local buffer trim only).
+pub fn build_pool_options(config: &PgPoolConfig) -> Result<PgPoolOptions, PgError> {
+    config.validate()?;
+    let init_sql = config.session().build_init_sql();
+
+    let opts = PgPoolOptions::new()
+        .max_connections(config.max_connections())
+        .min_connections(config.min_connections())
+        .acquire_timeout(config.acquire_timeout())
+        .idle_timeout(config.idle_timeout())
+        .max_lifetime(config.max_lifetime())
+        .test_before_acquire(config.test_before_acquire())
+        .after_connect(move |conn, _meta| {
+            let sql = init_sql.clone();
+            Box::pin(async move { conn.execute(sql.as_str()).await.map(|_| ()) })
+        })
+        .after_release(|conn, _meta| {
+            // Zero extra network RTT on pool return: sqlx locally tracks transaction depth and
+            // rolls back uncommitted work automatically; shrink buffers locally to bound memory.
+            conn.shrink_buffers();
+            Box::pin(async { Ok(true) })
+        });
+
+    Ok(opts)
+}

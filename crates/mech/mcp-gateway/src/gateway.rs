@@ -33,7 +33,7 @@ use http_body_util::{LengthLimitError, Limited};
 use serde_json::json;
 use svrkit_axum::headers::{SingleHeaderError, extract_optional_bearer_str, single_header};
 use svrkit_axum::middleware::{ResponseFuture, apply_body_limit_layer};
-use svrkit_axum::observation::{ObservedContext, current_correlation_id};
+use svrkit_axum::observation::RequestContext;
 use svrkit_axum::response::ApiError;
 use svrkit_axum::security::{SecurityAuditEvent, SecurityAuditKind, SecurityAuditSink};
 use svrkit_core::ApplicationError;
@@ -569,6 +569,7 @@ where
                 SecurityAuditKind::ConflictingCredentials,
                 &method,
                 &path,
+                req.extensions(),
                 "ambient Cookie header rejected on MCP endpoint",
             );
             return ResponseFuture::immediate(Ok(enforce_no_store(cookie_rejection_response(
@@ -587,6 +588,7 @@ where
                         SecurityAuditKind::Custom("mcp_bearer_missing"),
                         &method,
                         &path,
+                        req.extensions(),
                         "missing Authorization Bearer token",
                     );
                     return ResponseFuture::immediate(Ok(enforce_no_store(
@@ -608,6 +610,7 @@ where
                         SecurityAuditKind::Custom("mcp_bearer_malformed"),
                         &method,
                         &path,
+                        req.extensions(),
                         "malformed or duplicate Authorization header",
                     );
                     return ResponseFuture::immediate(Ok(enforce_no_store(
@@ -637,6 +640,7 @@ where
                 SecurityAuditKind::Custom("mcp_body_rejected"),
                 &method,
                 &path,
+                req.extensions(),
                 "request Content-Length invalid or exceeds MCP body limit",
             );
             return ResponseFuture::immediate(Ok(enforce_no_store(resp)));
@@ -662,6 +666,7 @@ where
                         SecurityAuditKind::Custom("mcp_payload_too_large"),
                         &method,
                         &path,
+                        &problem_extensions,
                         "streaming/chunked request body exceeded MCP limit",
                     );
                     response =
@@ -694,6 +699,7 @@ where
                         SecurityAuditKind::Custom("mcp_bearer_invalid"),
                         &method,
                         &path,
+                        limited_req.extensions(),
                         "bearer token rejected by verifier",
                     );
                     let mut app_err = ApplicationError::unauthenticated(
@@ -719,6 +725,7 @@ where
                         SecurityAuditKind::Custom("mcp_insufficient_scope"),
                         &method,
                         &path,
+                        limited_req.extensions(),
                         "bearer token lacks required scope",
                     );
                     let www_auth =
@@ -739,6 +746,7 @@ where
                         SecurityAuditKind::Custom("mcp_forbidden"),
                         &method,
                         &path,
+                        limited_req.extensions(),
                         "authenticated principal forbidden",
                     );
                     let mut app_err =
@@ -784,6 +792,7 @@ where
                     SecurityAuditKind::Custom("mcp_payload_too_large"),
                     &method,
                     &path,
+                    &problem_extensions,
                     "streaming/chunked request body exceeded MCP limit",
                 );
                 response = payload_too_large_response(config.max_body_bytes, &problem_extensions);
@@ -835,6 +844,7 @@ fn verify_request_host(
                 SecurityAuditKind::Custom("mcp_host_rejected"),
                 method,
                 path,
+                req.extensions(),
                 "duplicate Host header rejected",
             );
             return Err(ApiError::new(
@@ -850,6 +860,7 @@ fn verify_request_host(
                 SecurityAuditKind::Custom("mcp_host_rejected"),
                 method,
                 path,
+                req.extensions(),
                 "invalid Host header text rejected",
             );
             return Err(ApiError::new(
@@ -878,6 +889,7 @@ fn verify_request_host(
             SecurityAuditKind::Custom("mcp_host_rejected"),
             method,
             path,
+            req.extensions(),
             detail,
         );
         ApiError::new(
@@ -903,6 +915,7 @@ fn bearer_5xx_rejection_response(
         SecurityAuditKind::Custom(audit_kind),
         method,
         path,
+        extensions,
         audit_detail,
     );
     enforce_no_store(
@@ -987,6 +1000,7 @@ fn verify_request_origin(req: &Request<Body>, config: &McpGatewayConfig) -> Resu
                 SecurityAuditKind::OriginRejected,
                 method,
                 path,
+                extensions,
                 "duplicate Origin header rejected",
             );
             return Err(origin_rejection_response(
@@ -1001,6 +1015,7 @@ fn verify_request_origin(req: &Request<Body>, config: &McpGatewayConfig) -> Resu
                 SecurityAuditKind::OriginRejected,
                 method,
                 path,
+                extensions,
                 "invalid Origin header text rejected",
             );
             return Err(origin_rejection_response(
@@ -1022,6 +1037,7 @@ fn verify_request_origin(req: &Request<Body>, config: &McpGatewayConfig) -> Resu
             SecurityAuditKind::OriginRejected,
             method,
             path,
+            extensions,
             detail,
         );
         origin_rejection_response(config, extensions, detail)
@@ -1078,7 +1094,7 @@ fn snapshot_problem_extensions(src: &axum::http::Extensions) -> axum::http::Exte
     if let Some(policy) = src.get::<ProblemPolicy>() {
         dst.insert(policy.clone());
     }
-    if let Some(ctx) = src.get::<ObservedContext>() {
+    if let Some(ctx) = src.get::<RequestContext>() {
         dst.insert(ctx.clone());
     }
     dst
@@ -1105,14 +1121,18 @@ fn emit_audit(
     kind: SecurityAuditKind,
     method: &Method,
     path: &str,
+    extensions: &axum::http::Extensions,
     detail: impl Into<Cow<'static, str>>,
 ) {
     if let Some(sink) = sink {
+        let correlation_id = extensions
+            .get::<RequestContext>()
+            .map(|ctx| ctx.correlation_id().to_owned());
         sink.record(&SecurityAuditEvent {
             kind,
             method: method.as_str().to_owned(),
             path: path.to_owned(),
-            correlation_id: current_correlation_id(),
+            correlation_id,
             detail: detail.into(),
         });
     }

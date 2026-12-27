@@ -6,7 +6,6 @@ use std::sync::Arc;
 use axum::http::Method;
 use svrkit_core::ApplicationError;
 
-use crate::observation::current_correlation_id;
 use crate::response::ApiError;
 
 /// Default CSRF request header name (`x-csrf-token`).
@@ -81,6 +80,7 @@ pub(crate) fn emit_audit(
     kind: SecurityAuditKind,
     method: &Method,
     path: &str,
+    correlation_id: Option<&str>,
     detail: impl Into<Cow<'static, str>>,
 ) {
     if let Some(sink) = sink {
@@ -88,7 +88,7 @@ pub(crate) fn emit_audit(
             kind,
             method: method.as_str().to_owned(),
             path: path.to_owned(),
-            correlation_id: current_correlation_id(),
+            correlation_id: correlation_id.map(str::to_owned),
             detail: detail.into(),
         });
     }

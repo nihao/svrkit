@@ -695,10 +695,11 @@ mod builtin_authenticators_and_require_access_tests {
 
     use axum::Router;
     use axum::body::{Body, to_bytes};
+    use axum::extract::Extension;
     use axum::http::{HeaderValue, Request, StatusCode, header};
     use axum::routing::get;
     use svrkit_axum::headers::PROBLEM_JSON_CONTENT_TYPE;
-    use svrkit_axum::observation::{ObservationConfig, with_observation};
+    use svrkit_axum::observation::{ObservationConfig, RequestContext, with_observation};
     use svrkit_core::EpochMs;
     use svrkit_iam::access::{Scope, ValidityWindow};
     use svrkit_iam::axum::{
@@ -790,7 +791,8 @@ mod builtin_authenticators_and_require_access_tests {
                 .route(
                     "/orders/read",
                     get(
-                        move |AuthenticatedPrincipal(actor): AuthenticatedPrincipal| {
+                        move |AuthenticatedPrincipal(actor): AuthenticatedPrincipal,
+                              Extension(ctx): Extension<RequestContext>| {
                             let engine = Arc::clone(&engine_read);
                             async move {
                                 require_access_for_request(
@@ -802,6 +804,7 @@ mod builtin_authenticators_and_require_access_tests {
                                     },
                                     "orders:read",
                                     None,
+                                    Some(ctx.correlation_id()),
                                     IamErrorPolicy::concealed(),
                                 )
                                 .await?;
@@ -813,7 +816,8 @@ mod builtin_authenticators_and_require_access_tests {
                 .route(
                     "/orders/write",
                     get(
-                        move |AuthenticatedPrincipal(actor): AuthenticatedPrincipal| {
+                        move |AuthenticatedPrincipal(actor): AuthenticatedPrincipal,
+                              Extension(ctx): Extension<RequestContext>| {
                             let engine = Arc::clone(&engine_write);
                             async move {
                                 require_access_for_request(
@@ -825,6 +829,7 @@ mod builtin_authenticators_and_require_access_tests {
                                     },
                                     "orders:write",
                                     None,
+                                    Some(ctx.correlation_id()),
                                     IamErrorPolicy::concealed(),
                                 )
                                 .await?;
