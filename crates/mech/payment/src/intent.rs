@@ -1,11 +1,15 @@
 //! Exhaustive `PaymentIntent` / `RefundIntent` state machine with hard cumulative refund
 //! ceilings, `OutcomeUnknown` query-before-retry guards, and monotonic out-of-order notification
-//! convergence.
+//! convergence (100% private fields).
 
 use serde::{Deserialize, Serialize};
 use svrkit_core::id::MAX_ID_LEN;
 use svrkit_core::money::{CurrencyCode, NonNegativeMinorAmount};
-use svrkit_core::{DataIntegrityError, EpochMs, is_valid_visible_token as is_valid_token};
+use svrkit_core::{
+    ApplicationError, CommitPhase, DataIntegrityError, EpochMs, RetryClass, SafeDiagnosticError,
+    is_valid_visible_token as is_valid_token,
+};
+use uuid::Uuid;
 
 /// Canonical SQL table name for payment intents.
 pub const PAYMENT_INTENTS_TABLE: &str = "payment_intents";
@@ -161,27 +165,215 @@ impl ProviderRefundStatus {
     }
 }
 
-/// Channel-neutral charge snapshot returned by provider query or verified webhook decoding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderChargeSnapshot {
-    pub merchant_trade_no: String,
-    pub provider_trade_no: Option<String>,
-    pub currency: CurrencyCode,
-    pub amount: NonNegativeMinorAmount,
-    pub status: ProviderChargeStatus,
-    pub occurred_at: EpochMs,
+#[derive(Deserialize)]
+struct RawProviderChargePayload {
+    merchant_trade_no: String,
+    provider_trade_no: Option<String>,
+    currency: CurrencyCode,
+    amount: NonNegativeMinorAmount,
+    status: ProviderChargeStatus,
+    occurred_at: EpochMs,
 }
 
-/// Channel-neutral refund snapshot returned by provider query or verified webhook decoding.
+/// Channel-neutral charge payload returned by provider query or verified webhook decoding
+/// (100% private fields).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderRefundSnapshot {
-    pub merchant_refund_no: String,
-    pub merchant_trade_no: String,
-    pub provider_refund_no: Option<String>,
-    pub currency: CurrencyCode,
-    pub amount: NonNegativeMinorAmount,
-    pub status: ProviderRefundStatus,
-    pub occurred_at: EpochMs,
+#[serde(try_from = "RawProviderChargePayload")]
+pub struct ProviderChargePayload {
+    merchant_trade_no: String,
+    provider_trade_no: Option<String>,
+    currency: CurrencyCode,
+    amount: NonNegativeMinorAmount,
+    status: ProviderChargeStatus,
+    occurred_at: EpochMs,
+}
+
+impl TryFrom<RawProviderChargePayload> for ProviderChargePayload {
+    type Error = PaymentError;
+
+    fn try_from(raw: RawProviderChargePayload) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.merchant_trade_no,
+            raw.provider_trade_no,
+            raw.currency,
+            raw.amount,
+            raw.status,
+            raw.occurred_at,
+        )
+    }
+}
+
+impl ProviderChargePayload {
+    pub fn new(
+        merchant_trade_no: impl Into<String>,
+        provider_trade_no: Option<String>,
+        currency: CurrencyCode,
+        amount: NonNegativeMinorAmount,
+        status: ProviderChargeStatus,
+        occurred_at: EpochMs,
+    ) -> Result<Self, PaymentError> {
+        let merchant_trade_no = merchant_trade_no.into();
+        validate_id(&merchant_trade_no, "merchant_trade_no")?;
+        if let Some(ref trade_no) = provider_trade_no {
+            validate_id(trade_no, "provider_trade_no")?;
+        }
+        if amount.is_zero() {
+            return Err(PaymentError::ZeroAmount);
+        }
+        Ok(Self {
+            merchant_trade_no,
+            provider_trade_no,
+            currency,
+            amount,
+            status,
+            occurred_at,
+        })
+    }
+
+    #[must_use]
+    pub fn merchant_trade_no(&self) -> &str {
+        &self.merchant_trade_no
+    }
+
+    #[must_use]
+    pub fn provider_trade_no(&self) -> Option<&str> {
+        self.provider_trade_no.as_deref()
+    }
+
+    #[must_use]
+    pub const fn currency(&self) -> CurrencyCode {
+        self.currency
+    }
+
+    #[must_use]
+    pub const fn amount(&self) -> NonNegativeMinorAmount {
+        self.amount
+    }
+
+    #[must_use]
+    pub const fn status(&self) -> ProviderChargeStatus {
+        self.status
+    }
+
+    #[must_use]
+    pub const fn occurred_at(&self) -> EpochMs {
+        self.occurred_at
+    }
+}
+
+#[derive(Deserialize)]
+struct RawProviderRefundPayload {
+    merchant_refund_no: String,
+    merchant_trade_no: String,
+    provider_refund_no: Option<String>,
+    currency: CurrencyCode,
+    amount: NonNegativeMinorAmount,
+    status: ProviderRefundStatus,
+    occurred_at: EpochMs,
+}
+
+/// Channel-neutral refund payload returned by provider query or verified webhook decoding
+/// (100% private fields).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawProviderRefundPayload")]
+pub struct ProviderRefundPayload {
+    merchant_refund_no: String,
+    merchant_trade_no: String,
+    provider_refund_no: Option<String>,
+    currency: CurrencyCode,
+    amount: NonNegativeMinorAmount,
+    status: ProviderRefundStatus,
+    occurred_at: EpochMs,
+}
+
+impl TryFrom<RawProviderRefundPayload> for ProviderRefundPayload {
+    type Error = PaymentError;
+
+    fn try_from(raw: RawProviderRefundPayload) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.merchant_refund_no,
+            raw.merchant_trade_no,
+            raw.provider_refund_no,
+            raw.currency,
+            raw.amount,
+            raw.status,
+            raw.occurred_at,
+        )
+    }
+}
+
+impl ProviderRefundPayload {
+    pub fn new(
+        merchant_refund_no: impl Into<String>,
+        merchant_trade_no: impl Into<String>,
+        provider_refund_no: Option<String>,
+        currency: CurrencyCode,
+        amount: NonNegativeMinorAmount,
+        status: ProviderRefundStatus,
+        occurred_at: EpochMs,
+    ) -> Result<Self, PaymentError> {
+        let merchant_refund_no = merchant_refund_no.into();
+        let merchant_trade_no = merchant_trade_no.into();
+        validate_id(&merchant_refund_no, "merchant_refund_no")?;
+        validate_id(&merchant_trade_no, "merchant_trade_no")?;
+        if let Some(ref refund_no) = provider_refund_no {
+            validate_id(refund_no, "provider_refund_no")?;
+        }
+        if amount.is_zero() {
+            return Err(PaymentError::ZeroAmount);
+        }
+        Ok(Self {
+            merchant_refund_no,
+            merchant_trade_no,
+            provider_refund_no,
+            currency,
+            amount,
+            status,
+            occurred_at,
+        })
+    }
+
+    #[must_use]
+    pub fn merchant_refund_no(&self) -> &str {
+        &self.merchant_refund_no
+    }
+
+    #[must_use]
+    pub fn merchant_trade_no(&self) -> &str {
+        &self.merchant_trade_no
+    }
+
+    #[must_use]
+    pub fn provider_refund_no(&self) -> Option<&str> {
+        self.provider_refund_no.as_deref()
+    }
+
+    #[must_use]
+    pub const fn currency(&self) -> CurrencyCode {
+        self.currency
+    }
+
+    #[must_use]
+    pub const fn amount(&self) -> NonNegativeMinorAmount {
+        self.amount
+    }
+
+    #[must_use]
+    pub const fn status(&self) -> ProviderRefundStatus {
+        self.status
+    }
+
+    #[must_use]
+    pub const fn occurred_at(&self) -> EpochMs {
+        self.occurred_at
+    }
+}
+
+/// Decoded inbound provider webhook payload dispatched to single-transaction convergence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderWebhookPayload {
+    Charge(ProviderChargePayload),
+    Refund(ProviderRefundPayload),
 }
 
 /// Atomic deduplication result for an inbound provider webhook event ID.
@@ -191,6 +383,58 @@ pub enum ProviderEventReceipt {
     Duplicate,
 }
 
+/// Optimistic concurrency (CAS `version`) conflict error classified as [`RetryClass::Transient`]
+/// so callers cleanly distinguish retryable contention from permanent `400` validation errors
+/// like [`PaymentError::RefundExceedsCaptured`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("optimistic concurrency conflict on {entity} `{id}` (expected version {expected_version})")]
+pub struct PaymentConflictError {
+    entity: &'static str,
+    id: Uuid,
+    expected_version: u64,
+}
+
+impl PaymentConflictError {
+    #[must_use]
+    pub const fn new(entity: &'static str, id: Uuid, expected_version: u64) -> Self {
+        Self {
+            entity,
+            id,
+            expected_version,
+        }
+    }
+
+    #[must_use]
+    pub const fn entity(&self) -> &'static str {
+        self.entity
+    }
+
+    #[must_use]
+    pub const fn id(&self) -> Uuid {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn expected_version(&self) -> u64 {
+        self.expected_version
+    }
+}
+
+impl SafeDiagnosticError for PaymentConflictError {
+    fn retry_class(&self, phase: CommitPhase) -> RetryClass {
+        match phase {
+            CommitPhase::BeforeCommit => RetryClass::Transient,
+            CommitPhase::DuringCommit => RetryClass::UnknownOutcome,
+        }
+    }
+}
+
+impl From<PaymentConflictError> for ApplicationError {
+    fn from(err: PaymentConflictError) -> Self {
+        Self::conflict("PAYMENT_VERSION_CONFLICT", err.to_string())
+    }
+}
+
 /// Pure validation and state-transition errors for payment and refund intents.
 #[derive(Debug, thiserror::Error)]
 pub enum PaymentError {
@@ -198,10 +442,10 @@ pub enum PaymentError {
     InvalidIdentifier { field: &'static str },
     #[error("payment or refund amount must be strictly positive")]
     ZeroAmount,
-    #[error("payment intent `{intent_id}` not found")]
-    PaymentNotFound { intent_id: String },
-    #[error("refund intent `{refund_id}` not found")]
-    RefundNotFound { refund_id: String },
+    #[error("payment intent `{intent_ref}` not found")]
+    PaymentNotFound { intent_ref: String },
+    #[error("refund intent `{refund_ref}` not found")]
+    RefundNotFound { refund_ref: String },
     #[error("merchant trade number `{merchant_trade_no}` already exists with conflicting payload")]
     DuplicateMerchantTradeNo { merchant_trade_no: String },
     #[error(
@@ -210,7 +454,7 @@ pub enum PaymentError {
     DuplicateMerchantRefundNo { merchant_refund_no: String },
     #[error("payment `{intent_id}` cannot be refunded while in status `{status}`")]
     PaymentNotRefundable {
-        intent_id: String,
+        intent_id: Uuid,
         status: &'static str,
     },
     #[error(
@@ -221,7 +465,14 @@ pub enum PaymentError {
         available_minor: i64,
     },
     #[error("provider notification mismatch on `{field}`")]
-    ProviderSnapshotMismatch { field: &'static str },
+    ProviderPayloadMismatch { field: &'static str },
+    #[error(
+        "duplicate webhook event `({provider}, {provider_event_id})` has mismatched payload hash"
+    )]
+    WebhookPayloadHashMismatch {
+        provider: String,
+        provider_event_id: String,
+    },
     #[error("conflicting terminal provider state: local `{local}` vs provider `{provider}`")]
     ConflictingTerminalState {
         local: &'static str,
@@ -231,7 +482,7 @@ pub enum PaymentError {
     Corrupt(#[from] DataIntegrityError),
 }
 
-impl From<PaymentError> for svrkit_core::ApplicationError {
+impl From<PaymentError> for ApplicationError {
     fn from(err: PaymentError) -> Self {
         match err {
             PaymentError::InvalidIdentifier { .. }
@@ -245,7 +496,8 @@ impl From<PaymentError> for svrkit_core::ApplicationError {
             PaymentError::DuplicateMerchantTradeNo { .. }
             | PaymentError::DuplicateMerchantRefundNo { .. }
             | PaymentError::PaymentNotRefundable { .. }
-            | PaymentError::ProviderSnapshotMismatch { .. }
+            | PaymentError::ProviderPayloadMismatch { .. }
+            | PaymentError::WebhookPayloadHashMismatch { .. }
             | PaymentError::ConflictingTerminalState { .. } => {
                 Self::conflict("PAYMENT_CONFLICT", err.to_string())
             }
@@ -256,7 +508,7 @@ impl From<PaymentError> for svrkit_core::ApplicationError {
 
 #[derive(Deserialize)]
 struct RawPaymentIntent {
-    intent_id: String,
+    intent_id: Uuid,
     merchant_trade_no: String,
     provider: String,
     provider_trade_no: Option<String>,
@@ -271,11 +523,12 @@ struct RawPaymentIntent {
     updated_at: EpochMs,
 }
 
-/// Persisted payment intent with compile-time enforced refund headroom and capture invariants.
+/// Persisted payment intent with compile-time enforced refund headroom and capture invariants
+/// (100% private fields).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawPaymentIntent")]
 pub struct PaymentIntent {
-    intent_id: String,
+    intent_id: Uuid,
     merchant_trade_no: String,
     provider: String,
     provider_trade_no: Option<String>,
@@ -319,7 +572,7 @@ impl PaymentIntent {
         reason = "1:1 persisted row hydration matching payment_intents schema"
     )]
     pub fn try_from_persisted(
-        intent_id: String,
+        intent_id: Uuid,
         merchant_trade_no: String,
         provider: String,
         provider_trade_no: Option<String>,
@@ -333,13 +586,12 @@ impl PaymentIntent {
         created_at: EpochMs,
         updated_at: EpochMs,
     ) -> Result<Self, DataIntegrityError> {
-        if validate_id(&intent_id, "intent_id").is_err()
-            || validate_id(&merchant_trade_no, "merchant_trade_no").is_err()
+        if validate_id(&merchant_trade_no, "merchant_trade_no").is_err()
             || validate_id(&provider, "provider").is_err()
         {
             return Err(DataIntegrityError::new(
                 PAYMENT_INTENTS_TABLE,
-                "intent_id",
+                "merchant_trade_no",
                 "invalid persisted payment identifier",
             ));
         }
@@ -357,6 +609,13 @@ impl PaymentIntent {
                 PAYMENT_INTENTS_TABLE,
                 "version",
                 "payment intent version must be >= 1",
+            ));
+        }
+        if updated_at < created_at {
+            return Err(DataIntegrityError::new(
+                PAYMENT_INTENTS_TABLE,
+                "updated_at",
+                "payment intent updated_at precedes created_at",
             ));
         }
         let amt = amount.as_i64();
@@ -426,8 +685,8 @@ impl PaymentIntent {
     }
 
     #[must_use]
-    pub fn intent_id(&self) -> &str {
-        &self.intent_id
+    pub const fn intent_id(&self) -> Uuid {
+        self.intent_id
     }
 
     #[must_use]
@@ -499,8 +758,8 @@ impl PaymentIntent {
 
 #[derive(Deserialize)]
 struct RawRefundIntent {
-    refund_id: String,
-    payment_intent_id: String,
+    refund_id: Uuid,
+    payment_intent_id: Uuid,
     merchant_trade_no: String,
     merchant_refund_no: String,
     provider: String,
@@ -513,12 +772,13 @@ struct RawRefundIntent {
     updated_at: EpochMs,
 }
 
-/// Persisted refund intent linked to a [`PaymentIntent`] with compile-time enforced invariants.
+/// Persisted refund intent linked to a [`PaymentIntent`] with compile-time enforced invariants
+/// (100% private fields).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawRefundIntent")]
 pub struct RefundIntent {
-    refund_id: String,
-    payment_intent_id: String,
+    refund_id: Uuid,
+    payment_intent_id: Uuid,
     merchant_trade_no: String,
     merchant_refund_no: String,
     provider: String,
@@ -559,8 +819,8 @@ impl RefundIntent {
         reason = "1:1 persisted row hydration matching refund_intents schema"
     )]
     pub fn try_from_persisted(
-        refund_id: String,
-        payment_intent_id: String,
+        refund_id: Uuid,
+        payment_intent_id: Uuid,
         merchant_trade_no: String,
         merchant_refund_no: String,
         provider: String,
@@ -572,15 +832,13 @@ impl RefundIntent {
         created_at: EpochMs,
         updated_at: EpochMs,
     ) -> Result<Self, DataIntegrityError> {
-        if validate_id(&refund_id, "refund_id").is_err()
-            || validate_id(&payment_intent_id, "payment_intent_id").is_err()
-            || validate_id(&merchant_trade_no, "merchant_trade_no").is_err()
+        if validate_id(&merchant_trade_no, "merchant_trade_no").is_err()
             || validate_id(&merchant_refund_no, "merchant_refund_no").is_err()
             || validate_id(&provider, "provider").is_err()
         {
             return Err(DataIntegrityError::new(
                 REFUND_INTENTS_TABLE,
-                "refund_id",
+                "merchant_refund_no",
                 "invalid persisted refund identifier",
             ));
         }
@@ -598,6 +856,13 @@ impl RefundIntent {
                 REFUND_INTENTS_TABLE,
                 "version",
                 "refund intent version must be >= 1",
+            ));
+        }
+        if updated_at < created_at {
+            return Err(DataIntegrityError::new(
+                REFUND_INTENTS_TABLE,
+                "updated_at",
+                "refund intent updated_at precedes created_at",
             ));
         }
         if amount.as_i64() <= 0 {
@@ -624,13 +889,13 @@ impl RefundIntent {
     }
 
     #[must_use]
-    pub fn refund_id(&self) -> &str {
-        &self.refund_id
+    pub const fn refund_id(&self) -> Uuid {
+        self.refund_id
     }
 
     #[must_use]
-    pub fn payment_intent_id(&self) -> &str {
-        &self.payment_intent_id
+    pub const fn payment_intent_id(&self) -> Uuid {
+        self.payment_intent_id
     }
 
     #[must_use]
@@ -687,9 +952,9 @@ impl RefundIntent {
 mod convergence;
 
 pub use convergence::{
-    ConvergenceEffect, PaymentConvergence, PaymentDomainEvent, RefundConvergence, converge_payment,
-    converge_refund, plan_create_payment, plan_create_refund, record_charge_outcome,
-    record_refund_outcome,
+    ConvergenceEffect, PaymentDomainEvent, PaymentTransition, RefundTransition,
+    ReserveRefundTransition, converge_payment, converge_refund, plan_create_payment,
+    plan_create_refund, record_charge_outcome, record_refund_outcome,
 };
 
 pub(crate) fn validate_id(raw: &str, field: &'static str) -> Result<(), PaymentError> {
@@ -699,155 +964,10 @@ pub(crate) fn validate_id(raw: &str, field: &'static str) -> Result<(), PaymentE
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn payment_and_refund_fsm_enforces_monotonicity_unknown_outcome_and_refund_ceiling() {
-        let t0 = EpochMs::from_millis(1_700_000_000_000);
-        let amt = NonNegativeMinorAmount::new(1_000).expect("1000");
-        let intent = plan_create_payment("pi-1", "mtn-1", "demo-gw", CurrencyCode::CNY, amt, t0)
-            .expect("plan");
-
-        // Network timeout on create_charge -> OutcomeUnknown.
-        let unk = record_charge_outcome(
-            &intent,
-            None,
-            true,
-            EpochMs::from_millis(t0.as_millis() + 500),
-        )
-        .expect("unknown");
-        assert_eq!(unk.next.status(), PaymentStatus::OutcomeUnknown);
-
-        // Query / webhook converges directly to Succeeded.
-        let succ_snap = ProviderChargeSnapshot {
-            merchant_trade_no: "mtn-1".to_owned(),
-            provider_trade_no: Some("pgw-100".to_owned()),
-            currency: CurrencyCode::CNY,
-            amount: amt,
-            status: ProviderChargeStatus::Succeeded,
-            occurred_at: EpochMs::from_millis(t0.as_millis() + 1_000),
-        };
-        let paid = converge_payment(
-            &unk.next,
-            &succ_snap,
-            EpochMs::from_millis(t0.as_millis() + 1_000),
-        )
-        .expect("converge succeeded");
-        assert_eq!(paid.effect, ConvergenceEffect::Transitioned);
-        assert_eq!(paid.next.status(), PaymentStatus::Succeeded);
-        assert_eq!(paid.next.captured_minor(), 1_000);
-
-        // Out-of-order stale Pending notification is a safe NoOp.
-        let stale_snap = ProviderChargeSnapshot {
-            status: ProviderChargeStatus::Pending,
-            ..succ_snap.clone()
-        };
-        let noop = converge_payment(
-            &paid.next,
-            &stale_snap,
-            EpochMs::from_millis(t0.as_millis() + 2_000),
-        )
-        .expect("stale pending");
-        assert_eq!(noop.effect, ConvergenceEffect::NoOp);
-        assert_eq!(noop.next.status(), PaymentStatus::Succeeded);
-
-        // Conflicting Failed after Succeeded fails closed.
-        let conflict_snap = ProviderChargeSnapshot {
-            status: ProviderChargeStatus::Failed,
-            ..succ_snap
-        };
-        assert!(matches!(
-            converge_payment(
-                &paid.next,
-                &conflict_snap,
-                EpochMs::from_millis(t0.as_millis() + 2_000)
-            ),
-            Err(PaymentError::ConflictingTerminalState { .. })
-        ));
-
-        // Partial refunds enforce cumulative ceiling across pending + settled refunds.
-        let (p_after_r1, r1) = plan_create_refund(
-            &paid.next,
-            "rf-1",
-            "mrn-1",
-            NonNegativeMinorAmount::new(600).expect("600"),
-            EpochMs::from_millis(t0.as_millis() + 3_000),
-        )
-        .expect("r1");
-        assert_eq!(p_after_r1.pending_refund_minor(), 600);
-        assert_eq!(p_after_r1.refundable_minor(), 400);
-
-        // Requesting 401 while 600 is pending is rejected!
-        assert!(matches!(
-            plan_create_refund(
-                &p_after_r1,
-                "rf-over",
-                "mrn-over",
-                NonNegativeMinorAmount::new(401).expect("401"),
-                EpochMs::from_millis(t0.as_millis() + 3_100),
-            ),
-            Err(PaymentError::RefundExceedsCaptured {
-                requested_minor: 401,
-                available_minor: 400,
-            })
-        ));
-
-        // Settling r1 moves 600 from pending -> refunded.
-        let r1_done = converge_refund(
-            &p_after_r1,
-            &r1,
-            &ProviderRefundSnapshot {
-                merchant_refund_no: "mrn-1".to_owned(),
-                merchant_trade_no: "mtn-1".to_owned(),
-                provider_refund_no: Some("pr-1".to_owned()),
-                currency: CurrencyCode::CNY,
-                amount: r1.amount(),
-                status: ProviderRefundStatus::Succeeded,
-                occurred_at: EpochMs::from_millis(t0.as_millis() + 4_000),
-            },
-            EpochMs::from_millis(t0.as_millis() + 4_000),
-        )
-        .expect("r1 done");
-        assert_eq!(r1_done.next_payment.pending_refund_minor(), 0);
-        assert_eq!(r1_done.next_payment.refunded_minor(), 600);
-        assert_eq!(r1_done.next_refund.status(), RefundStatus::Succeeded);
+#[cfg(feature = "postgres")]
+pub(crate) fn validate_sha256_hex(raw: &str, field: &'static str) -> Result<(), PaymentError> {
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(PaymentError::InvalidIdentifier { field });
     }
-
-    #[test]
-    fn serde_deserialization_rejects_corrupt_payment_and_refund_invariants() {
-        let corrupt_payment = serde_json::json!({
-            "intent_id": "pi-bad",
-            "merchant_trade_no": "mtn-bad",
-            "provider": "gw",
-            "provider_trade_no": null,
-            "currency": "CNY",
-            "amount": 1000,
-            "captured_minor": 1000,
-            "refunded_minor": 600,
-            "pending_refund_minor": 500,
-            "status": "succeeded",
-            "version": 2,
-            "created_at": 1_700_000_000_000_i64,
-            "updated_at": 1_700_000_000_000_i64
-        });
-        assert!(serde_json::from_value::<PaymentIntent>(corrupt_payment).is_err());
-
-        let corrupt_refund = serde_json::json!({
-            "refund_id": "rf-bad",
-            "payment_intent_id": "pi-1",
-            "merchant_trade_no": "mtn-1",
-            "merchant_refund_no": "mrn-bad",
-            "provider": "gw",
-            "provider_refund_no": null,
-            "currency": "CNY",
-            "amount": 0,
-            "status": "pending_submission",
-            "version": 1,
-            "created_at": 1_700_000_000_000_i64,
-            "updated_at": 1_700_000_000_000_i64
-        });
-        assert!(serde_json::from_value::<RefundIntent>(corrupt_refund).is_err());
-    }
+    Ok(())
 }

@@ -3,30 +3,34 @@ name = "svrkit-ledger"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Zero-Tokio double-entry ledger, immutable reversals, hold/capture/release, and optional SQL persistence adapters for svrkit"
+description = "Zero-Tokio double-entry ledger, immutable reversals, hold/capture/release/expiry, and PgTxEnv blanket PostgreSQL extension for svrkit"
 
 [package.metadata.svrkit]
 role = "mechanism"
 pure_default = true
-io_modules = ["sql", "testing"]
+io_modules = ["pg"]
 
 [features]
 default = []
 testing = []
-sqlite = ["dep:svrkit-db", "svrkit-db/sqlite"]
-postgres = ["dep:svrkit-db", "svrkit-db/postgres"]
+postgres = ["dep:svrkit-pg", "dep:sqlx"]
 
 [dependencies]
+rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-svrkit-core = { workspace = true, features = ["money"] }
+svrkit-core = { workspace = true, features = ["money", "money-decimal"] }
 thiserror.workspace = true
+uuid.workspace = true
 
-svrkit-db = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true, features = ["postgres", "uuid", "json", "rust_decimal"] }
+svrkit-pg = { workspace = true, optional = true }
 
 [dev-dependencies]
-tempfile.workspace = true
+proptest.workspace = true
+svrkit-runtime = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+uuid = { workspace = true, features = ["v7"] }
 
 [lints]
 workspace = true

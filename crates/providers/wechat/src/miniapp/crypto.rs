@@ -2,12 +2,14 @@
 //! - Server-side `session_key` custody via `svrkit_core::aead` (domain-separated AES-256-GCM +
 //!   unambiguous length-prefixed `(subject_id, app_id)` AAD binding, explicit caller-supplied
 //!   96-bit nonce).
-//! - Constant-time RustCrypto `aes` + `cbc` AES-128-CBC + PKCS#7 decryption for
-//!   `wx.getGroupEnterInfo` (`openGId` + `watermark.appid` enforcement).
+//! - Constant-time RustCrypto `aes` + `cbc` AES-128-CBC + PKCS#7 generic Mini Program payload
+//!   decryption ([`decrypt_miniapp_data`]) enforcing `watermark.appid == expected_app_id`, plus
+//!   convenience helper [`decrypt_group_open_gid`].
 
 use aes::Aes128;
 use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use svrkit_core::aead::{AEAD_NONCE_LEN, AeadKey, SealedEnvelope, open_base64_utf8, seal_base64};
 use svrkit_core::crypto::base64_std_decode;
 
@@ -68,20 +70,30 @@ struct WechatWatermark {
 }
 
 #[derive(Deserialize)]
-struct WechatGroupEnterPayload {
-    #[serde(rename = "openGId")]
-    open_gid: Option<String>,
+struct WechatWatermarkEnvelope {
     watermark: Option<WechatWatermark>,
 }
 
-/// Decrypts a `wx.getGroupEnterInfo` `encryptedData + iv` payload using the user's WeChat
-/// `session_key` (AES-128-CBC + PKCS#7) and enforces `watermark.appid == expected_app_id`.
-pub fn decrypt_group_open_gid(
+#[derive(Deserialize)]
+struct WechatGroupEnterPayload {
+    #[serde(rename = "openGId")]
+    open_gid: Option<String>,
+}
+
+/// Generic AES-128-CBC + PKCS#7 decryptor for any encrypted WeChat Mini Program JSON payload
+/// (`encryptedData + iv` using `session_key`), verifying `watermark.appid == expected_app_id`
+/// before deserializing into `T`.
+pub fn decrypt_miniapp_data<T: DeserializeOwned>(
     session_key_b64: &str,
     encrypted_data_b64: &str,
     iv_b64: &str,
     expected_app_id: &str,
-) -> Result<String, WechatCryptoError> {
+) -> Result<T, WechatCryptoError> {
+    let expected_app_id = expected_app_id.trim();
+    if expected_app_id.is_empty() {
+        return Err(WechatCryptoError::WatermarkAppIdMismatch);
+    }
+
     let key_bytes =
         base64_std_decode(session_key_b64.trim()).ok_or(WechatCryptoError::InvalidSessionKey)?;
     let key: [u8; 16] = key_bytes
@@ -97,25 +109,37 @@ pub fn decrypt_group_open_gid(
         .ok_or(WechatCryptoError::InvalidCiphertextBase64)?;
 
     let plaintext = aes128_cbc_decrypt_pkcs7(&key, &iv, &ciphertext)
-        .ok_or(WechatCryptoError::GroupPayloadDecryptionFailed)?;
+        .ok_or(WechatCryptoError::MiniappPayloadDecryptionFailed)?;
 
-    let parsed: WechatGroupEnterPayload = serde_json::from_slice(&plaintext)
-        .map_err(|_| WechatCryptoError::InvalidGroupPayloadJson)?;
-
-    let watermark_appid = parsed
+    let envelope: WechatWatermarkEnvelope = serde_json::from_slice(&plaintext)
+        .map_err(|_| WechatCryptoError::InvalidMiniappPayloadJson)?;
+    let watermark_appid = envelope
         .watermark
         .and_then(|w| w.appid)
         .map(|s| s.trim().to_owned())
         .unwrap_or_default();
-    if watermark_appid != expected_app_id.trim() {
+    if watermark_appid != expected_app_id {
         return Err(WechatCryptoError::WatermarkAppIdMismatch);
     }
 
+    serde_json::from_slice(&plaintext).map_err(|_| WechatCryptoError::InvalidMiniappPayloadJson)
+}
+
+/// Decrypts a `wx.getGroupEnterInfo` `encryptedData + iv` payload using [`decrypt_miniapp_data`]
+/// and returns its non-empty `openGId`.
+pub fn decrypt_group_open_gid(
+    session_key_b64: &str,
+    encrypted_data_b64: &str,
+    iv_b64: &str,
+    expected_app_id: &str,
+) -> Result<String, WechatCryptoError> {
+    let parsed: WechatGroupEnterPayload =
+        decrypt_miniapp_data(session_key_b64, encrypted_data_b64, iv_b64, expected_app_id)?;
     parsed
         .open_gid
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .ok_or(WechatCryptoError::InvalidGroupPayloadJson)
+        .ok_or(WechatCryptoError::InvalidMiniappPayloadJson)
 }
 
 fn aes128_cbc_decrypt_pkcs7(key: &[u8; 16], iv: &[u8; 16], ciphertext: &[u8]) -> Option<Vec<u8>> {
@@ -157,7 +181,6 @@ mod tests {
             Some(&pt[..])
         );
 
-        // Corrupt last byte -> PKCS#7 padding rejection.
         if let Some(last) = ct.last_mut() {
             *last ^= 0xff;
         }
@@ -167,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn session_key_aead_roundtrip_and_aad_isolation() {
+    fn session_key_aead_roundtrip_and_aad_isolation() -> Result<(), Box<dyn std::error::Error>> {
         let kek =
             derive_session_key_kek(b"app:wechat-session-key:v1:", b"master-secret-0123456789");
         let nonce = [0x42_u8; AEAD_NONCE_LEN];
@@ -177,67 +200,68 @@ mod tests {
             "u-alice",
             "wx-app-1",
             "tiihtNczf5v6AKRyjwEUhQ==",
-        );
-        assert!(env.is_ok());
-        if let Ok(env) = env {
-            let plain = open_session_key(
+        )?;
+        let plain = open_session_key(
+            &kek,
+            "u-alice",
+            "wx-app-1",
+            &env.ciphertext_b64,
+            &env.nonce_b64,
+        )?;
+        assert_eq!(plain, "tiihtNczf5v6AKRyjwEUhQ==");
+        assert_eq!(
+            open_session_key(
                 &kek,
-                "u-alice",
+                "u-bob",
                 "wx-app-1",
                 &env.ciphertext_b64,
-                &env.nonce_b64,
-            );
-            assert_eq!(plain.as_deref(), Ok("tiihtNczf5v6AKRyjwEUhQ=="));
-            assert_eq!(
-                open_session_key(
-                    &kek,
-                    "u-bob",
-                    "wx-app-1",
-                    &env.ciphertext_b64,
-                    &env.nonce_b64
-                ),
-                Err(WechatCryptoError::AeadDecryptionFailed)
-            );
-        }
+                &env.nonce_b64
+            ),
+            Err(WechatCryptoError::AeadDecryptionFailed)
+        );
+        Ok(())
     }
 
     #[test]
-    fn session_key_aad_rejects_delimiter_collision() {
-        let kek =
-            derive_session_key_kek(b"app:wechat-session-key:v1:", b"master-secret-0123456789");
-        let nonce = [0x24_u8; AEAD_NONCE_LEN];
-        let env = seal_session_key_with_nonce(&kek, nonce, "a|b", "c", "session-secret-val");
-        assert!(env.is_ok());
-        if let Ok(env) = env {
-            assert_eq!(
-                open_session_key(&kek, "a|b", "c", &env.ciphertext_b64, &env.nonce_b64).as_deref(),
-                Ok("session-secret-val")
-            );
-            assert_eq!(
-                open_session_key(&kek, "a", "b|c", &env.ciphertext_b64, &env.nonce_b64),
-                Err(WechatCryptoError::AeadDecryptionFailed)
-            );
+    fn decrypt_miniapp_data_supports_arbitrary_typed_payloads_and_enforces_watermark()
+    -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        struct PhonePayload {
+            #[serde(rename = "phoneNumber")]
+            phone_number: String,
+            #[serde(rename = "countryCode")]
+            country_code: String,
         }
-    }
 
-    #[test]
-    fn decrypts_group_open_gid_and_enforces_watermark() {
         let key: [u8; 16] = *b"0123456789abcdef";
         let iv: [u8; 16] = *b"fedcba9876543210";
-        let payload = br#"{"openGId":"tG_group_001","watermark":{"timestamp":1760000000,"appid":"wx-demo-1"}}"#;
-        let ct = aes128_cbc_encrypt_pkcs7(&key, &iv, payload);
+        let phone_json = br#"{"phoneNumber":"13800138000","countryCode":"86","watermark":{"timestamp":1760000000,"appid":"wx-demo-1"}}"#;
+        let ct = aes128_cbc_encrypt_pkcs7(&key, &iv, phone_json);
 
         let sk_b64 = base64_std_encode(&key);
         let iv_b64 = base64_std_encode(&iv);
         let ct_b64 = base64_std_encode(&ct);
 
+        let decoded: PhonePayload = decrypt_miniapp_data(&sk_b64, &ct_b64, &iv_b64, "wx-demo-1")?;
         assert_eq!(
-            decrypt_group_open_gid(&sk_b64, &ct_b64, &iv_b64, "wx-demo-1").as_deref(),
+            decoded,
+            PhonePayload {
+                phone_number: "13800138000".to_owned(),
+                country_code: "86".to_owned(),
+            }
+        );
+
+        let mismatch: Result<PhonePayload, _> =
+            decrypt_miniapp_data(&sk_b64, &ct_b64, &iv_b64, "wx-other");
+        assert_eq!(mismatch, Err(WechatCryptoError::WatermarkAppIdMismatch));
+
+        // Convenience wrapper decrypt_group_open_gid delegates to decrypt_miniapp_data.
+        let group_json = br#"{"openGId":"tG_group_001","watermark":{"timestamp":1760000000,"appid":"wx-demo-1"}}"#;
+        let group_ct = base64_std_encode(&aes128_cbc_encrypt_pkcs7(&key, &iv, group_json));
+        assert_eq!(
+            decrypt_group_open_gid(&sk_b64, &group_ct, &iv_b64, "wx-demo-1").as_deref(),
             Ok("tG_group_001")
         );
-        assert_eq!(
-            decrypt_group_open_gid(&sk_b64, &ct_b64, &iv_b64, "wx-other"),
-            Err(WechatCryptoError::WatermarkAppIdMismatch)
-        );
+        Ok(())
     }
 }

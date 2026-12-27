@@ -11,7 +11,7 @@ pub enum WechatApiError {
     /// Required WeChat credentials (`app_id` / `app_secret`) are not configured.
     #[error("WeChat Mini Program credentials are not configured")]
     Unconfigured,
-    /// Caller supplied an invalid input (for example a blank `js_code`).
+    /// Caller supplied an invalid input (for example a blank `js_code` or parameter name).
     #[error("invalid WeChat API input: {0}")]
     InvalidInput(String),
     /// Outbound HTTP transport timed out.
@@ -121,17 +121,17 @@ pub enum WechatCryptoError {
     InvalidApiV3KeyLength,
     #[error("invalid WeChat session key encoding or length")]
     InvalidSessionKey,
-    #[error("invalid WeChat group payload IV encoding or length")]
+    #[error("invalid WeChat encrypted payload IV encoding or length")]
     InvalidIv,
     #[error("WeChat AEAD nonce must be exactly 12 bytes")]
     InvalidNonceLength,
     #[error("WeChat encrypted payload is not valid standard Base64")]
     InvalidCiphertextBase64,
-    #[error("WeChat AES-128-CBC group payload decryption failed")]
-    GroupPayloadDecryptionFailed,
-    #[error("decrypted WeChat group payload is not valid JSON or missing openGId")]
-    InvalidGroupPayloadJson,
-    #[error("WeChat group payload watermark appid mismatch")]
+    #[error("WeChat AES-128-CBC Mini Program payload decryption failed")]
+    MiniappPayloadDecryptionFailed,
+    #[error("decrypted WeChat Mini Program payload is not valid JSON or missing required fields")]
+    InvalidMiniappPayloadJson,
+    #[error("WeChat Mini Program payload watermark appid mismatch")]
     WatermarkAppIdMismatch,
     #[error("WeChat AEAD_AES_256_GCM decryption failed")]
     AeadDecryptionFailed,
@@ -154,8 +154,8 @@ impl From<WechatCryptoError> for ApplicationError {
             WechatCryptoError::InvalidSessionKey
             | WechatCryptoError::InvalidIv
             | WechatCryptoError::InvalidCiphertextBase64
-            | WechatCryptoError::GroupPayloadDecryptionFailed
-            | WechatCryptoError::InvalidGroupPayloadJson
+            | WechatCryptoError::MiniappPayloadDecryptionFailed
+            | WechatCryptoError::InvalidMiniappPayloadJson
             | WechatCryptoError::InvalidHeaderParameter => {
                 Self::bad_request("WECHAT_CRYPTO_INVALID_INPUT", err.to_string())
             }
@@ -173,6 +173,49 @@ impl From<WechatCryptoError> for ApplicationError {
                 "WeChat cryptographic operation failed",
             )
             .with_source(err),
+        }
+    }
+}
+
+/// Typed configuration, mapping, and gateway construction errors for WeChat Pay v3.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum WechatPayError {
+    #[error("invalid WeChat Pay configuration ({field}): {reason}")]
+    InvalidConfig {
+        field: &'static str,
+        reason: &'static str,
+    },
+    #[error("WeChat Pay URL rejected by outbound policy: {detail}")]
+    OutboundUrlRejected { detail: String },
+    #[error("invalid WeChat Pay URL `{field}`: {detail}")]
+    InvalidUrl { field: &'static str, detail: String },
+    #[error(transparent)]
+    Crypto(#[from] WechatCryptoError),
+    #[error(
+        "WeChat trade_state `REFUND` cannot be mapped to ProviderChargeStatus; reconcile via refund API"
+    )]
+    TradeStateRequiresRefundReconciliation,
+    #[error("unrecognized WeChat trade_state `{trade_state}`")]
+    UnknownTradeState { trade_state: String },
+    #[error("unrecognized WeChat refund status `{status}`")]
+    UnknownRefundStatus { status: String },
+    #[error("invalid WeChat Pay resource field `{field}`: {detail}")]
+    InvalidResource { field: &'static str, detail: String },
+}
+
+impl From<WechatPayError> for ApplicationError {
+    fn from(err: WechatPayError) -> Self {
+        match err {
+            WechatPayError::Crypto(c) => c.into(),
+            WechatPayError::InvalidConfig { .. }
+            | WechatPayError::OutboundUrlRejected { .. }
+            | WechatPayError::InvalidUrl { .. }
+            | WechatPayError::TradeStateRequiresRefundReconciliation
+            | WechatPayError::UnknownTradeState { .. }
+            | WechatPayError::UnknownRefundStatus { .. }
+            | WechatPayError::InvalidResource { .. } => {
+                Self::bad_request("WECHAT_PAY_INVALID_INPUT", err.to_string())
+            }
         }
     }
 }
