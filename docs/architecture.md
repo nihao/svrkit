@@ -97,7 +97,7 @@ pg/ (feature = "postgres")  sqlite/ (feature = "sqlite")
 ### 4.2 双分类 `*Config` 门禁
 
 - **扁平运行配置包**（如 `TelemetryConfig`、`IdempotentTxConfig`、`ServerConfig`、`HttpClientConfig`、`AuthnConfig`）：标注 `#[non_exhaustive]` + `pub` 字段 + `impl Default`（+ 可选 `ValidateConfig`），通过 `Default::default()` 与字段赋值或 serde 反序列化构造，消除机械 setter/getter；
-- **安全/语法不变量值对象**（如 `Id<Tag>`、`PgSchema`、`WebOrigin`、`SignedTokenCodec`、`OutboundUrlPolicy`、`RateLimitConfig`）：保持私有字段 + 解析构造（Parse, don't validate）。
+- **安全/语法不变量值对象**（如 `Id<Tag>`、`PgSchema`、`WebOrigin`、`SignedTokenCodec`、`OutboundUrlPolicy`、`RateLimitPolicy`）：保持私有字段 + 解析构造（Parse, don't validate）。
 
 ---
 

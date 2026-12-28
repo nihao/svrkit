@@ -1,14 +1,13 @@
-# `svrkit` (`0.8.0`)
+# `svrkit` (`0.9.0`)
 
 安全、轻量、按内聚能力组合的 Rust HTTP 服务端基础底座（Edition 2024，MSRV `1.101`，`#![forbid(unsafe_code)]`）。
 
-> **Breaking Release（`0.8.0`）**：`0.8.0` 将领域机制与厂商适配器（`crates/mech/*`、`crates/providers/*`）整体抽离至独立生态仓 `bizkit`，工作区收敛为 **8 个内聚核心/边缘库包**（扁平目录 `crates/<name>`，核心 6 包 + 边缘 2 包）、**2 个基准示例**（[examples/pg-service](examples/pg-service/src/main.rs)、[examples/sqlite-service](examples/sqlite-service/src/main.rs)）与机械守门人 `xtask`。核心升级：
-> - **标准服务仅需 4 个依赖**：`svrkit-core` + `svrkit-web` + `svrkit-db` + `svrkit-authn`；
-> - **`ApplicationError` 重试链穿透**：`From<PgError>` / `From<SqliteError>` 经重试快照保留 `40001` / `SQLITE_BUSY` / `UnknownOutcome` 分类，业务写事务与 Handler 全程 `?` 到底，零手写聚合 `*TxError` 枚举；
-> - **One Canonical Way**：统一 `Server::from_config(&cfg)?.init_tracing()?.run(|rt| ...)`、`rt.manage(...)`、原生 `&mut PgTx`/`&mut SqliteTx`、零 `Box::pin` 的 `svrkit_web::Authenticator` 与 Canonical JSON 幂等链路；
-> - **双分类 `*Config`**：扁平运行配置采用 `#[non_exhaustive]` + 公开字段 + `Default` + `ValidateConfig`，安全值对象保持私有字段 + 解析构造。
+> **Breaking Release（`0.9.0`）**：`0.9.0` 在 `0.8.0` 扁平 8 包拓扑基础上完成全仓配置双分类收口与幂等摘要正确性硬化：
+> - **全仓 `*Config` / `*Policy` 双分类硬门禁**：所有扁平运行配置 `*Config` 统一为 100% 公开字段 + `#[non_exhaustive]` + `Default`（禁止机械 `with_*` 样板）；含安全不变量的值对象（`RateLimitPolicy`、`OriginGuardPolicy`、`CsrfOriginGuardPolicy`、`WebhookVerifyPolicy`）保持 100% 私有字段与解析构造；`ObjectStoreConfig` 收敛为带标签枚举；
+> - **真规范化 JSON 幂等摘要**：`RequestDigest::from_canonical_json` / `compute_payload_sha256` 改为流式递归排序键 SHA-256（免疫 `HashMap` 随机序、字段声明序与 `serde_json/preserve_order`），并在 DB 层提供零热路径开销的旧摘要双接受窗口；
+> - **`svrkit-db/postgres` 去重减负**：移除未在底座使用的强制依赖 `rust_decimal`（下游按需直接启用 `sqlx/rust_decimal`）。
 >
-> 完整迁移对照见 [docs/migration/0.7-to-0.8.md](docs/migration/0.7-to-0.8.md)，外部机制扩展契约见 [docs/extending.md](docs/extending.md)。
+> 完整迁移对照见 [docs/migration/0.8-to-0.9.md](docs/migration/0.8-to-0.9.md) 与 [docs/migration/0.7-to-0.8.md](docs/migration/0.7-to-0.8.md)，外部机制扩展契约见 [docs/extending.md](docs/extending.md)。
 
 ---
 
@@ -167,15 +166,14 @@ async fn main() -> Result<(), BoxError> {
             .await?;
             let codec = SignedTokenCodec::new("ORD1", b"dev-only-32-byte-pg-secret-key!!".to_vec())?;
             let auth = AuthnConfig::new(OwnedIdentityBinding::new("https://auth.example.com", "pg-service"));
+            let mut http_policy = HttpPolicyConfig::default();
+            http_policy.idempotency_policy = Some(IdempotencyPolicy::REQUIRED_160_SAFE);
             let router = Router::new()
                 .route("/v1/orders", post(create_order))
                 .with_auth(SignedTokenAuthenticator::new(codec, auth))
                 .with_state(AppState { pool })
-                .with_health_routes("pg-service", "0.8.0", &rt.readiness)
-                .with_http_policy(
-                    HttpPolicyConfig::default()
-                        .with_idempotency_policy(IdempotencyPolicy::REQUIRED_160_SAFE),
-                );
+                .with_health_routes("pg-service", "0.9.0", &rt.readiness)
+                .with_http_policy(http_policy);
             Ok(ServerParts::new(router, rt.supervisor::<BoxError>()))
         })
         .await?;
@@ -202,14 +200,14 @@ use svrkit_db::sqlite::{
 use svrkit_db::{OutboxJobSpec, OutboxTopic};
 
 let clock = EpochClock::fixed(EpochMs::from_millis(1_760_000_000_000));
-let pool = SqlitePoolHandle::connect(SqlitePoolConfig::in_memory().with_clock(clock))
-    .await
-    .unwrap();
+let mut pool_cfg = SqlitePoolConfig::in_memory();
+pool_cfg.clock = clock;
+let pool = SqlitePoolHandle::connect(pool_cfg).await.unwrap();
 apply_migrations(&pool, &[idempotency_migration(1), sqlite_outbox_migration(2)])
     .await
     .unwrap();
 
-let payload = serde_json::json!({ "title": "Ship 0.8.0" });
+let payload = serde_json::json!({ "title": "Ship 0.9.0" });
 let idem_key = IdempotencyKey::parse("idem-key-1", IdempotencyPolicy::REQUIRED_160_SAFE).unwrap();
 let req = IdempotentTxRequest::new(
     IdempotencyPrincipal::SystemScope("cli"),
@@ -251,5 +249,5 @@ SVRKIT_TEST_PG_URL=postgres://user:pass@127.0.0.1:5432/svrkit_test \
 - 架构设计与模块方向门禁：[docs/architecture.md](docs/architecture.md)
 - 外部机制与下游扩展指南：[docs/extending.md](docs/extending.md)
 - DOP / FCIS 工程实践：[docs/dop-fcis-guide.md](docs/dop-fcis-guide.md)
-- 迁移指南：[0.7 → 0.8](docs/migration/0.7-to-0.8.md) | [0.6 → 0.7](docs/migration/0.6-to-0.7.md) | [0.5 → 0.6](docs/migration/0.5-to-0.6.md)
+- 迁移指南：[0.8 → 0.9](docs/migration/0.8-to-0.9.md) | [0.7 → 0.8](docs/migration/0.7-to-0.8.md) | [0.6 → 0.7](docs/migration/0.6-to-0.7.md)
 - 下游适配参考：[sport](docs/downstream/sport.md) | [tproject](docs/downstream/tproject.md)

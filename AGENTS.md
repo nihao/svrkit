@@ -1,4 +1,4 @@
-# SvrKit — Agent Engineering Specification (`v0.8.0`)
+# SvrKit — Agent Engineering Specification (`v0.9.0`)
 
 `svrkit` 是安全、轻量、内聚的 Rust HTTP 服务端基础底座（纯虚拟工作区，无根 facade 包，零业务领域表结构假设）。核心设计准则：**最小概念表面积、高内聚低样板、默认有界且边界自洽**。业务机制与第三方厂商协议位于外部仓，通过稳定扩展接缝组合。
 
@@ -24,7 +24,7 @@
   * **HTTP 鉴权**：`svrkit_web::Authenticator`（静态泛型零装箱 `pin_project!` `AuthLayer<A>`）+ `RouterPolicyExt::with_auth` + `AuthClaims<T>`
   * **HTTP 幂等**：`RequiredIdempotencyKey` + `Json<Cmd>` + `idempotent_write_tx`（Canonical JSON 摘要、显式领域 operation、摘要冲突默认 `422`）+ `Reply::from_idempotent`
   * **配置双分类**：
-    * **带不变量的安全/语法值对象**（`Id<Tag>`、`PgSchema`、`WebOrigin`、`SignedTokenCodec`、`RateLimitConfig`、`*Policy`）：保持 100% 私有字段 + 构造校验（`Parse, don't validate`）；
+    * **带不变量的安全/语法值对象**（`Id<Tag>`、`PgSchema`、`WebOrigin`、`SignedTokenCodec`、`RateLimitPolicy`、`*Policy`）：保持 100% 私有字段 + 构造校验（`Parse, don't validate`）；
     * **扁平运行配置选项包**（带公开字段的 `pub struct *Config`）：强制 `#[non_exhaustive]` + `impl Default`，通过字段赋值或 `serde` 反序列化 + `validate()` 使用，避免机械 `with_*` / getter 泛滥。
 * **Sans-IO 纯核 + Tower / RAII 取消安全 + 故障关闭诊断**：
   * 纯决策与状态演进剥离异步运行时、外部 I/O 与系统时钟（`Clock` / `IdGenerator` 显式注入）。
