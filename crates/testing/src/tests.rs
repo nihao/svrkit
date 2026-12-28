@@ -18,7 +18,7 @@ use svrkit_web::extract::PreconditionHeaders;
 use svrkit_web::extract::{HEADER_IDEMPOTENCY_KEY, cookie_value, extract_optional_bearer_str};
 use svrkit_web::extract::{clear_host_cookie_header, set_host_cookie_header};
 use svrkit_web::layer::DEFAULT_CSRF_HEADER;
-use svrkit_web::layer::{RequestContext, RequestContextConfig};
+use svrkit_web::layer::RequestContext;
 use svrkit_web::protocol::SseFrame;
 use svrkit_web::protocol::{HostCookieAttributes, ProblemPolicy};
 use svrkit_web::response::{
@@ -118,9 +118,7 @@ async fn rich_test_client_supports_clock_builders_and_json_responses() {
             ),
         )
         .merge(liveness_router("echo-svc", "0.3.0"))
-        .with_http_policy(
-            HttpPolicyConfig::default().with_request_context(Some(RequestContextConfig::new())),
-        );
+        .with_http_policy(HttpPolicyConfig::default());
 
     let client = TestClient::with_clock(app, EpochMs::from_millis(1_760_000_000_000));
     assert_eq!(client.clock().now_ms().as_millis(), 1_760_000_000_000);
@@ -247,12 +245,14 @@ async fn test_context_synchronizes_business_clock_observation_readiness_stalenes
             )
             .with_state(state)
             .merge(HealthRoutes::new("auth-api", "1.0.0", ctx.readiness().clone()).into_router())
-            .with_http_policy(
-                HttpPolicyConfig::default().with_request_context(Some(
-                    obs.with_problem_policy(ProblemPolicy::new("urn:test:problem:"))
-                        .with_http_trace(true),
-                )),
-            )
+            .with_http_policy({
+                let mut obs = obs;
+                obs.problem_policy = ProblemPolicy::new("urn:test:problem:");
+                obs.http_trace = true;
+                let mut hp = HttpPolicyConfig::default();
+                hp.request_context = Some(obs);
+                hp
+            })
     });
 
     // Initial request at t=0: token valid (exp = t + 60s), business and observation clocks agree.
@@ -664,16 +664,16 @@ async fn csrf_explicit_header_and_custom_policy_strategy_work_without_auth_featu
         .assert_problem(StatusCode::FORBIDDEN, "CSRF_MISMATCH");
 
     // 2. Custom policy strategy with custom header name, auto-attached cookie, and error path.
-    let custom_cfg = TestCsrfConfig::custom(|c| {
+    let mut custom_cfg = TestCsrfConfig::custom(|c| {
         if c.is_empty() {
             Err("empty cookie binding".to_owned())
         } else {
             Ok(format!("sig:{c}"))
         }
-    })
-    .with_header_name(HeaderName::from_static("x-custom-csrf"))
-    .with_session_cookie("sid")
-    .with_origin("https://app.example.com");
+    });
+    custom_cfg.header_name = HeaderName::from_static("x-custom-csrf");
+    custom_cfg.session_cookie_name = Some("sid".to_owned());
+    custom_cfg.default_origin = Some("https://app.example.com".to_owned());
     assert_eq!(
         custom_cfg.derive_header_value(""),
         Err(crate::TestCsrfError::DerivationFailed(
@@ -693,13 +693,13 @@ async fn csrf_explicit_header_and_custom_policy_strategy_work_without_auth_featu
 
 #[tokio::test]
 async fn csrf_auth_policy_strategy_and_cookie_jar_pass_csrf_origin_guard_end_to_end() {
-    use svrkit_web::layer::{CsrfOriginGuardConfig, CsrfOriginGuardLayer};
+    use svrkit_web::layer::{CsrfOriginGuardLayer, CsrfOriginGuardPolicy};
     use svrkit_web::protocol::{CsrfPolicy, OriginTlsPolicy};
 
     const SESSION_COOKIE_VAL: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
     let policy = CsrfPolicy::sha256_domain("app:web:csrf:v1").expect("policy");
-    let guard_cfg = CsrfOriginGuardConfig::new(
+    let guard_cfg = CsrfOriginGuardPolicy::new(
         &["https://app.example.com"],
         OriginTlsPolicy::RequireHttps,
         "__Host-session",
@@ -707,13 +707,12 @@ async fn csrf_auth_policy_strategy_and_cookie_jar_pass_csrf_origin_guard_end_to_
     )
     .expect("guard cfg");
 
+    let mut csrf_cfg = TestCsrfConfig::from_policy(policy.clone());
+    csrf_cfg.session_cookie_name = Some("__Host-session".to_owned());
+    csrf_cfg.default_origin = Some("https://app.example.com".to_owned());
     let ctx = TestContext::new(EpochMs::from_millis(1_760_000_000_000))
         .with_cookies()
-        .with_csrf_config(
-            TestCsrfConfig::from_policy(policy.clone())
-                .with_session_cookie("__Host-session")
-                .with_origin("https://app.example.com"),
-        );
+        .with_csrf_config(csrf_cfg);
 
     let client = ctx.build_router(|_ctx, obs| {
         let guarded = Router::new()
@@ -733,10 +732,12 @@ async fn csrf_auth_policy_strategy_and_cookie_jar_pass_csrf_origin_guard_end_to_
                 resp
             }),
         );
+        let mut hp = HttpPolicyConfig::default();
+        hp.request_context = Some(obs);
         Router::new()
             .merge(login)
             .merge(guarded)
-            .with_http_policy(HttpPolicyConfig::default().with_request_context(Some(obs)))
+            .with_http_policy(hp)
     });
 
     // Login stores `__Host-session` in CookieJar.
@@ -809,7 +810,7 @@ async fn sse_multiline_parsing_streaming_limits_and_active_disconnect_cancellati
         app.route(
             "/sse/finite",
             get(|| async {
-                spawn_sse_response(SseConfig::with_capacity(4), |tx, _cancel| async move {
+                spawn_sse_response(SseConfig::new(4), |tx, _cancel| async move {
                     let _ = tx
                         .send(
                             SseFrame::event("note", "line1\nline2\nline3")
@@ -830,9 +831,9 @@ async fn sse_multiline_parsing_streaming_limits_and_active_disconnect_cancellati
                     let cancelled_slot = Arc::clone(&cancelled_slot);
                     let sse_clock = sse_clock.clone();
                     async move {
-                        let cfg = SseConfig::with_capacity(4)
-                            .with_heartbeat(Duration::from_secs(5))
-                            .with_clock(SseClock::Manual(sse_clock));
+                        let mut cfg = SseConfig::new(4);
+                        cfg.heartbeat = Some(Duration::from_secs(5));
+                        cfg.clock = SseClock::Manual(sse_clock);
                         spawn_sse_response(cfg, move |tx, cancel| async move {
                             let _ = tx
                                 .send(SseFrame::event("tick", "alpha\nbeta").with_id("10"))
@@ -922,7 +923,7 @@ async fn sequenced_sse_hub_disconnect_and_last_event_id_replay_via_test_client()
                             .get("last-event-id")
                             .and_then(|v| v.to_str().ok())
                             .and_then(|s| s.parse::<u64>().ok());
-                        let cfg = SseConfig::with_capacity(4);
+                        let cfg = SseConfig::new(4);
                         let sub = hub.subscribe(last_id, &cfg);
                         spawn_sequenced_sse_response(cfg, sub)
                     }
@@ -1073,7 +1074,7 @@ async fn bounded_response_and_stream_byte_limits_and_assertion_error_paths() {
             app.route(
                 "/big-sse",
                 get(|| async {
-                    spawn_sse_response(SseConfig::with_capacity(2), |tx, _cancel| async move {
+                    spawn_sse_response(SseConfig::new(2), |tx, _cancel| async move {
                         let _ = tx.send(SseFrame::data("a".repeat(64))).await;
                     })
                 }),
@@ -1324,11 +1325,12 @@ fn run_cancel_matrix_verifies_raii_permits_and_hooks_across_all_suspension_point
                 }),
             )
             .with_concurrency_budget(budget.clone(), None)
-            .with_request_context(
-                RequestContextConfig::new()
-                    .with_http_trace(false)
-                    .with_hook(Arc::clone(&hook) as Arc<dyn RequestContextHook>),
-            )
+            .with_request_context({
+                let mut ctx = RequestContextConfig::new();
+                ctx.http_trace = false;
+                ctx.hook = Some(Arc::clone(&hook) as Arc<dyn RequestContextHook>);
+                ctx
+            })
     };
 
     let report = run_cancel_matrix(

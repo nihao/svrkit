@@ -555,9 +555,9 @@ impl<'a> TestRequestBuilder<'a> {
         let Some(cfg) = self.client.csrf.as_ref() else {
             return self.header(HeaderName::from_static(DEFAULT_CSRF_HEADER), cookie);
         };
-        let header_name = cfg.header_name().clone();
-        let session_cookie = cfg.session_cookie_name().map(str::to_owned);
-        let default_origin = cfg.default_origin().map(str::to_owned);
+        let header_name = cfg.header_name.clone();
+        let session_cookie = cfg.session_cookie_name.clone();
+        let default_origin = cfg.default_origin.clone();
         match cfg.derive_header_value(cookie) {
             Ok(token) => {
                 self = self.header(header_name, token);

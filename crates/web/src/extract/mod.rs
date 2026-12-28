@@ -37,6 +37,6 @@ pub use idempotency::{
 pub use pagination::{CursorQuery, CursorRequest, NumberedQuery, NumberedRequest};
 pub use preconditions::PreconditionHeaders;
 pub use webhook::{
-    DEFAULT_MAX_WEBHOOK_BODY_BYTES, VerifiedWebhook, WebhookVerifyConfig, WebhookVerifyLayer,
+    DEFAULT_MAX_WEBHOOK_BODY_BYTES, VerifiedWebhook, WebhookVerifyLayer, WebhookVerifyPolicy,
     WebhookVerifyService,
 };

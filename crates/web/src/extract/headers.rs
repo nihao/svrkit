@@ -2,15 +2,15 @@
 
 use crate::protocol::auth_header::{BearerTokenError, parse_bearer_authorization};
 pub use crate::protocol::idempotency::{HEADER_IDEMPOTENCY_KEY, HEADER_IDEMPOTENCY_REPLAYED};
+pub use crate::protocol::problem::{
+    HEADER_CORRELATION_ID, HEADER_REQUEST_ID, PROBLEM_JSON_CONTENT_TYPE,
+};
 use axum::extract::MatchedPath;
 use axum::http::header::AsHeaderName;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, header};
 
 pub const HEADER_AUTHORIZATION: &str = "authorization";
-pub const HEADER_REQUEST_ID: &str = "x-request-id";
-pub const HEADER_CORRELATION_ID: &str = "x-correlation-id";
-pub const PROBLEM_JSON_CONTENT_TYPE: &str = "application/problem+json";
 
 /// Returns the matched Axum route template (e.g. `/users/{id}`), falling back to the raw URI path.
 #[must_use]

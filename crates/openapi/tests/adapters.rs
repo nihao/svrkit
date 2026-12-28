@@ -785,11 +785,11 @@ mod scalar_tests {
                 ),
                 "spec_url must reject `{bad_url}`"
             );
+            let mut bad_script = ScalarConfig::new("/openapi.json").expect("valid");
+            bad_script.script_url = bad_url.to_owned();
             assert!(
                 matches!(
-                    ScalarConfig::new("/openapi.json")
-                        .expect("valid")
-                        .with_script_url(bad_url),
+                    bad_script.validate(),
                     Err(ScalarConfigError::InvalidSetting {
                         field: "script_url",
                         ..
@@ -799,23 +799,22 @@ mod scalar_tests {
             );
         }
 
+        let mut bad_custom = ScalarConfig::new("/openapi.json").expect("valid");
+        bad_custom.custom_configuration = Some(json!(["not-an-object"]));
         assert!(matches!(
-            ScalarConfig::new("/openapi.json")
-                .expect("valid")
-                .with_configuration(json!(["not-an-object"])),
+            bad_custom.validate(),
             Err(ScalarConfigError::CustomConfigNotObject)
         ));
 
-        let config = ScalarConfig::new("/openapi.json")
-            .expect("valid")
-            .with_title("Docs <script>alert(1)</script>")
-            .with_theme("moon")
-            .with_configuration(json!({ "customCss": "</script><img src=x>" }))
-            .expect("valid config");
+        let mut config = ScalarConfig::new("/openapi.json").expect("valid");
+        config.title = "Docs <script>alert(1)</script>".to_owned();
+        config.theme = Some("moon".to_owned());
+        config.custom_configuration = Some(json!({ "customCss": "</script><img src=x>" }));
+        config.validate().expect("valid config");
 
-        assert_eq!(config.script_url(), "/_openapi/scalar.js");
-        assert_eq!(config.theme(), Some("moon"));
-        assert!(config.configuration().is_some());
+        assert_eq!(config.script_url, "/_openapi/scalar.js");
+        assert_eq!(config.theme.as_deref(), Some("moon"));
+        assert!(config.custom_configuration.is_some());
 
         let html = render_scalar_html(&config).expect("render");
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
@@ -826,14 +825,11 @@ mod scalar_tests {
         assert!(html.contains("&lt;/script&gt;&lt;img src=x&gt;"));
 
         // Explicit https:// URLs are accepted when explicitly configured.
-        let https_cfg = ScalarConfig::new("https://api.example.com/openapi.json")
-            .expect("valid https spec_url")
-            .with_script_url("https://assets.example.com/scalar.js")
-            .expect("valid https script_url");
-        assert_eq!(
-            https_cfg.script_url(),
-            "https://assets.example.com/scalar.js"
-        );
+        let mut https_cfg = ScalarConfig::new("https://api.example.com/openapi.json")
+            .expect("valid https spec_url");
+        https_cfg.script_url = "https://assets.example.com/scalar.js".to_owned();
+        https_cfg.validate().expect("valid https script_url");
+        assert_eq!(https_cfg.script_url, "https://assets.example.com/scalar.js");
     }
 
     #[tokio::test]
@@ -847,9 +843,8 @@ mod scalar_tests {
             "info": { "version": "1.0.0", "title": "Scalar Demo" }
         });
 
-        let config = ScalarConfig::new("/openapi.json")
-            .expect("valid")
-            .with_title("Scalar Demo");
+        let mut config = ScalarConfig::new("/openapi.json").expect("valid");
+        config.title = "Scalar Demo".to_owned();
 
         // Rejects colliding routes.
         assert!(matches!(

@@ -156,22 +156,20 @@ async fn timeout_covers_headers_only_and_security_headers_override_cleanly()
         .route(
             "/stream-slow-body",
             get(|| async {
-                spawn_sse_response(SseConfig::with_capacity(2), |tx, _cancel| async move {
+                spawn_sse_response(SseConfig::new(2), |tx, _cancel| async move {
                     tokio::time::sleep(Duration::from_millis(90)).await;
                     let _ = tx.send(SseFrame::data("after-header-timeout")).await;
                 })
             }),
         )
-        .with_http_policy(
-            HttpPolicyConfig::default()
-                .with_request_timeout(Some((
-                    StatusCode::REQUEST_TIMEOUT,
-                    Duration::from_millis(25),
-                )))
-                .with_security_headers(Some(
-                    SecurityHeadersConfig::new().with_hsts(HstsConfig::new(86_400)),
-                )),
-        );
+        .with_http_policy({
+            let mut sec = SecurityHeadersConfig::new();
+            sec.hsts = Some(HstsConfig::new(86_400));
+            let mut hp = HttpPolicyConfig::default();
+            hp.request_timeout = Some((StatusCode::REQUEST_TIMEOUT, Duration::from_millis(25)));
+            hp.security_headers = Some(sec);
+            hp
+        });
 
     let timed_out = app
         .clone()
@@ -254,12 +252,15 @@ async fn native_subrouters_isolate_limits_and_exempt_health_probes_from_global_c
         )
         .route("/fast", get(|| async { "ok" }))
         .with_state(AppState { label: "st" })
-        .with_health_routes("demo-api", "0.7.0", &registry)
-        .with_http_policy(
-            HttpPolicyConfig::default()
-                .with_max_in_flight(Some(2))
-                .with_trace(false),
-        );
+        .with_health_routes("demo-api", "0.9.0", &registry)
+        .with_http_policy({
+            let mut hp = HttpPolicyConfig::default();
+            hp.max_in_flight = Some(2);
+            if let Some(ctx) = hp.request_context.as_mut() {
+                ctx.http_trace = false;
+            }
+            hp
+        });
 
     let strict_413 = app
         .clone()
@@ -359,7 +360,13 @@ async fn json_query_and_path_extractors_never_leak_internal_rust_names_or_input_
             get(|Query(_q): Query<SecretQuery>| async { "ok" }),
         )
         .route("/path/{id}", get(|Path(_id): Path<u64>| async { "ok" }))
-        .with_http_policy(HttpPolicyConfig::default().with_trace(false));
+        .with_http_policy({
+            let mut hp = HttpPolicyConfig::default();
+            if let Some(ctx) = hp.request_context.as_mut() {
+                ctx.http_trace = false;
+            }
+            hp
+        });
 
     let bad_json = app
         .clone()

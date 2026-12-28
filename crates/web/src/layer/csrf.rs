@@ -165,15 +165,15 @@ fn check_conflicting_credentials(
 /// Configuration for [`OriginGuardLayer`] enforcing `Origin` allowlists on state-changing HTTP
 /// methods.
 #[derive(Clone)]
-pub struct OriginGuardConfig {
+pub struct OriginGuardPolicy {
     allowed_origins: Vec<WebOrigin>,
     require_origin_on_unsafe: bool,
     audit_sink: Option<Arc<dyn SecurityAuditSink>>,
 }
 
-impl fmt::Debug for OriginGuardConfig {
+impl fmt::Debug for OriginGuardPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OriginGuardConfig")
+        f.debug_struct("OriginGuardPolicy")
             .field("allowed_origins", &self.allowed_origins)
             .field("require_origin_on_unsafe", &self.require_origin_on_unsafe)
             .field("has_audit_sink", &self.audit_sink.is_some())
@@ -181,8 +181,8 @@ impl fmt::Debug for OriginGuardConfig {
     }
 }
 
-impl OriginGuardConfig {
-    /// Builds an [`OriginGuardConfig`] validating all allowed origins against `tls_policy`.
+impl OriginGuardPolicy {
+    /// Builds an [`OriginGuardPolicy`] validating all allowed origins against `tls_policy`.
     pub fn new<S: AsRef<str>>(
         allowed_origins: &[S],
         tls_policy: OriginTlsPolicy,
@@ -215,7 +215,7 @@ pub fn verify_unsafe_origin_headers(
     method: &Method,
     path: &str,
     headers: &HeaderMap,
-    config: &OriginGuardConfig,
+    config: &OriginGuardPolicy,
     correlation_id: Option<&str>,
 ) -> Result<(), ApplicationError> {
     verify_unsafe_origin_inner(
@@ -285,7 +285,7 @@ fn verify_unsafe_origin_inner(
     Ok(())
 }
 
-/// Enforcement mode for [`CsrfOriginGuardConfig`].
+/// Enforcement mode for [`CsrfOriginGuardPolicy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CsrfEnforcementMode {
     /// Every unsafe request must carry a valid `__Host-` session cookie, allowed `Origin`, and
@@ -298,9 +298,9 @@ pub enum CsrfEnforcementMode {
     WhenSessionCookiePresent,
 }
 
-/// Error returned when constructing [`CsrfOriginGuardConfig`].
+/// Error returned when constructing [`CsrfOriginGuardPolicy`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum CsrfGuardConfigError {
+pub enum CsrfGuardPolicyError {
     #[error(transparent)]
     Origin(#[from] OriginValidationError),
     #[error(transparent)]
@@ -311,7 +311,7 @@ pub enum CsrfGuardConfigError {
 /// unsafe-method [`WebOrigin`] allowlisting, `__Host-` session cookie extraction, and
 /// constant-time Double-Submit CSRF verification (`crate::protocol::csrf`).
 #[derive(Clone)]
-pub struct CsrfOriginGuardConfig {
+pub struct CsrfOriginGuardPolicy {
     allowed_origins: Vec<WebOrigin>,
     session_cookie_name: String,
     csrf_header_name: HeaderName,
@@ -323,9 +323,9 @@ pub struct CsrfOriginGuardConfig {
     audit_sink: Option<Arc<dyn SecurityAuditSink>>,
 }
 
-impl fmt::Debug for CsrfOriginGuardConfig {
+impl fmt::Debug for CsrfOriginGuardPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CsrfOriginGuardConfig")
+        f.debug_struct("CsrfOriginGuardPolicy")
             .field("allowed_origins", &self.allowed_origins)
             .field("session_cookie_name", &self.session_cookie_name)
             .field("csrf_header_name", &self.csrf_header_name)
@@ -341,15 +341,15 @@ impl fmt::Debug for CsrfOriginGuardConfig {
     }
 }
 
-impl CsrfOriginGuardConfig {
-    /// Creates a new [`CsrfOriginGuardConfig`] validating both `allowed_origins` and the
+impl CsrfOriginGuardPolicy {
+    /// Creates a new [`CsrfOriginGuardPolicy`] validating both `allowed_origins` and the
     /// `__Host-` `session_cookie_name`.
     pub fn new<S: AsRef<str>>(
         allowed_origins: &[S],
         tls_policy: OriginTlsPolicy,
         session_cookie_name: impl Into<String>,
         csrf_policy: CsrfPolicy,
-    ) -> Result<Self, CsrfGuardConfigError> {
+    ) -> Result<Self, CsrfGuardPolicyError> {
         let parsed_origins = parse_allowed_origins(allowed_origins, tls_policy)?;
         let session_cookie_name = session_cookie_name.into();
         validate_host_cookie_name(&session_cookie_name)?;
@@ -417,7 +417,7 @@ pub fn verify_origin_and_csrf_headers(
     method: &Method,
     path: &str,
     headers: &HeaderMap,
-    config: &CsrfOriginGuardConfig,
+    config: &CsrfOriginGuardPolicy,
     correlation_id: Option<&str>,
 ) -> Result<(), ApplicationError> {
     if config.reject_conflicting_credentials
@@ -558,16 +558,16 @@ where
     }
 }
 
-/// Zero-`Box::pin` Tower [`Layer`] enforcing [`CsrfOriginGuardConfig`].
+/// Zero-`Box::pin` Tower [`Layer`] enforcing [`CsrfOriginGuardPolicy`].
 #[derive(Debug, Clone)]
 pub struct CsrfOriginGuardLayer {
-    config: Arc<CsrfOriginGuardConfig>,
+    config: Arc<CsrfOriginGuardPolicy>,
 }
 
 impl CsrfOriginGuardLayer {
     /// Creates a [`CsrfOriginGuardLayer`] from `config`.
     #[must_use]
-    pub fn new(config: CsrfOriginGuardConfig) -> Self {
+    pub fn new(config: CsrfOriginGuardPolicy) -> Self {
         Self {
             config: Arc::new(config),
         }
@@ -589,7 +589,7 @@ impl<S> Layer<S> for CsrfOriginGuardLayer {
 #[derive(Debug, Clone)]
 pub struct CsrfOriginGuardService<S> {
     inner: S,
-    config: Arc<CsrfOriginGuardConfig>,
+    config: Arc<CsrfOriginGuardPolicy>,
 }
 
 impl<S, ReqBody, ResBody> Service<Request<ReqBody>> for CsrfOriginGuardService<S>
@@ -628,16 +628,16 @@ where
     }
 }
 
-/// Zero-`Box::pin` Tower [`Layer`] enforcing [`OriginGuardConfig`] on unsafe HTTP methods.
+/// Zero-`Box::pin` Tower [`Layer`] enforcing [`OriginGuardPolicy`] on unsafe HTTP methods.
 #[derive(Debug, Clone)]
 pub struct OriginGuardLayer {
-    config: Arc<OriginGuardConfig>,
+    config: Arc<OriginGuardPolicy>,
 }
 
 impl OriginGuardLayer {
     /// Creates an [`OriginGuardLayer`] from `config`.
     #[must_use]
-    pub fn new(config: OriginGuardConfig) -> Self {
+    pub fn new(config: OriginGuardPolicy) -> Self {
         Self {
             config: Arc::new(config),
         }
@@ -659,7 +659,7 @@ impl<S> Layer<S> for OriginGuardLayer {
 #[derive(Debug, Clone)]
 pub struct OriginGuardService<S> {
     inner: S,
-    config: Arc<OriginGuardConfig>,
+    config: Arc<OriginGuardPolicy>,
 }
 
 impl<S, ReqBody, ResBody> Service<Request<ReqBody>> for OriginGuardService<S>
@@ -725,7 +725,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let audit = Arc::new(CaptureAudit::default());
         let policy = CsrfPolicy::hmac_sha256("tower:csrf:v1", vec![0x55_u8; 32])?;
-        let cfg = CsrfOriginGuardConfig::new(
+        let cfg = CsrfOriginGuardPolicy::new(
             &["https://app.example.com"],
             OriginTlsPolicy::RequireHttps,
             "__Host-sid",

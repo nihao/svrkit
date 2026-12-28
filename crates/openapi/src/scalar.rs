@@ -46,17 +46,36 @@ pub enum ScalarConfigError {
     Serialize(#[from] serde_json::Error),
 }
 
-/// Encapsulated configuration for mounting a CSP-safe Scalar API Reference UI endpoint.
+/// Flat dual-class configuration for mounting a CSP-safe Scalar API Reference UI endpoint.
 ///
 /// Defaults to [`DEFAULT_SCALAR_SCRIPT_URL`] (`/_openapi/scalar.js`) with zero external CDN
-/// dependency and zero inline `<script>` execution.
+/// dependency and zero inline `<script>` execution. Call [`Self::validate`] (invoked
+/// automatically by [`render_scalar_html`]) after mutating fields.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScalarConfig {
-    title: String,
-    spec_url: String,
-    script_url: String,
-    theme: Option<String>,
-    custom_configuration: Option<Value>,
+    /// HTML `<title>` of the rendered Scalar page.
+    pub title: String,
+    /// OpenAPI specification URL (safe root-relative path or `https://` URL).
+    pub spec_url: String,
+    /// Scalar JavaScript bundle URL (safe root-relative path or `https://` URL).
+    pub script_url: String,
+    /// Optional Scalar theme name (e.g. `"default"`, `"moon"`, `"purple"`).
+    pub theme: Option<String>,
+    /// Optional additional Scalar configuration fields (must be a JSON object).
+    pub custom_configuration: Option<Value>,
+}
+
+impl Default for ScalarConfig {
+    fn default() -> Self {
+        Self {
+            title: DEFAULT_SCALAR_TITLE.to_owned(),
+            spec_url: "/openapi.json".to_owned(),
+            script_url: DEFAULT_SCALAR_SCRIPT_URL.to_owned(),
+            theme: None,
+            custom_configuration: None,
+        }
+    }
 }
 
 impl ScalarConfig {
@@ -68,77 +87,21 @@ impl ScalarConfig {
         let raw = spec_url.as_ref();
         validate_safe_url_or_path("spec_url", raw)?;
         Ok(Self {
-            title: DEFAULT_SCALAR_TITLE.to_owned(),
             spec_url: raw.to_owned(),
-            script_url: DEFAULT_SCALAR_SCRIPT_URL.to_owned(),
-            theme: None,
-            custom_configuration: None,
+            ..Self::default()
         })
     }
 
-    /// Sets the HTML `<title>` of the rendered Scalar page.
-    #[must_use]
-    pub fn with_title(mut self, title: impl Into<String>) -> Self {
-        self.title = title.into();
-        self
-    }
-
-    /// Overrides the Scalar JavaScript bundle URL (must be a safe root-relative path starting with
-    /// `/` — never `//` — or an explicit `https://` URL).
-    pub fn with_script_url(
-        mut self,
-        script_url: impl AsRef<str>,
-    ) -> Result<Self, ScalarConfigError> {
-        let raw = script_url.as_ref();
-        validate_safe_url_or_path("script_url", raw)?;
-        self.script_url = raw.to_owned();
-        Ok(self)
-    }
-
-    /// Sets an optional Scalar theme name (e.g. `"default"`, `"moon"`, `"purple"`).
-    #[must_use]
-    pub fn with_theme(mut self, theme: impl Into<String>) -> Self {
-        self.theme = Some(theme.into());
-        self
-    }
-
-    /// Merges additional Scalar configuration fields (must be a JSON object).
-    pub fn with_configuration(mut self, config: Value) -> Result<Self, ScalarConfigError> {
-        if !config.is_object() {
+    /// Validates `spec_url`, `script_url`, and `custom_configuration` invariants.
+    pub fn validate(&self) -> Result<(), ScalarConfigError> {
+        validate_safe_url_or_path("spec_url", &self.spec_url)?;
+        validate_safe_url_or_path("script_url", &self.script_url)?;
+        if let Some(cfg) = &self.custom_configuration
+            && !cfg.is_object()
+        {
             return Err(ScalarConfigError::CustomConfigNotObject);
         }
-        self.custom_configuration = Some(config);
-        Ok(self)
-    }
-
-    /// Returns the configured OpenAPI specification URL.
-    #[must_use]
-    pub fn spec_url(&self) -> &str {
-        &self.spec_url
-    }
-
-    /// Returns the configured page title.
-    #[must_use]
-    pub fn title(&self) -> &str {
-        &self.title
-    }
-
-    /// Returns the configured Scalar script URL.
-    #[must_use]
-    pub fn script_url(&self) -> &str {
-        &self.script_url
-    }
-
-    /// Returns the optional Scalar theme name.
-    #[must_use]
-    pub fn theme(&self) -> Option<&str> {
-        self.theme.as_deref()
-    }
-
-    /// Returns the optional custom Scalar configuration JSON object.
-    #[must_use]
-    pub const fn configuration(&self) -> Option<&Value> {
-        self.custom_configuration.as_ref()
+        Ok(())
     }
 }
 
@@ -146,6 +109,7 @@ impl ScalarConfig {
 /// that mounts Scalar API Reference using declarative `data-url` and `data-configuration`
 /// attributes on a single external `<script src="...">` tag.
 pub fn render_scalar_html(config: &ScalarConfig) -> Result<String, ScalarConfigError> {
+    config.validate()?;
     let mut scalar_opts = match &config.custom_configuration {
         Some(Value::Object(map)) => map.clone(),
         Some(_) => return Err(ScalarConfigError::CustomConfigNotObject),

@@ -15,15 +15,25 @@ pub use tower_http::cors::CorsLayer;
 pub use tower_http::limit::RequestBodyLimitLayer;
 
 /// Strict-Transport-Security (`HSTS`) configuration.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HstsConfig {
-    max_age_secs: u64,
-    include_subdomains: bool,
-    preload: bool,
+    /// `max-age` directive in seconds (defaults to 1 year: `31_536_000`).
+    pub max_age_secs: u64,
+    /// Whether to append `includeSubDomains` (`true` by default).
+    pub include_subdomains: bool,
+    /// Whether to append `preload` (`false` by default).
+    pub preload: bool,
+}
+
+impl Default for HstsConfig {
+    fn default() -> Self {
+        Self::new(31_536_000)
+    }
 }
 
 impl HstsConfig {
-    /// Creates an HSTS policy with `max_age_secs` and `includeSubDomains = true`.
+    /// Creates an HSTS configuration with `max_age_secs` and `includeSubDomains = true`.
     #[must_use]
     pub const fn new(max_age_secs: u64) -> Self {
         Self {
@@ -31,33 +41,6 @@ impl HstsConfig {
             include_subdomains: true,
             preload: false,
         }
-    }
-
-    #[must_use]
-    pub const fn with_include_subdomains(mut self, include: bool) -> Self {
-        self.include_subdomains = include;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_preload(mut self, preload: bool) -> Self {
-        self.preload = preload;
-        self
-    }
-
-    #[must_use]
-    pub const fn max_age_secs(self) -> u64 {
-        self.max_age_secs
-    }
-
-    #[must_use]
-    pub const fn include_subdomains(self) -> bool {
-        self.include_subdomains
-    }
-
-    #[must_use]
-    pub const fn preload(self) -> bool {
-        self.preload
     }
 
     /// Formats the `Strict-Transport-Security` header value.
@@ -75,14 +58,21 @@ impl HstsConfig {
 }
 
 /// Configuration for [`SecurityHeadersLayer`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecurityHeadersConfig {
-    content_type_options: Option<Cow<'static, str>>,
-    frame_options: Option<Cow<'static, str>>,
-    referrer_policy: Option<Cow<'static, str>>,
-    hsts: Option<HstsConfig>,
-    content_security_policy: Option<Cow<'static, str>>,
-    permissions_policy: Option<Cow<'static, str>>,
+    /// `X-Content-Type-Options` value (defaults to `Some("nosniff")`).
+    pub content_type_options: Option<Cow<'static, str>>,
+    /// `X-Frame-Options` value (defaults to `Some("DENY")`).
+    pub frame_options: Option<Cow<'static, str>>,
+    /// `Referrer-Policy` value (defaults to `Some("no-referrer")`).
+    pub referrer_policy: Option<Cow<'static, str>>,
+    /// Optional `Strict-Transport-Security` configuration (disabled by default).
+    pub hsts: Option<HstsConfig>,
+    /// Optional `Content-Security-Policy` header value.
+    pub content_security_policy: Option<Cow<'static, str>>,
+    /// Optional `Permissions-Policy` header value.
+    pub permissions_policy: Option<Cow<'static, str>>,
 }
 
 impl Default for SecurityHeadersConfig {
@@ -103,41 +93,6 @@ impl SecurityHeadersConfig {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Enables or overrides `Strict-Transport-Security`.
-    #[must_use]
-    pub const fn with_hsts(mut self, hsts: HstsConfig) -> Self {
-        self.hsts = Some(hsts);
-        self
-    }
-
-    /// Overrides or disables `X-Frame-Options`.
-    #[must_use]
-    pub fn with_frame_options(mut self, value: Option<impl Into<Cow<'static, str>>>) -> Self {
-        self.frame_options = value.map(Into::into);
-        self
-    }
-
-    /// Overrides or disables `Referrer-Policy`.
-    #[must_use]
-    pub fn with_referrer_policy(mut self, value: Option<impl Into<Cow<'static, str>>>) -> Self {
-        self.referrer_policy = value.map(Into::into);
-        self
-    }
-
-    /// Configures a `Content-Security-Policy` header.
-    #[must_use]
-    pub fn with_content_security_policy(mut self, value: impl Into<Cow<'static, str>>) -> Self {
-        self.content_security_policy = Some(value.into());
-        self
-    }
-
-    /// Configures a `Permissions-Policy` header.
-    #[must_use]
-    pub fn with_permissions_policy(mut self, value: impl Into<Cow<'static, str>>) -> Self {
-        self.permissions_policy = Some(value.into());
-        self
     }
 
     fn build_header_pairs(&self) -> Vec<(HeaderName, HeaderValue)> {
@@ -281,10 +236,12 @@ mod tests {
     #[tokio::test]
     async fn security_headers_layer_attaches_defaults_without_overwriting()
     -> Result<(), Box<dyn std::error::Error>> {
+        let sec_cfg = SecurityHeadersConfig {
+            hsts: Some(HstsConfig::new(31_536_000)),
+            ..SecurityHeadersConfig::default()
+        };
         let svc = ServiceBuilder::new()
-            .layer(SecurityHeadersLayer::new(
-                SecurityHeadersConfig::default().with_hsts(HstsConfig::new(31_536_000)),
-            ))
+            .layer(SecurityHeadersLayer::new(sec_cfg))
             .service_fn(|_req: Request<Full<Bytes>>| async {
                 let mut resp = Response::new(Full::new(Bytes::new()));
                 resp.headers_mut().insert(

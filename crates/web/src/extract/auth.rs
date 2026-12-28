@@ -486,7 +486,13 @@ mod tests {
                 get(|AuthClaims(user): AuthClaims<String>| async move { user }),
             )
             .with_auth(auth)
-            .with_http_policy(HttpPolicyConfig::default().with_trace(false));
+            .with_http_policy({
+                let mut p = HttpPolicyConfig::default();
+                if let Some(ctx) = p.request_context.as_mut() {
+                    ctx.http_trace = false;
+                }
+                p
+            });
 
         let unauth = app
             .clone()
@@ -544,7 +550,13 @@ mod tests {
                 ),
             )
             .with_optional_auth(auth)
-            .with_http_policy(HttpPolicyConfig::default().with_trace(false));
+            .with_http_policy({
+                let mut p = HttpPolicyConfig::default();
+                if let Some(ctx) = p.request_context.as_mut() {
+                    ctx.http_trace = false;
+                }
+                p
+            });
 
         let anon = app
             .clone()

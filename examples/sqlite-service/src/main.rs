@@ -173,21 +173,20 @@ fn build_router(
     auth_cfg.clock = clock.clone();
     auth_cfg.problem_policy = Some(ProblemPolicy::new(PROBLEM_BASE_URI));
 
+    let mut ctx_cfg = RequestContextConfig::new();
+    ctx_cfg.clock = clock;
+    ctx_cfg.problem_policy = ProblemPolicy::new(PROBLEM_BASE_URI);
+    let mut http_policy = HttpPolicyConfig::default();
+    http_policy.idempotency_policy = Some(IdempotencyPolicy::REQUIRED_160_SAFE);
+    http_policy.request_context = Some(ctx_cfg);
+
     Router::<TaskState>::new()
         .route("/v1/tasks", post(create_task))
         .route("/v1/tasks/stats", get(task_stats))
         .with_auth(SignedTokenAuthenticator::new(codec, auth_cfg))
         .with_state(state)
-        .with_health_routes("sqlite-service", "0.8.0", readiness)
-        .with_http_policy(
-            HttpPolicyConfig::default()
-                .with_idempotency_policy(IdempotencyPolicy::REQUIRED_160_SAFE)
-                .with_request_context(Some(
-                    RequestContextConfig::new()
-                        .with_clock(clock)
-                        .with_problem_policy(ProblemPolicy::new(PROBLEM_BASE_URI)),
-                )),
-        )
+        .with_health_routes("sqlite-service", "0.9.0", readiness)
+        .with_http_policy(http_policy)
 }
 
 async fn assemble_service(
@@ -196,10 +195,12 @@ async fn assemble_service(
     secret: Vec<u8>,
     clock: EpochClock,
 ) -> Result<ServerParts<BoxError>, BoxError> {
+    let mut pool_cfg = SqlitePoolConfig::new(db_uri);
+    pool_cfg.clock = clock.clone();
     let pool = rt.manage(
         "sqlite",
         Duration::from_secs(2),
-        SqlitePoolHandle::connect(SqlitePoolConfig::new(db_uri).with_clock(clock.clone())).await?,
+        SqlitePoolHandle::connect(pool_cfg).await?,
         |p| async move { p.ping().await },
         |p| async move { p.close().await },
     )?;
@@ -214,6 +215,8 @@ async fn assemble_service(
     .await?;
 
     let wakeup = OutboxWakeup::new();
+    let mut worker_cfg = OutboxWorkerConfig::new("sqlite-edge-worker")?;
+    worker_cfg.batch_size = 16;
     let worker = OutboxWorker::new(
         SqliteOutboxStore::new(pool.clone()),
         |job: OutboxJob| async move {
@@ -221,7 +224,7 @@ async fn assemble_service(
             OutboxDispatchOutcome::Ack
         },
         clock.clone(),
-        OutboxWorkerConfig::new("sqlite-edge-worker")?.with_batch_size(16),
+        worker_cfg,
     )
     .with_wakeup(wakeup.clone());
 
@@ -290,10 +293,12 @@ mod tests {
         let clock = EpochClock::fixed(now);
         let id_gen = Arc::new(DeterministicIdGenerator::new(123));
         let rt = RuntimeScope::new();
+        let mut pool_cfg = SqlitePoolConfig::in_memory();
+        pool_cfg.clock = clock.clone();
         let pool = rt.manage(
             "sqlite",
             Duration::from_secs(2),
-            SqlitePoolHandle::connect(SqlitePoolConfig::in_memory().with_clock(clock.clone()))
+            SqlitePoolHandle::connect(pool_cfg)
                 .await?
                 .with_id_generator(Arc::clone(&id_gen) as Arc<dyn svrkit_core::IdGenerator>),
             |p| async move { p.ping().await },
@@ -419,7 +424,11 @@ mod tests {
                 }
             },
             clock,
-            OutboxWorkerConfig::new("test-sqlite-worker")?.with_batch_size(10),
+            {
+                let mut worker_cfg = OutboxWorkerConfig::new("test-sqlite-worker")?;
+                worker_cfg.batch_size = 10;
+                worker_cfg
+            },
         );
         let summary = worker.run_once().await?;
         assert_eq!(summary.claimed, 2);

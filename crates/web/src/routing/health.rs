@@ -13,10 +13,7 @@ use svrkit_core::runtime::ReadinessRegistry;
 
 use crate::response::ApiError;
 
-/// Default HTTP path for the liveness probe endpoint.
-pub const HEALTH_LIVE_PATH: &str = "/health/live";
-/// Default HTTP path for the readiness probe endpoint.
-pub const HEALTH_READY_PATH: &str = "/health/ready";
+pub use crate::layer::context::{HEALTH_LIVE_PATH, HEALTH_READY_PATH};
 
 /// Stable response code emitted by a passing liveness endpoint.
 pub const HEALTH_CODE_LIVE: &str = "SERVICE_LIVE";
@@ -328,9 +325,13 @@ mod tests {
             .expect("register cache");
 
         let policy = ProblemPolicy::new("urn:example:problem:");
+        let mut http_policy = HttpPolicyConfig::default();
+        if let Some(ctx) = http_policy.request_context.as_mut() {
+            ctx.problem_policy = policy;
+        }
         let app = HealthRoutes::new("demo-api", "1.2.3", registry.clone())
             .into_router()
-            .with_http_policy(HttpPolicyConfig::default().with_problem_policy(policy));
+            .with_http_policy(http_policy);
 
         // 1. /health/live always returns 200 SERVICE_LIVE with service + version + no-store.
         let (status, resp, json) = call_get(&app, "/health/live", Some("corr-live-1")).await;

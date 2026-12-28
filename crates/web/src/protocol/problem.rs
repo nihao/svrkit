@@ -19,6 +19,13 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use svrkit_core::{ApplicationError, ErrorExposure, ErrorKind, InvalidParameter};
 
+/// Standard correlation identifier header name.
+pub const HEADER_CORRELATION_ID: &str = "x-correlation-id";
+/// Standard external/request identifier header name.
+pub const HEADER_REQUEST_ID: &str = "x-request-id";
+/// Standard RFC 9457 Problem Details media type.
+pub const PROBLEM_JSON_CONTENT_TYPE: &str = "application/problem+json";
+
 /// Maps a semantic [`ErrorKind`] to its canonical HTTP status code (`u16`).
 #[must_use]
 pub const fn kind_status_code(kind: ErrorKind) -> u16 {

@@ -116,21 +116,33 @@ pub trait RequestContextHook: Send + Sync + 'static {
     fn on_finish(&self, _completion: &RequestCompletion<'_>) {}
 }
 
-type ContextEnricher = Arc<dyn Fn(&RequestParts, &mut RequestContext) + Send + Sync>;
-type RouteExtractor = Arc<dyn Fn(&RequestParts) -> Option<String> + Send + Sync>;
+/// Callback invoked on request entry to enrich [`RequestContext`].
+pub type ContextEnricher = Arc<dyn Fn(&RequestParts, &mut RequestContext) + Send + Sync>;
+/// Custom route-template extractor (e.g., Axum's `MatchedPath`).
+pub type RouteExtractor = Arc<dyn Fn(&RequestParts) -> Option<String> + Send + Sync>;
 
-/// Immutable configuration for [`RequestContextLayer`].
+/// Flat dual-class configuration for [`RequestContextLayer`].
+#[non_exhaustive]
 #[derive(Clone)]
 pub struct RequestContextConfig {
-    clock: EpochClock,
-    id_generator: Arc<dyn IdGenerator>,
-    strategy: CorrelationIdStrategy,
-    http_trace: bool,
-    problem_policy: ProblemPolicy,
-    diagnostic_redactor: Option<DiagnosticRedactor>,
-    hook: Option<Arc<dyn RequestContextHook>>,
-    context_enricher: Option<ContextEnricher>,
-    route_extractor: Option<RouteExtractor>,
+    /// Wall-clock source used for request timestamps and latency measurement.
+    pub clock: EpochClock,
+    /// UUIDv7 [`IdGenerator`] used for generated request/correlation IDs.
+    pub id_generator: Arc<dyn IdGenerator>,
+    /// Header extraction/generation strategy for `x-request-id` and `x-correlation-id`.
+    pub strategy: CorrelationIdStrategy,
+    /// Enables or disables emitting a single structured `http.request` tracing span (`INFO`).
+    pub http_trace: bool,
+    /// [`ProblemPolicy`] injected into request extensions and used to re-render RFC 9457 errors.
+    pub problem_policy: ProblemPolicy,
+    /// Optional [`DiagnosticRedactor`] used when formatting redacted `5xx` diagnostic logs.
+    pub diagnostic_redactor: Option<DiagnosticRedactor>,
+    /// Optional [`RequestContextHook`] for response inspection and drop-safe completion metrics.
+    pub hook: Option<Arc<dyn RequestContextHook>>,
+    /// Optional callback invoked on request entry to enrich [`RequestContext`].
+    pub context_enricher: Option<ContextEnricher>,
+    /// Optional custom route-template extractor (e.g., Axum's `MatchedPath`).
+    pub route_extractor: Option<RouteExtractor>,
 }
 
 impl Default for RequestContextConfig {
@@ -174,107 +186,6 @@ impl RequestContextConfig {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Overrides the wall-clock source using an [`EpochClock`].
-    #[must_use]
-    pub fn with_clock(mut self, clock: EpochClock) -> Self {
-        self.clock = clock;
-        self
-    }
-
-    /// Overrides the UUIDv7 [`IdGenerator`] used for generated correlation IDs.
-    #[must_use]
-    pub fn with_id_generator(mut self, id_generator: Arc<dyn IdGenerator>) -> Self {
-        self.id_generator = id_generator;
-        self
-    }
-
-    /// Configures the [`CorrelationIdStrategy`].
-    #[must_use]
-    pub const fn with_strategy(mut self, strategy: CorrelationIdStrategy) -> Self {
-        self.strategy = strategy;
-        self
-    }
-
-    /// Enables or disables emitting a single structured `http.request` tracing span (`INFO`).
-    #[must_use]
-    pub const fn with_http_trace(mut self, enabled: bool) -> Self {
-        self.http_trace = enabled;
-        self
-    }
-
-    /// Configures the [`ProblemPolicy`] injected into request extensions and used to re-render
-    /// RFC 9457 Problem Details error responses.
-    #[must_use]
-    pub fn with_problem_policy(mut self, policy: ProblemPolicy) -> Self {
-        self.problem_policy = policy;
-        self
-    }
-
-    /// Configures an optional [`DiagnosticRedactor`] injected into request extensions and used
-    /// when formatting redacted `5xx` diagnostic logs.
-    #[must_use]
-    pub const fn with_diagnostic_redactor(mut self, redactor: DiagnosticRedactor) -> Self {
-        self.diagnostic_redactor = Some(redactor);
-        self
-    }
-
-    /// Installs a [`RequestContextHook`] for response inspection and drop-safe completion metrics.
-    #[must_use]
-    pub fn with_hook(mut self, hook: Arc<dyn RequestContextHook>) -> Self {
-        self.hook = Some(hook);
-        self
-    }
-
-    /// Registers a callback invoked on request entry to enrich [`RequestContext`].
-    #[must_use]
-    pub fn with_context_enricher<F>(mut self, enricher: F) -> Self
-    where
-        F: Fn(&RequestParts, &mut RequestContext) + Send + Sync + 'static,
-    {
-        self.context_enricher = Some(Arc::new(enricher));
-        self
-    }
-
-    /// Registers a custom route-template extractor (e.g., Axum's `MatchedPath`).
-    #[must_use]
-    pub fn with_route_extractor<F>(mut self, extractor: F) -> Self
-    where
-        F: Fn(&RequestParts) -> Option<String> + Send + Sync + 'static,
-    {
-        self.route_extractor = Some(Arc::new(extractor));
-        self
-    }
-
-    #[must_use]
-    pub const fn clock(&self) -> &EpochClock {
-        &self.clock
-    }
-
-    #[must_use]
-    pub fn id_generator(&self) -> &Arc<dyn IdGenerator> {
-        &self.id_generator
-    }
-
-    #[must_use]
-    pub const fn strategy(&self) -> CorrelationIdStrategy {
-        self.strategy
-    }
-
-    #[must_use]
-    pub const fn http_trace(&self) -> bool {
-        self.http_trace
-    }
-
-    #[must_use]
-    pub const fn problem_policy(&self) -> &ProblemPolicy {
-        &self.problem_policy
-    }
-
-    #[must_use]
-    pub const fn diagnostic_redactor(&self) -> Option<DiagnosticRedactor> {
-        self.diagnostic_redactor
     }
 }
 
@@ -745,12 +656,11 @@ mod tests {
         let clock = EpochClock::fixed(EpochMs::from_millis(1_760_000_000_000));
         let id_gen = Arc::new(DeterministicIdGenerator::new(7));
 
-        let layer = RequestContextLayer::new(
-            RequestContextConfig::new()
-                .with_clock(clock.clone())
-                .with_id_generator(id_gen)
-                .with_http_trace(true),
-        );
+        let mut ctx_cfg = RequestContextConfig::new();
+        ctx_cfg.clock = clock.clone();
+        ctx_cfg.id_generator = id_gen;
+        ctx_cfg.http_trace = true;
+        let layer = RequestContextLayer::new(ctx_cfg);
 
         let mut svc = layer.layer(BackpressureService {
             ready: Arc::clone(&ready),
@@ -784,13 +694,12 @@ mod tests {
         // Verify Problem Details re-rendering and DiagnosticRedactor application.
         let policy =
             ProblemPolicy::new("urn:tower-test:problem:").with_fallback_5xx_title("Safe Tower 5xx");
+        let mut err_cfg = RequestContextConfig::new();
+        err_cfg.clock = clock;
+        err_cfg.problem_policy = policy;
+        err_cfg.diagnostic_redactor = Some(DiagnosticRedactor::new(redact_sql));
         let err_svc = ServiceBuilder::new()
-            .layer(RequestContextLayer::new(
-                RequestContextConfig::new()
-                    .with_clock(clock)
-                    .with_problem_policy(policy)
-                    .with_diagnostic_redactor(DiagnosticRedactor::new(redact_sql)),
-            ))
+            .layer(RequestContextLayer::new(err_cfg))
             .service_fn(|_req: Request<Full<Bytes>>| async {
                 let app_err = Arc::new(
                     ApplicationError::internal("SQL_FAIL", "postgres://secret")
@@ -857,11 +766,10 @@ mod tests {
         }
 
         let hook = Arc::new(CaptureHook::default());
+        let mut hook_cfg = RequestContextConfig::new();
+        hook_cfg.hook = Some(Arc::clone(&hook) as Arc<dyn RequestContextHook>);
         let svc = ServiceBuilder::new()
-            .layer(RequestContextLayer::new(
-                RequestContextConfig::new()
-                    .with_hook(Arc::clone(&hook) as Arc<dyn RequestContextHook>),
-            ))
+            .layer(RequestContextLayer::new(hook_cfg))
             .service_fn(|_req: Request<Full<Bytes>>| async {
                 std::future::pending::<()>().await;
                 Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))

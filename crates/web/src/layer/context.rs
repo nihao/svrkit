@@ -1,22 +1,19 @@
 //! Per-request [`RequestContext`], correlation/request ID header parsing, and response-extension
-//! diagnostic carriers ([`DiagnosticErrorExtension`], [`ProblemObservation`]).
+//! diagnostic carriers ([`ProblemObservation`]).
 
 use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
+pub use crate::protocol::problem::{
+    HEADER_CORRELATION_ID, HEADER_REQUEST_ID, PROBLEM_JSON_CONTENT_TYPE,
+};
 use crate::protocol::{ProblemPolicy, ProblemRenderOptions, TraceIds, render_problem_with_options};
 use bytes::Bytes;
 use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, header};
 use svrkit_core::{ApplicationError, DiagnosticRedactor, EpochMs, ErrorKind, IdGenerator};
 use uuid::Uuid;
 
-/// Standard correlation identifier header name.
-pub const HEADER_CORRELATION_ID: &str = "x-correlation-id";
-/// Standard external/request identifier header name.
-pub const HEADER_REQUEST_ID: &str = "x-request-id";
-/// Standard RFC 9457 Problem Details media type.
-pub const PROBLEM_JSON_CONTENT_TYPE: &str = "application/problem+json";
 /// Maximum accepted byte length for incoming request or correlation IDs.
 pub const MAX_CORRELATION_ID_LEN: usize = 128;
 /// Constant low-cardinality route label assigned to unmatched (`404`) requests.

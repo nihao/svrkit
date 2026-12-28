@@ -191,20 +191,19 @@ fn build_router(
     auth_cfg.clock = clock.clone();
     auth_cfg.problem_policy = Some(ProblemPolicy::new(PROBLEM_BASE_URI));
 
+    let mut ctx_cfg = RequestContextConfig::new();
+    ctx_cfg.clock = clock;
+    ctx_cfg.problem_policy = ProblemPolicy::new(PROBLEM_BASE_URI);
+    let mut http_policy = HttpPolicyConfig::default();
+    http_policy.idempotency_policy = Some(IdempotencyPolicy::REQUIRED_160_SAFE);
+    http_policy.request_context = Some(ctx_cfg);
+
     Router::<OrderState>::new()
         .route("/v1/orders", post(create_order))
         .with_auth(SignedTokenAuthenticator::new(codec, auth_cfg))
         .with_state(state)
-        .with_health_routes("pg-service", "0.8.0", readiness)
-        .with_http_policy(
-            HttpPolicyConfig::default()
-                .with_idempotency_policy(IdempotencyPolicy::REQUIRED_160_SAFE)
-                .with_request_context(Some(
-                    RequestContextConfig::new()
-                        .with_clock(clock)
-                        .with_problem_policy(ProblemPolicy::new(PROBLEM_BASE_URI)),
-                )),
-        )
+        .with_health_routes("pg-service", "0.9.0", readiness)
+        .with_http_policy(http_policy)
 }
 
 async fn assemble_service(
@@ -224,6 +223,8 @@ async fn assemble_service(
     apply_migrations(&pool, &schema, &service_migrations(&schema)?).await?;
 
     let wakeup = OutboxWakeup::new();
+    let mut worker_cfg = OutboxWorkerConfig::new("pg-order-worker")?;
+    worker_cfg.batch_size = 32;
     let worker = OutboxWorker::new(
         PgOutboxStore::new(pool.clone()),
         |job: OutboxJob| async move {
@@ -231,7 +232,7 @@ async fn assemble_service(
             OutboxDispatchOutcome::Ack
         },
         clock.clone(),
-        OutboxWorkerConfig::new("pg-order-worker")?.with_batch_size(32),
+        worker_cfg,
     )
     .with_wakeup(wakeup.clone());
 

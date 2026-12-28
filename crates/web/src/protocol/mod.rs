@@ -43,9 +43,10 @@ pub use origin::{
     validate_allowed_origins, validate_host_cookie_name,
 };
 pub use problem::{
-    ProblemAlias, ProblemDetails, ProblemPolicy, ProblemRenderOptions, TraceIds, http_status,
-    kind_http_status, kind_status_code, render_problem, render_problem_with_options,
-    resolve_status_code, status_code,
+    HEADER_CORRELATION_ID, HEADER_REQUEST_ID, PROBLEM_JSON_CONTENT_TYPE, ProblemAlias,
+    ProblemDetails, ProblemPolicy, ProblemRenderOptions, TraceIds, http_status, kind_http_status,
+    kind_status_code, render_problem, render_problem_with_options, resolve_status_code,
+    status_code,
 };
 pub use sse::{
     DEFAULT_MAX_SSE_EVENT_BYTES, SseDecodeError, SseDecoder, SseFrame, SseItem, encode_sse_comment,

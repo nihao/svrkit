@@ -23,7 +23,7 @@ use crate::layer::{
     ShardedGcraRateLimitLayer as RateLimitLayer, ShardedGcraRateLimiter as RateLimiter,
     StreamSubscriptionBudget, TrustedProxyPolicy, UNMATCHED_ROUTE_LABEL,
 };
-use crate::protocol::{IdempotencyMismatchPolicy, ProblemPolicy};
+use crate::protocol::IdempotencyMismatchPolicy;
 use crate::routing::health::health_router;
 use crate::routing::limits::{
     apply_body_limit_layer, apply_concurrency_budget_layer, apply_dual_concurrency_budget_layer,
@@ -33,22 +33,22 @@ use crate::routing::limits::{
 use axum::Router;
 use axum::extract::MatchedPath;
 use axum::http::StatusCode;
+use svrkit_core::IdempotencyPolicy;
 use svrkit_core::runtime::ReadinessRegistry;
-use svrkit_core::{DiagnosticRedactor, IdempotencyPolicy};
 
 /// Attaches Axum's [`MatchedPath`] route-template extractor to `config` (collapsing unmatched
 /// `404` requests to [`UNMATCHED_ROUTE_LABEL`] `"__unmatched__"` to prevent high-cardinality
 /// metric/span label explosions) and installs [`RequestContextLayer`] on `router`.
-pub fn with_request_context<S>(router: Router<S>, config: RequestContextConfig) -> Router<S>
+pub fn with_request_context<S>(router: Router<S>, mut config: RequestContextConfig) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    let config = config.with_route_extractor(|parts| {
+    config.route_extractor = Some(std::sync::Arc::new(|parts| {
         Some(parts.extensions.get::<MatchedPath>().map_or_else(
             || UNMATCHED_ROUTE_LABEL.to_owned(),
             |matched| matched.as_str().to_owned(),
         ))
-    });
+    }));
     router.layer(RequestContextLayer::new(config))
 }
 
@@ -63,24 +63,35 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default HTTP status returned on request timeout (`408 Request Timeout`).
 pub const DEFAULT_TIMEOUT_STATUS: StatusCode = StatusCode::REQUEST_TIMEOUT;
 
-/// Value-typed HTTP policy configuration applied natively to [`axum::Router`] via
+/// Flat dual-class HTTP policy configuration applied natively to [`axum::Router`] via
 /// [`RouterPolicyExt::with_http_policy`].
-///
-/// All fields are private to protect invariants and SemVer evolution.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct HttpPolicyConfig {
-    max_body_bytes: Option<usize>,
-    max_in_flight: Option<usize>,
-    max_stream_subscriptions: Option<usize>,
-    request_timeout: Option<(StatusCode, Duration)>,
-    cors: Option<CorsLayer>,
-    security_headers: Option<SecurityHeadersConfig>,
-    rate_limiter: Option<RateLimiter>,
-    idempotency_policy: Option<IdempotencyPolicy>,
-    idempotency_mismatch_policy: Option<IdempotencyMismatchPolicy>,
-    trusted_proxies: TrustedProxyPolicy,
-    problem_fallbacks: bool,
-    request_context: Option<RequestContextConfig>,
+    /// Maximum request body byte limit (`None` disables Axum's default limit).
+    pub max_body_bytes: Option<usize>,
+    /// Global short-request in-flight concurrency guardrail (`/health/*` exempt).
+    pub max_in_flight: Option<usize>,
+    /// Dedicated [`StreamSubscriptionBudget`] isolating long-lived SSE/stream endpoints.
+    pub max_stream_subscriptions: Option<usize>,
+    /// Time-to-response-headers request timeout returning RFC 9457 Problem Details.
+    pub request_timeout: Option<(StatusCode, Duration)>,
+    /// Optional global CORS layer.
+    pub cors: Option<CorsLayer>,
+    /// Optional baseline security response headers configuration.
+    pub security_headers: Option<SecurityHeadersConfig>,
+    /// Optional global bounded keyed GCRA [`RateLimiter`].
+    pub rate_limiter: Option<RateLimiter>,
+    /// Optional global [`IdempotencyPolicy`] injected into request extensions.
+    pub idempotency_policy: Option<IdempotencyPolicy>,
+    /// Optional global [`IdempotencyMismatchPolicy`] injected into request extensions.
+    pub idempotency_mismatch_policy: Option<IdempotencyMismatchPolicy>,
+    /// [`TrustedProxyPolicy`] injected for [`crate::ClientIp`] extraction (`direct` by default).
+    pub trusted_proxies: TrustedProxyPolicy,
+    /// Enables unified RFC 9457 `404`/`405` fallbacks (`true` by default).
+    pub problem_fallbacks: bool,
+    /// Optional outer [`crate::layer::RequestContextLayer`] configuration.
+    pub request_context: Option<RequestContextConfig>,
 }
 
 impl Default for HttpPolicyConfig {
@@ -126,161 +137,6 @@ impl HttpPolicyConfig {
             problem_fallbacks: false,
             request_context: None,
         }
-    }
-
-    /// Configures or disables (`None`) the maximum request body byte limit.
-    #[must_use]
-    pub const fn with_max_body_bytes(mut self, max_body_bytes: Option<usize>) -> Self {
-        self.max_body_bytes = max_body_bytes;
-        self
-    }
-
-    /// Configures or disables (`None`) the global short-request in-flight concurrency guardrail
-    /// (`/health/live` and `/health/ready` are always exempt).
-    #[must_use]
-    pub const fn with_max_in_flight(mut self, max_in_flight: Option<usize>) -> Self {
-        self.max_in_flight = max_in_flight;
-        self
-    }
-
-    /// Configures or disables (`None`) the dedicated [`StreamSubscriptionBudget`] isolating
-    /// long-lived SSE / MCP streams from short request-response endpoints.
-    #[must_use]
-    pub const fn with_max_stream_subscriptions(
-        mut self,
-        max_stream_subscriptions: Option<usize>,
-    ) -> Self {
-        self.max_stream_subscriptions = max_stream_subscriptions;
-        self
-    }
-
-    /// Configures or disables (`None`) the time-to-response-headers request timeout.
-    #[must_use]
-    pub const fn with_request_timeout(
-        mut self,
-        request_timeout: Option<(StatusCode, Duration)>,
-    ) -> Self {
-        self.request_timeout = request_timeout;
-        self
-    }
-
-    /// Configures or disables (`None`) the global CORS layer.
-    #[must_use]
-    pub fn with_cors(mut self, cors: Option<CorsLayer>) -> Self {
-        self.cors = cors;
-        self
-    }
-
-    /// Configures or disables (`None`) baseline security response headers.
-    #[must_use]
-    pub fn with_security_headers(
-        mut self,
-        security_headers: Option<SecurityHeadersConfig>,
-    ) -> Self {
-        self.security_headers = security_headers;
-        self
-    }
-
-    /// Configures a global bounded keyed token-bucket [`RateLimiter`].
-    #[must_use]
-    pub fn with_rate_limit(mut self, limiter: RateLimiter) -> Self {
-        self.rate_limiter = Some(limiter);
-        self
-    }
-
-    /// Configures a global [`IdempotencyPolicy`] injected into request extensions.
-    #[must_use]
-    pub const fn with_idempotency_policy(mut self, policy: IdempotencyPolicy) -> Self {
-        self.idempotency_policy = Some(policy);
-        self
-    }
-
-    /// Configures a global [`IdempotencyMismatchPolicy`] injected into request extensions.
-    #[must_use]
-    pub const fn with_idempotency_mismatch_policy(
-        mut self,
-        policy: IdempotencyMismatchPolicy,
-    ) -> Self {
-        self.idempotency_mismatch_policy = Some(policy);
-        self
-    }
-
-    /// Configures the [`TrustedProxyPolicy`] injected for [`crate::ClientIp`] extraction
-    /// (defaults fail-closed to [`TrustedProxyPolicy::direct`]; use
-    /// [`TrustedProxyPolicy::loopback`] for co-located reverse proxies like Caddy/Nginx).
-    #[must_use]
-    pub fn with_trusted_proxies(mut self, policy: TrustedProxyPolicy) -> Self {
-        self.trusted_proxies = policy;
-        self
-    }
-
-    /// Enables or disables unified RFC 9457 `404`/`405` fallbacks.
-    #[must_use]
-    pub const fn with_problem_fallbacks(mut self, enabled: bool) -> Self {
-        self.problem_fallbacks = enabled;
-        self
-    }
-
-    /// Configures or disables (`None`) the outer [`crate::layer::RequestContextLayer`].
-    #[must_use]
-    pub fn with_request_context(mut self, config: Option<RequestContextConfig>) -> Self {
-        self.request_context = config;
-        self
-    }
-
-    /// Enables or disables single-span `http.request` tracing on the active
-    /// [`RequestContextConfig`].
-    #[must_use]
-    pub fn with_trace(mut self, enabled: bool) -> Self {
-        let cfg = self.request_context.take().unwrap_or_default();
-        self.request_context = Some(cfg.with_http_trace(enabled));
-        self
-    }
-
-    /// Configures [`ProblemPolicy`] on the active [`RequestContextConfig`].
-    #[must_use]
-    pub fn with_problem_policy(mut self, policy: ProblemPolicy) -> Self {
-        let cfg = self.request_context.take().unwrap_or_default();
-        self.request_context = Some(cfg.with_problem_policy(policy));
-        self
-    }
-
-    /// Configures [`DiagnosticRedactor`] on the active [`RequestContextConfig`].
-    #[must_use]
-    pub fn with_diagnostic_redactor(mut self, redactor: DiagnosticRedactor) -> Self {
-        let cfg = self.request_context.take().unwrap_or_default();
-        self.request_context = Some(cfg.with_diagnostic_redactor(redactor));
-        self
-    }
-
-    #[must_use]
-    pub const fn max_body_bytes(&self) -> Option<usize> {
-        self.max_body_bytes
-    }
-
-    #[must_use]
-    pub const fn max_in_flight(&self) -> Option<usize> {
-        self.max_in_flight
-    }
-
-    #[must_use]
-    pub const fn max_stream_subscriptions(&self) -> Option<usize> {
-        self.max_stream_subscriptions
-    }
-
-    #[must_use]
-    pub const fn request_timeout(&self) -> Option<(StatusCode, Duration)> {
-        self.request_timeout
-    }
-
-    #[must_use]
-    pub const fn problem_fallbacks(&self) -> bool {
-        self.problem_fallbacks
-    }
-
-    #[must_use]
-    pub const fn trusted_proxies(&self) -> &TrustedProxyPolicy {
-        &self.trusted_proxies
     }
 }
 
@@ -489,11 +345,15 @@ mod tests {
         let registry = ReadinessRegistry::new(lifecycle.signal());
         let _ = registry.refresh_all().await;
 
+        let http_policy = HttpPolicyConfig {
+            max_body_bytes: Some(8),
+            ..HttpPolicyConfig::default()
+        };
         let app = Router::new()
             .route("/ping", get(|| async { "pong" }))
             .route("/echo", post(|body: String| async move { body }))
-            .with_health_routes("demo-api", "0.7.0", &registry)
-            .with_http_policy(HttpPolicyConfig::default().with_max_body_bytes(Some(8)));
+            .with_health_routes("demo-api", "0.9.0", &registry)
+            .with_http_policy(http_policy);
 
         let live = app
             .clone()

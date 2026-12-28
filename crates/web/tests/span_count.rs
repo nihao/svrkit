@@ -130,9 +130,13 @@ async fn router_policy_ext_emits_at_most_one_http_request_span_and_propagates_to
     assert_eq!(c.http_request_spans.load(Ordering::SeqCst), 0);
 
     // 3. Disabling trace via with_trace(false) emits 0 spans.
+    let mut no_trace = HttpPolicyConfig::default();
+    if let Some(ctx) = no_trace.request_context.as_mut() {
+        ctx.http_trace = false;
+    }
     let app_no_trace = Router::new()
         .route("/ping", get(|| async { "pong" }))
-        .with_http_policy(HttpPolicyConfig::default().with_trace(false));
+        .with_http_policy(no_trace);
     c.http_request_spans.store(0, Ordering::SeqCst);
     let r = app_no_trace
         .oneshot(Request::builder().uri("/ping").body(Body::empty())?)
@@ -149,7 +153,7 @@ async fn router_policy_ext_emits_at_most_one_http_request_span_and_propagates_to
             get(move || {
                 let done_tx = Arc::clone(&done_tx);
                 async move {
-                    spawn_sse_response(SseConfig::with_capacity(2), move |tx, _cancel| async move {
+                    spawn_sse_response(SseConfig::new(2), move |tx, _cancel| async move {
                         tracing::info!(target: "sse_probe", "producer running");
                         if let Ok(mut slot) = done_tx.lock()
                             && let Some(ch) = slot.take()
@@ -161,7 +165,11 @@ async fn router_policy_ext_emits_at_most_one_http_request_span_and_propagates_to
                 }
             }),
         )
-        .with_request_context(RequestContextConfig::new().with_http_trace(true));
+        .with_request_context({
+            let mut ctx = RequestContextConfig::new();
+            ctx.http_trace = true;
+            ctx
+        });
 
     c.http_request_spans.store(0, Ordering::SeqCst);
     let resp = app_sse

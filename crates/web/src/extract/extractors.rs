@@ -446,9 +446,13 @@ mod tests {
         let handler = get(|ClientIp(ip): ClientIp| async move { ip.to_string() });
 
         // 1. Default HttpPolicyConfig uses TrustedProxyPolicy::direct() -> ignores X-Forwarded-For!
+        let mut no_trace = HttpPolicyConfig::default();
+        if let Some(ctx) = no_trace.request_context.as_mut() {
+            ctx.http_trace = false;
+        }
         let direct_app = Router::new()
             .route("/ip", handler.clone())
-            .with_http_policy(HttpPolicyConfig::default().with_trace(false));
+            .with_http_policy(no_trace.clone());
 
         let mut req = Request::builder()
             .uri("/ip")
@@ -461,11 +465,11 @@ mod tests {
         assert_eq!(to_bytes(resp.into_body(), 64).await?.as_ref(), b"127.0.0.1");
 
         // 2. Opt-in TrustedProxyPolicy::loopback() trusts 127.0.0.1 and reads rightmost XFF!
-        let loopback_app = Router::new().route("/ip", handler).with_http_policy(
-            HttpPolicyConfig::default()
-                .with_trace(false)
-                .with_trusted_proxies(TrustedProxyPolicy::loopback()),
-        );
+        let mut loopback_policy = no_trace;
+        loopback_policy.trusted_proxies = TrustedProxyPolicy::loopback();
+        let loopback_app = Router::new()
+            .route("/ip", handler)
+            .with_http_policy(loopback_policy);
 
         let mut req2 = Request::builder()
             .uri("/ip")
@@ -526,12 +530,15 @@ mod tests {
                 "/echo",
                 post(|Json(item): Json<CreateItem>| async move { Json(item) }),
             )
-            .with_http_policy(
-                HttpPolicyConfig::default()
-                    .with_trace(false)
-                    .with_idempotency_policy(IdempotencyPolicy::REQUIRED_160_SAFE)
-                    .with_idempotency_mismatch_policy(IdempotencyMismatchPolicy::Rejected422),
-            );
+            .with_http_policy({
+                let mut p = HttpPolicyConfig::default();
+                if let Some(ctx) = p.request_context.as_mut() {
+                    ctx.http_trace = false;
+                }
+                p.idempotency_policy = Some(IdempotencyPolicy::REQUIRED_160_SAFE);
+                p.idempotency_mismatch_policy = Some(IdempotencyMismatchPolicy::Rejected422);
+                p
+            });
 
         // Missing required Idempotency-Key -> 400
         let missing_key = app

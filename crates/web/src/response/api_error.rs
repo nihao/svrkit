@@ -3,8 +3,8 @@
 //!
 //! [`ApiError::into_response`] immediately renders a fail-closed default RFC 9457
 //! `application/problem+json` response (safe even on a bare `axum::Router` without outer
-//! middleware!) and attaches both `Arc<dyn SafeDiagnosticError>` and
-//! [`crate::layer::DiagnosticErrorExtension`] into `Response::extensions_mut()` so outer
+//! middleware!) and attaches both `Arc<dyn SafeDiagnosticError>` and an internal
+//! diagnostic extension into `Response::extensions_mut()` so outer
 //! [`crate::layer::RequestContextLayer`] logs `5xx` diagnostics once with redaction and
 //! re-renders Problem Details according to the configured [`ProblemPolicy`] and `correlationId`.
 
@@ -48,8 +48,8 @@ struct ApiErrorInner {
 /// Axum HTTP error responder wrapping [`svrkit_core::ApplicationError`] (orphan-rule local newtype).
 ///
 /// Renders fail-closed RFC 9457 `application/problem+json` immediately via
-/// [`crate::protocol::render_problem_with_options`], and attaches `Arc<dyn SafeDiagnosticError>`,
-/// [`DiagnosticErrorExtension`], and [`ProblemObservation`] into response extensions so outer
+/// [`crate::protocol::render_problem_with_options`], and attaches `Arc<dyn SafeDiagnosticError>`
+/// and [`ProblemObservation`] into response extensions so outer
 /// [`RequestContextLayer`] can log `5xx` once and re-render with application [`ProblemPolicy`]
 /// and request `correlationId`.
 ///
@@ -421,23 +421,19 @@ impl ProblemPolicyLayer {
     /// Creates a new [`ProblemPolicyLayer`] with `policy`.
     #[must_use]
     pub fn new(policy: ProblemPolicy) -> Self {
+        let mut cfg = RequestContextConfig::new();
+        cfg.problem_policy = policy;
+        cfg.http_trace = false;
         Self {
-            inner: RequestContextLayer::new(
-                RequestContextConfig::new()
-                    .with_problem_policy(policy)
-                    .with_http_trace(false),
-            ),
+            inner: RequestContextLayer::new(cfg),
         }
     }
 
     /// Attaches a [`DiagnosticRedactor`] for safe server error diagnostics.
     #[must_use]
     pub fn with_redactor(self, redactor: DiagnosticRedactor) -> Self {
-        let cfg = self
-            .inner
-            .config()
-            .clone()
-            .with_diagnostic_redactor(redactor);
+        let mut cfg = self.inner.config().clone();
+        cfg.diagnostic_redactor = Some(redactor);
         Self {
             inner: RequestContextLayer::new(cfg),
         }

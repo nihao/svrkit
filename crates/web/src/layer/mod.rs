@@ -24,11 +24,11 @@ pub use context::{
 };
 pub use cors::{CorsConfigError, CorsPolicy};
 pub use csrf::{
-    CsrfEnforcementMode, CsrfGuardConfigError, CsrfOriginGuardConfig, CsrfOriginGuardLayer,
-    CsrfOriginGuardService, DEFAULT_CSRF_HEADER, NoopSecurityAuditSink, OriginGuardConfig,
-    OriginGuardLayer, OriginGuardService, SecurityAuditEvent, SecurityAuditKind, SecurityAuditSink,
-    TracingSecurityAuditSink, emit_security_audit, verify_origin_and_csrf_headers,
-    verify_unsafe_origin_headers,
+    CsrfEnforcementMode, CsrfGuardPolicyError, CsrfOriginGuardLayer, CsrfOriginGuardPolicy,
+    CsrfOriginGuardService, DEFAULT_CSRF_HEADER, NoopSecurityAuditSink, OriginGuardLayer,
+    OriginGuardPolicy, OriginGuardService, SecurityAuditEvent, SecurityAuditKind,
+    SecurityAuditSink, TracingSecurityAuditSink, emit_security_audit,
+    verify_origin_and_csrf_headers, verify_unsafe_origin_headers,
 };
 pub use layers::{
     CorsLayer, HstsConfig, RequestBodyLimitLayer, SecurityHeadersConfig, SecurityHeadersLayer,
@@ -40,11 +40,12 @@ pub use metrics::{
 };
 pub use rate_limit::{
     CidrParseError, CidrRange, DEFAULT_RATE_LIMIT_MAX_KEYS, ManualMonotonicClock, MonotonicClock,
-    PeerIp, RATE_LIMIT_SHARDS, RateLimitConfig, RateLimitConfigError, RateLimitDecision,
-    RateLimitKeyExtractor, ShardedGcraRateLimitFuture, ShardedGcraRateLimitLayer,
+    PeerIp, RATE_LIMIT_SHARDS, RateLimitDecision, RateLimitKeyExtractor, RateLimitPolicy,
+    RateLimitPolicyError, ShardedGcraRateLimitFuture, ShardedGcraRateLimitLayer,
     ShardedGcraRateLimitService, ShardedGcraRateLimiter, SystemMonotonicClock, TrustedProxyPolicy,
 };
 pub use request_context::{
-    RequestCompletion, RequestContextConfig, RequestContextFuture, RequestContextHook,
-    RequestContextLayer, RequestContextService, RequestOutcome, ResponseMetaSlot,
+    ContextEnricher, RequestCompletion, RequestContextConfig, RequestContextFuture,
+    RequestContextHook, RequestContextLayer, RequestContextService, RequestOutcome,
+    ResponseMetaSlot, RouteExtractor,
 };

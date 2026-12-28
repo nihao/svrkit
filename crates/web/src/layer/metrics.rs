@@ -70,7 +70,7 @@ impl HttpMetricsSnapshot {
 
 /// Lock-free atomic HTTP telemetry collector recording status classes, end-of-body latency
 /// distribution, client disconnect / dropped request counts, and bounded per-route business
-/// metrics via [`ObservationHook`].
+/// metrics via [`crate::layer::RequestContextHook`].
 ///
 /// - Unmatched (`404`) routes without a matched template collapse to [`UNMATCHED_ROUTE_LABEL`]
 ///   (`"__unmatched__"`).

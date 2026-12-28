@@ -28,22 +28,22 @@ pub const DEFAULT_MAX_WEBHOOK_BODY_BYTES: usize = 256 * 1024;
 
 /// Configuration attached to webhook routes by [`WebhookVerifyLayer`].
 #[derive(Clone)]
-pub struct WebhookVerifyConfig {
+pub struct WebhookVerifyPolicy {
     verifier: Arc<dyn WebhookVerifier>,
     clock: EpochClock,
     max_body_bytes: usize,
 }
 
-impl fmt::Debug for WebhookVerifyConfig {
+impl fmt::Debug for WebhookVerifyPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WebhookVerifyConfig")
+        f.debug_struct("WebhookVerifyPolicy")
             .field("provider", &self.verifier.provider_name())
             .field("max_body_bytes", &self.max_body_bytes)
             .finish()
     }
 }
 
-impl WebhookVerifyConfig {
+impl WebhookVerifyPolicy {
     /// Creates a webhook verification configuration using the system clock and
     /// [`DEFAULT_MAX_WEBHOOK_BODY_BYTES`].
     #[must_use]
@@ -80,15 +80,15 @@ impl WebhookVerifyConfig {
     }
 }
 
-/// Tower layer attaching [`WebhookVerifyConfig`] to request extensions for [`VerifiedWebhook`].
+/// Tower layer attaching [`WebhookVerifyPolicy`] to request extensions for [`VerifiedWebhook`].
 #[derive(Debug, Clone)]
 pub struct WebhookVerifyLayer {
-    config: WebhookVerifyConfig,
+    config: WebhookVerifyPolicy,
 }
 
 impl WebhookVerifyLayer {
     #[must_use]
-    pub const fn new(config: WebhookVerifyConfig) -> Self {
+    pub const fn new(config: WebhookVerifyPolicy) -> Self {
         Self { config }
     }
 }
@@ -108,7 +108,7 @@ impl<S> Layer<S> for WebhookVerifyLayer {
 #[derive(Debug, Clone)]
 pub struct WebhookVerifyService<S> {
     inner: S,
-    config: WebhookVerifyConfig,
+    config: WebhookVerifyPolicy,
 }
 
 impl<S, ReqBody> Service<axum::http::Request<ReqBody>> for WebhookVerifyService<S>
@@ -180,7 +180,7 @@ impl<S: Send + Sync> FromRequest<S> for VerifiedWebhook {
 
     async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
         let (parts, body) = req.into_parts();
-        let Some(config) = parts.extensions.get::<WebhookVerifyConfig>().cloned() else {
+        let Some(config) = parts.extensions.get::<WebhookVerifyPolicy>().cloned() else {
             return Err(ApiError::new(ApplicationError::internal(
                 "WEBHOOK_VERIFIER_UNCONFIGURED",
                 "Webhook verifier is not configured for this route",
@@ -314,7 +314,7 @@ mod tests {
                 .with_replay_window(ReplayWindow::from_secs(60)),
         );
         let clock = EpochClock::fixed(svrkit_core::EpochMs::from_millis(1_700_000_010_000));
-        let cfg = WebhookVerifyConfig::new(verifier)
+        let cfg = WebhookVerifyPolicy::new(verifier)
             .with_clock(clock.clone())
             .with_max_body_bytes(64);
 

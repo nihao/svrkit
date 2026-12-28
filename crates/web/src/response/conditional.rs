@@ -27,8 +27,7 @@ pub fn project_idempotent_execution<R>(
     }
 }
 
-/// Header echoed when a response is replayed from an idempotency store.
-pub const HEADER_IDEMPOTENCY_REPLAYED: &str = "idempotency-replayed";
+pub use crate::protocol::idempotency::HEADER_IDEMPOTENCY_REPLAYED;
 
 /// Default `Cache-Control` for immutable public content-addressed representations (when no
 /// `Cookie` or `Authorization` request header is present).

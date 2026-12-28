@@ -14,7 +14,6 @@ use serde_json::Value;
 use svrkit_core::runtime::{
     CancellationToken, ReadinessCode, ReadinessRegistry, TaskSupervisionError, TaskSupervisor,
 };
-use svrkit_web::layer::RequestContextConfig;
 use svrkit_web::protocol::SseFrame;
 use svrkit_web::response::{
     SequencedSseHub, SseConfig, spawn_sequenced_sse_response, spawn_sse_response,
@@ -93,7 +92,8 @@ async fn active_direct_sse_drains_cleanly_via_before_drain_without_drain_timeout
                             let shutdown = sse_shutdown_for_route.clone();
                             let exited = Arc::clone(&producer_exited_route);
                             async move {
-                                let cfg = SseConfig::with_capacity(8).with_shutdown(shutdown);
+                                let mut cfg = SseConfig::new(8);
+                                cfg.shutdown = Some(shutdown);
                                 spawn_sse_response(cfg, move |tx, cancel| async move {
                                     let _ = tx.send(SseFrame::event("ready", "connected")).await;
                                     cancel.cancelled().await;
@@ -171,7 +171,7 @@ async fn active_sequenced_sse_hub_drains_cleanly_via_before_drain_and_times_out_
                         get(move || {
                             let hub = hub_route.clone();
                             async move {
-                                let cfg = SseConfig::with_capacity(8);
+                                let cfg = SseConfig::new(8);
                                 let sub = hub.subscribe(None, &cfg);
                                 spawn_sequenced_sse_response(cfg, sub)
                             }
@@ -239,7 +239,7 @@ async fn active_sequenced_sse_hub_drains_cleanly_via_before_drain_and_times_out_
                         get(move || {
                             let hub = hub2_route.clone();
                             async move {
-                                let cfg = SseConfig::with_capacity(4);
+                                let cfg = SseConfig::new(4);
                                 let sub = hub.subscribe(None, &cfg);
                                 spawn_sequenced_sse_response(cfg, sub)
                             }
@@ -368,7 +368,8 @@ async fn dual_phase_hooks_preserve_order_single_execution_and_immediate_not_read
                             let cancel_tok = sse_cancel_route.clone();
                             let events_sse = Arc::clone(&events_sse);
                             async move {
-                                let cfg = SseConfig::with_capacity(4).with_shutdown(cancel_tok);
+                                let mut cfg = SseConfig::new(4);
+                                cfg.shutdown = Some(cancel_tok);
                                 spawn_sse_response(cfg, move |tx, cancel| async move {
                                     let _ = tx.send(SseFrame::data("live")).await;
                                     cancel.cancelled().await;
@@ -649,7 +650,8 @@ async fn critical_task_panic_and_error_trigger_immediate_shutdown_drain_sse_and_
                         get(move || {
                             let cancel_tok = sse_cancel_route.clone();
                             async move {
-                                let cfg = SseConfig::with_capacity(4).with_shutdown(cancel_tok);
+                                let mut cfg = SseConfig::new(4);
+                                cfg.shutdown = Some(cancel_tok);
                                 spawn_sse_response(cfg, |tx, cancel| async move {
                                     let _ = tx.send(SseFrame::data("hello")).await;
                                     cancel.cancelled().await;
@@ -794,10 +796,7 @@ async fn real_loopback_health_routes_use_startup_context_readiness_with_auto_ref
 
                     let router = HealthRoutes::new("orders-api", "2.4.1", ctx.readiness)
                         .into_router()
-                        .with_http_policy(
-                            HttpPolicyConfig::default()
-                                .with_request_context(Some(RequestContextConfig::new())),
-                        );
+                        .with_http_policy(HttpPolicyConfig::default());
                     Ok::<_, String>(ServerParts::from_router(router, ctx.lifecycle))
                 },
             )
@@ -939,7 +938,8 @@ async fn slow_in_flight_periodic_probe_and_long_worker_do_not_block_shutdown_or_
                             get(move || {
                                 let cancel_tok = sse_cancel_route.clone();
                                 async move {
-                                    let cfg = SseConfig::with_capacity(4).with_shutdown(cancel_tok);
+                                    let mut cfg = SseConfig::new(4);
+                                    cfg.shutdown = Some(cancel_tok);
                                     spawn_sse_response(cfg, |tx, cancel| async move {
                                         let _ = tx.send(SseFrame::data("open")).await;
                                         cancel.cancelled().await;

@@ -636,7 +636,13 @@ mod tests {
                 ),
             )
             .with_auth(auth)
-            .with_http_policy(HttpPolicyConfig::default().with_trace(false));
+            .with_http_policy({
+                let mut hp = HttpPolicyConfig::default();
+                if let Some(ctx) = hp.request_context.as_mut() {
+                    ctx.http_trace = false;
+                }
+                hp
+            });
 
         let unauth = app
             .clone()

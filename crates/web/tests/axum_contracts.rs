@@ -28,11 +28,11 @@ use svrkit_web::extract::{
     ParsedJson, Path, PreconditionHeaders, Query, RequiredIdempotencyKey,
 };
 use svrkit_web::layer::{
-    ConcurrencyBudget, CorsPolicy, CsrfEnforcementMode, CsrfOriginGuardConfig,
-    CsrfOriginGuardLayer, HEADER_CORRELATION_ID, HEADER_REQUEST_ID, HttpMetricsCollector,
-    OriginGuardConfig, OriginGuardLayer, ProblemObservation, RateLimitConfig,
-    RateLimitKeyExtractor, RequestCompletion, RequestContext, RequestContextConfig,
-    RequestContextHook, ResponseMetaSlot, SecurityAuditEvent, SecurityAuditKind, SecurityAuditSink,
+    ConcurrencyBudget, CorsPolicy, CsrfEnforcementMode, CsrfOriginGuardLayer,
+    CsrfOriginGuardPolicy, HEADER_CORRELATION_ID, HEADER_REQUEST_ID, HttpMetricsCollector,
+    OriginGuardLayer, OriginGuardPolicy, ProblemObservation, RateLimitKeyExtractor,
+    RateLimitPolicy, RequestCompletion, RequestContext, RequestContextConfig, RequestContextHook,
+    ResponseMetaSlot, SecurityAuditEvent, SecurityAuditKind, SecurityAuditSink,
     SecurityHeadersConfig, ShardedGcraRateLimiter as RateLimiter, UNMATCHED_ROUTE_LABEL,
 };
 use svrkit_web::protocol::{
@@ -168,16 +168,16 @@ async fn extractors_parsed_json_and_problem_policy_preserve_exact_http_semantics
                 ))
             }),
         )
-        .with_http_policy(
-            HttpPolicyConfig::default()
-                .with_max_body_bytes(Some(128))
-                .with_request_context(Some(
-                    RequestContextConfig::new()
-                        .with_problem_policy(policy)
-                        .with_diagnostic_redactor(DiagnosticRedactor::new(redact_secret))
-                        .with_hook(Arc::clone(&hook) as Arc<dyn RequestContextHook>),
-                )),
-        );
+        .with_http_policy({
+            let mut ctx = RequestContextConfig::new();
+            ctx.problem_policy = policy;
+            ctx.diagnostic_redactor = Some(DiagnosticRedactor::new(redact_secret));
+            ctx.hook = Some(Arc::clone(&hook) as Arc<dyn RequestContextHook>);
+            let mut hp = HttpPolicyConfig::default();
+            hp.max_body_bytes = Some(128);
+            hp.request_context = Some(ctx);
+            hp
+        });
 
     // 415 missing content type
     let r415 = app
@@ -314,7 +314,13 @@ async fn preconditions_and_policy_idempotency_extractors_work_without_task_local
         .layer(IdempotencyMismatchPolicyLayer::new(
             IdempotencyMismatchPolicy::Rejected422,
         ))
-        .with_http_policy(HttpPolicyConfig::default().with_trace(false));
+        .with_http_policy({
+            let mut hp = HttpPolicyConfig::default();
+            if let Some(ctx) = hp.request_context.as_mut() {
+                ctx.http_trace = false;
+            }
+            hp
+        });
 
     let missing_pre = app
         .clone()
@@ -382,7 +388,7 @@ async fn rate_limiter_cors_security_headers_and_metrics_work_end_to_end()
 -> Result<(), Box<dyn std::error::Error>> {
     let metrics = Arc::new(HttpMetricsCollector::new());
     let limiter = RateLimiter::new(
-        RateLimitConfig::from_emission_interval(
+        RateLimitPolicy::from_emission_interval(
             Duration::from_secs(100),
             NonZeroU32::new(1).ok_or("nonzero")?,
         )?,
@@ -392,17 +398,17 @@ async fn rate_limiter_cors_security_headers_and_metrics_work_end_to_end()
 
     let app = Router::new()
         .route("/rpc", post(|| async { "ok" }))
-        .with_http_policy(
-            HttpPolicyConfig::default()
-                .with_cors(Some(cors))
-                .with_rate_limit(limiter)
-                .with_security_headers(Some(SecurityHeadersConfig::default()))
-                .with_request_context(Some(
-                    RequestContextConfig::new()
-                        .with_http_trace(false)
-                        .with_hook(Arc::clone(&metrics) as Arc<dyn RequestContextHook>),
-                )),
-        );
+        .with_http_policy({
+            let mut ctx = RequestContextConfig::new();
+            ctx.http_trace = false;
+            ctx.hook = Some(Arc::clone(&metrics) as Arc<dyn RequestContextHook>);
+            let mut hp = HttpPolicyConfig::default();
+            hp.cors = Some(cors);
+            hp.rate_limiter = Some(limiter);
+            hp.security_headers = Some(SecurityHeadersConfig::default());
+            hp.request_context = Some(ctx);
+            hp
+        });
 
     let r1 = app
         .clone()
@@ -488,7 +494,13 @@ async fn conditional_immutable_cookie_and_attachment_routes_work()
                 )
             }),
         )
-        .with_http_policy(HttpPolicyConfig::default().with_trace(false));
+        .with_http_policy({
+            let mut hp = HttpPolicyConfig::default();
+            if let Some(ctx) = hp.request_context.as_mut() {
+                ctx.http_trace = false;
+            }
+            hp
+        });
 
     let r304 = app
         .clone()
@@ -540,7 +552,7 @@ async fn security_origin_csrf_and_audit_sink_propagate_correlation_from_extensio
     let audit = Arc::new(AuditCollector::default());
     let csrf_policy = CsrfPolicy::hmac_sha256("demo-csrf-domain", vec![0x42_u8; 32])?;
 
-    let csrf_cfg = CsrfOriginGuardConfig::new(
+    let csrf_cfg = CsrfOriginGuardPolicy::new(
         &["https://app.example"],
         OriginTlsPolicy::RequireHttps,
         "__Host-sid",
@@ -550,7 +562,7 @@ async fn security_origin_csrf_and_audit_sink_propagate_correlation_from_extensio
     .with_audit_sink(Arc::clone(&audit) as Arc<dyn SecurityAuditSink>);
 
     let origin_cfg =
-        OriginGuardConfig::new(&["https://app.example"], OriginTlsPolicy::RequireHttps)?
+        OriginGuardPolicy::new(&["https://app.example"], OriginTlsPolicy::RequireHttps)?
             .with_audit_sink(Arc::clone(&audit) as Arc<dyn SecurityAuditSink>);
 
     let app = with_request_context(
@@ -568,7 +580,11 @@ async fn security_origin_csrf_and_audit_sink_propagate_correlation_from_extensio
                     )
                     .layer(OriginGuardLayer::new(origin_cfg)),
             ),
-        RequestContextConfig::new().with_http_trace(false),
+        {
+            let mut ctx = RequestContextConfig::new();
+            ctx.http_trace = false;
+            ctx
+        },
     );
 
     // Rejected CSRF records correlation_id from RequestContext extension (zero task_local!).
@@ -702,18 +718,21 @@ async fn streaming_body_holds_concurrency_slot_until_eof_or_drop()
             get(move |Extension(_ctx): Extension<RequestContext>| {
                 let c = Arc::clone(&counter_clone);
                 async move {
-                    spawn_sse_response(
-                        SseConfig::with_capacity(1).with_backpressure(SseBackpressure::DropNewest),
-                        move |tx, cancel| async move {
-                            let _ = tx.send(SseFrame::data("one")).await;
-                            c.fetch_add(1, Ordering::SeqCst);
-                            cancel.cancelled().await;
-                        },
-                    )
+                    let mut sse_cfg = SseConfig::new(1);
+                    sse_cfg.backpressure = SseBackpressure::DropNewest;
+                    spawn_sse_response(sse_cfg, move |tx, cancel| async move {
+                        let _ = tx.send(SseFrame::data("one")).await;
+                        c.fetch_add(1, Ordering::SeqCst);
+                        cancel.cancelled().await;
+                    })
                 }
             }),
         )
-        .with_request_context(RequestContextConfig::new().with_http_trace(false));
+        .with_request_context({
+            let mut ctx = RequestContextConfig::new();
+            ctx.http_trace = false;
+            ctx
+        });
 
     let sse_resp = sse_app
         .oneshot(Request::builder().uri("/sse").body(Body::empty())?)
@@ -746,7 +765,7 @@ async fn dual_budget_metrics_guard_unmatched_collapse_and_end_of_body_latency()
         .route(
             "/events",
             get(|| async {
-                spawn_sse_response(SseConfig::with_capacity(2), |tx, cancel| async move {
+                spawn_sse_response(SseConfig::new(2), |tx, cancel| async move {
                     let _ = tx.send(SseFrame::data("hello")).await;
                     tokio::time::sleep(Duration::from_millis(35)).await;
                     let _ = tx.send(SseFrame::data("done")).await;
@@ -754,17 +773,17 @@ async fn dual_budget_metrics_guard_unmatched_collapse_and_end_of_body_latency()
                 })
             }),
         )
-        .with_health_routes("stage2a-test", "0.7.0", &readiness)
-        .with_http_policy(
-            HttpPolicyConfig::default()
-                .with_max_in_flight(Some(1))
-                .with_max_stream_subscriptions(Some(1))
-                .with_request_context(Some(
-                    RequestContextConfig::new()
-                        .with_http_trace(false)
-                        .with_hook(Arc::clone(&metrics) as Arc<dyn RequestContextHook>),
-                )),
-        );
+        .with_health_routes("stage2a-test", "0.9.0", &readiness)
+        .with_http_policy({
+            let mut ctx = RequestContextConfig::new();
+            ctx.http_trace = false;
+            ctx.hook = Some(Arc::clone(&metrics) as Arc<dyn RequestContextHook>);
+            let mut hp = HttpPolicyConfig::default();
+            hp.max_in_flight = Some(1);
+            hp.max_stream_subscriptions = Some(1);
+            hp.request_context = Some(ctx);
+            hp
+        });
 
     // 1. Saturate stream budget (1/1) with an active SSE stream.
     let sse_resp = app

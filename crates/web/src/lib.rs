@@ -19,13 +19,13 @@ pub use extract::{
     AuthClaims, AuthLayer, AuthService, Authenticator, BearerAuth, ClientIp, CursorQuery,
     CursorRequest, Idempotent, Json, NumberedQuery, NumberedRequest, OptionalAuthClaims,
     OptionalClientIp, OptionalIdempotencyKey, ParsedJson, Path, PreconditionHeaders, Query,
-    RequiredIdempotencyKey, TrustedProxyPolicyLayer, VerifiedWebhook, WebhookVerifyConfig,
-    WebhookVerifyLayer,
+    RequiredIdempotencyKey, TrustedProxyPolicyLayer, VerifiedWebhook, WebhookVerifyLayer,
+    WebhookVerifyPolicy,
 };
 pub use layer::{
-    ConcurrencyLimitBodyLayer, CorsLayer, CorsPolicy, CsrfOriginGuardConfig, CsrfOriginGuardLayer,
-    HttpMetricsCollector, OriginGuardConfig, OriginGuardLayer, RateLimitConfig,
-    RateLimitKeyExtractor, RequestBodyLimitLayer, RequestContext, RequestContextConfig,
+    ConcurrencyLimitBodyLayer, CorsLayer, CorsPolicy, CsrfOriginGuardLayer, CsrfOriginGuardPolicy,
+    HttpMetricsCollector, OriginGuardLayer, OriginGuardPolicy, RateLimitKeyExtractor,
+    RateLimitPolicy, RequestBodyLimitLayer, RequestContext, RequestContextConfig,
     RequestContextHook, RequestContextLayer, SecurityHeadersConfig, SecurityHeadersLayer,
     ShardedGcraRateLimitLayer, ShardedGcraRateLimiter, TrustedProxyPolicy,
 };

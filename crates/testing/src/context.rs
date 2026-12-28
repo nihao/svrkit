@@ -202,16 +202,19 @@ impl TestContext {
     /// [`HttpMetricsCollector`] hook.
     #[must_use]
     pub fn observation_config(&self) -> RequestContextConfig {
-        RequestContextConfig::new()
-            .with_clock(self.clock.clone())
-            .with_hook(Arc::clone(&self.metrics) as Arc<dyn RequestContextHook>)
+        let mut cfg = RequestContextConfig::new();
+        cfg.clock = self.clock.clone();
+        cfg.hook = Some(Arc::clone(&self.metrics) as Arc<dyn RequestContextHook>);
+        cfg
     }
 
     /// Builds an [`HttpPolicyConfig`] pre-configured with [`TestContext::observation_config`],
     /// guaranteeing a single observation layer.
     #[must_use]
     pub fn http_policy(&self) -> HttpPolicyConfig {
-        HttpPolicyConfig::default().with_request_context(Some(self.observation_config()))
+        let mut policy = HttpPolicyConfig::default();
+        policy.request_context = Some(self.observation_config());
+        policy
     }
 
     /// Builds a stateful application using `build(&ctx, Router::new()) -> (state, router)`,
@@ -286,9 +289,8 @@ impl TestContext {
     pub async fn open_in_memory_db(
         &self,
     ) -> Result<svrkit_db::sqlite::SqlitePoolHandle, svrkit_db::sqlite::SqliteError> {
-        svrkit_db::sqlite::SqlitePoolHandle::connect(
-            svrkit_db::sqlite::SqlitePoolConfig::in_memory().with_clock(self.clock.clone()),
-        )
-        .await
+        let mut cfg = svrkit_db::sqlite::SqlitePoolConfig::in_memory();
+        cfg.clock = self.clock.clone();
+        svrkit_db::sqlite::SqlitePoolHandle::connect(cfg).await
     }
 }
