@@ -4,7 +4,7 @@ use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::crypto::sha256_hex;
+use crate::crypto::{Sha256Writer, hex_lower};
 
 /// Wrapper that serializes any [`serde_json::Value`] with recursively lexicographically sorted
 /// object keys, even when Cargo feature unification enables `serde_json/preserve_order`.
@@ -58,10 +58,34 @@ pub fn to_canonical_json_pretty(value: &Value) -> Result<String, serde_json::Err
     serde_json::to_string_pretty(&CanonicalJson(value))
 }
 
-/// Computes the deterministic lowercase SHA-256 hex digest of `value`'s compact canonical JSON.
+/// Computes the deterministic raw 32-byte SHA-256 digest of `value`'s compact canonical JSON,
+/// streaming directly into SHA-256 without allocating an intermediate JSON string.
+pub fn canonical_json_sha256_bytes(value: &Value) -> Result<[u8; 32], serde_json::Error> {
+    let mut writer = Sha256Writer::new();
+    serde_json::to_writer(&mut writer, &CanonicalJson(value))?;
+    Ok(writer.finalize_bytes())
+}
+
+/// Computes the deterministic lowercase SHA-256 hex digest of `value`'s compact canonical JSON,
+/// streaming directly into SHA-256 without allocating an intermediate JSON string.
 pub fn canonical_json_sha256(value: &Value) -> Result<String, serde_json::Error> {
-    let canonical = to_canonical_json(value)?;
-    Ok(sha256_hex(canonical.as_bytes()))
+    canonical_json_sha256_bytes(value).map(|bytes| hex_lower(&bytes))
+}
+
+/// Computes the deterministic raw 32-byte SHA-256 digest of any `Serialize` value's compact
+/// canonical JSON with recursively lexicographically sorted object keys (immune to `HashMap`
+/// iteration randomness, struct field declaration order, and `serde_json/preserve_order`).
+pub fn canonical_serialize_sha256_bytes<T: Serialize>(
+    value: &T,
+) -> Result<[u8; 32], serde_json::Error> {
+    let json_value = serde_json::to_value(value)?;
+    canonical_json_sha256_bytes(&json_value)
+}
+
+/// Computes the deterministic 64-character lowercase SHA-256 hex digest of any `Serialize`
+/// value's compact canonical JSON with recursively lexicographically sorted object keys.
+pub fn canonical_serialize_sha256<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
+    canonical_serialize_sha256_bytes(value).map(|bytes| hex_lower(&bytes))
 }
 
 /// Rebuilds `value` with every nested JSON object inserted in sorted key order.
@@ -85,7 +109,25 @@ pub fn canonicalize_value(value: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use crate::crypto::sha256;
+
     use super::*;
+
+    #[derive(Serialize)]
+    struct FieldOrderZFirst {
+        z: u32,
+        a: u32,
+        nested: HashMap<String, i32>,
+    }
+
+    #[derive(Serialize)]
+    struct FieldOrderAFirst {
+        a: u32,
+        nested: HashMap<String, i32>,
+        z: u32,
+    }
 
     #[test]
     fn canonical_json_sorts_nested_keys_and_hashes_deterministically() {
@@ -118,8 +160,44 @@ mod tests {
             canonical_json_sha256(&vb).unwrap()
         );
         assert_eq!(
+            canonical_json_sha256_bytes(&va).unwrap(),
+            sha256(to_canonical_json(&va).unwrap().as_bytes())
+        );
+        assert_eq!(
             to_canonical_json(&canonicalize_value(&va)).unwrap(),
             to_canonical_json(&vb).unwrap()
+        );
+    }
+
+    #[test]
+    fn canonical_serialize_sha256_is_invariant_across_hashmap_and_field_order() {
+        let mut map_a = HashMap::new();
+        let mut map_b = HashMap::new();
+        for i in 0..32_i32 {
+            map_a.insert(format!("k{i:02}"), i);
+        }
+        for i in (0..32_i32).rev() {
+            map_b.insert(format!("k{i:02}"), i);
+        }
+
+        let z_first = FieldOrderZFirst {
+            z: 9,
+            a: 1,
+            nested: map_a,
+        };
+        let a_first = FieldOrderAFirst {
+            a: 1,
+            nested: map_b,
+            z: 9,
+        };
+
+        assert_eq!(
+            canonical_serialize_sha256(&z_first).unwrap(),
+            canonical_serialize_sha256(&a_first).unwrap()
+        );
+        assert_eq!(
+            canonical_serialize_sha256_bytes(&z_first).unwrap(),
+            canonical_serialize_sha256_bytes(&a_first).unwrap()
         );
     }
 }

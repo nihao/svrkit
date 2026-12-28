@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::canonical_json::canonical_serialize_sha256;
 use crate::crypto::constant_time_eq;
 use crate::id::is_valid_visible_token;
-use crate::idempotency::{IdempotencyScopeError, compute_payload_sha256};
+use crate::idempotency::{IdempotencyScopeError, compute_legacy_payload_sha256};
 use crate::principal::PrincipalId;
 use crate::retry::{CommitPhase, RetryClass};
 use crate::time::EpochMs;
@@ -32,9 +33,17 @@ const MAX_SYSTEM_SCOPE_LEN: usize = 128;
 pub struct RequestDigest(String);
 
 impl RequestDigest {
-    /// Computes the canonical-JSON SHA-256 [`RequestDigest`] of `command`.
+    /// Computes the true canonical-JSON SHA-256 [`RequestDigest`] of `command` (recursively
+    /// lexicographically sorted object keys, immune to `HashMap` ordering and
+    /// `serde_json/preserve_order`).
     pub fn from_canonical_json<T: Serialize>(command: &T) -> Result<Self, serde_json::Error> {
-        compute_payload_sha256(command).map(Self)
+        canonical_serialize_sha256(command).map(Self)
+    }
+
+    /// Computes the pre-0.8.2 non-canonical JSON SHA-256 digest (`serde_json` declaration order)
+    /// for dual-accept replay compatibility during one receipt TTL rollout window.
+    pub fn from_legacy_json<T: Serialize>(command: &T) -> Result<Self, serde_json::Error> {
+        compute_legacy_payload_sha256(command).map(Self)
     }
 
     /// Borrows the 64-character lowercase SHA-256 hex digest string.
@@ -231,12 +240,28 @@ pub fn compute_receipt_expires_at(now: EpochMs, ttl: Duration) -> EpochMs {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use serde_json::json;
 
     use super::*;
 
+    #[derive(Serialize)]
+    struct NonAlphaCmd {
+        sku: String,
+        qty: u32,
+        attrs: HashMap<String, String>,
+    }
+
+    #[derive(Serialize)]
+    struct AlphaCmd {
+        attrs: HashMap<String, String>,
+        qty: u32,
+        sku: String,
+    }
+
     #[test]
-    fn request_digest_is_canonical_across_key_order() {
+    fn request_digest_is_canonical_across_key_order_and_hashmap() {
         let a = RequestDigest::from_canonical_json(&json!({"b": 2, "a": 1})).unwrap();
         let b = RequestDigest::from_canonical_json(&json!({"a": 1, "b": 2})).unwrap();
         let c = RequestDigest::from_canonical_json(&json!({"a": 1, "b": 3})).unwrap();
@@ -244,6 +269,36 @@ mod tests {
         assert!(a.matches_hex(b.as_str()));
         assert!(!a.matches_hex(c.as_str()));
         assert_eq!(a.as_str().len(), 64);
+
+        let mut attrs1 = HashMap::new();
+        attrs1.insert("color".into(), "blue".into());
+        attrs1.insert("size".into(), "lg".into());
+        attrs1.insert("batch".into(), "b7".into());
+
+        let mut attrs2 = HashMap::new();
+        attrs2.insert("batch".into(), "b7".into());
+        attrs2.insert("size".into(), "lg".into());
+        attrs2.insert("color".into(), "blue".into());
+
+        let non_alpha = NonAlphaCmd {
+            sku: "SKU-1".into(),
+            qty: 3,
+            attrs: attrs1,
+        };
+        let alpha = AlphaCmd {
+            attrs: attrs2,
+            qty: 3,
+            sku: "SKU-1".into(),
+        };
+
+        let d_non_alpha = RequestDigest::from_canonical_json(&non_alpha).unwrap();
+        let d_alpha = RequestDigest::from_canonical_json(&alpha).unwrap();
+        assert_eq!(d_non_alpha, d_alpha);
+
+        // Pre-0.8.2 legacy digest preserves declaration order (`sku` before `qty`), so it differs
+        // from the canonical digest for non-alphabetical structs.
+        let legacy = RequestDigest::from_legacy_json(&non_alpha).unwrap();
+        assert_ne!(legacy, d_non_alpha);
     }
 
     #[test]

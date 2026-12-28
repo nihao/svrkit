@@ -2,6 +2,8 @@
 //! FIPS 180-4 SHA-256 (`sha2`), RFC 2104 HMAC-SHA256 (`hmac`), constant-time equality (`subtle`),
 //! lowercase hex, and strict RFC 4648 Base64 (`base64`, unpadded URL-safe and standard padded).
 
+use std::io;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac as _};
@@ -9,6 +11,37 @@ use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Zero-allocation `std::io::Write` sink feeding serialized bytes directly into SHA-256.
+pub(crate) struct Sha256Writer(Sha256);
+
+impl Sha256Writer {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    #[must_use]
+    pub(crate) fn finalize_bytes(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+
+    #[must_use]
+    pub(crate) fn finalize_hex(self) -> String {
+        hex_lower(&self.finalize_bytes())
+    }
+}
+
+impl io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Constant-time byte-slice equality check to avoid timing side-channels on MAC comparison.
 #[must_use]

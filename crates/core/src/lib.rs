@@ -32,7 +32,8 @@ pub mod secret;
 pub mod time;
 
 pub use canonical_json::{
-    CanonicalJson, canonical_json_sha256, canonicalize_value, to_canonical_json,
+    CanonicalJson, canonical_json_sha256, canonical_json_sha256_bytes, canonical_serialize_sha256,
+    canonical_serialize_sha256_bytes, canonicalize_value, to_canonical_json,
     to_canonical_json_pretty,
 };
 pub use error::{
@@ -52,8 +53,10 @@ pub use idempotency::{
     IdempotencyScope, IdempotencyScopeError, IdempotentAttemptDecision,
     IdempotentAttemptTransition, IdempotentExecution, IdempotentTxConfig,
     MAX_IDEMPOTENT_TX_ATTEMPTS, MAX_RECEIPT_CODE, MIN_RECEIPT_CODE, RequestDigest,
-    StoredIdempotencyRecord, compute_payload_sha256, compute_payload_sha256_bytes,
-    compute_receipt_expires_at, evaluate_digest_binding, evaluate_idempotency_replay,
+    StoredIdempotencyRecord, compute_legacy_payload_sha256, compute_legacy_payload_sha256_bytes,
+    compute_payload_sha256, compute_payload_sha256_bytes, compute_receipt_expires_at,
+    evaluate_digest_binding, evaluate_digest_binding_with_legacy, evaluate_idempotency_replay,
+    evaluate_idempotency_replay_with_legacy,
 };
 pub use migration::{
     AppliedMigrationRecord, AppliedNamespacedMigration, DEFAULT_MIGRATION_NAMESPACE,

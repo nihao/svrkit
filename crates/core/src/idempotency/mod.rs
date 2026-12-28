@@ -10,8 +10,9 @@ pub use key_replay::{
     IdempotencyReceipt, IdempotencyScope, IdempotencyScopeError, IdempotentExecution,
     MAX_PRINTABLE_IDEMPOTENCY_KEY_LEN, MAX_RECEIPT_CODE, MAX_SAFE_IDEMPOTENCY_KEY_LEN,
     MAX_SCOPE_KEY_LEN, MAX_SCOPE_KIND_LEN, MIN_RECEIPT_CODE, StoredIdempotencyRecord,
-    compute_payload_sha256, compute_payload_sha256_bytes, evaluate_digest_binding,
-    evaluate_idempotency_replay,
+    compute_legacy_payload_sha256, compute_legacy_payload_sha256_bytes, compute_payload_sha256,
+    compute_payload_sha256_bytes, evaluate_digest_binding, evaluate_digest_binding_with_legacy,
+    evaluate_idempotency_replay, evaluate_idempotency_replay_with_legacy,
 };
 pub use tx::{
     DEFAULT_IDEMPOTENCY_TTL, DEFAULT_IDEMPOTENT_TX_MAX_ATTEMPTS, IdempotencyPrincipal,
