@@ -20,14 +20,14 @@ fn main() -> ExitCode {
         }
         Some("verify") => match args.get(1..).unwrap_or_default() {
             [] => verify::run_verify(false).map(|()| "xtask verify: ALL GATES PASSED"),
-            [flag] if flag == "--skip-matrix" => {
+            [flag] if flag == "--skip-tree" => {
                 verify::run_verify(true).map(|()| "xtask verify: ALL GATES PASSED")
             }
             rest => Err(format!(
-                "usage: cargo run -p xtask -- verify [--skip-matrix] (unexpected {rest:?})"
+                "usage: cargo run -p xtask -- verify [--skip-tree] (unexpected {rest:?})"
             )),
         },
-        _ => Err("usage: cargo run -p xtask -- <check-arch | verify [--skip-matrix]>".to_owned()),
+        _ => Err("usage: cargo run -p xtask -- <check-arch | verify [--skip-tree]>".to_owned()),
     };
     match res {
         Ok(msg) => {
@@ -56,7 +56,7 @@ pub fn run_check_arch(skip_tree: bool) -> Result<(PathBuf, arch::CargoMetadata),
     arch::verify_readme_version(&root)?;
 
     log_out(
-        "==> [AST] Auditing SK-AR-02 purity, isolation, PG hygiene, G2/G7 layout, dual-class Config, module direction, and <=1100 SLOC",
+        "==> [AST] Auditing SK-AR-02 purity, isolation, PG hygiene, G2/G7 layout, dual-class Config, module direction, single import/const, and SLOC/line limits",
     );
     ast::audit_workspace_sources(&root, &metadata)?;
 

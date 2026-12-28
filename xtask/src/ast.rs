@@ -1,10 +1,12 @@
 //! AST & layout audits:
 //! - `SK-AR-02` purity, core/DB protocol isolation, DDL allowlist, PG `<schema>.` hygiene
 //! - `SK-AR-07` product neutrality
-//! - Dual-class `*Config` / `*Policy` encapsulation (`#[non_exhaustive]` + `impl Default` for pub-field `*Config`)
+//! - Dual-class `*Config` / `*Policy` encapsulation:
+//!   - `*Policy`: 100% private fields (Parse, don't validate)
+//!   - `*Config`: 100% `pub` fields + `#[non_exhaustive]` + `impl Default` + no `pub fn with_*`
 //! - `G2` thin `mod.rs` and `G7` single module layout (forbid `<topic>.rs` + `<topic>/`)
-//! - Intra-crate module direction (`svrkit-web`, `svrkit-db`) & single import path
-//! - `<= 1,100` production SLOC per file
+//! - Intra-crate module direction (`svrkit-web`, `svrkit-db`), single import path, and no duplicate `pub const`
+//! - `<= 1,100` production SLOC and `<= 1,200` physical lines per non-test file
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -20,6 +22,7 @@ use crate::arch::{
 };
 
 const MAX_PROD_SLOC: usize = 1_100;
+const MAX_PHYSICAL_LINES: usize = 1_200;
 const PURE_CRATES: &[&str] = &["tokio", "hyper", "reqwest", "sqlx", "getrandom", "rand"];
 const PURE_IDENTS: &[&str] = &["SystemTime", "Instant"];
 const CORE_FORBIDDEN: &[&str] = &[
@@ -38,8 +41,6 @@ const CORE_FORBIDDEN: &[&str] = &[
     "SQLSTATE",
 ];
 const DB_FORBIDDEN: &[&str] = &[
-    "svrkit_http",
-    "svrkit_axum",
     "svrkit_web",
     "axum",
     "ProblemDetails",
@@ -78,31 +79,34 @@ pub fn audit_workspace_sources(root: &Path, metadata: &CargoMetadata) -> Result<
         let mut rs_files = Vec::new();
         collect_files_with_ext(&src_dir, "rs", &mut rs_files)?;
         let is_core = pkg.name == "svrkit-core";
-        let is_infra_db = matches!(
-            pkg.name.as_str(),
-            "svrkit-pg" | "svrkit-sqlite" | "svrkit-db"
-        );
+        let is_infra_db = pkg.name == "svrkit-db";
 
-        // Parse crate files once to support crate-wide Default impl & single-import-path checks.
-        let mut parsed_files: Vec<(PathBuf, PathBuf, syn::File)> = Vec::new();
+        // Parse crate files once to support crate-wide Default impl, duplicate pub const & single-import-path checks.
+        let mut parsed_files: Vec<(PathBuf, PathBuf, usize, syn::File)> = Vec::new();
         let mut default_impl_structs: BTreeSet<String> = BTreeSet::new();
         let mut pub_field_configs: Vec<(String, PathBuf, usize, bool)> = Vec::new();
+        let mut pub_consts: BTreeMap<(String, String, String), (PathBuf, usize)> = BTreeMap::new();
 
         for file in rs_files {
-            if file.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
+            if file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name == "tests.rs" || name.ends_with("_tests.rs"))
+            {
                 continue;
             }
             let rel_src = file.strip_prefix(&src_dir).unwrap_or(&file).to_path_buf();
             let rel_root = file.strip_prefix(root).unwrap_or(&file).to_path_buf();
             let content = fs::read_to_string(&file)
                 .map_err(|e| format!("read {}: {e}", rel_root.display()))?;
+            let physical_lines = content.lines().count();
             let parsed = syn::parse_file(&content)
                 .map_err(|e| format!("parse {}: {e}", rel_root.display()))?;
             collect_default_impls(&parsed, &mut default_impl_structs);
-            parsed_files.push((rel_src, rel_root, parsed));
+            parsed_files.push((rel_src, rel_root, physical_lines, parsed));
         }
 
-        for (rel_src, rel_root, parsed) in &parsed_files {
+        for (rel_src, rel_root, physical_lines, parsed) in &parsed_files {
             for attr in &parsed.attrs {
                 check_doc_attr(attr, rel_root, &mut errors);
             }
@@ -115,9 +119,19 @@ pub fn audit_workspace_sources(root: &Path, metadata: &CargoMetadata) -> Result<
             }
 
             let top_mod = top_module_name(rel_src);
-            let is_pg_hygiene = pkg.name == "svrkit-pg"
-                || (pkg.name == "svrkit-outbox" && rel_src == Path::new("pg.rs"))
-                || (pkg.name == "svrkit-db" && top_mod == "pg");
+            let is_pg_hygiene = pkg.name == "svrkit-db" && top_mod == "pg";
+            let const_bucket = if pkg.name == "svrkit-db" && matches!(top_mod, "pg" | "sqlite") {
+                top_mod.to_owned()
+            } else {
+                String::new()
+            };
+            check_duplicate_pub_consts(
+                rel_root,
+                parsed,
+                &const_bucket,
+                &mut pub_consts,
+                &mut errors,
+            );
 
             let mut sloc = BTreeSet::new();
             let mut visitor = FileAuditor {
@@ -145,19 +159,25 @@ pub fn audit_workspace_sources(root: &Path, metadata: &CargoMetadata) -> Result<
                     sloc.len()
                 ));
             }
+            if *physical_lines > MAX_PHYSICAL_LINES {
+                errors.push(format!(
+                    "File-Lines: {} has {physical_lines} physical lines (max {MAX_PHYSICAL_LINES}; split inline tests into `<name>_tests.rs`)",
+                    rel_root.display(),
+                ));
+            }
         }
 
         for (name, rel_root, line, has_non_exhaustive) in pub_field_configs {
             if !has_non_exhaustive {
                 errors.push(format!(
-                    "Config-DualClass: {}:{} pub-field `{name}` must have `#[non_exhaustive]`",
+                    "Config-DualClass: {}:{} `{name}` must have `#[non_exhaustive]`",
                     rel_root.display(),
                     line
                 ));
             }
             if !default_impl_structs.contains(&name) {
                 errors.push(format!(
-                    "Config-DualClass: {}:{} pub-field `{name}` must implement `Default`",
+                    "Config-DualClass: {}:{} `{name}` must implement `Default`",
                     rel_root.display(),
                     line
                 ));
@@ -228,6 +248,36 @@ fn check_g2_thin_mod(rel_root: &Path, parsed: &syn::File, errors: &mut Vec<Strin
                 line
             ));
             break;
+        }
+    }
+}
+
+fn check_duplicate_pub_consts(
+    rel_root: &Path,
+    parsed: &syn::File,
+    bucket: &str,
+    seen: &mut BTreeMap<(String, String, String), (PathBuf, usize)>,
+    errors: &mut Vec<String>,
+) {
+    for item in &parsed.items {
+        if has_cfg_test_attr(item) {
+            continue;
+        }
+        let Item::Const(c) = item else { continue };
+        if !matches!(c.vis, syn::Visibility::Public(_)) {
+            continue;
+        }
+        let name = c.ident.to_string();
+        let cfg_key = cfg_signature(&c.attrs);
+        let line = c.ident.span().start().line;
+        let key = (bucket.to_owned(), cfg_key, name.clone());
+        if let Some((prev_path, prev_line)) = seen.insert(key, (rel_root.to_path_buf(), line)) {
+            errors.push(format!(
+                "Duplicate-Pub-Const: {}:{} duplicates `pub const {name}` (previously defined at {}:{prev_line})",
+                rel_root.display(),
+                line,
+                prev_path.display()
+            ));
         }
     }
 }
@@ -496,7 +546,22 @@ impl<'ast> Visit<'ast> for FileAuditor<'_> {
                         format!("`{name}.{id}` is pub"),
                     );
                 }
-            } else if name.ends_with("Config") && !pub_fields.is_empty() {
+            } else if name.ends_with("Config") {
+                let priv_fields: Vec<&syn::Ident> = fields
+                    .named
+                    .iter()
+                    .filter(|f| !matches!(f.vis, syn::Visibility::Public(_)))
+                    .filter_map(|f| f.ident.as_ref())
+                    .collect();
+                for id in priv_fields {
+                    self.push_err(
+                        "Config-DualClass",
+                        id.span().start().line,
+                        format!(
+                            "`{name}.{id}` is private (use `pub` fields on `*Config` or rename invariant value objects to `*Policy`)"
+                        ),
+                    );
+                }
                 self.pub_field_configs.push((
                     name,
                     self.rel_path.to_path_buf(),
@@ -506,6 +571,34 @@ impl<'ast> Visit<'ast> for FileAuditor<'_> {
             }
         }
         visit::visit_item_struct(self, item);
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        if item.trait_.is_none()
+            && let Type::Path(tp) = item.self_ty.as_ref()
+            && let Some(seg) = tp.path.segments.last()
+        {
+            let type_name = seg.ident.to_string();
+            if type_name.ends_with("Config") {
+                for impl_item in &item.items {
+                    if let syn::ImplItem::Fn(func) = impl_item
+                        && matches!(func.vis, syn::Visibility::Public(_))
+                    {
+                        let fn_name = func.sig.ident.to_string();
+                        if fn_name.starts_with("with_") {
+                            self.push_err(
+                                "Config-DualClass",
+                                func.sig.ident.span().start().line,
+                                format!(
+                                    "`{type_name}::{fn_name}` mechanical builder forbidden on pub-field `*Config` (mutate fields directly)"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        visit::visit_item_impl(self, item);
     }
 
     fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {

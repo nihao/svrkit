@@ -1,4 +1,4 @@
-//! Full workspace verification pipeline (`cargo run -p xtask -- verify [--skip-matrix]`).
+//! Full workspace verification pipeline (`cargo run -p xtask -- verify [--skip-tree]`).
 
 use std::env;
 use std::path::Path;
@@ -10,8 +10,8 @@ const PG_GATE_TARGETS: &[(&str, &[&str], &str)] = &[
     ("svrkit-db", &["--features", "postgres"], "pg_outbox"),
 ];
 
-pub fn run_verify(skip_matrix: bool) -> Result<(), String> {
-    let (root, _metadata) = run_check_arch(skip_matrix)?;
+pub fn run_verify(skip_tree: bool) -> Result<(), String> {
+    let (root, _metadata) = run_check_arch(skip_tree)?;
 
     log_out("==> [Format] Running `cargo fmt --all -- --check`");
     run_cargo_output(&root, &owned(&["fmt", "--all", "--", "--check"]), None)?;

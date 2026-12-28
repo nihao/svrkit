@@ -345,25 +345,17 @@ pub fn verify_cargo_tree_isolation(root: &Path, metadata: &CargoMetadata) -> Res
         }
     }
 
-    if pkg_names.contains("svrkit-http") {
-        check_tree_forbids(root, "svrkit-http", &["--all-features"], STRICT)?;
+    if pkg_names.contains("svrkit-authn") {
+        check_tree_forbids(root, "svrkit-authn", &["--no-default-features"], &["tokio"])?;
     }
 
-    for name in ["svrkit-config", "svrkit-runtime", "svrkit-authn"] {
-        if pkg_names.contains(name) {
-            check_tree_forbids(root, name, &["--no-default-features"], &["tokio"])?;
-        }
-    }
-
-    for pkg in ["svrkit-pg", "svrkit-sqlite", "svrkit-db"] {
-        if pkg_names.contains(pkg) {
-            check_tree_forbids(
-                root,
-                pkg,
-                &["--all-features"],
-                &["axum", "svrkit-http", "svrkit-axum", "svrkit-web"],
-            )?;
-        }
+    if pkg_names.contains("svrkit-db") {
+        check_tree_forbids(
+            root,
+            "svrkit-db",
+            &["--all-features"],
+            &["axum", "svrkit-web"],
+        )?;
     }
     log_out("  ok: cargo tree isolation verified");
     Ok(())
