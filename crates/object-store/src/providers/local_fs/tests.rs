@@ -184,12 +184,10 @@ async fn local_fs_list_prefix_paginates_lexicographically_with_last_modified_and
 #[tokio::test]
 async fn local_fs_range_reads_enforce_exact_bounds_and_limits() {
     let tmp = TestTempDir::new("range");
-    let storage = LocalFsStorage::new(
-        LocalFsConfig::new(tmp.path())
-            .with_max_object_bytes(1024)
-            .with_max_range_bytes(5),
-    )
-    .expect("init");
+    let mut cfg = LocalFsConfig::new(tmp.path());
+    cfg.max_object_bytes = 1024;
+    cfg.max_range_bytes = 5;
+    let storage = LocalFsStorage::new(cfg).expect("init");
 
     let key = ObjectKey::parse("data/sample.txt").unwrap();
     storage
@@ -326,8 +324,9 @@ async fn local_fs_rejects_user_controllable_symlinks_in_dir_and_leaf() {
 async fn local_fs_cleans_up_stale_temp_files_while_preserving_fresh_ones() {
     let tmp = TestTempDir::new("cleanup");
     let clock = EpochClock::fixed(EpochMs::from_secs(1_700_000_000));
-    let storage = LocalFsStorage::new(LocalFsConfig::new(tmp.path()).with_clock(clock.clone()))
-        .expect("init");
+    let mut cfg = LocalFsConfig::new(tmp.path());
+    cfg.clock = clock.clone();
+    let storage = LocalFsStorage::new(cfg).expect("init");
 
     let sub = storage.root_dir().join("nested");
     fs::create_dir_all(&sub).expect("mkdir");
@@ -371,10 +370,9 @@ async fn local_fs_cancellation_retains_write_permit_until_blocking_task_exits_an
 
     let b_enter = Arc::clone(&enter_barrier);
     let b_release = Arc::clone(&release_barrier);
-    let mut storage = LocalFsStorage::new(
-        LocalFsConfig::new(tmp.path()).with_concurrency(StorageConcurrency::new(2, 1)),
-    )
-    .expect("init");
+    let mut cfg = LocalFsConfig::new(tmp.path());
+    cfg.concurrency = StorageConcurrency::new(2, 1);
+    let mut storage = LocalFsStorage::new(cfg).expect("init");
     storage.test_write_hook = Some(Arc::new(move || {
         b_enter.wait();
         b_release.wait();
@@ -446,10 +444,9 @@ async fn local_fs_readiness_probe_is_isolated_from_saturated_write_executor() {
 
     let b_enter = Arc::clone(&enter_barrier);
     let b_release = Arc::clone(&release_barrier);
-    let mut storage = LocalFsStorage::new(
-        LocalFsConfig::new(tmp.path()).with_concurrency(StorageConcurrency::new(1, 1)),
-    )
-    .expect("init");
+    let mut cfg = LocalFsConfig::new(tmp.path());
+    cfg.concurrency = StorageConcurrency::new(1, 1);
+    let mut storage = LocalFsStorage::new(cfg).expect("init");
     storage.test_write_hook = Some(Arc::new(move || {
         b_enter.wait();
         b_release.wait();
@@ -482,14 +479,10 @@ async fn local_fs_readiness_probe_is_isolated_from_saturated_write_executor() {
 #[tokio::test]
 async fn local_fs_concurrent_atomic_puts_and_oversize_get_limits() {
     let tmp = TestTempDir::new("concurrent");
-    let storage = Arc::new(
-        LocalFsStorage::new(
-            LocalFsConfig::new(tmp.path())
-                .with_max_object_bytes(32)
-                .with_concurrency(StorageConcurrency::new(4, 4)),
-        )
-        .expect("init"),
-    );
+    let mut cfg = LocalFsConfig::new(tmp.path());
+    cfg.max_object_bytes = 32;
+    cfg.concurrency = StorageConcurrency::new(4, 4);
+    let storage = Arc::new(LocalFsStorage::new(cfg).expect("init"));
 
     let key = ObjectKey::parse("shared/atomic.bin").unwrap();
     let payloads: Vec<Bytes> = (0..8_u8).map(|i| Bytes::from(vec![b'a' + i; 16])).collect();
@@ -657,12 +650,10 @@ async fn local_fs_streaming_put_and_get_enforce_bounds_sha256_and_cancel_safety(
     use crate::byte_stream_from_chunks;
 
     let tmp = TestTempDir::new("streaming");
-    let storage = LocalFsStorage::new(
-        LocalFsConfig::new(tmp.path())
-            .with_max_object_bytes(1024)
-            .with_concurrency(StorageConcurrency::new(2, 2)),
-    )
-    .expect("init");
+    let mut cfg = LocalFsConfig::new(tmp.path());
+    cfg.max_object_bytes = 1024;
+    cfg.concurrency = StorageConcurrency::new(2, 2);
+    let storage = LocalFsStorage::new(cfg).expect("init");
 
     let key = ObjectKey::parse("streams/report.txt").unwrap();
     let full = b"chunk-one-and-chunk-two-and-chunk-three";

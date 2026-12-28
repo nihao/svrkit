@@ -122,16 +122,12 @@ fn hardened_config_from_http_config(
     config: &HttpClientConfig,
     same_origin_only: bool,
 ) -> HardenedClientConfig {
-    let mut cfg = HardenedClientConfig::new()
-        .with_no_proxy(config.no_proxy)
-        .with_max_redirects(config.max_redirects)
-        .with_same_origin_redirects_only(same_origin_only);
-    if let Some(policy) = config.outbound_policy.as_ref() {
-        cfg = cfg.with_outbound_policy(policy.clone());
-    }
-    for pem in &config.root_ca_pems {
-        cfg = cfg.with_root_ca_pem(pem.clone());
-    }
+    let mut cfg = HardenedClientConfig::new();
+    cfg.no_proxy = config.no_proxy;
+    cfg.max_redirects = config.max_redirects;
+    cfg.same_origin_redirects_only = same_origin_only;
+    cfg.outbound_policy.clone_from(&config.outbound_policy);
+    cfg.root_ca_pems.clone_from(&config.root_ca_pems);
     cfg
 }
 

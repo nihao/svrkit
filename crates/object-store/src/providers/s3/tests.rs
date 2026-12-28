@@ -435,34 +435,32 @@ async fn handle_http_connection(stream: &mut tokio::net::TcpStream, state: &Mock
 }
 
 fn build_test_s3(endpoint: &str) -> S3Storage {
-    S3Storage::new(
-        S3StorageConfig::new(endpoint, MOCK_BUCKET, MOCK_REGION, MOCK_AK, MOCK_SK)
-            .with_addressing_style(S3AddressingStyle::PathStyle)
-            .with_no_proxy(true)
-            .with_clock(EpochClock::fixed(EpochMs::from_secs(1_700_000_000))),
-    )
-    .expect("build S3Storage without global rustls CryptoProvider")
+    let mut cfg = S3StorageConfig::new(endpoint, MOCK_BUCKET, MOCK_REGION, MOCK_AK, MOCK_SK);
+    cfg.addressing_style = S3AddressingStyle::PathStyle;
+    cfg.no_proxy = true;
+    cfg.clock = EpochClock::fixed(EpochMs::from_secs(1_700_000_000));
+    S3Storage::new(cfg).expect("build S3Storage without global rustls CryptoProvider")
 }
 
 #[test]
 fn s3_config_uses_secret_string_accepts_str_string_secret_and_redacts_debug() {
-    let cfg = S3StorageConfig::new(
+    let mut cfg = S3StorageConfig::new(
         "https://s3.example.com",
         MOCK_BUCKET,
         MOCK_REGION,
         SecretString::from(MOCK_AK),
         MOCK_SK.to_owned(),
-    )
-    .with_session_token("TEMP_SESSION_TOKEN_SECRET")
-    .with_addressing_style(S3AddressingStyle::PathStyle)
-    .with_no_proxy(true)
-    .with_clock(EpochClock::fixed(EpochMs::from_secs(1_700_000_000)));
+    );
+    cfg.session_token = Some(SecretString::from("TEMP_SESSION_TOKEN_SECRET"));
+    cfg.addressing_style = S3AddressingStyle::PathStyle;
+    cfg.no_proxy = true;
+    cfg.clock = EpochClock::fixed(EpochMs::from_secs(1_700_000_000));
 
-    assert!(cfg.no_proxy());
-    assert_eq!(cfg.access_key_id().expose_secret(), MOCK_AK);
-    assert_eq!(cfg.secret_access_key().expose_secret(), MOCK_SK);
+    assert!(cfg.no_proxy);
+    assert_eq!(cfg.access_key_id.expose_secret(), MOCK_AK);
+    assert_eq!(cfg.secret_access_key.expose_secret(), MOCK_SK);
     assert_eq!(
-        cfg.session_token().map(SecretString::expose_secret),
+        cfg.session_token.as_ref().map(SecretString::expose_secret),
         Some("TEMP_SESSION_TOKEN_SECRET")
     );
 
@@ -595,14 +593,13 @@ async fn s3_e2e_put_get_head_delete_list_prefix_and_redaction() {
 #[tokio::test]
 async fn s3_strict_range_validation_and_negative_server_responses() {
     let server = spawn_mock_s3().await;
-    let storage = S3Storage::new(
-        S3StorageConfig::new(&server.endpoint, MOCK_BUCKET, MOCK_REGION, MOCK_AK, MOCK_SK)
-            .with_addressing_style(S3AddressingStyle::PathStyle)
-            .with_no_proxy(true)
-            .with_max_object_bytes(16)
-            .with_max_range_bytes(6),
-    )
-    .expect("init s3");
+    let mut cfg =
+        S3StorageConfig::new(&server.endpoint, MOCK_BUCKET, MOCK_REGION, MOCK_AK, MOCK_SK);
+    cfg.addressing_style = S3AddressingStyle::PathStyle;
+    cfg.no_proxy = true;
+    cfg.max_object_bytes = 16;
+    cfg.max_range_bytes = 6;
+    let storage = S3Storage::new(cfg).expect("init s3");
 
     let key = ObjectKey::parse("range/data.bin").unwrap();
     storage
@@ -723,15 +720,12 @@ async fn s3_strict_range_validation_and_negative_server_responses() {
 #[tokio::test]
 async fn s3_rejects_redirects_enforces_concurrency_and_integrates_readiness() {
     let server = spawn_mock_s3().await;
-    let storage = Arc::new(
-        S3Storage::new(
-            S3StorageConfig::new(&server.endpoint, MOCK_BUCKET, MOCK_REGION, MOCK_AK, MOCK_SK)
-                .with_addressing_style(S3AddressingStyle::PathStyle)
-                .with_no_proxy(true)
-                .with_concurrency(StorageConcurrency::new(1, 1)),
-        )
-        .expect("init s3"),
-    );
+    let mut cfg =
+        S3StorageConfig::new(&server.endpoint, MOCK_BUCKET, MOCK_REGION, MOCK_AK, MOCK_SK);
+    cfg.addressing_style = S3AddressingStyle::PathStyle;
+    cfg.no_proxy = true;
+    cfg.concurrency = StorageConcurrency::new(1, 1);
+    let storage = Arc::new(S3Storage::new(cfg).expect("init s3"));
 
     let key = ObjectKey::parse("item/one.bin").unwrap();
     storage
@@ -802,10 +796,11 @@ async fn s3_auto_addressing_outbound_policy_streaming_and_tolerant_listing() {
 
     // 1. Default S3StorageConfig (`no_proxy = true`, `addressing_style = Auto`) preserves
     //    `/{bucket}` on `http://127.0.0.1:<port>` without manually setting PathStyle!
-    let cfg = S3StorageConfig::new(&server.endpoint, MOCK_BUCKET, MOCK_REGION, MOCK_AK, MOCK_SK)
-        .with_clock(EpochClock::fixed(EpochMs::from_secs(1_700_000_000)));
-    assert!(cfg.no_proxy());
-    assert_eq!(cfg.addressing_style(), S3AddressingStyle::Auto);
+    let mut cfg =
+        S3StorageConfig::new(&server.endpoint, MOCK_BUCKET, MOCK_REGION, MOCK_AK, MOCK_SK);
+    cfg.clock = EpochClock::fixed(EpochMs::from_secs(1_700_000_000));
+    assert!(cfg.no_proxy);
+    assert_eq!(cfg.addressing_style, S3AddressingStyle::Auto);
 
     let storage = S3Storage::new(cfg).expect("build S3Storage");
     let key = ObjectKey::parse("streamed/file.bin").unwrap();
@@ -853,11 +848,10 @@ async fn s3_auto_addressing_outbound_policy_streaming_and_tolerant_listing() {
     assert_eq!(listed.skipped_invalid_keys, 1);
 
     // 3. OutboundUrlPolicy is enforced by underlying hardened HttpClient before any I/O.
-    let blocked = S3Storage::new(
-        S3StorageConfig::new(&server.endpoint, MOCK_BUCKET, MOCK_REGION, MOCK_AK, MOCK_SK)
-            .with_outbound_policy(OutboundUrlPolicy::new()),
-    )
-    .expect("build policy-guarded S3Storage");
+    let mut blocked_cfg =
+        S3StorageConfig::new(&server.endpoint, MOCK_BUCKET, MOCK_REGION, MOCK_AK, MOCK_SK);
+    blocked_cfg.outbound_policy = Some(OutboundUrlPolicy::new());
+    let blocked = S3Storage::new(blocked_cfg).expect("build policy-guarded S3Storage");
     let before = server.state.requests_seen.load(Ordering::Relaxed);
     let err = blocked
         .head(&key)

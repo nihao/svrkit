@@ -11,7 +11,7 @@
 //! responses.
 //!
 //! Products assemble outbound host allowlists (or controlled local test policies) via
-//! [`OidcHttpConfig::with_outbound_url_policy`] or [`OidcHttpClient::with_outbound_url_policy`].
+//! [`OidcHttpConfig::outbound_url_policy`] or [`OidcHttpClient::with_outbound_url_policy`].
 
 use std::fmt;
 use std::future::Future;
@@ -36,13 +36,18 @@ pub const DEFAULT_OIDC_TOTAL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default maximum response body size enforced incrementally per chunk (`64 KiB`).
 pub const DEFAULT_OIDC_MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
-/// Encapsulated configuration for [`OidcHttpClient`].
+/// Flat dual-class configuration for [`OidcHttpClient`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OidcHttpConfig {
-    connect_timeout: Duration,
-    total_timeout: Duration,
-    max_response_bytes: usize,
-    outbound_url_policy: Option<OutboundUrlPolicy>,
+    /// TCP/TLS connect timeout.
+    pub connect_timeout: Duration,
+    /// Total end-to-end request + body timeout.
+    pub total_timeout: Duration,
+    /// Maximum allowed response body size in bytes.
+    pub max_response_bytes: usize,
+    /// Optional [`OutboundUrlPolicy`] enforced on URL boundaries and post-DNS socket IPs.
+    pub outbound_url_policy: Option<OutboundUrlPolicy>,
 }
 
 impl Default for OidcHttpConfig {
@@ -61,56 +66,6 @@ impl OidcHttpConfig {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    #[must_use]
-    pub const fn with_connect_timeout(mut self, timeout: Duration) -> Self {
-        self.connect_timeout = timeout;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_total_timeout(mut self, timeout: Duration) -> Self {
-        self.total_timeout = timeout;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
-        self.max_response_bytes = max_bytes;
-        self
-    }
-
-    /// Attaches an [`OutboundUrlPolicy`] enforced on both URL syntax/allowlists and post-DNS
-    /// resolved socket IPs.
-    #[must_use]
-    pub fn with_outbound_url_policy(mut self, policy: OutboundUrlPolicy) -> Self {
-        self.outbound_url_policy = Some(policy);
-        self
-    }
-
-    /// Returns the TCP/TLS connect timeout.
-    #[must_use]
-    pub const fn connect_timeout(&self) -> Duration {
-        self.connect_timeout
-    }
-
-    /// Returns the total end-to-end request + body timeout.
-    #[must_use]
-    pub const fn total_timeout(&self) -> Duration {
-        self.total_timeout
-    }
-
-    /// Returns the maximum allowed response body size in bytes.
-    #[must_use]
-    pub const fn max_response_bytes(&self) -> usize {
-        self.max_response_bytes
-    }
-
-    /// Returns the configured [`OutboundUrlPolicy`], if any.
-    #[must_use]
-    pub const fn outbound_url_policy(&self) -> Option<&OutboundUrlPolicy> {
-        self.outbound_url_policy.as_ref()
     }
 
     fn validate(&self) -> Result<(), OidcHttpError> {
@@ -302,14 +257,14 @@ impl OidcHttpClient {
     pub fn new(config: OidcHttpConfig) -> Result<Self, OidcHttpError> {
         config.validate()?;
         let effective_policy = config
-            .outbound_url_policy()
-            .cloned()
+            .outbound_url_policy
+            .clone()
             .unwrap_or_else(|| OutboundUrlPolicy::new().allow_any_public_host());
-        let client_cfg = HardenedClientConfig::new()
-            .with_no_proxy(true)
-            .with_connect_timeout(config.connect_timeout())
-            .with_request_timeout(config.total_timeout())
-            .with_outbound_policy(effective_policy);
+        let mut client_cfg = HardenedClientConfig::new();
+        client_cfg.no_proxy = true;
+        client_cfg.connect_timeout = Some(config.connect_timeout);
+        client_cfg.request_timeout = Some(config.total_timeout);
+        client_cfg.outbound_policy = Some(effective_policy);
         let client =
             build_hardened_reqwest_client(&client_cfg).map_err(|_| OidcHttpError::TlsConfig)?;
         Ok(Self { client, config })
@@ -323,10 +278,11 @@ impl OidcHttpClient {
     /// Attaches a unified [`OutboundUrlPolicy`] evaluated on both URL boundaries and post-DNS
     /// resolved socket IPs.
     pub fn with_outbound_url_policy(
-        self,
+        mut self,
         policy: OutboundUrlPolicy,
     ) -> Result<Self, OidcHttpError> {
-        Self::new(self.config.with_outbound_url_policy(policy))
+        self.config.outbound_url_policy = Some(policy);
+        Self::new(self.config)
     }
 
     #[must_use]
@@ -336,8 +292,9 @@ impl OidcHttpClient {
 
     /// Executes a bounded raw HTTP request and returns raw status, headers, and bounded body.
     pub async fn send(&self, request: HttpRequest) -> Result<HttpResponse, OidcHttpError> {
-        let url = parse_and_validate_request_uri(request.uri(), self.config.outbound_url_policy())
-            .map_err(|violation| OidcHttpError::Boundary { violation })?;
+        let url =
+            parse_and_validate_request_uri(request.uri(), self.config.outbound_url_policy.as_ref())
+                .map_err(|violation| OidcHttpError::Boundary { violation })?;
 
         let (parts, body) = request.into_parts();
         let response = self
@@ -353,7 +310,7 @@ impl OidcHttpClient {
         let version = response.version();
         let headers = response.headers().clone();
 
-        let bytes = read_bounded_response_bytes(response, self.config.max_response_bytes())
+        let bytes = read_bounded_response_bytes(response, self.config.max_response_bytes)
             .await
             .map_err(|err| match err {
                 BoundedReadError::TooLarge { max_bytes } => {
@@ -409,8 +366,9 @@ mod tests {
             .allow_host("127.0.0.1")
     }
 
-    fn test_client(cfg: OidcHttpConfig) -> OidcHttpClient {
-        OidcHttpClient::new(cfg.with_outbound_url_policy(loopback_policy())).expect("test client")
+    fn test_client(mut cfg: OidcHttpConfig) -> OidcHttpClient {
+        cfg.outbound_url_policy = Some(loopback_policy());
+        OidcHttpClient::new(cfg).expect("test client")
     }
 
     fn req(method: Method, uri: impl AsRef<str>, body: Vec<u8>) -> HttpRequest {
@@ -472,19 +430,29 @@ mod tests {
     fn config_validation_and_local_tls_without_global_provider() {
         let client = OidcHttpClient::with_defaults().expect("builds without global provider");
         assert!(rustls::crypto::CryptoProvider::get_default().is_none());
-        assert_eq!(client.config().connect_timeout(), Duration::from_secs(1));
-        assert_eq!(client.config().total_timeout(), Duration::from_secs(2));
-        assert_eq!(client.config().max_response_bytes(), 65536);
-        assert!(client.config().outbound_url_policy().is_none());
+        assert_eq!(client.config().connect_timeout, Duration::from_secs(1));
+        assert_eq!(client.config().total_timeout, Duration::from_secs(2));
+        assert_eq!(client.config().max_response_bytes, 65536);
+        assert!(client.config().outbound_url_policy.is_none());
 
-        let base = OidcHttpConfig::default();
         for bad in [
-            base.clone().with_connect_timeout(Duration::ZERO),
-            base.clone().with_total_timeout(Duration::ZERO),
-            base.clone()
-                .with_connect_timeout(Duration::from_secs(3))
-                .with_total_timeout(Duration::from_secs(2)),
-            base.with_max_response_bytes(0),
+            OidcHttpConfig {
+                connect_timeout: Duration::ZERO,
+                ..OidcHttpConfig::default()
+            },
+            OidcHttpConfig {
+                total_timeout: Duration::ZERO,
+                ..OidcHttpConfig::default()
+            },
+            OidcHttpConfig {
+                connect_timeout: Duration::from_secs(3),
+                total_timeout: Duration::from_secs(2),
+                ..OidcHttpConfig::default()
+            },
+            OidcHttpConfig {
+                max_response_bytes: 0,
+                ..OidcHttpConfig::default()
+            },
         ] {
             assert!(matches!(
                 OidcHttpClient::new(bad),
@@ -711,11 +679,11 @@ mod tests {
 
         let secret = "bearer-secret-leak-check-42";
         let addr_s = addr.to_string();
-        let fast = test_client(
-            OidcHttpConfig::default()
-                .with_connect_timeout(Duration::from_millis(100))
-                .with_total_timeout(Duration::from_millis(150)),
-        );
+        let fast = test_client(OidcHttpConfig {
+            connect_timeout: Duration::from_millis(100),
+            total_timeout: Duration::from_millis(150),
+            ..OidcHttpConfig::default()
+        });
         for path in ["slow-headers", "slow-body"] {
             let mut r = req(
                 Method::POST,
@@ -736,11 +704,11 @@ mod tests {
         let closed = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let closed_addr = closed.local_addr().expect("addr");
         drop(closed);
-        let huge = test_client(
-            OidcHttpConfig::default()
-                .with_connect_timeout(Duration::from_secs(1))
-                .with_total_timeout(Duration::MAX),
-        );
+        let huge = test_client(OidcHttpConfig {
+            connect_timeout: Duration::from_secs(1),
+            total_timeout: Duration::MAX,
+            ..OidcHttpConfig::default()
+        });
         let mut r = req(
             Method::POST,
             format!("http://{closed_addr}/token?secret={secret}"),

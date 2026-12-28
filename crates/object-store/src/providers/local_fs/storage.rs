@@ -34,15 +34,28 @@ use super::ops::{
 
 const STREAM_CHANNEL_CAPACITY: usize = 4;
 
-/// Encapsulated configuration for [`LocalFsStorage`].
+/// Flat dual-class configuration for [`LocalFsStorage`].
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct LocalFsConfig {
-    root_dir: PathBuf,
-    create_root_if_missing: bool,
-    max_object_bytes: usize,
-    max_range_bytes: usize,
-    concurrency: StorageConcurrency,
-    clock: EpochClock,
+    /// Storage root directory path.
+    pub root_dir: PathBuf,
+    /// Whether missing `root_dir` is created automatically on startup (`true` by default).
+    pub create_root_if_missing: bool,
+    /// Maximum object size for `put`, `put_stream`, `get`, and `get_stream`.
+    pub max_object_bytes: usize,
+    /// Maximum byte span for `get_range`.
+    pub max_range_bytes: usize,
+    /// Read/write semaphore concurrency limits (clamped on initialization).
+    pub concurrency: StorageConcurrency,
+    /// Wall-clock source used for stale temporary file cleanup.
+    pub clock: EpochClock,
+}
+
+impl Default for LocalFsConfig {
+    fn default() -> Self {
+        Self::new(PathBuf::new())
+    }
 }
 
 impl LocalFsConfig {
@@ -57,77 +70,6 @@ impl LocalFsConfig {
             concurrency: StorageConcurrency::default(),
             clock: EpochClock::system(),
         }
-    }
-
-    /// Controls whether `root_dir` is created automatically on startup.
-    #[must_use]
-    pub const fn with_create_root_if_missing(mut self, create: bool) -> Self {
-        self.create_root_if_missing = create;
-        self
-    }
-
-    /// Sets maximum object size for `put`, `put_stream`, `get`, and `get_stream`.
-    #[must_use]
-    pub const fn with_max_object_bytes(mut self, max_bytes: usize) -> Self {
-        self.max_object_bytes = max_bytes;
-        self
-    }
-
-    /// Sets maximum byte span for `get_range`.
-    #[must_use]
-    pub const fn with_max_range_bytes(mut self, max_bytes: usize) -> Self {
-        self.max_range_bytes = max_bytes;
-        self
-    }
-
-    /// Overrides read/write semaphore concurrency limits.
-    #[must_use]
-    pub fn with_concurrency(mut self, concurrency: StorageConcurrency) -> Self {
-        self.concurrency = concurrency.clamped();
-        self
-    }
-
-    /// Overrides the [`EpochClock`] (useful for deterministic stale-temp-file cleanup tests).
-    #[must_use]
-    pub fn with_clock(mut self, clock: EpochClock) -> Self {
-        self.clock = clock;
-        self
-    }
-
-    /// Returns the configured storage root directory.
-    #[must_use]
-    pub fn root_dir(&self) -> &Path {
-        &self.root_dir
-    }
-
-    /// Returns whether missing `root_dir` is created automatically on startup.
-    #[must_use]
-    pub const fn create_root_if_missing(&self) -> bool {
-        self.create_root_if_missing
-    }
-
-    /// Returns the maximum allowed object size in bytes.
-    #[must_use]
-    pub const fn max_object_bytes(&self) -> usize {
-        self.max_object_bytes
-    }
-
-    /// Returns the maximum allowed `get_range` span in bytes.
-    #[must_use]
-    pub const fn max_range_bytes(&self) -> usize {
-        self.max_range_bytes
-    }
-
-    /// Returns the configured read/write concurrency bulkhead limits.
-    #[must_use]
-    pub const fn concurrency(&self) -> StorageConcurrency {
-        self.concurrency
-    }
-
-    /// Returns the configured [`EpochClock`].
-    #[must_use]
-    pub const fn clock(&self) -> &EpochClock {
-        &self.clock
     }
 }
 

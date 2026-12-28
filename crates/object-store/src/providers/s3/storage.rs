@@ -42,27 +42,40 @@ pub const DEFAULT_S3_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 
-/// Encapsulated configuration for [`S3Storage`].
+/// Flat dual-class configuration for [`S3Storage`].
 ///
 /// Defaults to `no_proxy = true` and `addressing_style = S3AddressingStyle::Auto`.
 /// [`fmt::Debug`] redacts `access_key_id`, `secret_access_key`, and `session_token`.
+#[non_exhaustive]
 #[derive(Clone)]
 pub struct S3StorageConfig {
-    endpoint_base_url: String,
-    bucket: String,
-    region: String,
-    access_key_id: SecretString,
-    secret_access_key: SecretString,
-    session_token: Option<SecretString>,
-    addressing_style: S3AddressingStyle,
-    connect_timeout: Duration,
-    request_timeout: Duration,
-    max_object_bytes: usize,
-    max_range_bytes: usize,
-    concurrency: StorageConcurrency,
-    no_proxy: bool,
-    outbound_policy: Option<OutboundUrlPolicy>,
-    clock: EpochClock,
+    pub endpoint_base_url: String,
+    pub bucket: String,
+    pub region: String,
+    pub access_key_id: SecretString,
+    pub secret_access_key: SecretString,
+    pub session_token: Option<SecretString>,
+    pub addressing_style: S3AddressingStyle,
+    pub connect_timeout: Duration,
+    pub request_timeout: Duration,
+    pub max_object_bytes: usize,
+    pub max_range_bytes: usize,
+    pub concurrency: StorageConcurrency,
+    pub no_proxy: bool,
+    pub outbound_policy: Option<OutboundUrlPolicy>,
+    pub clock: EpochClock,
+}
+
+impl Default for S3StorageConfig {
+    fn default() -> Self {
+        Self::new(
+            String::new(),
+            String::new(),
+            String::new(),
+            SecretString::from_str_value(""),
+            SecretString::from_str_value(""),
+        )
+    }
 }
 
 impl fmt::Debug for S3StorageConfig {
@@ -118,164 +131,6 @@ impl S3StorageConfig {
             outbound_policy: None,
             clock: EpochClock::system(),
         }
-    }
-
-    /// Sets an optional temporary session token (`X-Amz-Security-Token`).
-    #[must_use]
-    pub fn with_session_token(mut self, token: impl Into<SecretString>) -> Self {
-        self.session_token = Some(token.into());
-        self
-    }
-
-    /// Sets the bucket addressing style (`Auto`, `PathStyle`, or `VirtualHosted`).
-    #[must_use]
-    pub const fn with_addressing_style(mut self, style: S3AddressingStyle) -> Self {
-        self.addressing_style = style;
-        self
-    }
-
-    /// Overrides connect and request timeouts.
-    #[must_use]
-    pub const fn with_timeouts(
-        mut self,
-        connect_timeout: Duration,
-        request_timeout: Duration,
-    ) -> Self {
-        self.connect_timeout = connect_timeout;
-        self.request_timeout = request_timeout;
-        self
-    }
-
-    /// Overrides maximum full-object size for `put`, `put_stream`, `get`, and `get_stream`.
-    #[must_use]
-    pub const fn with_max_object_bytes(mut self, max_bytes: usize) -> Self {
-        self.max_object_bytes = max_bytes;
-        self
-    }
-
-    /// Overrides maximum byte span for `get_range`.
-    #[must_use]
-    pub const fn with_max_range_bytes(mut self, max_bytes: usize) -> Self {
-        self.max_range_bytes = max_bytes;
-        self
-    }
-
-    /// Overrides read/write concurrency semaphore limits.
-    #[must_use]
-    pub fn with_concurrency(mut self, concurrency: StorageConcurrency) -> Self {
-        self.concurrency = concurrency.clamped();
-        self
-    }
-
-    /// Controls whether ambient HTTP proxy environment variables are ignored (default: `true`).
-    #[must_use]
-    pub const fn with_no_proxy(mut self, no_proxy: bool) -> Self {
-        self.no_proxy = no_proxy;
-        self
-    }
-
-    /// Attaches an [`OutboundUrlPolicy`] enforced on every outbound request and post-DNS IP.
-    #[must_use]
-    pub fn with_outbound_policy(mut self, policy: OutboundUrlPolicy) -> Self {
-        self.outbound_policy = Some(policy);
-        self
-    }
-
-    /// Overrides the [`EpochClock`] used for SigV4 request timestamps.
-    #[must_use]
-    pub fn with_clock(mut self, clock: EpochClock) -> Self {
-        self.clock = clock;
-        self
-    }
-
-    /// Returns the configured S3 endpoint base URL.
-    #[must_use]
-    pub fn endpoint_base_url(&self) -> &str {
-        &self.endpoint_base_url
-    }
-
-    /// Returns the configured bucket name.
-    #[must_use]
-    pub fn bucket(&self) -> &str {
-        &self.bucket
-    }
-
-    /// Returns the configured region.
-    #[must_use]
-    pub fn region(&self) -> &str {
-        &self.region
-    }
-
-    /// Returns the configured access key ID wrapper.
-    #[must_use]
-    pub const fn access_key_id(&self) -> &SecretString {
-        &self.access_key_id
-    }
-
-    /// Returns the configured secret access key wrapper.
-    #[must_use]
-    pub const fn secret_access_key(&self) -> &SecretString {
-        &self.secret_access_key
-    }
-
-    /// Returns the optional session token wrapper.
-    #[must_use]
-    pub const fn session_token(&self) -> Option<&SecretString> {
-        self.session_token.as_ref()
-    }
-
-    /// Returns the configured [`S3AddressingStyle`].
-    #[must_use]
-    pub const fn addressing_style(&self) -> S3AddressingStyle {
-        self.addressing_style
-    }
-
-    /// Returns the configured connect timeout.
-    #[must_use]
-    pub const fn connect_timeout(&self) -> Duration {
-        self.connect_timeout
-    }
-
-    /// Returns the configured end-to-end request timeout.
-    #[must_use]
-    pub const fn request_timeout(&self) -> Duration {
-        self.request_timeout
-    }
-
-    /// Returns the configured maximum object size in bytes.
-    #[must_use]
-    pub const fn max_object_bytes(&self) -> usize {
-        self.max_object_bytes
-    }
-
-    /// Returns the configured maximum byte-range length in bytes.
-    #[must_use]
-    pub const fn max_range_bytes(&self) -> usize {
-        self.max_range_bytes
-    }
-
-    /// Returns the configured read/write concurrency bulkhead limits.
-    #[must_use]
-    pub const fn concurrency(&self) -> StorageConcurrency {
-        self.concurrency
-    }
-
-    /// Returns whether ambient proxy environment variables are disabled.
-    #[must_use]
-    pub const fn no_proxy(&self) -> bool {
-        self.no_proxy
-    }
-
-    /// Returns the configured [`OutboundUrlPolicy`], if any.
-    #[must_use]
-    pub const fn outbound_policy(&self) -> Option<&OutboundUrlPolicy> {
-        self.outbound_policy.as_ref()
-    }
-
-    /// Returns the configured [`EpochClock`].
-    #[must_use]
-    pub const fn clock(&self) -> &EpochClock {
-        &self.clock
     }
 }
 

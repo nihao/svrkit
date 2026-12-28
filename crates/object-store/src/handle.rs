@@ -72,9 +72,12 @@ const fn default_no_proxy() -> bool {
     true
 }
 
+/// Composable tagged configuration enum for constructing an [`ObjectStore`] from TOML/JSON/env
+/// or programmatic constructors.
+#[non_exhaustive]
 #[derive(Clone, Deserialize)]
 #[serde(tag = "backend", rename_all = "snake_case")]
-enum ObjectStoreConfigInner {
+pub enum ObjectStoreConfig {
     #[cfg(feature = "local-fs")]
     LocalFs {
         root_dir: PathBuf,
@@ -117,19 +120,11 @@ enum ObjectStoreConfigInner {
     },
 }
 
-/// Encapsulated composable configuration slice for constructing an [`ObjectStore`] from
-/// TOML/JSON/env or programmatic builders.
-#[derive(Clone, Deserialize)]
-#[serde(transparent)]
-pub struct ObjectStoreConfig {
-    inner: ObjectStoreConfigInner,
-}
-
 impl fmt::Debug for ObjectStoreConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.inner {
+        match self {
             #[cfg(feature = "local-fs")]
-            ObjectStoreConfigInner::LocalFs {
+            Self::LocalFs {
                 root_dir,
                 create_root_if_missing,
                 max_object_bytes,
@@ -146,7 +141,7 @@ impl fmt::Debug for ObjectStoreConfig {
                 .field("max_concurrent_writes", max_concurrent_writes)
                 .finish(),
             #[cfg(feature = "s3")]
-            ObjectStoreConfigInner::S3 {
+            Self::S3 {
                 endpoint_base_url,
                 bucket,
                 region,
@@ -189,15 +184,13 @@ impl ObjectStoreConfig {
     #[cfg(feature = "local-fs")]
     #[must_use]
     pub fn local_fs(root_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            inner: ObjectStoreConfigInner::LocalFs {
-                root_dir: root_dir.into(),
-                create_root_if_missing: default_create_root(),
-                max_object_bytes: default_max_object_bytes(),
-                max_range_bytes: default_max_range_bytes(),
-                max_concurrent_reads: default_max_concurrent_reads(),
-                max_concurrent_writes: default_max_concurrent_writes(),
-            },
+        Self::LocalFs {
+            root_dir: root_dir.into(),
+            create_root_if_missing: default_create_root(),
+            max_object_bytes: default_max_object_bytes(),
+            max_range_bytes: default_max_range_bytes(),
+            max_concurrent_reads: default_max_concurrent_reads(),
+            max_concurrent_writes: default_max_concurrent_writes(),
         }
     }
 
@@ -212,31 +205,29 @@ impl ObjectStoreConfig {
         access_key_id: impl Into<SecretString>,
         secret_access_key: impl Into<SecretString>,
     ) -> Self {
-        Self {
-            inner: ObjectStoreConfigInner::S3 {
-                endpoint_base_url: endpoint_base_url.into(),
-                bucket: bucket.into(),
-                region: region.into(),
-                access_key_id: access_key_id.into(),
-                secret_access_key: secret_access_key.into(),
-                session_token: None,
-                addressing_style: S3AddressingStyle::Auto,
-                connect_timeout_ms: default_s3_connect_timeout_ms(),
-                request_timeout_ms: default_s3_request_timeout_ms(),
-                max_object_bytes: default_max_object_bytes(),
-                max_range_bytes: default_max_range_bytes(),
-                max_concurrent_reads: default_max_concurrent_reads(),
-                max_concurrent_writes: default_max_concurrent_writes(),
-                no_proxy: default_no_proxy(),
-            },
+        Self::S3 {
+            endpoint_base_url: endpoint_base_url.into(),
+            bucket: bucket.into(),
+            region: region.into(),
+            access_key_id: access_key_id.into(),
+            secret_access_key: secret_access_key.into(),
+            session_token: None,
+            addressing_style: S3AddressingStyle::Auto,
+            connect_timeout_ms: default_s3_connect_timeout_ms(),
+            request_timeout_ms: default_s3_request_timeout_ms(),
+            max_object_bytes: default_max_object_bytes(),
+            max_range_bytes: default_max_range_bytes(),
+            max_concurrent_reads: default_max_concurrent_reads(),
+            max_concurrent_writes: default_max_concurrent_writes(),
+            no_proxy: default_no_proxy(),
         }
     }
 
     /// Validates all fields and records every issue into `issues`.
     pub fn validate(&self, issues: &mut ConfigIssues) {
-        match &self.inner {
+        match self {
             #[cfg(feature = "local-fs")]
-            ObjectStoreConfigInner::LocalFs {
+            Self::LocalFs {
                 root_dir,
                 max_object_bytes,
                 max_range_bytes,
@@ -281,7 +272,7 @@ impl ObjectStoreConfig {
                 );
             }
             #[cfg(feature = "s3")]
-            ObjectStoreConfigInner::S3 {
+            Self::S3 {
                 endpoint_base_url,
                 bucket,
                 region,
@@ -414,9 +405,9 @@ impl ObjectStore {
             .into_result()
             .map_err(|err| StorageError::InvalidConfig(err.to_string()))?;
 
-        match &config.inner {
+        match config {
             #[cfg(feature = "local-fs")]
-            ObjectStoreConfigInner::LocalFs {
+            ObjectStoreConfig::LocalFs {
                 root_dir,
                 create_root_if_missing,
                 max_object_bytes,
@@ -424,18 +415,16 @@ impl ObjectStore {
                 max_concurrent_reads,
                 max_concurrent_writes,
             } => {
-                let fs_cfg = LocalFsConfig::new(root_dir)
-                    .with_create_root_if_missing(*create_root_if_missing)
-                    .with_max_object_bytes(*max_object_bytes)
-                    .with_max_range_bytes(*max_range_bytes)
-                    .with_concurrency(StorageConcurrency::new(
-                        *max_concurrent_reads,
-                        *max_concurrent_writes,
-                    ));
+                let mut fs_cfg = LocalFsConfig::new(root_dir);
+                fs_cfg.create_root_if_missing = *create_root_if_missing;
+                fs_cfg.max_object_bytes = *max_object_bytes;
+                fs_cfg.max_range_bytes = *max_range_bytes;
+                fs_cfg.concurrency =
+                    StorageConcurrency::new(*max_concurrent_reads, *max_concurrent_writes);
                 Ok(Self::local_fs(LocalFsStorage::new(fs_cfg)?))
             }
             #[cfg(feature = "s3")]
-            ObjectStoreConfigInner::S3 {
+            ObjectStoreConfig::S3 {
                 endpoint_base_url,
                 bucket,
                 region,
@@ -457,22 +446,16 @@ impl ObjectStore {
                     region.clone(),
                     access_key_id.clone(),
                     secret_access_key.clone(),
-                )
-                .with_addressing_style(*addressing_style)
-                .with_timeouts(
-                    Duration::from_millis(*connect_timeout_ms),
-                    Duration::from_millis(*request_timeout_ms),
-                )
-                .with_max_object_bytes(*max_object_bytes)
-                .with_max_range_bytes(*max_range_bytes)
-                .with_concurrency(StorageConcurrency::new(
-                    *max_concurrent_reads,
-                    *max_concurrent_writes,
-                ))
-                .with_no_proxy(*no_proxy);
-                if let Some(token) = session_token {
-                    s3_cfg = s3_cfg.with_session_token(token.clone());
-                }
+                );
+                s3_cfg.addressing_style = *addressing_style;
+                s3_cfg.connect_timeout = Duration::from_millis(*connect_timeout_ms);
+                s3_cfg.request_timeout = Duration::from_millis(*request_timeout_ms);
+                s3_cfg.max_object_bytes = *max_object_bytes;
+                s3_cfg.max_range_bytes = *max_range_bytes;
+                s3_cfg.concurrency =
+                    StorageConcurrency::new(*max_concurrent_reads, *max_concurrent_writes);
+                s3_cfg.no_proxy = *no_proxy;
+                s3_cfg.session_token.clone_from(session_token);
                 Ok(Self::s3(S3Storage::new(s3_cfg)?))
             }
         }

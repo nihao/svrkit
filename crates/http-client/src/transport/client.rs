@@ -23,18 +23,26 @@ use super::config::{TransportError, TransportFailureKind};
 /// Cap on upfront `Vec` preallocation from an untrusted `Content-Length` header (`64 KiB`).
 const MAX_INITIAL_RESPONSE_PREALLOC: usize = 64 * 1024;
 
-/// Encapsulated hardened configuration for constructing a local-TLS `reqwest::Client`.
+/// Flat dual-class configuration for constructing a local-TLS `reqwest::Client`.
 ///
 /// Defaults to `no_proxy = true` and `max_redirects = 0`.
+#[non_exhaustive]
 #[derive(Clone, PartialEq, Eq)]
 pub struct HardenedClientConfig {
-    no_proxy: bool,
-    connect_timeout: Option<Duration>,
-    request_timeout: Option<Duration>,
-    max_redirects: usize,
-    same_origin_redirects_only: bool,
-    outbound_policy: Option<OutboundUrlPolicy>,
-    root_ca_pems: Vec<Vec<u8>>,
+    /// Whether ambient system/environment HTTP proxy resolution is disabled (default: `true`).
+    pub no_proxy: bool,
+    /// Optional TCP/TLS connect timeout on the underlying `reqwest::Client`.
+    pub connect_timeout: Option<Duration>,
+    /// Optional end-to-end request timeout (headers + body) on the underlying `reqwest::Client`.
+    pub request_timeout: Option<Duration>,
+    /// Maximum number of HTTP redirects to follow (default: `0`, disabled).
+    pub max_redirects: usize,
+    /// Restricts followed redirects to the original `(scheme, host, port)` origin.
+    pub same_origin_redirects_only: bool,
+    /// Optional [`OutboundUrlPolicy`] enforced on resolved DNS IPs and every redirect hop.
+    pub outbound_policy: Option<OutboundUrlPolicy>,
+    /// Optional PEM-encoded custom root CA certificates trusted alongside `webpki-roots`.
+    pub root_ca_pems: Vec<Vec<u8>>,
 }
 
 impl fmt::Debug for HardenedClientConfig {
@@ -74,90 +82,6 @@ impl HardenedClientConfig {
             outbound_policy: None,
             root_ca_pems: Vec::new(),
         }
-    }
-
-    /// Controls whether system/environment HTTP proxy resolution is disabled (default: `true`).
-    #[must_use]
-    pub const fn with_no_proxy(mut self, no_proxy: bool) -> Self {
-        self.no_proxy = no_proxy;
-        self
-    }
-
-    /// Sets the TCP/TLS connect timeout on the underlying `reqwest::Client`.
-    #[must_use]
-    pub const fn with_connect_timeout(mut self, timeout: Duration) -> Self {
-        self.connect_timeout = Some(timeout);
-        self
-    }
-
-    /// Sets the end-to-end request timeout (headers + body) on the underlying `reqwest::Client`.
-    #[must_use]
-    pub const fn with_request_timeout(mut self, timeout: Duration) -> Self {
-        self.request_timeout = Some(timeout);
-        self
-    }
-
-    /// Configures a bounded maximum number of HTTP redirects to follow (default: `0`, disabled).
-    #[must_use]
-    pub const fn with_max_redirects(mut self, max_redirects: usize) -> Self {
-        self.max_redirects = max_redirects;
-        self
-    }
-
-    /// Attaches an [`OutboundUrlPolicy`] enforced both on every resolved DNS socket IP
-    /// (DNS-rebinding defense) and on every redirect hop.
-    #[must_use]
-    pub fn with_outbound_policy(mut self, policy: OutboundUrlPolicy) -> Self {
-        self.outbound_policy = Some(policy);
-        self
-    }
-
-    /// Appends a PEM-encoded custom root CA certificate trusted alongside `webpki-roots`.
-    #[must_use]
-    pub fn with_root_ca_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
-        self.root_ca_pems.push(pem.into());
-        self
-    }
-
-    pub(crate) const fn with_same_origin_redirects_only(mut self, same_origin_only: bool) -> Self {
-        self.same_origin_redirects_only = same_origin_only;
-        self
-    }
-
-    /// Returns whether ambient proxy environment variables are disabled.
-    #[must_use]
-    pub const fn no_proxy(&self) -> bool {
-        self.no_proxy
-    }
-
-    /// Returns the configured TCP/TLS connect timeout, if any.
-    #[must_use]
-    pub const fn connect_timeout(&self) -> Option<Duration> {
-        self.connect_timeout
-    }
-
-    /// Returns the configured end-to-end request timeout, if any.
-    #[must_use]
-    pub const fn request_timeout(&self) -> Option<Duration> {
-        self.request_timeout
-    }
-
-    /// Returns the configured maximum number of redirects (`0` means disabled).
-    #[must_use]
-    pub const fn max_redirects(&self) -> usize {
-        self.max_redirects
-    }
-
-    /// Returns the configured [`OutboundUrlPolicy`], if any.
-    #[must_use]
-    pub const fn outbound_policy(&self) -> Option<&OutboundUrlPolicy> {
-        self.outbound_policy.as_ref()
-    }
-
-    /// Returns the configured custom root CA PEM bundles.
-    #[must_use]
-    pub fn root_ca_pems(&self) -> &[Vec<u8>] {
-        &self.root_ca_pems
     }
 }
 

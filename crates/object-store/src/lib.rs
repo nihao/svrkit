@@ -7,7 +7,7 @@
 //! By default (`default = []`), this crate has zero Tokio or I/O dependencies and exposes only
 //! deterministic, explicit-timestamp object-store and S3 SigV4 signing primitives. Enable the
 //! `local-fs` and/or `s3` features orthogonally to pull in the async `ObjectStorage` trait,
-//! bounded streaming, selected storage providers, and `svrkit-runtime` readiness integration.
+//! bounded streaming, selected storage providers, and `svrkit_core::runtime` readiness integration.
 //!
 //! # Example (zero-Tokio SigV4 signing & content-addressed keys)
 //!
