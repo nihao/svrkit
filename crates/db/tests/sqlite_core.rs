@@ -36,13 +36,11 @@ struct OrderReceipt {
 #[tokio::test]
 async fn in_memory_concurrent_readers_and_writers_never_deadlock()
 -> Result<(), Box<dyn std::error::Error>> {
-    let pool = SqlitePoolHandle::connect(
-        SqlitePoolConfig::in_memory()
-            .with_max_read_connections(4)
-            .with_acquire_timeout(Duration::from_secs(3))
-            .with_busy_timeout(Duration::from_secs(3)),
-    )
-    .await?;
+    let mut cfg = SqlitePoolConfig::in_memory();
+    cfg.max_read_connections = 4;
+    cfg.acquire_timeout = Duration::from_secs(3);
+    cfg.busy_timeout = Duration::from_secs(3);
+    let pool = SqlitePoolHandle::connect(cfg).await?;
 
     assert!(pool.is_in_memory());
     assert!(pool.effective_uri().contains("mode=memory"));
@@ -149,14 +147,12 @@ async fn tempfile_wal_concurrent_stress_and_acquire_timeout_work()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempdir()?;
     let db_path = dir.path().join("wal_stress.sqlite");
-    let pool = SqlitePoolHandle::connect(
-        SqlitePoolConfig::file(&db_path)
-            .with_max_read_connections(4)
-            .with_acquire_timeout(Duration::from_millis(250))
-            .with_busy_timeout(Duration::from_secs(3))
-            .with_synchronous(SqliteSynchronous::Normal),
-    )
-    .await?;
+    let mut cfg = SqlitePoolConfig::file(&db_path);
+    cfg.max_read_connections = 4;
+    cfg.acquire_timeout = Duration::from_millis(250);
+    cfg.busy_timeout = Duration::from_secs(3);
+    cfg.synchronous = SqliteSynchronous::Normal;
+    let pool = SqlitePoolHandle::connect(cfg).await?;
 
     assert!(!pool.is_in_memory());
     let mode: String = sqlx::query_scalar("PRAGMA journal_mode;")
@@ -285,8 +281,9 @@ async fn principal_scoped_idempotency_replay_mismatch_isolation_and_ttl_purge()
 -> Result<(), Box<dyn std::error::Error>> {
     let t0 = EpochMs::from_millis(1_760_000_000_000);
     let clock = EpochClock::fixed(t0);
-    let pool =
-        SqlitePoolHandle::connect(SqlitePoolConfig::in_memory().with_clock(clock.clone())).await?;
+    let mut cfg = SqlitePoolConfig::in_memory();
+    cfg.clock = clock.clone();
+    let pool = SqlitePoolHandle::connect(cfg).await?;
 
     let report = apply_migrations(
         &pool,
@@ -451,13 +448,11 @@ async fn principal_scoped_idempotency_replay_mismatch_isolation_and_ttl_purge()
 #[tokio::test]
 async fn cancellation_safety_and_reader_acquire_timeout_work()
 -> Result<(), Box<dyn std::error::Error>> {
-    let pool = SqlitePoolHandle::connect(
-        SqlitePoolConfig::in_memory()
-            .with_max_read_connections(1)
-            .with_acquire_timeout(Duration::from_millis(150))
-            .with_busy_timeout(Duration::from_secs(2)),
-    )
-    .await?;
+    let mut cfg = SqlitePoolConfig::in_memory();
+    cfg.max_read_connections = 1;
+    cfg.acquire_timeout = Duration::from_millis(150);
+    cfg.busy_timeout = Duration::from_secs(2);
+    let pool = SqlitePoolHandle::connect(cfg).await?;
 
     apply_migrations(
         &pool,
@@ -604,6 +599,170 @@ async fn namespaced_migrations_upgrade_legacy_table_and_allow_orthogonal_version
     assert!(matches!(neg_err, SqliteError::DataIntegrity(_)));
     let app_corrupt = svrkit_core::ApplicationError::from(neg_err);
     assert!(app_corrupt.is_corrupt_fact());
+
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_idempotent_write_tx_canonicalizes_hashmap_and_accepts_legacy_digest()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::HashMap;
+
+    #[derive(Serialize)]
+    struct TaggedOrderCmd {
+        sku: String,
+        amount_cents: i64,
+        tags: HashMap<String, String>,
+    }
+
+    let clock = EpochClock::fixed(EpochMs::from_millis(1_735_000_000_000));
+    let mut cfg = SqlitePoolConfig::in_memory();
+    cfg.clock = clock.clone();
+    let pool = SqlitePoolHandle::connect(cfg).await?;
+    let _ = apply_migrations(&pool, &[idempotency_migration(1)]).await?;
+
+    let p1 = PrincipalId::parse("user-canonical")?;
+    let key_map = IdempotencyPolicy::REQUIRED_160_SAFE.parse_key("idem-hashmap-1")?;
+
+    let mut tags_a = HashMap::new();
+    for i in 0..16 {
+        tags_a.insert(format!("k{i:02}"), format!("v{i:02}"));
+    }
+    let mut tags_b = HashMap::new();
+    for i in (0..16).rev() {
+        tags_b.insert(format!("k{i:02}"), format!("v{i:02}"));
+    }
+
+    let cmd_a = TaggedOrderCmd {
+        sku: "SKU-HASH".into(),
+        amount_cents: 500,
+        tags: tags_a,
+    };
+    let cmd_b = TaggedOrderCmd {
+        sku: "SKU-HASH".into(),
+        amount_cents: 500,
+        tags: tags_b,
+    };
+
+    let req_a = IdempotentTxRequest::new(
+        IdempotencyPrincipal::Authenticated(&p1),
+        "orders.create",
+        &cmd_a,
+    )
+    .with_idempotency_key(Some(&key_map));
+    let req_b = IdempotentTxRequest::new(
+        IdempotencyPrincipal::Authenticated(&p1),
+        "orders.create",
+        &cmd_b,
+    )
+    .with_idempotency_key(Some(&key_map));
+
+    let exec_a = idempotent_write_tx(&pool, &req_a, async |_tx| {
+        Ok::<_, SqliteError>(IdempotencyReceipt::with_code(
+            201,
+            OrderReceipt { order_seq: 7 },
+        ))
+    })
+    .await?;
+    assert_eq!(
+        exec_a,
+        IdempotentExecution::Executed(IdempotencyReceipt::with_code(
+            201,
+            OrderReceipt { order_seq: 7 }
+        ))
+    );
+
+    // Semantically identical HashMap built in reverse order must deterministically replay.
+    let exec_b = idempotent_write_tx(&pool, &req_b, async |_tx| {
+        Ok::<_, SqliteError>(IdempotencyReceipt::with_code(
+            201,
+            OrderReceipt { order_seq: 99 },
+        ))
+    })
+    .await?;
+    assert_eq!(
+        exec_b,
+        IdempotentExecution::Replayed(IdempotencyReceipt::with_code(
+            201,
+            OrderReceipt { order_seq: 7 }
+        ))
+    );
+
+    // Pre-0.8.2 legacy receipt stored with declaration-order `serde_json::to_vec` digest replays
+    // cleanly during the dual-accept rollout window.
+    #[derive(Serialize)]
+    struct LegacyNonAlphaCmd {
+        sku: String,
+        amount_cents: i64,
+    }
+    let legacy_cmd = LegacyNonAlphaCmd {
+        sku: "SKU-LEGACY".into(),
+        amount_cents: 900,
+    };
+    let legacy_digest = svrkit_core::RequestDigest::from_legacy_json(&legacy_cmd)?;
+    let canonical_digest = svrkit_core::RequestDigest::from_canonical_json(&legacy_cmd)?;
+    assert_ne!(legacy_digest, canonical_digest);
+
+    let key_legacy = IdempotencyPolicy::REQUIRED_160_SAFE.parse_key("idem-legacy-1")?;
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO idempotency_receipts \
+            (principal_scope, operation, idempotency_key, request_sha256, status_code, response_body, created_at_ms, expires_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )
+    .bind("principal:user-canonical")
+    .bind("orders.create")
+    .bind(key_legacy.as_str())
+    .bind(legacy_digest.as_str())
+    .bind(201_i64)
+    .bind(r#"{"order_seq":42}"#)
+    .bind(clock.now_ms().as_millis())
+    .bind(clock.now_ms().as_millis() + 60_000)
+    .execute(tx.conn())
+    .await?;
+    tx.commit().await?;
+
+    let req_legacy = IdempotentTxRequest::new(
+        IdempotencyPrincipal::Authenticated(&p1),
+        "orders.create",
+        &legacy_cmd,
+    )
+    .with_idempotency_key(Some(&key_legacy));
+    let exec_legacy = idempotent_write_tx(&pool, &req_legacy, async |_tx| {
+        Ok::<_, SqliteError>(IdempotencyReceipt::with_code(
+            201,
+            OrderReceipt { order_seq: 100 },
+        ))
+    })
+    .await?;
+    assert_eq!(
+        exec_legacy,
+        IdempotentExecution::Replayed(IdempotencyReceipt::with_code(
+            201,
+            OrderReceipt { order_seq: 42 }
+        ))
+    );
+
+    // Different payload against the legacy stored receipt must still mismatch.
+    let different_cmd = LegacyNonAlphaCmd {
+        sku: "SKU-LEGACY".into(),
+        amount_cents: 901,
+    };
+    let req_diff = IdempotentTxRequest::new(
+        IdempotencyPrincipal::Authenticated(&p1),
+        "orders.create",
+        &different_cmd,
+    )
+    .with_idempotency_key(Some(&key_legacy));
+    let exec_diff = idempotent_write_tx(&pool, &req_diff, async |_tx| {
+        Ok::<_, SqliteError>(IdempotencyReceipt::with_code(
+            201,
+            OrderReceipt { order_seq: 101 },
+        ))
+    })
+    .await?;
+    assert_eq!(exec_diff, IdempotentExecution::Mismatch);
 
     pool.close().await;
     Ok(())

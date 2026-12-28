@@ -18,6 +18,8 @@ use crate::pg::tx::PgTxEnv as _;
 pub const SCHEMA_MIGRATIONS_TABLE: &str = "_schema_migrations";
 
 fn migration_lock_key(schema: &PgSchema) -> i64 {
+    // Wire-protocol advisory lock domain separator: never rename across releases, or rolling
+    // upgrades sharing a PostgreSQL database will acquire disjoint advisory locks.
     let digest =
         svrkit_core::crypto::sha256_slices(&[b"svrkit-pg:migrations:", schema.as_str().as_bytes()]);
     let mut buf = [0_u8; 8];
@@ -189,7 +191,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let s1 = PgSchema::parse("app_a")?;
         let s2 = PgSchema::parse("app_b")?;
-        assert_eq!(migration_lock_key(&s1), migration_lock_key(&s1));
+        assert_eq!(migration_lock_key(&s1), 2_549_926_594_900_853_155);
         assert_ne!(migration_lock_key(&s1), migration_lock_key(&s2));
 
         let m = NamespacedMigration::new(1, "init", "SELECT 1;\r\n");

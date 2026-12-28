@@ -329,6 +329,8 @@ pub fn audit_migration(schema: &PgSchema, version: i64) -> Result<NamespacedMigr
 }
 
 fn audit_chain_lock_key(schema: &PgSchema, chain_key: &str) -> i64 {
+    // Wire-protocol advisory lock domain separator: never rename across releases, or rolling
+    // upgrades sharing a PostgreSQL database will acquire disjoint advisory locks.
     let digest = sha256_slices(&[
         b"svrkit-pg:audit:",
         schema.as_str().as_bytes(),
@@ -656,6 +658,16 @@ mod tests {
             Err(AuditChainTamperError::ChainKeyMismatch { index: 1, .. })
         ));
 
+        Ok(())
+    }
+
+    #[test]
+    fn audit_chain_lock_key_pins_wire_domain_separator() -> Result<(), Box<dyn std::error::Error>> {
+        let schema = PgSchema::parse("app")?;
+        assert_eq!(
+            audit_chain_lock_key(&schema, "tenant:1"),
+            5_886_468_294_009_662_667
+        );
         Ok(())
     }
 }

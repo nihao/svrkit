@@ -40,11 +40,9 @@ async fn catalog_only_migrations_timestamptz_and_idempotent_tx_work_on_real_post
     let schema = PgSchema::parse(&schema_name)?;
     let clock = EpochClock::fixed(EpochMs::from_millis(1_760_000_000_123));
 
-    let pool = PgPoolHandle::connect(
-        &url,
-        PgPoolConfig::hardened(4, schema.clone()).with_clock(clock.clone()),
-    )
-    .await?;
+    let mut cfg = PgPoolConfig::hardened(4, schema.clone());
+    cfg.clock = clock.clone();
+    let pool = PgPoolHandle::connect(&url, cfg).await?;
 
     let create_schema = format!("CREATE SCHEMA {}", schema.quoted());
     pool.pool().execute(create_schema.as_str()).await?;
@@ -182,11 +180,9 @@ async fn audit_hash_chain_and_tamper_detection_on_real_postgres()
     let schema = PgSchema::parse(&schema_name)?;
     let clock = EpochClock::fixed(EpochMs::from_millis(1_760_000_000_000));
 
-    let pool = PgPoolHandle::connect(
-        &url,
-        PgPoolConfig::hardened(4, schema.clone()).with_clock(clock.clone()),
-    )
-    .await?;
+    let mut cfg = PgPoolConfig::hardened(4, schema.clone());
+    cfg.clock = clock.clone();
+    let pool = PgPoolHandle::connect(&url, cfg).await?;
 
     let create_schema = format!("CREATE SCHEMA {}", schema.quoted());
     pool.pool().execute(create_schema.as_str()).await?;

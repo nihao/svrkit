@@ -95,9 +95,9 @@ fn parse_base_options(
 ) -> Result<SqliteConnectOptions, SqliteError> {
     let mut opts = SqliteConnectOptions::from_str(effective_uri)
         .map_err(|err| SqliteError::InvalidConfig(format!("invalid SQLite URI options: {err}")))?
-        .busy_timeout(config.busy_timeout())
-        .foreign_keys(config.foreign_keys());
-    if config.disable_statement_logging() {
+        .busy_timeout(config.busy_timeout)
+        .foreign_keys(config.foreign_keys);
+    if config.disable_statement_logging {
         opts = opts.disable_statement_logging();
     }
     Ok(opts)
@@ -128,15 +128,15 @@ impl SqlitePoolHandle {
     /// Opens a hardened 1-writer + N-reader SQLite pool from `config`.
     pub async fn connect(config: SqlitePoolConfig) -> Result<Self, SqliteError> {
         let (resolved, busy_ms) = resolve_connect_options(&config)?;
-        let fk_value = if config.foreign_keys() { "ON" } else { "OFF" };
-        let sync_sql = config.synchronous().pragma_sql();
-        let autockpt = config.wal_autocheckpoint();
+        let fk_value = if config.foreign_keys { "ON" } else { "OFF" };
+        let sync_sql = config.synchronous.pragma_sql();
+        let autockpt = config.wal_autocheckpoint;
         let in_memory = resolved.in_memory;
 
         let mut writer_pool_opts = SqlitePoolOptions::new()
             .min_connections(1)
             .max_connections(1)
-            .acquire_timeout(config.acquire_timeout());
+            .acquire_timeout(config.acquire_timeout);
 
         if in_memory {
             // Keep the single writer connection alive for the handle's lifetime so the named
@@ -182,8 +182,8 @@ impl SqlitePoolHandle {
         );
 
         let readers_res = SqlitePoolOptions::new()
-            .max_connections(config.max_read_connections())
-            .acquire_timeout(config.acquire_timeout())
+            .max_connections(config.max_read_connections)
+            .acquire_timeout(config.acquire_timeout)
             .after_connect(move |conn, _meta| {
                 let sql = reader_init.clone();
                 Box::pin(async move {
@@ -215,7 +215,7 @@ impl SqlitePoolHandle {
             readers,
             effective_uri: resolved.effective_uri,
             in_memory,
-            clock: config.clock().clone(),
+            clock: config.clock,
             id_generator: Arc::new(OsIdGenerator::new()),
         })
     }

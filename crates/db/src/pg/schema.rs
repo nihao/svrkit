@@ -57,6 +57,12 @@ impl PgSchema {
         Ok(Self(raw.to_owned()))
     }
 
+    /// Returns the default `"app"` PostgreSQL schema identifier.
+    #[must_use]
+    pub(crate) fn default_app() -> Self {
+        Self("app".to_owned())
+    }
+
     /// Returns the unquoted schema identifier.
     #[must_use]
     pub fn as_str(&self) -> &str {

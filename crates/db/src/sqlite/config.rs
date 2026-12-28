@@ -1,4 +1,4 @@
-//! Hardened SQLite pool configuration ([`SqlitePoolConfig`], 100% private fields + builder).
+//! Hardened SQLite pool configuration ([`SqlitePoolConfig`]).
 
 use std::path::Path;
 use std::time::Duration;
@@ -37,18 +37,34 @@ impl SqliteSynchronous {
     }
 }
 
-/// Hardened 1-writer + N-reader SQLite pool configuration (100% private fields + builder).
+/// Hardened 1-writer + N-reader SQLite pool configuration.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct SqlitePoolConfig {
-    database_url: String,
-    max_read_connections: u32,
-    acquire_timeout: Duration,
-    busy_timeout: Duration,
-    foreign_keys: bool,
-    synchronous: SqliteSynchronous,
-    wal_autocheckpoint: Option<u32>,
-    disable_statement_logging: bool,
-    clock: EpochClock,
+    /// Target SQLite URL (`:memory:`, `file:...`, or `sqlite:...`).
+    pub database_url: String,
+    /// Reader pool maximum connection count (must be `>= 1`).
+    pub max_read_connections: u32,
+    /// Pool acquire timeout applied to both writer and reader pools (must be `> 0`).
+    pub acquire_timeout: Duration,
+    /// SQLite `PRAGMA busy_timeout` applied to both writer and reader connections (must be `> 0`).
+    pub busy_timeout: Duration,
+    /// Enables or disables `PRAGMA foreign_keys` (`true` by default).
+    pub foreign_keys: bool,
+    /// `PRAGMA synchronous` posture for file-backed WAL pools.
+    pub synchronous: SqliteSynchronous,
+    /// Optional `PRAGMA wal_autocheckpoint` page threshold for file-backed WAL pools.
+    pub wal_autocheckpoint: Option<u32>,
+    /// Disables `sqlx` SQL statement debug logging (`true` by default).
+    pub disable_statement_logging: bool,
+    /// Injected wall-clock source.
+    pub clock: EpochClock,
+}
+
+impl Default for SqlitePoolConfig {
+    fn default() -> Self {
+        Self::in_memory()
+    }
 }
 
 impl SqlitePoolConfig {
@@ -78,107 +94,6 @@ impl SqlitePoolConfig {
     #[must_use]
     pub fn file(path: impl AsRef<Path>) -> Self {
         Self::new(format!("sqlite:{}", path.as_ref().display()))
-    }
-
-    /// Sets the reader pool maximum connection count (must be `>= 1`).
-    #[must_use]
-    pub const fn with_max_read_connections(mut self, max_read_connections: u32) -> Self {
-        self.max_read_connections = max_read_connections;
-        self
-    }
-
-    /// Sets the pool acquire timeout applied to BOTH writer and reader pools (must be `> 0`).
-    #[must_use]
-    pub const fn with_acquire_timeout(mut self, acquire_timeout: Duration) -> Self {
-        self.acquire_timeout = acquire_timeout;
-        self
-    }
-
-    /// Sets SQLite's `busy_timeout` applied to BOTH writer and reader connections (must be `> 0`).
-    #[must_use]
-    pub const fn with_busy_timeout(mut self, busy_timeout: Duration) -> Self {
-        self.busy_timeout = busy_timeout;
-        self
-    }
-
-    /// Enables or disables `PRAGMA foreign_keys` (defaults to `true`).
-    #[must_use]
-    pub const fn with_foreign_keys(mut self, foreign_keys: bool) -> Self {
-        self.foreign_keys = foreign_keys;
-        self
-    }
-
-    /// Sets `PRAGMA synchronous` (`Normal` or `Full`) for file-backed WAL pools.
-    #[must_use]
-    pub const fn with_synchronous(mut self, synchronous: SqliteSynchronous) -> Self {
-        self.synchronous = synchronous;
-        self
-    }
-
-    /// Sets optional `PRAGMA wal_autocheckpoint` page threshold for file-backed WAL pools.
-    #[must_use]
-    pub const fn with_wal_autocheckpoint(mut self, pages: Option<u32>) -> Self {
-        self.wal_autocheckpoint = pages;
-        self
-    }
-
-    /// Controls whether `sqlx` SQL statement debug logging is disabled (defaults to `true`).
-    #[must_use]
-    pub const fn with_disable_statement_logging(mut self, disable: bool) -> Self {
-        self.disable_statement_logging = disable;
-        self
-    }
-
-    /// Overrides the injected [`EpochClock`].
-    #[must_use]
-    pub fn with_clock(mut self, clock: EpochClock) -> Self {
-        self.clock = clock;
-        self
-    }
-
-    #[must_use]
-    pub fn database_url(&self) -> &str {
-        &self.database_url
-    }
-
-    #[must_use]
-    pub const fn max_read_connections(&self) -> u32 {
-        self.max_read_connections
-    }
-
-    #[must_use]
-    pub const fn acquire_timeout(&self) -> Duration {
-        self.acquire_timeout
-    }
-
-    #[must_use]
-    pub const fn busy_timeout(&self) -> Duration {
-        self.busy_timeout
-    }
-
-    #[must_use]
-    pub const fn foreign_keys(&self) -> bool {
-        self.foreign_keys
-    }
-
-    #[must_use]
-    pub const fn synchronous(&self) -> SqliteSynchronous {
-        self.synchronous
-    }
-
-    #[must_use]
-    pub const fn wal_autocheckpoint(&self) -> Option<u32> {
-        self.wal_autocheckpoint
-    }
-
-    #[must_use]
-    pub const fn disable_statement_logging(&self) -> bool {
-        self.disable_statement_logging
-    }
-
-    #[must_use]
-    pub const fn clock(&self) -> &EpochClock {
-        &self.clock
     }
 
     /// Validates all configuration bounds and URI parameters, returning the parsed URI and
@@ -223,43 +138,34 @@ mod tests {
     #[test]
     fn config_validation_enforces_positive_bounds_and_uri() -> Result<(), Box<dyn std::error::Error>>
     {
-        let cfg = SqlitePoolConfig::in_memory()
-            .with_max_read_connections(6)
-            .with_acquire_timeout(Duration::from_secs(3))
-            .with_busy_timeout(Duration::from_secs(4))
-            .with_foreign_keys(true)
-            .with_synchronous(SqliteSynchronous::Full);
+        let mut cfg = SqlitePoolConfig::in_memory();
+        cfg.max_read_connections = 6;
+        cfg.acquire_timeout = Duration::from_secs(3);
+        cfg.busy_timeout = Duration::from_secs(4);
+        cfg.foreign_keys = true;
+        cfg.synchronous = SqliteSynchronous::Full;
         let (parsed, busy_ms) = cfg.validate()?;
         assert!(parsed.is_in_memory());
         assert_eq!(busy_ms, 4_000);
-        assert_eq!(cfg.max_read_connections(), 6);
-        assert_eq!(cfg.acquire_timeout(), Duration::from_secs(3));
-        assert_eq!(cfg.synchronous(), SqliteSynchronous::Full);
+        assert_eq!(cfg.max_read_connections, 6);
+        assert_eq!(cfg.acquire_timeout, Duration::from_secs(3));
+        assert_eq!(cfg.synchronous, SqliteSynchronous::Full);
 
-        assert!(
-            SqlitePoolConfig::in_memory()
-                .with_max_read_connections(0)
-                .validate()
-                .is_err()
-        );
-        assert!(
-            SqlitePoolConfig::in_memory()
-                .with_acquire_timeout(Duration::ZERO)
-                .validate()
-                .is_err()
-        );
-        assert!(
-            SqlitePoolConfig::in_memory()
-                .with_busy_timeout(Duration::ZERO)
-                .validate()
-                .is_err()
-        );
-        assert!(
-            SqlitePoolConfig::in_memory()
-                .with_wal_autocheckpoint(Some(0))
-                .validate()
-                .is_err()
-        );
+        let mut bad = SqlitePoolConfig::in_memory();
+        bad.max_read_connections = 0;
+        assert!(bad.validate().is_err());
+
+        let mut bad = SqlitePoolConfig::in_memory();
+        bad.acquire_timeout = Duration::ZERO;
+        assert!(bad.validate().is_err());
+
+        let mut bad = SqlitePoolConfig::in_memory();
+        bad.busy_timeout = Duration::ZERO;
+        assert!(bad.validate().is_err());
+
+        let mut bad = SqlitePoolConfig::in_memory();
+        bad.wal_autocheckpoint = Some(0);
+        assert!(bad.validate().is_err());
         Ok(())
     }
 }

@@ -86,8 +86,9 @@ async fn external_mechanism_composes_atomically_via_tx_env_and_application_error
 -> Result<(), Box<dyn std::error::Error>> {
     let now = EpochMs::from_millis(1_760_000_000_000);
     let clock = EpochClock::fixed(now);
-    let pool =
-        SqlitePoolHandle::connect(SqlitePoolConfig::in_memory().with_clock(clock.clone())).await?;
+    let mut cfg = SqlitePoolConfig::in_memory();
+    cfg.clock = clock.clone();
+    let pool = SqlitePoolHandle::connect(cfg).await?;
 
     let migrations = [
         idempotency_migration(1),
@@ -174,8 +175,9 @@ async fn idempotent_write_tx_and_outbox_worker_are_cancel_safe_across_poll_drop_
 -> Result<(), Box<dyn std::error::Error>> {
     let now = EpochMs::from_millis(1_760_000_000_000);
     let clock = EpochClock::fixed(now);
-    let pool =
-        SqlitePoolHandle::connect(SqlitePoolConfig::in_memory().with_clock(clock.clone())).await?;
+    let mut cfg = SqlitePoolConfig::in_memory();
+    cfg.clock = clock.clone();
+    let pool = SqlitePoolHandle::connect(cfg).await?;
     apply_migrations(
         &pool,
         &[

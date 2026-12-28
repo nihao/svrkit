@@ -29,11 +29,9 @@ async fn outbox_claim_ordering_heartbeat_and_lease_lost_on_real_postgres()
     let t0 = EpochMs::from_millis(1_760_000_000_000);
     let clock = EpochClock::fixed(t0);
 
-    let pool = PgPoolHandle::connect(
-        &url,
-        PgPoolConfig::hardened(4, schema.clone()).with_clock(clock),
-    )
-    .await?;
+    let mut cfg = PgPoolConfig::hardened(4, schema.clone());
+    cfg.clock = clock;
+    let pool = PgPoolHandle::connect(&url, cfg).await?;
 
     let create_schema = format!("CREATE SCHEMA {}", schema.quoted());
     pool.pool().execute(create_schema.as_str()).await?;

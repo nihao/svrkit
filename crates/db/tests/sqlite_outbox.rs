@@ -26,8 +26,9 @@ async fn sqlite_outbox_worker_delivery_heartbeat_renewal_and_lease_lost()
 -> Result<(), Box<dyn std::error::Error>> {
     let t0 = EpochMs::from_millis(1_760_000_000_000);
     let clock = EpochClock::fixed(t0);
-    let pool =
-        SqlitePoolHandle::connect(SqlitePoolConfig::in_memory().with_clock(clock.clone())).await?;
+    let mut cfg = SqlitePoolConfig::in_memory();
+    cfg.clock = clock.clone();
+    let pool = SqlitePoolHandle::connect(cfg).await?;
 
     apply_migrations(&pool, &[sqlite_outbox_migration(1)]).await?;
 
@@ -131,11 +132,11 @@ async fn sqlite_outbox_worker_delivery_heartbeat_renewal_and_lease_lost()
         clock: clock.clone(),
     };
     let policy = OutboxRetryPolicy::default().with_lease_duration(lease_dur);
-    let worker_cfg = OutboxWorkerConfig::new("sqlite-worker-1")?
-        .with_batch_size(10)
-        .with_max_concurrency(4)
-        .with_job_timeout(Duration::from_secs(2))
-        .with_retry_policy(policy);
+    let mut worker_cfg = OutboxWorkerConfig::new("sqlite-worker-1")?;
+    worker_cfg.batch_size = 10;
+    worker_cfg.max_concurrency = 4;
+    worker_cfg.job_timeout = Duration::from_secs(2);
+    worker_cfg.retry_policy = policy;
 
     let worker = OutboxWorker::new(
         counting,
@@ -250,10 +251,9 @@ async fn sqlite_wal_file_outbox_wakeup_and_idle_read_probe_do_not_block_active_w
     let db_path = dir.path().join("outbox_wal.db");
     let t0 = EpochMs::from_millis(1_760_000_000_000);
     let clock = EpochClock::fixed(t0);
-    let pool = SqlitePoolHandle::connect(
-        SqlitePoolConfig::new(db_path.to_string_lossy().as_ref()).with_clock(clock.clone()),
-    )
-    .await?;
+    let mut cfg = SqlitePoolConfig::new(db_path.to_string_lossy().as_ref());
+    cfg.clock = clock.clone();
+    let pool = SqlitePoolHandle::connect(cfg).await?;
     apply_migrations(&pool, &[sqlite_outbox_migration(1)]).await?;
 
     let store = SqliteOutboxStore::new(pool.clone());
@@ -279,7 +279,11 @@ async fn sqlite_wal_file_outbox_wakeup_and_idle_read_probe_do_not_block_active_w
                 }
             },
             clock,
-            OutboxWorkerConfig::new("wal-worker")?.with_poll_interval(Duration::from_secs(60)),
+            {
+                let mut cfg = OutboxWorkerConfig::new("wal-worker")?;
+                cfg.poll_interval = Duration::from_secs(60);
+                cfg
+            },
         )
         .with_wakeup(wakeup.clone()),
     );

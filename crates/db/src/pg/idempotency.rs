@@ -151,12 +151,13 @@ pub async fn purge_expired_idempotency_receipts(
     Ok(res.rows_affected())
 }
 
-struct KeyedAttempt<'a> {
+struct KeyedAttempt<'a, Cmd> {
     qualified_table: &'a str,
     principal_scope: &'a str,
     operation: &'a str,
     key: &'a str,
     request_sha256: &'a str,
+    legacy_fallback_command: Option<&'a Cmd>,
     now: EpochMs,
     expires_at: EpochMs,
 }
@@ -235,6 +236,10 @@ where
                         operation: request.operation,
                         key: key.as_str(),
                         request_sha256: owned_digest.as_str(),
+                        legacy_fallback_command: request
+                            .precomputed_digest
+                            .is_none()
+                            .then_some(request.command),
                         now,
                         expires_at,
                     };
@@ -283,12 +288,13 @@ where
     }
 }
 
-async fn execute_with_key<T, E, F>(
+async fn execute_with_key<Cmd, T, E, F>(
     tx: &mut PgTx<'_>,
-    params: &KeyedAttempt<'_>,
+    params: &KeyedAttempt<'_, Cmd>,
     work: &mut F,
 ) -> Result<IdempotentExecution<IdempotencyReceipt<T>>, E>
 where
+    Cmd: Serialize,
     T: Serialize + DeserializeOwned + Send,
     E: From<PgError>,
     F: for<'tx, 'c> AsyncFnMut(&'tx mut PgTx<'c>) -> Result<IdempotencyReceipt<T>, E>,
@@ -297,9 +303,7 @@ where
         .await
         .map_err(E::from)?
     {
-        return project_replay::<T>(params.operation, params.request_sha256, existing)
-            .map_err(PgError::DataIntegrity)
-            .map_err(E::from);
+        return replay_existing(params, existing);
     }
 
     let delete_expired_sql = format!(
@@ -358,9 +362,7 @@ where
         .await
         .map_err(E::from)?
     {
-        return project_replay::<T>(params.operation, params.request_sha256, existing)
-            .map_err(PgError::DataIntegrity)
-            .map_err(E::from);
+        return replay_existing(params, existing);
     }
 
     Err(E::from(PgError::DataIntegrity(DataIntegrityError::new(
@@ -370,9 +372,41 @@ where
     ))))
 }
 
-async fn load_active_receipt(
+fn replay_existing<Cmd, T, E>(
+    params: &KeyedAttempt<'_, Cmd>,
+    existing: RawStoredReceipt,
+) -> Result<IdempotentExecution<IdempotencyReceipt<T>>, E>
+where
+    Cmd: Serialize,
+    T: DeserializeOwned,
+    E: From<PgError>,
+{
+    let legacy = if let Some(cmd) = params.legacy_fallback_command
+        && !svrkit_core::crypto::constant_time_eq(
+            existing.request_sha256.as_bytes(),
+            params.request_sha256.as_bytes(),
+        ) {
+        Some(
+            RequestDigest::from_legacy_json(cmd)
+                .map_err(PgError::Serialization)
+                .map_err(E::from)?,
+        )
+    } else {
+        None
+    };
+    project_replay::<T>(
+        params.operation,
+        params.request_sha256,
+        legacy.as_ref().map(RequestDigest::as_str),
+        existing,
+    )
+    .map_err(PgError::DataIntegrity)
+    .map_err(E::from)
+}
+
+async fn load_active_receipt<Cmd>(
     conn: &mut PgConnection,
-    params: &KeyedAttempt<'_>,
+    params: &KeyedAttempt<'_, Cmd>,
 ) -> Result<Option<RawStoredReceipt>, PgError> {
     let select_sql = format!(
         "SELECT request_sha256, status_code, response_body \

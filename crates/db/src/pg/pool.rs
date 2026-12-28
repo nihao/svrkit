@@ -51,10 +51,10 @@ impl PgPoolHandle {
         config: PgPoolConfig,
     ) -> Result<Self, PgError> {
         config.validate()?;
-        if let Some(app_name) = config.application_name() {
+        if let Some(app_name) = config.application_name.as_deref() {
             connect_options = connect_options.application_name(app_name);
         }
-        if config.disable_statement_logging() {
+        if config.disable_statement_logging {
             connect_options = connect_options.disable_statement_logging();
         }
         let pool = build_pool_options(&config)?
@@ -64,9 +64,9 @@ impl PgPoolHandle {
 
         Ok(Self {
             pool,
-            default_schema: config.default_schema().clone(),
-            search_path: config.session().search_path().clone(),
-            clock: config.clock().clone(),
+            default_schema: config.default_schema.clone(),
+            search_path: config.session.search_path.clone(),
+            clock: config.clock.clone(),
             id_generator: Arc::new(OsIdGenerator::new()),
         })
     }
@@ -207,15 +207,15 @@ impl PgPoolHandle {
 /// clamped timeouts) and **zero extra `after_release` network RTT** (local buffer trim only).
 pub fn build_pool_options(config: &PgPoolConfig) -> Result<PgPoolOptions, PgError> {
     config.validate()?;
-    let init_sql = config.session().build_init_sql();
+    let init_sql = config.session.build_init_sql();
 
     let opts = PgPoolOptions::new()
-        .max_connections(config.max_connections())
-        .min_connections(config.min_connections())
-        .acquire_timeout(config.acquire_timeout())
-        .idle_timeout(config.idle_timeout())
-        .max_lifetime(config.max_lifetime())
-        .test_before_acquire(config.test_before_acquire())
+        .max_connections(config.max_connections)
+        .min_connections(config.min_connections)
+        .acquire_timeout(config.acquire_timeout)
+        .idle_timeout(config.idle_timeout)
+        .max_lifetime(config.max_lifetime)
+        .test_before_acquire(config.test_before_acquire)
         .after_connect(move |conn, _meta| {
             let sql = init_sql.clone();
             Box::pin(async move { conn.execute(sql.as_str()).await.map(|_| ()) })

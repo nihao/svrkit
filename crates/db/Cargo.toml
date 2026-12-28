@@ -20,13 +20,11 @@ pure_modules = [
 [features]
 default = []
 postgres = [
-    "dep:rust_decimal",
     "dep:sqlx",
     "sqlx/postgres",
     "sqlx/tls-rustls-ring",
     "sqlx/uuid",
     "sqlx/json",
-    "sqlx/rust_decimal",
     "dep:uuid",
 ]
 sqlite = [
@@ -45,7 +43,6 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
-rust_decimal = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true, features = ["v7"] }
 
