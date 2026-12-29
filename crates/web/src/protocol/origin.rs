@@ -260,7 +260,6 @@ pub enum OriginCheckError {
     OriginNotAllowed,
 }
 
-/// Returns `true` for RFC 9110 §9.2.1 safe HTTP methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`).
 /// Returns `true` when `method` is an RFC 9110 §9.2.1 safe HTTP method (`GET`, `HEAD`, `OPTIONS`, `TRACE`).
 #[must_use]
 pub fn is_safe_method(method: &http::Method) -> bool {
@@ -268,14 +267,6 @@ pub fn is_safe_method(method: &http::Method) -> bool {
         *method,
         http::Method::GET | http::Method::HEAD | http::Method::OPTIONS | http::Method::TRACE
     )
-}
-
-#[must_use]
-pub fn is_safe_http_method(method: &str) -> bool {
-    method.eq_ignore_ascii_case("GET")
-        || method.eq_ignore_ascii_case("HEAD")
-        || method.eq_ignore_ascii_case("OPTIONS")
-        || method.eq_ignore_ascii_case("TRACE")
 }
 
 /// Evaluates an incoming `Origin` header value against a pre-validated list of [`WebOrigin`]s.
@@ -673,11 +664,21 @@ mod tests {
 
     #[test]
     fn safe_methods_and_origin_allowlist_evaluation() {
-        for m in ["GET", "HEAD", "OPTIONS", "TRACE", "get"] {
-            assert!(is_safe_http_method(m));
+        for m in [
+            http::Method::GET,
+            http::Method::HEAD,
+            http::Method::OPTIONS,
+            http::Method::TRACE,
+        ] {
+            assert!(is_safe_method(&m));
         }
-        for m in ["POST", "PUT", "PATCH", "DELETE"] {
-            assert!(!is_safe_http_method(m));
+        for m in [
+            http::Method::POST,
+            http::Method::PUT,
+            http::Method::PATCH,
+            http::Method::DELETE,
+        ] {
+            assert!(!is_safe_method(&m));
         }
 
         let allowed = parse_allowed_origins(

@@ -77,7 +77,7 @@ impl IdempotencyMismatchPolicy {
 mod tests {
     use svrkit_core::ErrorKind;
 
-    use crate::protocol::problem::status_code;
+    use crate::protocol::problem::http_status;
 
     use super::*;
 
@@ -92,12 +92,12 @@ mod tests {
 
         let err_422 = IdempotencyMismatchPolicy::Rejected422.to_application_error();
         assert_eq!(err_422.kind(), ErrorKind::Validation);
-        assert_eq!(status_code(&err_422), 422);
+        assert_eq!(http_status(&err_422).as_u16(), 422);
         assert_eq!(err_422.code(), "IDEMPOTENCY_KEY_REUSED");
 
         let err_409 = IdempotencyMismatchPolicy::Conflict409.to_application_error();
         assert_eq!(err_409.kind(), ErrorKind::Conflict);
-        assert_eq!(status_code(&err_409), 409);
+        assert_eq!(http_status(&err_409).as_u16(), 409);
         assert_eq!(err_409.code(), "IDEMPOTENCY_KEY_REUSED");
 
         assert_eq!(
@@ -116,12 +116,12 @@ mod tests {
         let mismatch_422 = IdempotencyMismatchPolicy::Rejected422
             .resolve_outcome::<u32>(IdempotencyOutcome::Mismatch)
             .unwrap_err();
-        assert_eq!(status_code(&mismatch_422), 422);
+        assert_eq!(http_status(&mismatch_422).as_u16(), 422);
 
         let mismatch_409 = IdempotencyMismatchPolicy::Conflict409
             .resolve_digest_binding(DigestBindingOutcome::Mismatch)
             .unwrap_err();
-        assert_eq!(status_code(&mismatch_409), 409);
+        assert_eq!(http_status(&mismatch_409).as_u16(), 409);
 
         assert!(
             IdempotencyMismatchPolicy::Conflict409

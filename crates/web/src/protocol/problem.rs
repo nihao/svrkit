@@ -26,12 +26,6 @@ pub const HEADER_REQUEST_ID: &str = "x-request-id";
 /// Standard RFC 9457 Problem Details media type.
 pub const PROBLEM_JSON_CONTENT_TYPE: &str = "application/problem+json";
 
-/// Maps a semantic [`ErrorKind`] to its canonical HTTP status code (`u16`).
-#[must_use]
-pub const fn kind_status_code(kind: ErrorKind) -> u16 {
-    kind_http_status(kind).as_u16()
-}
-
 /// Maps a semantic [`ErrorKind`] to its canonical [`http::StatusCode`].
 #[must_use]
 pub const fn kind_http_status(kind: ErrorKind) -> StatusCode {
@@ -56,16 +50,10 @@ pub const fn kind_http_status(kind: ErrorKind) -> StatusCode {
     }
 }
 
-/// Resolves the canonical HTTP status code (`u16`) for an [`ApplicationError`].
+/// Resolves the canonical [`http::StatusCode`] for an [`ApplicationError`].
 ///
 /// Any error carrying a [`svrkit_core::DataIntegrityError`] anywhere in its `.source()` chain
 /// unconditionally maps to `500` regardless of its outer [`ErrorKind`].
-#[must_use]
-pub fn status_code(err: &ApplicationError) -> u16 {
-    http_status(err).as_u16()
-}
-
-/// Resolves the canonical [`http::StatusCode`] for an [`ApplicationError`].
 #[must_use]
 pub fn http_status(err: &ApplicationError) -> StatusCode {
     if err.is_corrupt_fact() {
@@ -84,7 +72,7 @@ pub fn resolve_status_code(err: &ApplicationError, status_override: Option<u16>)
     if err.is_corrupt_fact() {
         return 500;
     }
-    let base = kind_status_code(err.kind());
+    let base = kind_http_status(err.kind()).as_u16();
     let Some(candidate) = status_override else {
         return base;
     };
@@ -474,16 +462,14 @@ mod tests {
         ];
 
         for (kind, expected_status) in cases {
-            assert_eq!(kind_status_code(kind), expected_status);
             assert_eq!(kind_http_status(kind).as_u16(), expected_status);
             let err = ApplicationError::new(kind, kind.default_code(), kind.default_title());
-            assert_eq!(status_code(&err), expected_status);
             assert_eq!(http_status(&err).as_u16(), expected_status);
         }
 
         let corrupt_in_4xx = ApplicationError::bad_request("BAD", "bad")
             .with_source(DataIntegrityError::new("accounts", "balance", "negative"));
-        assert_eq!(status_code(&corrupt_in_4xx), 500);
+        assert_eq!(http_status(&corrupt_in_4xx).as_u16(), 500);
         assert_eq!(resolve_status_code(&corrupt_in_4xx, Some(400)), 500);
     }
 

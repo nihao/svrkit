@@ -39,18 +39,17 @@ pub use origin::{
     HOST_COOKIE_PREFIX, HostCookieAttributes, HostCookieError, MAX_HOST_COOKIE_NAME_LEN,
     OriginCheckError, OriginTlsPolicy, OriginValidationError, SameSite, WebOrigin,
     build_clear_host_cookie_header, build_host_cookie_header, evaluate_origin_allowlist,
-    is_safe_http_method, is_safe_method, is_valid_host, parse_allowed_origins, parse_host_port,
+    is_safe_method, is_valid_host, parse_allowed_origins, parse_host_port,
     validate_allowed_origins, validate_host_cookie_name,
 };
 pub use problem::{
     HEADER_CORRELATION_ID, HEADER_REQUEST_ID, PROBLEM_JSON_CONTENT_TYPE, ProblemAlias,
     ProblemDetails, ProblemPolicy, ProblemRenderOptions, TraceIds, http_status, kind_http_status,
-    kind_status_code, render_problem, render_problem_with_options, resolve_status_code,
-    status_code,
+    render_problem, render_problem_with_options, resolve_status_code,
 };
 pub use sse::{
-    DEFAULT_MAX_SSE_EVENT_BYTES, SseDecodeError, SseDecoder, SseFrame, SseItem, encode_sse_comment,
-    format_sse_comment, parse_sse_frames, parse_sse_items,
+    DEFAULT_MAX_SSE_EVENT_BYTES, SseDecodeError, SseDecoder, SseFrame, SseItem, format_sse_comment,
+    parse_sse_frames, parse_sse_items,
 };
 pub use webhook::{
     DEFAULT_WEBHOOK_REPLAY_WINDOW_MS, DEFAULT_WEBHOOK_SIGNATURE_HEADER, HmacSha256WebhookVerifier,

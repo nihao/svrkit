@@ -243,7 +243,7 @@ impl SseConfig {
 }
 
 fn encode_comment_frame(comment: &str) -> Bytes {
-    Bytes::from(crate::protocol::sse::encode_sse_comment(comment))
+    Bytes::from(crate::protocol::sse::format_sse_comment(comment))
 }
 
 /// Sequenced SSE frame whose wire `id:` field is always formatted from its monotonic `seq`.

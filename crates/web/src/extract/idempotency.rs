@@ -150,7 +150,7 @@ impl<S: Send + Sync> FromRequestParts<S> for RequiredIdempotencyKey {
 }
 
 /// Extractor reading the route-configured [`IdempotencyMismatchPolicy`] from request extensions
-/// (defaulting to [`IdempotencyMismatchPolicy::Conflict409`]).
+/// (defaulting to [`IdempotencyMismatchPolicy::Rejected422`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtractedIdempotencyMismatchPolicy(pub IdempotencyMismatchPolicy);
 

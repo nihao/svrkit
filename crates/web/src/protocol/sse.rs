@@ -135,12 +135,6 @@ pub fn format_sse_comment(comment: &str) -> String {
     out
 }
 
-/// Encodes an SSE `: <comment>\n\n` keep-alive frame into UTF-8 wire bytes.
-#[must_use]
-pub fn encode_sse_comment(comment: &str) -> Vec<u8> {
-    format_sse_comment(comment).into_bytes()
-}
-
 fn push_sanitized_single_line(out: &mut String, value: &str) {
     for ch in value.chars() {
         if ch != '\r' && ch != '\n' && ch != '\0' {
@@ -455,7 +449,7 @@ mod tests {
         );
 
         assert_eq!(
-            encode_sse_comment("keep\r\n\0alive"),
+            format_sse_comment("keep\r\n\0alive").into_bytes(),
             b": keepalive\n\n".to_vec()
         );
     }
@@ -504,7 +498,7 @@ mod tests {
 
     #[test]
     fn batch_helpers_round_trip_frames_and_filter_comments() {
-        let mut raw = encode_sse_comment("hb");
+        let mut raw = format_sse_comment("hb").into_bytes();
         raw.extend_from_slice(
             &SseFrame::event("update", "a\nb")
                 .with_id("9")
