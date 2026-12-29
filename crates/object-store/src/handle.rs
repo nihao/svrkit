@@ -12,7 +12,7 @@ use bytes::Bytes;
 use serde::Deserialize;
 #[cfg(feature = "s3")]
 use svrkit_core::SecretString;
-use svrkit_core::config::{ConfigIssues, require_positive_u64};
+use svrkit_core::config::{ConfigIssues, ValidateConfig, require_positive_u64};
 #[cfg(feature = "s3")]
 use svrkit_core::config::{require_http_url_normalized, require_non_empty};
 use svrkit_core::{Clock as _, EpochMs};
@@ -359,6 +359,12 @@ impl ObjectStoreConfig {
                 );
             }
         }
+    }
+}
+
+impl ValidateConfig for ObjectStoreConfig {
+    fn validate(&self, issues: &mut ConfigIssues) {
+        Self::validate(self, issues);
     }
 }
 

@@ -83,8 +83,8 @@ pub use sigv4::{
 #[cfg(any(feature = "local-fs", feature = "s3"))]
 pub use storage::{
     BoxByteStream, DEFAULT_MAX_CONCURRENT_READS, DEFAULT_MAX_CONCURRENT_WRITES,
-    DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, DynObjectStorage, ObjectByteStream,
-    ObjectData, ObjectMeta, ObjectStorage, PutOptions, RangeRead, StorageConcurrency, StorageError,
+    DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, ObjectByteStream, ObjectData, ObjectMeta,
+    ObjectStorage, PutOptions, RangeRead, StorageConcurrency, StorageError,
     byte_stream_from_chunks, get_content_addressed, put_content_addressed,
     register_storage_readiness,
 };

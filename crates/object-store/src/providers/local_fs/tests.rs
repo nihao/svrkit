@@ -414,8 +414,7 @@ async fn local_fs_cancellation_retains_write_permit_until_blocking_task_exits_an
 #[tokio::test]
 async fn local_fs_readiness_probe_integrates_with_runtime_readiness_registry() {
     let tmp = TestTempDir::new("readiness");
-    let storage: Arc<dyn crate::DynObjectStorage> =
-        Arc::new(LocalFsStorage::new(LocalFsConfig::new(tmp.path())).expect("init"));
+    let storage = Arc::new(LocalFsStorage::new(LocalFsConfig::new(tmp.path())).expect("init"));
 
     let lifecycle = Arc::new(Lifecycle::default());
     let clock = EpochClock::fixed(EpochMs::from_secs(1_700_000_000));

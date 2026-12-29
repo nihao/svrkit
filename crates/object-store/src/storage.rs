@@ -12,7 +12,6 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_core::Stream;
 use sha2::{Digest as _, Sha256};
-use svrkit_core::BoxFuture;
 use svrkit_core::runtime::readiness::{ProbeSpec, ReadinessRegistrationError, ReadinessRegistry};
 #[cfg(feature = "s3")]
 use tokio::sync::OwnedSemaphorePermit;
@@ -455,6 +454,40 @@ pub enum StorageError {
     Io(String),
 }
 
+impl svrkit_core::SafeDiagnosticError for StorageError {
+    fn retry_class(&self, phase: svrkit_core::CommitPhase) -> svrkit_core::RetryClass {
+        use svrkit_core::{CommitPhase, RetryClass};
+        match self {
+            Self::Timeout { .. } => match phase {
+                CommitPhase::BeforeCommit => RetryClass::Transient,
+                CommitPhase::DuringCommit => RetryClass::UnknownOutcome,
+            },
+            Self::HttpStatus { status, .. } => match (phase, *status) {
+                (CommitPhase::DuringCommit, 408 | 502 | 504) => RetryClass::UnknownOutcome,
+                (_, 408 | 429 | 500 | 502 | 503 | 504) => RetryClass::Transient,
+                _ => RetryClass::Permanent,
+            },
+            Self::Transport(_) | Self::Io(_) => match phase {
+                CommitPhase::BeforeCommit => RetryClass::Transient,
+                CommitPhase::DuringCommit => RetryClass::UnknownOutcome,
+            },
+            Self::InvalidConfig(_)
+            | Self::InvalidInput(_)
+            | Self::UnsupportedOperation(_)
+            | Self::InvalidRange(_)
+            | Self::NotFound
+            | Self::RangeOutOfBounds { .. }
+            | Self::ObjectTooLarge { .. }
+            | Self::DigestMismatch { .. }
+            | Self::InvalidCursor(_)
+            | Self::PathSecurity(_)
+            | Self::Cancelled
+            | Self::UnexpectedRedirect { .. }
+            | Self::InvalidServerResponse(_) => RetryClass::Permanent,
+        }
+    }
+}
+
 impl From<StorageError> for svrkit_core::ApplicationError {
     fn from(err: StorageError) -> Self {
         use svrkit_core::ErrorKind;
@@ -512,7 +545,9 @@ impl From<StorageError> for svrkit_core::ApplicationError {
                 "Object storage backend failed",
             )
             .with_source(err),
-            StorageError::InvalidConfig(_) | StorageError::Io(_) => Self::internal_with_source(err),
+            StorageError::InvalidConfig(_) | StorageError::Io(_) => {
+                Self::internal_with_diagnostic(err)
+            }
         }
     }
 }
@@ -598,175 +633,6 @@ pub trait ObjectStorage: Send + Sync {
     fn check_readiness<'a>(&'a self) -> impl Future<Output = Result<(), StorageError>> + Send + 'a;
 }
 
-/// Object-safe dynamic-dispatch wrapper for [`ObjectStorage`] (`Arc<dyn DynObjectStorage>`).
-pub trait DynObjectStorage: Send + Sync {
-    fn put<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-        data: Bytes,
-        options: PutOptions,
-    ) -> BoxFuture<'a, Result<ObjectMeta, StorageError>>;
-
-    fn put_stream<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-        stream: BoxByteStream<'a>,
-        options: PutOptions,
-    ) -> BoxFuture<'a, Result<ObjectMeta, StorageError>>;
-
-    fn get<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-        expected_sha256: Option<Sha256Digest>,
-    ) -> BoxFuture<'a, Result<ObjectData, StorageError>>;
-
-    fn get_stream<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-    ) -> BoxFuture<'a, Result<ObjectByteStream, StorageError>>;
-
-    fn get_range<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-        range: ByteRange,
-    ) -> BoxFuture<'a, Result<RangeRead, StorageError>>;
-
-    fn head<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<ObjectMeta, StorageError>>;
-
-    fn delete<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), StorageError>>;
-
-    fn list_prefix<'a>(
-        &'a self,
-        options: &'a ListObjectsOptions,
-    ) -> BoxFuture<'a, Result<ListObjectsPage, StorageError>>;
-
-    fn check_readiness<'a>(&'a self) -> BoxFuture<'a, Result<(), StorageError>>;
-}
-
-impl<T: ObjectStorage> DynObjectStorage for T {
-    fn put<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-        data: Bytes,
-        options: PutOptions,
-    ) -> BoxFuture<'a, Result<ObjectMeta, StorageError>> {
-        Box::pin(ObjectStorage::put(self, key, data, options))
-    }
-
-    fn put_stream<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-        stream: BoxByteStream<'a>,
-        options: PutOptions,
-    ) -> BoxFuture<'a, Result<ObjectMeta, StorageError>> {
-        Box::pin(ObjectStorage::put_stream(self, key, stream, options))
-    }
-
-    fn get<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-        expected_sha256: Option<Sha256Digest>,
-    ) -> BoxFuture<'a, Result<ObjectData, StorageError>> {
-        Box::pin(ObjectStorage::get(self, key, expected_sha256))
-    }
-
-    fn get_stream<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-    ) -> BoxFuture<'a, Result<ObjectByteStream, StorageError>> {
-        Box::pin(ObjectStorage::get_stream(self, key))
-    }
-
-    fn get_range<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-        range: ByteRange,
-    ) -> BoxFuture<'a, Result<RangeRead, StorageError>> {
-        Box::pin(ObjectStorage::get_range(self, key, range))
-    }
-
-    fn head<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<ObjectMeta, StorageError>> {
-        Box::pin(ObjectStorage::head(self, key))
-    }
-
-    fn delete<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(ObjectStorage::delete(self, key))
-    }
-
-    fn list_prefix<'a>(
-        &'a self,
-        options: &'a ListObjectsOptions,
-    ) -> BoxFuture<'a, Result<ListObjectsPage, StorageError>> {
-        Box::pin(ObjectStorage::list_prefix(self, options))
-    }
-
-    fn check_readiness<'a>(&'a self) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(ObjectStorage::check_readiness(self))
-    }
-}
-
-impl ObjectStorage for dyn DynObjectStorage {
-    async fn put<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-        data: Bytes,
-        options: PutOptions,
-    ) -> Result<ObjectMeta, StorageError> {
-        DynObjectStorage::put(self, key, data, options).await
-    }
-
-    async fn put_stream<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-        stream: BoxByteStream<'a>,
-        options: PutOptions,
-    ) -> Result<ObjectMeta, StorageError> {
-        DynObjectStorage::put_stream(self, key, stream, options).await
-    }
-
-    async fn get<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-        expected_sha256: Option<Sha256Digest>,
-    ) -> Result<ObjectData, StorageError> {
-        DynObjectStorage::get(self, key, expected_sha256).await
-    }
-
-    async fn get_stream<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-    ) -> Result<ObjectByteStream, StorageError> {
-        DynObjectStorage::get_stream(self, key).await
-    }
-
-    async fn get_range<'a>(
-        &'a self,
-        key: &'a ObjectKey,
-        range: ByteRange,
-    ) -> Result<RangeRead, StorageError> {
-        DynObjectStorage::get_range(self, key, range).await
-    }
-
-    async fn head<'a>(&'a self, key: &'a ObjectKey) -> Result<ObjectMeta, StorageError> {
-        DynObjectStorage::head(self, key).await
-    }
-
-    async fn delete<'a>(&'a self, key: &'a ObjectKey) -> Result<(), StorageError> {
-        DynObjectStorage::delete(self, key).await
-    }
-
-    async fn list_prefix<'a>(
-        &'a self,
-        options: &'a ListObjectsOptions,
-    ) -> Result<ListObjectsPage, StorageError> {
-        DynObjectStorage::list_prefix(self, options).await
-    }
-
-    async fn check_readiness(&self) -> Result<(), StorageError> {
-        DynObjectStorage::check_readiness(self).await
-    }
-}
-
 /// Payload byte threshold above which SHA-256 hashing is offloaded off Tokio async worker threads.
 pub(crate) const ASYNC_HASH_OFFLOAD_THRESHOLD: usize = 64 * 1024;
 
@@ -814,8 +680,7 @@ pub async fn get_content_addressed<S: ObjectStorage + ?Sized>(
 /// Registers an [`ObjectStorage`] backend's [`ObjectStorage::check_readiness`] probe with a
 /// [`svrkit_core::runtime::ReadinessRegistry`].
 ///
-/// Works for both concrete backends (`Arc<LocalFsStorage>`, `Arc<S3Storage>`) and trait objects
-/// (`Arc<dyn DynObjectStorage>`).
+/// Works for concrete backends (`Arc<LocalFsStorage>`, `Arc<S3Storage>`, `Arc<ObjectStore>`).
 pub fn register_storage_readiness<S: ObjectStorage + ?Sized + 'static>(
     registry: &ReadinessRegistry,
     spec: ProbeSpec,
