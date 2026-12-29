@@ -84,7 +84,7 @@ pub fn build_router<S: Clone + Send + Sync + 'static>(
         obj.insert("openapi".to_owned(), serde_json::json!("3.1.0"));
     }
     audit_openapi_31_with_policy(&doc, &OpenApiAuditPolicy::strict())?;
-    audit_security_closure(&doc, &[PublicOpenApiPath::new("GET", "/health/live")?])?;
+    audit_security_closure(&doc, &[PublicOpenApiPath::try_new("GET", "/health/live")?])?;
 
     let mut req_ctx = RequestContextConfig::default();
     req_ctx.problem_policy = ProblemPolicy::new("urn:bytron:problem:");

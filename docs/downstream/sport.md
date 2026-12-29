@@ -12,7 +12,7 @@
 | `sport` 落点 / 职责 | `svrkit` `0.9.0` 对应包与核心类型 | 说明 |
 | :--- | :--- | :--- |
 | 纯核、配置与运行时（`config.rs`） | `svrkit-core`（`rt`, `telemetry`, `toml`） | `EpochMs`/`Clock`、`ApplicationError`（内置重试快照）、`load_toml`、`ReadinessRegistry`、`TelemetryConfig` |
-| HTTP 管线、路由与宿主（`apps/server`） | `svrkit-web` | `Server::from_config(&cfg)?.init_tracing()?.run(\|rt\| ...)`、`rt.manage(...)`、`RouterPolicyExt`、`HttpPolicyConfig`、`ApiError`、`ReplyWithEtag`；参考基准 [sqlite-service](../../examples/sqlite-service/src/main.rs) |
+| HTTP 管线、路由与宿主（`apps/server`） | `svrkit-web` | `Server::from_config(&cfg)?.init_tracing()?.run(\|rt\| ...)`、`rt.manage(...)`、`RouterPolicyExt`、`HttpPolicyConfig`、`ApiError`、`Reply`（`.with_etag`）；参考基准 [sqlite-service](../../examples/sqlite-service/src/main.rs) |
 | SQLite WAL、幂等与发件箱（`platform/idempotency.rs`） | `svrkit-db`（`sqlite`） | 1W+NR WAL `SqlitePoolHandle`、`SqliteTx`/`SqliteTxEnv`、主体隔离 `idempotent_write_tx`、`SqliteOutboxStore`/`OutboxWorker`；单错误 `SqliteError` 穿透 `ApplicationError` |
 | 签名令牌与会话纯核（`platform/auth.rs`, `identity`） | `svrkit-authn`（`web`） | 4 段多密钥 `kid` `SignedTokenCodec`（`<prefix>.<kid>.<payload>.<mac>`）、RFC 9700 刷新轮换与零 `Box::pin` `SignedTokenAuthenticator` |
 | 出站 HTTP 与 S3 预签名（`s3_presign.rs`, `llm_client.rs`） | `svrkit-http-client` + `svrkit-object-store`（边缘） | 显式 `OutboundUrlPolicy` 防 DNS-Rebinding；`svrkit-object-store` 默认零 Tokio 提供 SigV4 预签名 |

@@ -46,7 +46,7 @@ protocol (纯零 I/O)
    ▲
 layer (Tower 0.5 中间件：RequestContextLayer / 双池并发 / 64 分片 GCRA / CSRF / CORS / Metrics；零 axum 耦合)
    ▲
-extract / response / routing (Axum 0.8：零 Box::pin AuthLayer / Json / Idempotent / ApiError / SequencedSseHub / RouterPolicyExt)
+extract / response / routing (Axum 0.8：零 Box::pin AuthLayer / Json / RequiredIdempotencyKey / ApiError / SequencedSseHub / RouterPolicyExt)
    ▲
 server (hyper-util H1 Slowloris + H2 Rapid Reset + ServerConfig + RuntimeScope 四阶段 LIFO 优雅停机)
 ```
@@ -96,7 +96,7 @@ pg/ (feature = "postgres")  sqlite/ (feature = "sqlite")
 
 ### 4.2 双分类 `*Config` / `*Policy` 门禁
 
-- **扁平运行配置包（`*Config`）**（如 `TelemetryConfig`、`IdempotentTxConfig`、`BlockingExecutorConfig`、`ServerConfig`、`HttpPolicyConfig`、`RequestContextConfig`、`HttpClientConfig`、`HardenedClientConfig`、`AuthnConfig`、`PgPoolConfig`、`SqlitePoolConfig`、`OutboxWorkerConfig`、`ScalarConfig`）：强制 100% 公开字段 + `#[non_exhaustive]` + `impl Default` 且禁止 `pub fn with_*` 机械 builder，通过 `Default::default()` 与字段赋值或 serde 反序列化 + `validate()` 使用；`ObjectStoreConfig` 采用带标签枚举（`#[serde(tag = "backend")]`）；
+- **扁平运行配置包（`*Config`）**（如 `TelemetryConfig`、`IdempotentTxConfig`、`BlockingExecutorConfig`、`ServerConfig`、`HttpPolicyConfig`、`RequestContextConfig`、`HttpClientConfig`、`OidcHttpConfig`、`AuthnConfig`、`PgPoolConfig`、`SqlitePoolConfig`、`OutboxWorkerConfig`、`ScalarConfig`）：强制 100% 公开字段 + `#[non_exhaustive]` + `impl Default` 且禁止 `pub fn with_*` 机械 builder，通过 `Default::default()` 与字段赋值或 serde 反序列化 + `validate()` 使用；`ObjectStoreConfig` 采用带标签枚举（`#[serde(tag = "backend")]`）；
 - **安全/语法不变量值对象（`*Policy` 与解析值对象）**（如 `Id<Tag>`、`PgSchema`、`WebOrigin`、`SignedTokenCodec`、`OutboundUrlPolicy`、`RateLimitPolicy`、`OriginGuardPolicy`、`CsrfOriginGuardPolicy`、`WebhookVerifyPolicy`）：强制 100% 私有字段 + 解析构造（Parse, don't validate）。
 
 ---

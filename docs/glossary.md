@@ -3,7 +3,7 @@
 本文档是 `svrkit` 纯虚拟工作区的**唯一权威概念词表**，用于对齐全仓 API 命名、架构边界、文档表述与机械门禁（`xtask`）。
 
 - **组织原则**：按**职责域正交分层**（架构与边界 → 纯核语义 → 异步运行时与停机 → HTTP 协议与 Web 引擎 → 存储与事务 → 认证与身份 → 出站 HTTP 与边缘能力 → 测试与验证 → 词尾与命名契约），每个概念只在一个权威域定义一次，跨层引用以全限定符号回链。
-- **事实准则**：所有词条均对齐 `0.9.0` 现行代码；凡文档/代码存在局部漂移或尚未全局统一的事项，统一收录于第 [10 节](#10-全局统一审计与研发计划) 的研发计划中跟踪闭环。
+- **事实准则**：所有词条均对齐 `0.9.0` 现行代码；全仓概念收敛与审计闭环记录见第 [10 节](#10-全局统一审计与概念收敛闭环记录)。
 
 ---
 
@@ -18,7 +18,7 @@
 - [7. 认证与身份原语（`svrkit-authn`）](#7-认证与身份原语svrkit-authn)
 - [8. 出站 HTTP 与边缘能力（`svrkit-http-client` / `svrkit-object-store` / `svrkit-openapi`）](#8-出站-http-与边缘能力svrkit-http-client--svrkit-object-store--svrkit-openapi)
 - [9. 测试体系与全局命名契约（`svrkit-testing` / `xtask`）](#9-测试体系与全局命名契约svrkit-testing--xtask)
-- [10. 全局统一审计与研发计划](#10-全局统一审计与研发计划)
+- [10. 全局统一审计与概念收敛闭环记录](#10-全局统一审计与概念收敛闭环记录)
 
 ---
 
@@ -65,7 +65,7 @@
 | **可见 ASCII 令牌** | `is_valid_visible_token` | `0x21..=0x7e` 非空可见 ASCII 序列，允许 `:`, `/`, `@` 等结构分隔符（用于操作名、Issuer URL、`PrincipalId`），禁止空白与控制字符。 |
 | **显式熵源 / ID 生成器** | `IdGenerator` / `DeterministicIdGenerator` / `runtime::OsIdGenerator` | 生成 RFC 9562 UUIDv7 的显式熵抽象；纯核仅含 `DeterministicIdGenerator`，OS 熵源收敛在 `rt` Feature 下的 `OsIdGenerator`。 |
 | **强类型 UTC 纪元时间戳** | `EpochSecs` / `EpochMs` / `EpochMicros` | `#[serde(transparent)]` `i64` UTC 纪元包装，提供显式 checked/saturating 算术与截断/向下取整（`trunc`/`floor`）单位转换。 |
-| **墙钟抽象** | `Clock` / `runtime::EpochClock` | 显式注入的 UTC 墙钟接口（`Clock::now_ms`）；`EpochClock` 支持系统时钟与可控测试时钟（`fixed` / `advance`），区分于限流使用的单调时钟 `MonotonicClock`。 |
+| **墙钟与单调时钟** | `Clock` / `runtime::EpochClock` / `runtime::{MonotonicClock, SystemMonotonicClock, ManualMonotonicClock}` | `EpochClock` 为显式注入的 UTC 墙钟（支持 `system` / `from_fn` / `fixed` + `advance` + 异步唤醒）；`MonotonicClock` 为免疫 NTP 跳变的单调纳秒时钟，由限流与 SSE 定时器共同复用，`TestContext::advance_clock` 单点同步推进墙钟与单调时钟。 |
 | **主体标识与分类** | `PrincipalId` / `PrincipalKind` | `PrincipalId` 为 `1..=128` 字节非空白可见 ASCII 演员标识；`PrincipalKind`（`User` / `Service` / `Client`）标记认证与审计边界上的主体类型。 |
 
 > **正交区分：`Id<Tag>` vs `SymbolId` vs `PrincipalId`**
@@ -108,7 +108,7 @@
 | **重试分类** | `RetryClass` | 三元故障关闭枚举：`Transient`（明确瞬态，可对只读或幂等操作安全重试）、`Permanent`（逻辑/校验/未知错误或 `DataIntegrityError`，禁止重试）、`UnknownOutcome`（提交结果不确定，严禁盲目重试，须经幂等收据或状态对账恢复）。仅 `Transient` 使 `may_retry_safely() == true`。 |
 | **提交阶段** | `CommitPhase` | 区分 `BeforeCommit`（回滚有保证，断连/冲突可判 `Transient`）与 `DuringCommit`（`COMMIT` 在途断连/超时升级为 `UnknownOutcome`）。 |
 | **未知提交结果错误** | `UnknownOutcomeError` | 显式标记提交或外部变更结果模糊的错误类型；在错误链中优先级仅次于 `DataIntegrityError`。 |
-| **重试分类契约** | `ClassifyRetry` / `SafeDiagnosticError` | `ClassifyRetry` 提供无阶段重试判断；`SafeDiagnosticError` 提供阶段感知 `retry_class(&self, phase: CommitPhase)`，供 `ApplicationError::internal_with_diagnostic(source)` 在构造时将 `(BeforeCommit, DuringCommit)` 两阶段结果快照至 `ApplicationErrorInner`，跨类型擦除保留重试语义。 |
+| **重试分类契约** | `SafeDiagnosticError` | 提供阶段感知 `retry_class(&self, phase: CommitPhase)`，供 `ApplicationError::internal_with_diagnostic(source)` 在构造时将 `(BeforeCommit, DuringCommit)` 两阶段结果快照至 `ApplicationErrorInner`，跨类型擦除保留重试语义。 |
 
 > **优先级铁律（`classify_error_chain_in_phase`）**：
 > `1. 链中任意深度的 DataIntegrityError -> Permanent` → `2. 链中任意深度的 UnknownOutcomeError -> UnknownOutcome` → `3. ApplicationError（含 retry_snapshot）/ std::io::Error 阶段分类` → `4. 未识别错误 -> Permanent`（Fail-Closed）。
@@ -183,10 +183,10 @@
 | :--- | :--- | :--- |
 | **统一零装箱鉴权** | `Authenticator` / `AuthLayer<A>` / `AuthService<S, A>` / `BearerAuth` / `AuthClaims<T>` / `OptionalAuthClaims<T>` | 静态泛型 + `pin_project!` 零 `Box::pin` 鉴权管线；`AuthClaims<T>` 在未挂载中间件时故障关闭返回 `401 UNAUTHENTICATED + Cache-Control: no-store`。 |
 | **硬化基础提取器** | `Json<T>` / `ParsedJson<Raw, Domain>` / `Query<T>` / `Path<T>` / `ClientIp` / `PreconditionHeaders` / `CursorQuery` / `NumberedQuery` | 全部失败统一映射为脱敏 `ApiError`；`ParsedJson` 自动区分 JSON 语法/类型错误（`400`）与 `TryFrom` 领域校验错误（`422`）。 |
-| **幂等提取器族** | `RequiredIdempotencyKey` / `OptionalIdempotencyKey` / `ExtractedIdempotencyKey` / `Idempotent<T>` | `RequiredIdempotencyKey` 为与显式领域 `operation` 配合的推荐入口；`Idempotent<T>` 提供一站式 `(METHOD <route>, key, mismatch_policy, canonical RequestDigest, body)` 提取。 |
+| **幂等提取器族** | `RequiredIdempotencyKey` / `OptionalIdempotencyKey` | `RequiredIdempotencyKey`（必填，默认 `REQUIRED_160_SAFE`）与 `OptionalIdempotencyKey`（可选，默认 `OPTIONAL_128_PRINTABLE`），配合 `Json<Cmd>` 与显式领域 `operation` 传入 `idempotent_write_tx`。 |
 | **入站 Webhook 提取器** | `WebhookVerifyLayer` / `WebhookVerifyPolicy` / `VerifiedWebhook` | 有界读取原始请求体（默认 `256 KiB`）、验签并检查重放窗口后向 Handler 提供已验证字节与元数据，不越权写库。 |
 | **HTTP 错误响应器** | `ApiError` / `IntoApiResult` / `ProblemPolicyLayer` | `ApplicationError` 的 Axum 响应新类型：即使裸 `Router` 无外层中间件也立即渲染故障关闭 RFC 9457 响应体，并通过 `Response::extensions_mut()` 向外层 `RequestContextLayer` 传递 `Arc<dyn SafeDiagnosticError>`。 |
-| **结构化与条件响应** | `Reply<T>` / `ReplyWithEtag<T>` / `project_idempotent_execution` | `Reply<T>` 默认携带 `Cache-Control: no-store`，支持 `Reply::from_idempotent` 自动投影重放头 `Idempotency-Replayed: true` 与冲突 `422`/`409`；`ReplyWithEtag` 封装 `ETag` 与条件 `304`。 |
+| **结构化与条件响应** | `Reply<T>` / `project_idempotent_execution` | `Reply<T>` 默认携带 `Cache-Control: no-store`，支持 `.with_etag` / `.with_etag_version` 封装 `ETag` 与 `Reply::from_idempotent` 自动投影重放头 `Idempotency-Replayed: true` 与冲突 `422`/`409`。 |
 | **有序零拷贝 SSE 中枢** | `SequencedSseHub` / `SequencedSseFrame` / `SseConfig` / `SseBackpressure` | 基于 `Arc` 零拷贝扇出与有界重放缓冲（支持 `Last-Event-ID` 断点续传）的 SSE 广播中心，内置心跳与慢消费者背压控制（`DropOldest` / 断开）。 |
 | **原生路由策略扩展** | `RouterPolicyExt` / `HttpPolicyConfig` / `health_router` | 直接在原生 `axum::Router<S>` 上链式装配 `.with_auth(...)`、`.with_health_routes(...)`、`.with_http_policy(cfg)`（按规范顺序挂载 body 限制 `1 MiB`、双池并发预算、超时 `15s`、安全头、`404`/`405` Problem 回退与最外层 `RequestContextLayer`）。 |
 
@@ -200,7 +200,7 @@
 
 | 术语 | 规范符号 | 语义与不变量 |
 | :--- | :--- | :--- |
-| **PostgreSQL 硬化连接池** | `pg::PgPoolHandle` / `pg::PgPoolConfig` / `pg::PgSessionConfig` / `pg::PgDatabaseConfig` | 默认 `PgSearchPath::CatalogOnly`（`SET search_path = pg_catalog`）、防无限阻塞的三级会话超时夹紧（`statement_timeout = 30s`、`lock_timeout = 5s`、`idle_in_transaction_session_timeout = 10s`）、默认关闭 SQL 语句日志。 |
+| **PostgreSQL 硬化连接池** | `pg::PgPoolHandle` / `pg::PgPoolConfig` | 统一可反序列化连接池与会话配置（支持 `Deserialize` + `ValidateConfig` + `connect` / `connect_config`）；默认 `PgSearchPath::CatalogOnly`（`SET search_path = pg_catalog`）、防无限阻塞的三级会话超时夹紧（`statement_timeout = 30s`、`lock_timeout = 5s`、`idle_in_transaction_session_timeout = 10s`）、默认关闭 SQL 语句日志。 |
 | **PG 标识与 Schema 限定** | `pg::PgSchema` / `pg::QualifiedTable` / `pg::PgSearchPath` | 严格小写 PG 标识符（`1..=63` 字节 `[a-z_][a-z0-9_]*`）；全仓 PG SQL 受 `PG-Hygiene` AST 门禁强制要求 `"{schema}"."<table>"` 全限定。 |
 | **PG 最小权限校验** | `pg::RuntimeRolePolicy` / `pg::TablePrivilegeRule` / `pg::verify_runtime_role` | 启动期核验 `current_user` 最小权限不变量（禁超管/角色继承/临时表/危险权限、按表分级只读/仅追加/可写/禁用）。 |
 | **PG 原生时间戳** | `pg::PgTimestamptz` | 基于 `EpochMicros` 的 PG `TIMESTAMPTZ`（PG 纪元 2000-01-01）零 `chrono`/`time` 依赖编解码类型。 |
@@ -214,7 +214,7 @@
 | :--- | :--- | :--- |
 | **幂等键与策略** | `IdempotencyKey` / `IdempotencyPolicy` / `IdempotencyKeyCharset` | 内置两种预设：`OPTIONAL_128_PRINTABLE`（可选、`<= 128` 可打印 ASCII）与 `REQUIRED_160_SAFE`（必填、`<= 160` `[A-Za-z0-9._:/-]`）。 |
 | **主体隔离域** | `IdempotencyPrincipal` | 事务幂等强制按主体隔离：`Authenticated(&PrincipalId)`（`principal:<id>`）或后台任务显式声明的 `SystemScope(&str)`（`system:<scope>`），收据主键为 `(principal_scope, operation, idempotency_key)`。 |
-| **规范请求摘要** | `RequestDigest` | 64 位小写 SHA-256 十六进制串，由 `RequestDigest::from_canonical_json` 对命令做规范化 JSON 哈希生成；提供 `from_legacy_json` 用于 `0.8 -> 0.9` 单轮 TTL 滚动升级兼容。 |
+| **规范请求摘要** | `RequestDigest` | 64 位小写 SHA-256 十六进制串，由 `RequestDigest::from_canonical_json` 对命令做流式规范化 JSON 哈希生成，免疫 `HashMap` 与字段声明序漂移。 |
 | **幂等收据与三态结果** | `IdempotencyReceipt<T>` / `IdempotentExecution<R>` | 收据存储 `(code: 100..=599, payload: T)`；执行结果统一返回三态 `Executed(R)` / `Replayed(R)` / `Mismatch`，业务参数冲突不混入 `Err`。 |
 | **事务幂等驱动** | `idempotent_write_tx` / `IdempotentTxRequest` / `IdempotentTxConfig` / `IdempotentAttemptTransition` | 基于 Rust 2024 `AsyncFnMut` 的可重入事务幂等执行器：受 Sans-IO 状态机 `IdempotentAttemptTransition` 驱动，仅在 `BeforeCommit` 瞬态冲突（或明确的提交期冲突）时回滚重入（默认 `3` 次，上限 `10` 次），永不盲目重试 `DuringCommit` `UnknownOutcome`；默认收据 TTL `24h`（配合 `purge_expired_idempotency_receipts` 分批清理）。 |
 
@@ -250,7 +250,7 @@
 | :--- | :--- | :--- |
 | **基础 URL 语法值对象** | `HttpBaseUrl` | 严格语法卫生校验（仅 `http`/`https`、非空主机、禁 `userinfo@`/query/fragment/歧义路径段）；安全边界需额外配合 `OutboundUrlPolicy`。 |
 | **出站 URL 与 SSRF/DNS-Rebinding 策略** | `OutboundUrlPolicy` / `PolicyDnsResolver` | 默认故障关闭：强制 `https://`、拒绝私有/环回/链路本地/CGNAT/NAT64/IMDS IP 及 `.local`/`.internal`、默认拒绝所有主机直至显式白名单；与 `PolicyDnsResolver` 配合在 DNS 解析后复核实际连接 IP 并在重定向逐跳重检。 |
-| **硬化出站客户端** | `HttpClient` / `HttpClientConfig` / `HardenedClientConfig` / `RequestOptions` | 本地 `rustls`（`ring` + `webpki-roots`，不抢占进程全局 `CryptoProvider`）、默认 `no_proxy = true` 与 `max_redirects = 0`、独立三级超时（`first_byte_timeout = 12s`、`chunk_idle_timeout = 30s`、`total_wall_timeout = 60s`）及有界响应体读取（默认 `4 MiB`），错误脱敏永不回显 URL/凭据。 |
+| **硬化出站客户端** | `HttpClient` / `HttpClientConfig` / `RequestOptions` | 本地 `rustls`（`ring` + `webpki-roots`，不抢占进程全局 `CryptoProvider`）、默认 `no_proxy = true` 与 `max_redirects = 0`、独立三级超时（`first_byte_timeout = 12s`、`chunk_idle_timeout = 30s`、`total_wall_timeout = 60s`）及有界响应体读取（默认 `4 MiB`），错误脱敏永不回显 URL/凭据。 |
 | **单飞令牌缓存** | `SingleflightTokenCache` / `FetchedToken` | 防惊群、取消安全的上游 `access_token` 并发刷新去重缓存；基于 `EpochClock` 毫秒级提前续期并支持 `401` 后安全失效。 |
 | **OIDC 硬化传输** | `oidc::OidcHttpClient` / `oidc::OidcHttpConfig` | 实现 `oauth2` v5 `AsyncHttpClient` 的紧界出站客户端（默认连接 `1s`、总超时 `2s`、响应体上限 `64 KiB`、禁重定向/代理）。 |
 | **出站状态码重试分类** | `classify_http_status` / `classify_http_status_code` | 将 HTTP 状态码映射为 `svrkit_core::RetryClass`（如 `429`/`503`/`504` 为 `Transient`）。 |
@@ -294,118 +294,75 @@
 | **`*Config`** | 扁平运行参数选项包 | 100% `pub` 字段 + `#[non_exhaustive]` + `impl Default`；禁 `pub fn with_*`；支持字段赋值或 serde 反序列化 + 校验（由 `xtask` AST 强门禁）。 | `ServerConfig`, `HttpPolicyConfig`, `PgPoolConfig`, `OutboxWorkerConfig`, `HttpClientConfig` |
 | **`*Policy`** | 含安全/语义不变量的规则值对象 | 100% 私有字段（或纯枚举）；通过语义构造/解析方法固化不变量；允许有意义的受控 `with_*` 派生（由 `xtask` AST 强门禁）。 | `IdempotencyPolicy`, `RateLimitPolicy`, `OutboundUrlPolicy`, `OriginGuardPolicy`, `ProblemPolicy` |
 | **`*Spec` / `*Draft`** | 写入/注册前的不可变输入描述符 | 描述待创建资源或作业的意图（校验后提交给执行器或存储层）。 | `ProbeSpec`, `OutboxJobSpec`, `AuditEntryDraft` |
-| **`*Record` / `*Entry` / `*Receipt`** | 已持久化或已确认的只读事实快照 | 承载从存储读取的不可变行/记录/回执，供纯核判定或业务消费。 | `AccessSessionRecord`, `MigrationRecord`, `AuditLogEntry`, `IdempotencyReceipt` |
-| **`*Outcome` / `*Decision`** | 纯决策核的多分支返回枚举 | `Outcome` 表征观察或执行后的事实结果；`Decision` 表征状态机输出的下一步指令。 | `IdempotencyOutcome`, `ProbeOutcome`, `RefreshDecision`, `RateLimitDecision`, `IdempotentAttemptDecision` |
+| **`*Record` / `*Entry` / `*Receipt`** | 已持久化或已确认的只读事实快照 | 承载从存储读取的不可变行/记录/回执，供纯核判定或业务消费。 | `AccessSessionRecord`, `AppliedNamespacedMigration`, `AuditLogEntry`, `IdempotencyReceipt` |
+| **`*Outcome` / `*Decision`** | 纯决策核的多分支返回枚举 | `Outcome` 表征观察或执行后的事实结果；`Decision` 表征状态机输出的下一步指令。 | `ProbeOutcome`, `RequestOutcome`, `OutboxDispatchOutcome`, `RefreshDecision`, `RateLimitDecision`, `IdempotentAttemptDecision` |
 | **`*Report` / `*Snapshot` / `*Summary`** | 聚合诊断、指标或批处理报告 | `Snapshot` 为瞬时一致性读视图；`Report` 为校验/迁移/清理报告；`Summary` 为批次统计。 | `ReadinessSnapshot`, `HttpMetricsSnapshot`, `MigrationReport`, `RoleVerificationReport`, `OutboxBatchSummary` |
 | **`*Handle` / `*Store` / `*Repo`** | 有状态资源句柄与存储端口 | `*Handle` 为进程级可克隆池句柄；`*Store` 为后台 Worker 消费的持久化端口 Trait/实现；`*Repo` 为绑定 `&mut E: *TxEnv` 的短生命周期事务仓储视图。 | `PgPoolHandle`, `SqlitePoolHandle`, `OutboxStore`, `PgOutboxRepo`, `PgAuditRepo` |
 | **`*TxEnv` / `*TxExt`** | 能力反转事务环境与 blanket 扩展 | 统一单事务原子组合接缝；外部机制只定义 `*TxExt` 而不包装事务类型。 | `PgTxEnv`, `SqliteTxEnv`, `PgOutboxTxExt`, `PgAuditTxExt` |
 | **`*Layer` / `*Service`** | Tower 0.5 中间件与服务 | 保证 `poll_ready` 背压端到端传导与 `pin_project!` 零 `Box::pin`。 | `RequestContextLayer`, `AuthLayer`, `ConcurrencyLimitBodyLayer` |
 | **`*Error`** | 结构化错误类型 | 每能力包（或每 DB 后端）对外收敛核心领域错误，禁止公开 `Result<_, String>`；需穿透重试分类的错误实现 `SafeDiagnosticError`。 | `ApplicationError`, `ApiError`, `PgError`, `SqliteError`, `TransportError`, `StorageError` |
-| **`parse` vs `new` / `try_new`** | 构造器动词约定 | `parse(&str)`：从非结构化文本/线格式解析校验；`new(...)`：从强类型参数无失败构造（或带校验的受限值构造）；`try_new(...)`：从多字段参数构造并校验组合不变量。 | `PgSchema::parse`, `Id::parse`, `Principal::new`, `RateLimitPolicy::try_new` |
+| **`parse` vs `new` / `try_new`** | 构造器动词约定 | `parse(&str)`：从非结构化文本/线格式解析校验；`new(...)`：不可失败构造（或有状态资源/客户端构造）；`try_new(...)`：纯值对象从多字段/强类型参数构造并校验不变量。 | `PgSchema::parse`, `Id::parse`, `Principal::new`, `PageLimit::try_new`, `ByteRange::try_new`, `RateLimitPolicy::try_new` |
 
 ---
 
-## 10. 全局统一审计、概念收敛清单与研发计划
+## 10. 全局统一审计与概念收敛闭环记录
 
-结合 `0.9.0` 现行代码与文档的全仓核查，底座的核心拓扑与双分类 `*Config`/`*Policy` 主干已经收口，但在**概念表面积压缩（重复类型/双轨 API 收敛）**、**局部命名漂移**、**跨包契约贯通**与**机械门禁覆盖**上仍需收口。以下给出完整的审计清单、概念收敛决策表与三阶段研发计划。
+`0.9.0` 现行代码、文档与机械门禁已达成 100% 一致：全仓 **17 项概念收敛（C-01..C-17）** 与 **8 项审计治理项（G-01..G-08）** 全部完成落地并由 `xtask` 持续锁定。
 
-### 10.1 概念收敛决策表（Convergence Inventory，5 类 17 项）
+### 10.1 概念收敛决策表（17 / 17 已落地）
 
-按 `AGENTS.md`「最小概念表面积 / One Canonical Way / 零薄包装」原则，以下 17 项重复概念、双轨入口与单行薄包装应按优先级收敛：
+按 `AGENTS.md`「最小概念表面积 / One Canonical Way / 零薄包装」原则，全仓收敛记录如下：
 
-#### A. 概念重叠：直接合并或删除
+#### A. 概念重叠：合并或删除
 
-| 编号 | 应收敛项（位置） | 保留的唯一规范 | 收敛理由 |
-| :--- | :--- | :--- | :--- |
-| **C-01** | `ReplyWithEtag<T>`（`svrkit-web`） | `Reply<T>`（`.with_etag` / `.with_etag_version` / `from_idempotent`） | 仅把 `etag` 从 `Option<String>` 改为必填的平行副本，重复整套响应构造与 `IntoResponse` 实现。 |
-| **C-02** | `ClassifyRetry`（`svrkit-core::retry`） | `SafeDiagnosticError`（单参数 `CommitPhase`） | 无阶段重试即 `retry_class(CommitPhase::BeforeCommit)`，两个公开重试 Trait 并存造成调用歧义。 |
-| **C-03** | `IdempotencyScope` / `IdempotencyScopeError` / `GLOBAL_SCOPE_KIND`（`svrkit-core`） | `IdempotencyPrincipal` + `IdempotencyPrincipalError` | `IdempotencyScope` 仅被单测使用，PG/SQLite 主路径统一为 `IdempotencyPrincipal`，却借用了 `IdempotencyScopeError`。 |
-| **C-04** | `IdempotencyOutcome<T>` + `DigestBindingOutcome`（`svrkit-core`） | `IdempotentExecution<R>`（纯核辅助结果降级 `pub(crate)` 或合并） | 同一“新执行 / 重放 / 摘要冲突”语义在纯核与存储层拆为 3 个同构枚举。 |
-| **C-05** | `MigrationRecord` + `AppliedMigrationRecord` + `verify_applied_migrations`（`svrkit-core`） | `NamespacedMigration` + `AppliedNamespacedMigration` + `verify_namespaced_migrations` | 单轨记录仅为 `verify_namespaced_migrations` 的内部辅助结构，对外暴露双套平行迁移类型。 |
-| **C-06** | `ExtractedIdempotencyKey` + `Idempotent<T>`（`svrkit-web`） | `RequiredIdempotencyKey` + `OptionalIdempotencyKey`（配合显式领域 `operation`） | 现有 4 套提取器冗余；`Idempotent<T>` 将操作名绑定 HTTP 路由串，重命名路由会破坏幂等键并违背显式领域 `operation` 规范。 |
+| 编号 | 状态 | 已收敛项（位置） | 保留的唯一规范 | 收敛结果 |
+| :--- | :--- | :--- | :--- | :--- |
+| **C-01** | **已落地** | `ReplyWithEtag<T>`（`svrkit-web`） | `Reply<T>`（`.with_etag` / `.with_etag_version` / `from_idempotent`） | 已删除，全仓统一 `Reply<T>`。 |
+| **C-02** | **已落地** | `ClassifyRetry`（`svrkit-core::retry`） | `SafeDiagnosticError`（单参数 `CommitPhase`） | 已删除，全仓统一 `SafeDiagnosticError`。 |
+| **C-03** | **已落地** | `IdempotencyScope` / `IdempotencyScopeError` / `GLOBAL_SCOPE_KIND`（`svrkit-core`） | `IdempotencyPrincipal` + `IdempotencyPrincipalError` | 已删除 `IdempotencyScope`，收口为 `IdempotencyPrincipalError`。 |
+| **C-04** | **已落地** | `IdempotencyOutcome<T>` + `DigestBindingOutcome`（`svrkit-core`） | `IdempotentExecution<R>` | 已合并至单一 `IdempotentExecution<R>` 模型。 |
+| **C-05** | **已落地** | `MigrationRecord` + `AppliedMigrationRecord` + `verify_applied_migrations`（`svrkit-core`） | `NamespacedMigration` + `AppliedNamespacedMigration` + `verify_namespaced_migrations` | 已收紧为 `pub(crate)`，对外仅保留命名空间迁移单轨。 |
+| **C-06** | **已落地** | `ExtractedIdempotencyKey` + `Idempotent<T>`（`svrkit-web`） | `RequiredIdempotencyKey` + `OptionalIdempotencyKey`（配合显式领域 `operation`） | 已删除，收口为双显式幂等键提取器。 |
 
 #### B. 资源 / 配置 / 时钟双轨：收敛为单一路径
 
-| 编号 | 应收敛项（位置） | 保留的唯一规范 | 收敛理由 |
-| :--- | :--- | :--- | :--- |
-| **C-07** | `register_storage_readiness`（`svrkit-object-store`） | `RuntimeScope::manage(...)` | 保留的自由函数形成第二资源托管入口，与 `0.9.0` 移除 `ObjectStore::register_readiness_probe` 目标冲突。 |
-| **C-08** | `PgDatabaseConfig` vs `PgPoolConfig` + `PgSessionConfig`（`svrkit-db::pg`） | 统一为单套可反序列化 `PgPoolConfig` | PG 侧 3 个 `*Config` 结构体并存，而 SQLite 侧仅 1 个 `SqlitePoolConfig`，配置形态不对称。 |
-| **C-09** | `HardenedClientConfig`（`svrkit-http-client`） | `HttpClientConfig`（前者降级 `pub(crate)`） | 仅服务内部 `reqwest::Client` 装配，字段与 `HttpClientConfig` 高度重复。 |
-| **C-10** | 分散的三套时钟：`MonotonicClock`（`web::layer`）+ `SseClock`/`ManualSseClock`（`web::response`） | `svrkit_core::runtime` 统一 `EpochClock`（墙钟）+ 统一 `MonotonicClock`（单调/定时器时钟） | 单调时钟与 SSE 手动时钟分散在不同子模块，`TestContext` 无法单点推进全部时间源。 |
-| **C-11** | `DynObjectStorage`（`svrkit-object-store`） | `ObjectStore` 枚举句柄 + `ObjectStorage`（RPITIT） | `ObjectStore` 已用零虚表枚举统一后端，全套动态分发镜像 Trait 仅 1 个单测使用。 |
-
-#### C. 同名异形工具函数、重复导出与过渡兼容窗口
-
-| 编号 | 应收敛项（位置） | 保留的唯一规范 | 收敛理由 |
-| :--- | :--- | :--- | :--- |
-| **C-12** | `is_safe_http_method(&str)`（`svrkit-web::protocol::origin`） | `is_safe_method(&Method)` | 同义方法双版本并存，生产代码只使用 `is_safe_method`。 |
-| **C-13** | `encode_sse_comment`（`svrkit-web::protocol::sse`） | `format_sse_comment`（调用方 `.into_bytes()`） | 纯 1 行 `.into_bytes()` 薄包装。 |
-| **C-14** | `kind_status_code` / `status_code`（`svrkit-web::protocol::problem`） | `kind_http_status` / `http_status`（`StatusCode::as_u16()`） | 纯 1 行 `.as_u16()` 薄包装，4 函数压为 2 函数。 |
-| **C-15** | `svrkit-core::config::loader` 8 个平铺 TOML/插值自由函数 | `load_toml`（快捷入口）+ `TomlConfigLoader`（完整入口） | 同一加载/插值能力平铺 15+ 公开函数与方法，`interpolate_*`/`try_interpolate_*` 成对重复。 |
-| **C-16** | `svrkit-openapi` 根与子模块双路径导出（`crates/openapi/src/lib.rs`） | 单一规范导入路径（crate 根直接导出，内部实现模块私有化） | 当前每个符号同时经 `svrkit_openapi::<submod>::X` 与 `svrkit_openapi::X` 导出，违背单一导入路径门禁。 |
-| **C-17** | `0.9.0` 幂等旧摘要双接受过渡族（`from_legacy_json`、`compute_legacy_payload_sha256*`、`evaluate_*_with_legacy`） | `RequestDigest::from_canonical_json` + `evaluate_idempotency_replay` | 仅用于 `0.8 -> 0.9` 单轮 24h TTL 滚动升级，窗口结束后整组移除。 |
-
----
-
-### 10.2 命名漂移、契约缺口与门禁盲区清单（Audit Findings）
-
-| 编号 | 类别 | 现行代码 / 文档位置 | 差距描述 | 目标统一态 |
+| 编号 | 状态 | 已收敛项（位置） | 保留的唯一规范 | 收敛结果 |
 | :--- | :--- | :--- | :--- | :--- |
-| **G-01** | 错误命名漂移 | `crates/web/src/layer/cors.rs` (`CorsConfigError`)、`crates/web/src/protocol/csrf.rs` (`CsrfConfigError`)、`crates/web/src/layer/csrf.rs` (`CsrfGuardPolicyError`) | 对应类型均为 `*Policy`（`CorsPolicy`、`CsrfPolicy`、`CsrfOriginGuardPolicy`），错误名混用 `*ConfigError` 与缩略形式。 | 统一为 `CorsPolicyError`、`CsrfPolicyError`、`CsrfOriginGuardPolicyError`（`<PolicyName>Error`）。 |
-| **G-02** | 字段命名漂移 | `crates/http-client/src/oidc.rs` (`OidcHttpConfig::outbound_url_policy`) vs `HttpClientConfig` / `HardenedClientConfig` / `S3StorageConfig` (`outbound_policy`) | 同一 `Option<OutboundUrlPolicy>` 字段在 3 处为 `outbound_policy`，在 `OidcHttpConfig` 为 `outbound_url_policy`（并保留 `with_outbound_url_policy`）。 | 全仓统一字段名为 `outbound_policy`。 |
-| **G-03** | `ValidateConfig` 未贯通 | `crates/core/src/config/validation.rs`（仅 `ServerConfig` 实现 `ValidateConfig`） | `PgDatabaseConfig` 与 `ObjectStoreConfig` 手写同名 `validate(&self, issues: &mut ConfigIssues)`，却未 `impl ValidateConfig`，无法直接组合进 `load_toml`。 | 为所有可反序列化配置切片统一实现 `ValidateConfig`。 |
-| **G-04** | 重试快照覆盖不全 | `TransportError`、`OidcHttpError`、`StorageError`、`PasswordServiceError` | 仅 `PgError` 与 `SqliteError` 实现 `SafeDiagnosticError` 并通过 `internal_with_diagnostic` 保留两阶段重试快照。 | 为上述能力包错误补齐 `SafeDiagnosticError` 并保留阶段感知重试分类。 |
-| **G-05** | 公开裸字符串错误残余 | `crates/testing/src/csrf.rs` (`CustomCsrfDeriver`: `Result<String, String>`)、`crates/openapi/src/canonical_json.rs` (`decode_json_pointer_token`: `Result<String, &'static str>`)、`crates/object-store/src/list.rs` (`validate_cursor`: `Result<(), &'static str>`) | 存在公开 `Result<_, String>` 与裸 `&'static str` 错误。 | 替换为具名错误类型（`TestCsrfError` / `JsonPointerError` / `ListCursorError`），并由 `xtask` AST 锁定。 |
-| **G-06** | 构造动词与封装不齐 | `try_new`（`AccessSessionRecord`、`RateLimitPolicy`、`OwnedIdentityBinding`）vs 可失败 `new -> Result`（`PageLimit`、`ByteRange`、`OutboxWorkerConfig`、`ScalarConfig`、`RefreshRotationPolicy`）；`SseReadLimits` 保留 `with_*` 且缺 `#[non_exhaustive]` | 可失败多参构造动词不统一；测试限额结构与配置规范不一致。 | 固化 `parse`（文本解析）/ `new`（不可失败）/ `try_new`（可失败组合校验）边界，对齐 `SseReadLimits`。 |
-| **G-07** | 源码注释漂移 | `crates/db/src/pg/config.rs` L1 写 `(100% private fields + builders)`；`crates/web/src/extract/idempotency.rs` L152 写默认 `Conflict409`（实际默认 `Rejected422`） | 源码注释与 `0.9.0` 实现不一致（文档侧 `define_id_type!` 与 `internal_with_diagnostic` 已同步修正）。 | 修复源码注释，并将关键文档示例纳入 doctest 编译真值校验。 |
-| **G-08** | `xtask` 机械门禁盲区 | `xtask/src/ast.rs` | 尚未机械扫描：① 公开 API `Result<_, String>`；② `tokio::task_local!`；③ `pub fn *_for_tests` 后门；④ 跨子模块重复公开导出。 | 在 `xtask/src/ast.rs` 补齐 AST 规则，使 `AGENTS.md` 静态红线 100% 机械化。 |
+| **C-07** | **已落地** | `register_storage_readiness`（`svrkit-object-store`） | `RuntimeScope::manage(...)` | 已删除，全仓统一经 `RuntimeScope::manage(...)` 托管探针与关闭。 |
+| **C-08** | **已落地** | `PgDatabaseConfig` + `PgSessionConfig`（`svrkit-db::pg`） | 统一可反序列化 `PgPoolConfig`（含 `ValidateConfig` 与 `connect_config`） | 已合并为与 `SqlitePoolConfig` 对称的单一配置结构体。 |
+| **C-09** | **已落地** | `HardenedClientConfig`（`svrkit-http-client`） | `HttpClientConfig` | 已收紧为 `pub(crate)`，对外仅暴露 `HttpClientConfig`。 |
+| **C-10** | **已落地** | 分散的 `MonotonicClock`（`web::layer`）+ `ManualSseClock`（`web::response`） | `svrkit_core::runtime::{EpochClock, MonotonicClock, SystemMonotonicClock, ManualMonotonicClock}` + `TestContext::advance_clock` | 已统一上收 `svrkit-core::runtime`，`SseClock::Manual` 直接承载 `ManualMonotonicClock`，`TestContext` 单点同步推进墙钟与单调时钟。 |
+| **C-11** | **已落地** | `DynObjectStorage`（`svrkit-object-store`） | `ObjectStore` 枚举句柄 + `ObjectStorage`（RPITIT） | 已删除，全仓统一零虚表枚举句柄与 RPITIT。 |
+
+#### C. 工具薄包装、重复导出与过渡窗口
+
+| 编号 | 状态 | 已收敛项（位置） | 保留的唯一规范 | 收敛结果 |
+| :--- | :--- | :--- | :--- | :--- |
+| **C-12** | **已落地** | `is_safe_http_method(&str)`（`svrkit-web::protocol::origin`） | `is_safe_method(&Method)` | 已删除同义字符串版本。 |
+| **C-13** | **已落地** | `encode_sse_comment`（`svrkit-web::protocol::sse`） | `format_sse_comment`（调用方 `.into_bytes()`） | 已删除 1 行薄包装。 |
+| **C-14** | **已落地** | `kind_status_code` / `status_code`（`svrkit-web::protocol::problem`） | `kind_http_status` / `http_status`（`StatusCode::as_u16()`） | 已删除 1 行薄包装，4 函数压为 2 函数。 |
+| **C-15** | **已落地** | `svrkit-core::config::loader` 平铺 TOML/插值自由函数 | `load_toml` / `load_toml_with_map` + `TomlConfigLoader` | 已收紧 `parse_toml_*` / 移除重复 `interpolate_toml_value*`，并新增 `TomlConfigLoader::load_validated_with_map`。 |
+| **C-16** | **已落地** | 跨子模块与根双路径导出（`svrkit-openapi`、`svrkit_core::config`、`svrkit_authn::identity::session`、`svrkit_web`） | 每个公开符号仅保留单一规范导入路径 | 已清理全部跨模块重复 `pub use` 并由 `xtask` AST 锁定。 |
+| **C-17** | **已落地** | 幂等旧摘要双接受过渡族（`from_legacy_json`、`compute_legacy_payload_sha256*`、`evaluate_*_with_legacy`） | `RequestDigest::from_canonical_json` + `evaluate_idempotency_replay` | 已移除全部非规范化旧摘要函数及 PG/SQLite 回退分支。 |
 
 ---
 
-### 10.3 分阶段研发计划（Execution Roadmap）
+### 10.2 命名漂移、契约缺口与门禁盲区闭环记录（8 / 8 已落地）
 
-#### Phase 1 — 非破坏性对齐、门禁补齐与内部冗余降级（立即可落地）
+| 编号 | 状态 | 类别 | 落地态 |
+| :--- | :--- | :--- | :--- |
+| **G-01** | **已落地** | 错误命名漂移 | 统一为 `CorsPolicyError`、`CsrfPolicyError`、`CsrfOriginGuardPolicyError`。 |
+| **G-02** | **已落地** | 字段命名漂移 | 统一 `OidcHttpConfig::outbound_policy` 并移除 `OidcHttpClient::with_outbound_url_policy`。 |
+| **G-03** | **已落地** | `ValidateConfig` 贯通 | `ServerConfig`、`PgPoolConfig`、`ObjectStoreConfig` 均实现 `ValidateConfig`。 |
+| **G-04** | **已落地** | 重试快照覆盖 | `PgError`、`SqliteError`、`TransportError`、`OidcHttpError`、`StorageError`、`PasswordServiceError` 均实现 `SafeDiagnosticError` 并保留两阶段重试快照。 |
+| **G-05** | **已落地** | 公开裸字符串错误 | `TestCsrfError`、`JsonPointerError`、`ListCursorError` 替换全部公开 `String`/`&'static str` 错误，并由 `xtask` 机械锁定。 |
+| **G-06** | **已落地** | 构造动词与封装对齐 | 纯值对象可失败构造统一为 `try_new`（`PageLimit`、`ByteRange`、`RefreshRotationPolicy`、`PublicOpenApiPath`、`RateLimitPolicy`、`AccessSessionRecord`、`RefreshSessionRecord`、`PresentedRefreshCredential`、`OwnedIdentityBinding`）；`SseReadLimits` 补齐 `#[non_exhaustive]` 并移除 `with_*`。 |
+| **G-07** | **已落地** | 源码与文档真值 | 全部源码注释、`README.md`、`docs/architecture.md`、`docs/migration/0.8-to-0.9.md`、`docs/downstream/*` 与 `docs/glossary.md` 对齐代码真值，关键示例受 doctest 保护。 |
+| **G-08** | **已落地** | `xtask` 机械门禁 | `xtask/src/ast.rs` 全面落地 `No-TaskLocal`、`No-Test-Backdoor`、`No-Result-String`（`String` 与 `&str`）与跨子模块 `Single-Import-Path` 检查。 |
 
-- **目标**：零对外破坏（或仅收紧无外部引用的内部积木），补齐契约与机械门禁，先消除文档/注释漂移与低摩擦薄包装。
-- **具体任务**：
-  1. **源码注释真值修复（G-07）**：修正 `crates/db/src/pg/config.rs` 模块头注释与 `crates/web/src/extract/idempotency.rs` 默认策略注释。
-  2. **跨包契约补齐（G-03、G-04）**：
-     - 为 `PgDatabaseConfig`、`ObjectStoreConfig` 实现 `ValidateConfig`；
-     - 为 `TransportError`、`OidcHttpError`、`StorageError`、`PasswordServiceError` 实现 `SafeDiagnosticError` 并在 `From<*> for ApplicationError` 中通过 `internal_with_diagnostic` 保留阶段感知重试分类。
-  3. **强化 `xtask` AST 机械门禁（G-08）**：新增全仓禁止 `tokio::task_local!`、`pub fn *_for_tests` 后门与公开 API `Result<_, String>` 检查（先收口 `CustomCsrfDeriver` 或同步在 Phase 1 替换为结构化错误）。
-  4. **第一批低摩擦收敛（C-05、C-09、C-11、C-12、C-13、C-14）**：
-     - `MigrationRecord` / `AppliedMigrationRecord` / `verify_applied_migrations` 收紧为 `pub(crate)`（仅保留 `NamespacedMigration` 轨道）；
-     - `HardenedClientConfig` 收紧为 `pub(crate)`（仅保留 `HttpClientConfig`）；
-     - 移除仅单测使用的 `DynObjectStorage`（统一使用 `ObjectStore` + `ObjectStorage`）；
-     - 移除单行薄包装 `is_safe_http_method`、`encode_sse_comment`、`kind_status_code`、`status_code`。
-- **验收标准**：`cargo run --locked -p xtask -- verify` 全绿；全量单测、集成测试与 Doctest 通过。
+---
 
-#### Phase 2 — 概念合并与词源全局收口（Breaking，规划至 `0.10.0`）
+### 10.3 持续词表治理约定
 
-- **目标**：完成全部核心概念合并、错误/字段命名统一与过渡代码清理，达成 100% 正交词表与单一导入路径。
-- **具体任务**：
-  1. **核心概念合并（C-01、C-02、C-03、C-04、C-06、C-07）**：
-     - 删除 `ReplyWithEtag<T>`，全仓统一 `Reply<T>::with_etag(...)`；
-     - 删除 `ClassifyRetry`，全仓统一 `SafeDiagnosticError`；
-     - 删除 `IdempotencyScope` / `GLOBAL_SCOPE_KIND`，收口为 `IdempotencyPrincipal` + `IdempotencyPrincipalError`；
-     - 收口 `IdempotencyOutcome` / `DigestBindingOutcome` 至单一 `IdempotentExecution` 模型；
-     - 幂等提取器收口为 `RequiredIdempotencyKey` + `OptionalIdempotencyKey`（移除 `ExtractedIdempotencyKey` 与 `Idempotent<T>`）；
-     - 移除 `register_storage_readiness`，统一使用 `RuntimeScope::manage(...)`。
-  2. **命名与错误签名统一（G-01、G-02、G-05、G-06）**：
-     - `CorsConfigError` → `CorsPolicyError`、`CsrfConfigError` → `CsrfPolicyError`、`CsrfGuardPolicyError` → `CsrfOriginGuardPolicyError`；
-     - `OidcHttpConfig::outbound_url_policy` → `outbound_policy`；
-     - 将 `decode_json_pointer_token`、`validate_cursor` 等裸 `&'static str` 错误替换为具名错误类型，并收紧 `xtask` 门禁；
-     - 统一可失败多参构造器为 `try_new` 并对齐 `SseReadLimits`。
-  3. **单一导出路径与旧兼容清理（C-16、C-17）**：
-     - 收口 `svrkit-openapi` 重复子模块/根重导出（单一导入路径）；
-     - 在下游完成一轮 24h TTL 滚动升级后，删除 `0.9.0` 幂等旧摘要过渡族（`from_legacy_json`、`*_with_legacy`）。
-- **验收标准**：输出 `docs/migration/0.9-to-0.10.md`；通过 `xtask verify`、`cargo hack check --workspace --each-feature` 与 `cargo deny`。
-
-#### Phase 3 — 结构性收口与持续治理（中长期）
-
-- **目标**：消除跨包结构性不对称，固化长期词表治理机制。
-- **具体任务**：
-  1. **PG 配置合流（C-08）**：将 `PgDatabaseConfig` / `PgPoolConfig` / `PgSessionConfig` 收敛为与 `SqlitePoolConfig` 对称的单套可反序列化配置。
-  2. **时钟原语统一（C-10）**：将 `MonotonicClock` 与 `SseClock` 上收至 `svrkit-core::runtime`，使 `TestContext` 可单点推进墙钟与单调/定时器时钟。
-  3. **配置装载入口精简（C-15）**：将 `svrkit-core::config::loader` 公开 API 精简为 `load_toml` + `TomlConfigLoader`，内部插值函数收紧为 `pub(crate)`。
-  4. **持续评审与发版同步**：新增/变更任何公开类型前先校验 `docs/glossary.md` 词尾与正交性；每次发版同步更新 `docs/glossary.md` 与迁移文档。
+- 新增或变更任何公开符号前，先核对本词表第 9.2 节词尾与正交性；
+- 每次发版同步更新 `docs/glossary.md`、归档旧版迁移文档并运行 `cargo run --locked -p xtask -- verify`。

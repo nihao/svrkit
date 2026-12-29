@@ -4,7 +4,7 @@
 
 > **Breaking Release（`0.9.0`）**：`0.9.0` 在 `0.8.0` 扁平 8 包拓扑基础上完成全仓配置双分类收口与幂等摘要正确性硬化：
 > - **全仓 `*Config` / `*Policy` 双分类硬门禁**：所有扁平运行配置 `*Config` 统一为 100% 公开字段 + `#[non_exhaustive]` + `Default`（禁止机械 `with_*` 样板）；含安全不变量的值对象（`RateLimitPolicy`、`OriginGuardPolicy`、`CsrfOriginGuardPolicy`、`WebhookVerifyPolicy`）保持 100% 私有字段与解析构造；`ObjectStoreConfig` 收敛为带标签枚举；
-> - **真规范化 JSON 幂等摘要**：`RequestDigest::from_canonical_json` / `compute_payload_sha256` 改为流式递归排序键 SHA-256（免疫 `HashMap` 随机序、字段声明序与 `serde_json/preserve_order`），并在 DB 层提供零热路径开销的旧摘要双接受窗口；
+> - **真规范化 JSON 幂等摘要**：`RequestDigest::from_canonical_json` / `compute_payload_sha256` 改为流式递归排序键 SHA-256（免疫 `HashMap` 随机序、字段声明序与 `serde_json/preserve_order`）；
 > - **`svrkit-db/postgres` 去重减负**：移除未在底座使用的强制依赖 `rust_decimal`（下游按需直接启用 `sqlx/rust_decimal`）。
 >
 > 完整迁移对照见 [docs/migration/0.8-to-0.9.md](docs/migration/0.8-to-0.9.md)（历史迁移已归档于 [docs/archive/migration/0.7-to-0.8.md](docs/archive/migration/0.7-to-0.8.md)），外部机制扩展契约见 [docs/extending.md](docs/extending.md)。
