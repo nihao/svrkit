@@ -1,5 +1,5 @@
 #![cfg(feature = "sqlite")]
-//! SQLite integration tests for `svrkit-outbox`:
+//! SQLite integration tests for `svrkit-db` outbox:
 //! - `:memory:` and WAL file delivery, deduplication, concurrent heartbeat renewal, and `LeaseLost`
 //! - Read-only idle probe (`has_due_jobs`) avoiding writer-pool lock contention when no jobs are due
 //! - Cancel-safety: dropping `run_once()` / `run_until_shutdown()` mid-`.await` cleanly aborts tasks

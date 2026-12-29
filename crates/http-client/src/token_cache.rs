@@ -203,7 +203,7 @@ mod tests {
                             gate.notified().await;
                         }
                         Ok::<_, &'static str>(FetchedToken::new(
-                            SecretString::from_str_value(format!("tok-{n}")),
+                            SecretString::new(format!("tok-{n}")),
                             Duration::from_secs(300),
                         ))
                     })
@@ -226,7 +226,7 @@ mod tests {
             .get_or_refresh(|| async {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok::<_, &'static str>(FetchedToken::new(
-                    SecretString::from_str_value("unexpected"),
+                    SecretString::new("unexpected"),
                     Duration::from_secs(300),
                 ))
             })
@@ -241,7 +241,7 @@ mod tests {
             .get_or_refresh(|| async {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok::<_, &'static str>(FetchedToken::new(
-                    SecretString::from_str_value("tok-1"),
+                    SecretString::new("tok-1"),
                     Duration::from_secs(300),
                 ))
             })
@@ -261,10 +261,7 @@ mod tests {
         let t1 = cache
             .get_or_refresh(|| async {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, ()>(FetchedToken::from_millis(
-                    SecretString::from_str_value("short-1"),
-                    500,
-                ))
+                Ok::<_, ()>(FetchedToken::from_millis(SecretString::new("short-1"), 500))
             })
             .await
             .expect("fetch 1");
@@ -276,10 +273,7 @@ mod tests {
         let t1_cached = cache
             .get_or_refresh(|| async {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, ()>(FetchedToken::from_millis(
-                    SecretString::from_str_value("short-2"),
-                    500,
-                ))
+                Ok::<_, ()>(FetchedToken::from_millis(SecretString::new("short-2"), 500))
             })
             .await
             .expect("cache hit");
@@ -291,10 +285,7 @@ mod tests {
         let t2 = cache
             .get_or_refresh(|| async {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, ()>(FetchedToken::from_millis(
-                    SecretString::from_str_value("short-2"),
-                    500,
-                ))
+                Ok::<_, ()>(FetchedToken::from_millis(SecretString::new("short-2"), 500))
             })
             .await
             .expect("refresh 2");
@@ -310,7 +301,7 @@ mod tests {
         let t1 = cache
             .get_or_refresh(|| async {
                 Ok::<_, ()>(FetchedToken::new(
-                    SecretString::from_str_value("tok-a"),
+                    SecretString::new("tok-a"),
                     Duration::from_secs(300),
                 ))
             })
@@ -319,12 +310,12 @@ mod tests {
 
         // Mismatched stale token does not evict tok-a.
         cache
-            .invalidate_if_matches(&SecretString::from_str_value("tok-other"))
+            .invalidate_if_matches(&SecretString::new("tok-other"))
             .await;
         let still_t1 = cache
             .get_or_refresh(|| async {
                 Ok::<_, ()>(FetchedToken::new(
-                    SecretString::from_str_value("tok-b"),
+                    SecretString::new("tok-b"),
                     Duration::from_secs(300),
                 ))
             })
@@ -337,7 +328,7 @@ mod tests {
         let t2 = cache
             .get_or_refresh(|| async {
                 Ok::<_, ()>(FetchedToken::new(
-                    SecretString::from_str_value("tok-b"),
+                    SecretString::new("tok-b"),
                     Duration::from_secs(300),
                 ))
             })
@@ -370,7 +361,7 @@ mod tests {
         let recovered = cache
             .get_or_refresh(|| async {
                 Ok::<_, ()>(FetchedToken::new(
-                    SecretString::from_str_value("tok-recovered"),
+                    SecretString::new("tok-recovered"),
                     Duration::from_secs(120),
                 ))
             })

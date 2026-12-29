@@ -1,10 +1,11 @@
-//! Unified zero-vtable [`ObjectStore`] handle (`local-fs` / `s3`), encapsulated deserializable
-//! [`ObjectStoreConfig`], readiness registration, and unified [`EpochMs`] presigning.
+//! Unified zero-vtable [`ObjectStore`] handle (`local-fs` / `s3`), tagged deserializable
+//! [`ObjectStoreConfig`], and unified [`EpochMs`] presigning.
 
 use std::fmt;
 #[cfg(feature = "local-fs")]
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(feature = "s3")]
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,7 +15,6 @@ use svrkit_core::SecretString;
 use svrkit_core::config::{ConfigIssues, require_positive_u64};
 #[cfg(feature = "s3")]
 use svrkit_core::config::{require_http_url_normalized, require_non_empty};
-use svrkit_core::runtime::readiness::{ProbeSpec, ReadinessRegistrationError, ReadinessRegistry};
 use svrkit_core::{Clock as _, EpochMs};
 
 use crate::key::{ObjectKey, Sha256Digest};
@@ -33,7 +33,6 @@ use crate::storage::{
     BoxByteStream, DEFAULT_MAX_CONCURRENT_READS, DEFAULT_MAX_CONCURRENT_WRITES,
     DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, ObjectByteStream, ObjectData, ObjectMeta,
     ObjectStorage, PutOptions, RangeRead, StorageConcurrency, StorageError,
-    register_storage_readiness,
 };
 
 #[cfg(feature = "local-fs")]
@@ -507,20 +506,6 @@ impl ObjectStore {
             }
         }
     }
-
-    /// Registers a critical readiness probe for this store on `registry`.
-    pub fn register_readiness_probe(
-        &self,
-        registry: &ReadinessRegistry,
-        name: impl Into<String>,
-        timeout: Duration,
-    ) -> Result<(), ReadinessRegistrationError> {
-        register_storage_readiness(
-            registry,
-            ProbeSpec::critical(name, timeout),
-            Arc::new(self.clone()),
-        )
-    }
 }
 
 impl ObjectStorage for ObjectStore {
@@ -636,9 +621,11 @@ mod tests {
     use std::fs;
     #[cfg(feature = "local-fs")]
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(feature = "local-fs")]
+    use std::time::Duration;
 
     #[cfg(feature = "local-fs")]
-    use svrkit_core::runtime::Lifecycle;
+    use svrkit_core::runtime::{Lifecycle, ReadinessRegistry};
     use svrkit_core::{ApplicationError, ErrorKind};
 
     use crate::{PresignError, RangeError};
@@ -692,11 +679,15 @@ mod tests {
         let app_err = ApplicationError::from(err);
         assert_eq!(app_err.kind(), ErrorKind::UnsupportedOperation);
 
-        // Readiness probe registration works cleanly without creating files.
+        // Readiness check integrates directly with `ReadinessRegistry` / `RuntimeScope::manage`.
         let lifecycle = Lifecycle::new();
         let registry = ReadinessRegistry::new(lifecycle.signal());
-        store
-            .register_readiness_probe(&registry, "object-store", Duration::from_secs(2))
+        let probe_store = store.clone();
+        registry
+            .register_critical("object-store", Duration::from_secs(2), move || {
+                let s = probe_store.clone();
+                async move { s.check_readiness().await }
+            })
             .expect("register probe");
         let report = registry.refresh_all().await;
         assert!(report.public.ready);

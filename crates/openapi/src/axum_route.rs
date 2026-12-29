@@ -38,7 +38,7 @@ pub enum OpenApiRouteError {
 /// `X-Content-Type-Options: nosniff`.
 ///
 /// Generic over application state `S` so it merges directly into stateful or stateless Axum
-/// routers without depending on `svrkit-server`.
+/// routers without depending on `svrkit-web`.
 pub fn openapi_router<S>(path: &str, doc: &Value) -> Result<Router<S>, OpenApiRouteError>
 where
     S: Clone + Send + Sync + 'static,

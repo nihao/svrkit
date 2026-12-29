@@ -1,5 +1,5 @@
 #![cfg(feature = "sqlite")]
-//! Real SQLite engine integration tests for `svrkit-sqlite` (run automatically with zero
+//! Real SQLite engine integration tests for `svrkit-db::sqlite` (run automatically with zero
 //! external dependencies):
 //! - Concurrent reader + writer stress on isolated `:memory:` shared-cache and `tempfile` WAL
 //! - `acquire_timeout` enforcement and read-only (`PRAGMA query_only = ON`) enforcement
@@ -689,7 +689,7 @@ async fn sqlite_idempotent_write_tx_canonicalizes_hashmap_and_accepts_legacy_dig
         ))
     );
 
-    // Pre-0.8.2 legacy receipt stored with declaration-order `serde_json::to_vec` digest replays
+    // Pre-0.9.0 legacy receipt stored with declaration-order `serde_json::to_vec` digest replays
     // cleanly during the dual-accept rollout window.
     #[derive(Serialize)]
     struct LegacyNonAlphaCmd {

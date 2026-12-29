@@ -1,5 +1,5 @@
 //! Optional offline CSP-safe Axum Scalar API Reference UI routes (zero public CDN default,
-//! zero inline `<script>` execution, zero dependency on `svrkit-server`).
+//! zero inline `<script>` execution, zero dependency on `svrkit-web`).
 
 use axum::Router;
 use axum::body::Bytes;
@@ -145,7 +145,7 @@ pub fn render_scalar_html(config: &ScalarConfig) -> Result<String, ScalarConfigE
 /// Creates an Axum [`Router`] serving only the CSP-compliant Scalar UI HTML page at `docs_path`.
 ///
 /// Generic over application state `S` so it merges directly into stateful or stateless Axum routers
-/// without depending on `svrkit-server`.
+/// without depending on `svrkit-web`.
 pub fn scalar_ui_router<S>(
     docs_path: &str,
     config: ScalarConfig,

@@ -25,7 +25,7 @@
 //! config.first_byte_timeout = Duration::from_secs(5);
 //! let client = HttpClient::new(config).unwrap();
 //! let opts = RequestOptions::new()
-//!     .with_bearer_token(SecretString::from_str_value("sk-demo-secret"))
+//!     .with_bearer_token(SecretString::new("sk-demo-secret"))
 //!     .with_query_param("version", "1");
 //!
 //! assert_eq!(url.as_str(), "https://api.example.com/v1/health");

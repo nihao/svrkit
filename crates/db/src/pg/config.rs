@@ -269,7 +269,7 @@ pub struct PgDatabaseConfig {
 
 impl Default for PgDatabaseConfig {
     fn default() -> Self {
-        Self::new(SecretString::from_str_value(""), default_schema_name())
+        Self::new(SecretString::new(""), default_schema_name())
     }
 }
 

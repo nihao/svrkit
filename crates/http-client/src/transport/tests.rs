@@ -76,11 +76,8 @@ fn client_defaults_disable_proxy_and_redirects_and_redact_debug() {
         HttpClient::new(cfg).expect("reqwest client builds cleanly without global CryptoProvider");
 
     let opts = RequestOptions::new()
-        .with_bearer_token(SecretString::from_str_value("sk-live-secret-999"))
-        .with_secret_header(
-            "x-goog-api-key",
-            SecretString::from_str_value("AIza-secret"),
-        )
+        .with_bearer_token(SecretString::new("sk-live-secret-999"))
+        .with_secret_header("x-goog-api-key", SecretString::new("AIza-secret"))
         .with_header("authorization", "Bearer raw-leak-check")
         .with_query_param("token", "query-secret-value");
 
@@ -378,8 +375,7 @@ async fn bounded_redirects_block_imds_unapproved_hosts_and_protect_credentials_c
     let body = client
         .get_text(
             &start_url,
-            &RequestOptions::new()
-                .with_bearer_token(SecretString::from_str_value("bearer-secret-xyz")),
+            &RequestOptions::new().with_bearer_token(SecretString::new("bearer-secret-xyz")),
         )
         .await
         .expect("allowed redirect succeeds with stripped auth");
@@ -391,10 +387,8 @@ async fn bounded_redirects_block_imds_unapproved_hosts_and_protect_credentials_c
     let custom_secret_err = client
         .get_text(
             &start_url,
-            &RequestOptions::new().with_secret_header(
-                "x-api-key",
-                SecretString::from_str_value("custom-key-secret"),
-            ),
+            &RequestOptions::new()
+                .with_secret_header("x-api-key", SecretString::new("custom-key-secret")),
         )
         .await
         .expect_err("cross-origin redirect with custom secret header must be blocked");
@@ -562,7 +556,7 @@ async fn exchange_supports_streaming_timeouts_cancellation_and_outbound_policy()
         .get(
             &ok_url,
             &RequestOptions::new()
-                .with_bearer_token(SecretString::from_str_value("sk-demo"))
+                .with_bearer_token(SecretString::new("sk-demo"))
                 .with_query_param("page", "2"),
         )
         .await

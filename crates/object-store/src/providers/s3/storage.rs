@@ -72,8 +72,8 @@ impl Default for S3StorageConfig {
             String::new(),
             String::new(),
             String::new(),
-            SecretString::from_str_value(""),
-            SecretString::from_str_value(""),
+            SecretString::new(""),
+            SecretString::new(""),
         )
     }
 }
@@ -346,8 +346,7 @@ impl S3Storage {
             if name.eq_ignore_ascii_case("authorization")
                 || name.eq_ignore_ascii_case("x-amz-security-token")
             {
-                req_opts =
-                    req_opts.with_secret_header(name.clone(), SecretString::from_str_value(value));
+                req_opts = req_opts.with_secret_header(name.clone(), SecretString::new(value));
             } else {
                 req_opts = req_opts.with_header(name.clone(), value.clone());
             }

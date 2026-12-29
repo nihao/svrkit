@@ -13,7 +13,7 @@ pub(crate) struct RawStoredReceipt {
     pub(crate) payload_json: String,
 }
 
-/// Evaluates whether `stored` matches `(operation, request_sha256)` (or the optional pre-0.8.2
+/// Evaluates whether `stored` matches `(operation, request_sha256)` (or the optional pre-0.9.0
 /// `legacy_request_sha256` during the rollout TTL window) and projects it into an
 /// [`IdempotentExecution`] replay or mismatch, failing closed on corrupt persisted JSON.
 pub(crate) fn project_replay<T: DeserializeOwned>(

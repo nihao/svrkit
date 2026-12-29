@@ -275,8 +275,7 @@ impl RequestOptions {
     /// Adds an `Authorization: Bearer <token>` header stored as a [`SecretString`].
     #[must_use]
     pub fn with_bearer_token(mut self, token: SecretString) -> Self {
-        let header_value =
-            SecretString::from_str_value(format!("Bearer {}", token.expose_secret()));
+        let header_value = SecretString::new(format!("Bearer {}", token.expose_secret()));
         self.secret_headers
             .push(("authorization".to_owned(), header_value));
         self

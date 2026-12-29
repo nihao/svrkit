@@ -1,8 +1,8 @@
 #![cfg(feature = "postgres")]
 //! Real-PostgreSQL `CatalogOnly` (`SET search_path = pg_catalog`) contract tests for
-//! `svrkit-outbox`.
+//! `svrkit-db` PostgreSQL outbox.
 //!
-//! Run with `SVRKIT_TEST_PG_URL=postgres://... cargo test -p svrkit-outbox --features postgres --test postgres -- --ignored`.
+//! Run with `SVRKIT_TEST_PG_URL=postgres://... cargo test -p svrkit-db --features postgres --test pg_outbox -- --ignored`.
 
 use std::time::Duration;
 
