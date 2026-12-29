@@ -1,4 +1,4 @@
-//! Conditional ETag responses ([`ReplyWithEtag`], [`conditional_immutable_response`]) and
+//! Conditional ETag responses ([`Reply`], [`conditional_immutable_response`]) and
 //! safe attachment download responses ([`attachment_response`]).
 
 use std::future::Future;
@@ -27,7 +27,7 @@ pub fn project_idempotent_execution<R>(
     }
 }
 
-pub use crate::protocol::idempotency::HEADER_IDEMPOTENCY_REPLAYED;
+use crate::protocol::idempotency::HEADER_IDEMPOTENCY_REPLAYED;
 
 /// Default `Cache-Control` for immutable public content-addressed representations (when no
 /// `Cookie` or `Authorization` request header is present).
@@ -151,128 +151,6 @@ impl<T: Serialize> IntoResponse for Reply<T> {
         if let Some(etag) = &self.etag
             && let Ok(val) = HeaderValue::from_str(etag)
         {
-            headers.insert(header::ETAG, val);
-        }
-        if let Some(loc) = &self.location
-            && let Ok(val) = HeaderValue::from_str(loc)
-        {
-            headers.insert(header::LOCATION, val);
-        }
-        if self.idempotency_replayed {
-            headers.insert(
-                HeaderName::from_static(HEADER_IDEMPOTENCY_REPLAYED),
-                HeaderValue::from_static("true"),
-            );
-        }
-        if let Some(cc) = &self.cache_control
-            && let Ok(val) = HeaderValue::from_str(cc)
-        {
-            headers.insert(header::CACHE_CONTROL, val);
-        }
-
-        response
-    }
-}
-
-/// Structured JSON response with `ETag`, optional `Location`, optional `Idempotency-Replayed`,
-/// and `Cache-Control` (defaults to `no-store`).
-#[derive(Debug, Clone)]
-pub struct ReplyWithEtag<T> {
-    status: StatusCode,
-    body: T,
-    etag: String,
-    location: Option<String>,
-    idempotency_replayed: bool,
-    cache_control: Option<String>,
-}
-
-impl<T> ReplyWithEtag<T> {
-    /// Creates a response with explicit `status`, JSON `body`, and `ETag` string.
-    #[must_use]
-    pub fn new(status: StatusCode, body: T, etag: impl Into<String>) -> Self {
-        Self {
-            status,
-            body,
-            etag: etag.into(),
-            location: None,
-            idempotency_replayed: false,
-            cache_control: Some("no-store".to_owned()),
-        }
-    }
-
-    /// Creates a `200 OK` JSON response carrying `etag`.
-    #[must_use]
-    pub fn ok(body: T, etag: impl Into<String>) -> Self {
-        Self::new(StatusCode::OK, body, etag)
-    }
-
-    /// Creates a `201 Created` JSON response carrying `etag`.
-    #[must_use]
-    pub fn created(body: T, etag: impl Into<String>) -> Self {
-        Self::new(StatusCode::CREATED, body, etag)
-    }
-
-    /// Attaches a `Location` header (typically on `201 Created` responses).
-    #[must_use]
-    pub fn with_location(mut self, location: impl Into<String>) -> Self {
-        self.location = Some(location.into());
-        self
-    }
-
-    /// Marks whether this response was replayed from an idempotency store, attaching
-    /// `Idempotency-Replayed: true` when `replayed` is `true`.
-    #[must_use]
-    pub const fn with_idempotency_replayed(mut self, replayed: bool) -> Self {
-        self.idempotency_replayed = replayed;
-        self
-    }
-
-    /// Enables or clears the default `Cache-Control: no-store` header.
-    #[must_use]
-    pub fn with_no_store(mut self, no_store: bool) -> Self {
-        self.cache_control = no_store.then(|| "no-store".to_owned());
-        self
-    }
-
-    /// Overrides the `Cache-Control` header value.
-    #[must_use]
-    pub fn with_cache_control(mut self, cache_control: impl Into<String>) -> Self {
-        self.cache_control = Some(cache_control.into());
-        self
-    }
-
-    /// Projects an [`IdempotentExecution`] outcome through `mismatch_policy` and constructs a
-    /// [`ReplyWithEtag`] with `Idempotency-Replayed: true` attached automatically on replay.
-    pub fn from_idempotent<R>(
-        execution: IdempotentExecution<R>,
-        mismatch_policy: IdempotencyMismatchPolicy,
-        build: impl FnOnce(R) -> Self,
-    ) -> Result<Self, ApiError> {
-        let (receipt, replayed) = project_idempotent_execution(execution, mismatch_policy)?;
-        Ok(build(receipt).with_idempotency_replayed(replayed))
-    }
-}
-
-impl<T: Serialize> IntoResponse for ReplyWithEtag<T> {
-    fn into_response(self) -> Response {
-        let bytes = match serde_json::to_vec(&self.body) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                return ApiError::new(ApplicationError::internal_with_source(err))
-                    .with_no_store()
-                    .into_response();
-            }
-        };
-
-        let mut response = Response::new(Body::from(bytes));
-        *response.status_mut() = self.status;
-
-        let headers = response.headers_mut();
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        if let Ok(val) = HeaderValue::from_str(&self.etag) {
             headers.insert(header::ETAG, val);
         }
         if let Some(loc) = &self.location
@@ -581,7 +459,8 @@ mod tests {
 
     #[tokio::test]
     async fn reply_with_etag_sets_status_headers_and_body() {
-        let resp = ReplyWithEtag::created(serde_json::json!({"id": "ord-1"}), "\"rev-3\"")
+        let resp = Reply::created(serde_json::json!({"id": "ord-1"}))
+            .with_etag("\"rev-3\"")
             .with_location("/v1/orders/ord-1")
             .with_idempotency_replayed(true)
             .into_response();

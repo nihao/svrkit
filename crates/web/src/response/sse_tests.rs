@@ -57,7 +57,7 @@ async fn direct_sse_disconnect_before_eof_cancels_producer_immediately()
 #[tokio::test]
 async fn sse_manual_clock_drives_heartbeat_and_idle_timeout_deterministically()
 -> Result<(), Box<dyn std::error::Error>> {
-    let clock = ManualSseClock::fixed_millis(1_700_000_000_000);
+    let clock = ManualMonotonicClock::new(0);
     let mut config = SseConfig::new(4);
     config.heartbeat = Some(Duration::from_secs(10));
     config.idle_timeout = Some(Duration::from_secs(25));

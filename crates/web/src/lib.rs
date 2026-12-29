@@ -17,10 +17,9 @@ pub use axum::routing::{delete, get, patch, post, put};
 
 pub use extract::{
     AuthClaims, AuthLayer, AuthService, Authenticator, BearerAuth, ClientIp, CursorQuery,
-    CursorRequest, Idempotent, Json, NumberedQuery, NumberedRequest, OptionalAuthClaims,
-    OptionalClientIp, OptionalIdempotencyKey, ParsedJson, Path, PreconditionHeaders, Query,
-    RequiredIdempotencyKey, TrustedProxyPolicyLayer, VerifiedWebhook, WebhookVerifyLayer,
-    WebhookVerifyPolicy,
+    CursorRequest, Json, NumberedQuery, NumberedRequest, OptionalAuthClaims, OptionalClientIp,
+    OptionalIdempotencyKey, ParsedJson, Path, PreconditionHeaders, Query, RequiredIdempotencyKey,
+    TrustedProxyPolicyLayer, VerifiedWebhook, WebhookVerifyLayer, WebhookVerifyPolicy,
 };
 pub use layer::{
     ConcurrencyLimitBodyLayer, CorsLayer, CorsPolicy, CsrfOriginGuardLayer, CsrfOriginGuardPolicy,
@@ -34,7 +33,7 @@ pub use protocol::{
     SseFrame, SseItem, WebOrigin,
 };
 pub use response::{
-    ApiError, IntoApiResult, ProblemPolicyLayer, Reply, ReplyWithEtag, SequencedSseHub,
+    ApiError, IntoApiResult, ProblemPolicyLayer, Reply, SequencedSseHub,
     project_idempotent_execution,
 };
 pub use routing::{

@@ -5,7 +5,7 @@ use tower_http::cors::CorsLayer;
 
 /// Error returned when an origin string cannot be converted into an HTTP header value.
 #[derive(Debug, thiserror::Error)]
-pub enum CorsConfigError {
+pub enum CorsPolicyError {
     #[error("invalid CORS origin header value `{origin}`")]
     InvalidOrigin {
         origin: String,
@@ -122,12 +122,12 @@ impl CorsPolicy {
     }
 
     /// Builds a [`CorsLayer`], validating each origin as a valid HTTP header value.
-    pub fn build(self) -> Result<CorsLayer, CorsConfigError> {
+    pub fn build(self) -> Result<CorsLayer, CorsPolicyError> {
         let origins = self
             .allowed_origins
             .iter()
             .map(|origin| {
-                HeaderValue::from_str(origin).map_err(|source| CorsConfigError::InvalidOrigin {
+                HeaderValue::from_str(origin).map_err(|source| CorsPolicyError::InvalidOrigin {
                     origin: origin.clone(),
                     source,
                 })
@@ -232,6 +232,6 @@ mod tests {
         );
 
         let bad = CorsPolicy::mcp(&["https://bad\norigin".to_owned()]).build();
-        assert!(matches!(bad, Err(CorsConfigError::InvalidOrigin { .. })));
+        assert!(matches!(bad, Err(CorsPolicyError::InvalidOrigin { .. })));
     }
 }

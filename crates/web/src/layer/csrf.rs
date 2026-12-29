@@ -300,7 +300,7 @@ pub enum CsrfEnforcementMode {
 
 /// Error returned when constructing [`CsrfOriginGuardPolicy`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum CsrfGuardPolicyError {
+pub enum CsrfOriginGuardPolicyError {
     #[error(transparent)]
     Origin(#[from] OriginValidationError),
     #[error(transparent)]
@@ -349,7 +349,7 @@ impl CsrfOriginGuardPolicy {
         tls_policy: OriginTlsPolicy,
         session_cookie_name: impl Into<String>,
         csrf_policy: CsrfPolicy,
-    ) -> Result<Self, CsrfGuardPolicyError> {
+    ) -> Result<Self, CsrfOriginGuardPolicyError> {
         let parsed_origins = parse_allowed_origins(allowed_origins, tls_policy)?;
         let session_cookie_name = session_cookie_name.into();
         validate_host_cookie_name(&session_cookie_name)?;

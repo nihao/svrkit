@@ -19,7 +19,7 @@ pub use auth_header::{
     valid_ascii_header_token,
 };
 pub use csrf::{
-    BASE64URL_256BIT_LEN, CsrfBindingFormat, CsrfConfigError, CsrfError, CsrfPolicy,
+    BASE64URL_256BIT_LEN, CsrfBindingFormat, CsrfError, CsrfPolicy, CsrfPolicyError,
     MAX_CSRF_BINDING_LEN, MAX_CSRF_DOMAIN_LEN, derive_csrf_token, is_base64url_256bit_token,
     verify_csrf_token,
 };
@@ -34,7 +34,9 @@ pub use host::{
     AllowedHost, HostCheckError, HostValidationError, evaluate_host_and_authority,
     parse_allowed_hosts,
 };
-pub use idempotency::IdempotencyMismatchPolicy;
+pub use idempotency::{
+    HEADER_IDEMPOTENCY_KEY, HEADER_IDEMPOTENCY_REPLAYED, IdempotencyMismatchPolicy,
+};
 pub use origin::{
     HOST_COOKIE_PREFIX, HostCookieAttributes, HostCookieError, MAX_HOST_COOKIE_NAME_LEN,
     OriginCheckError, OriginTlsPolicy, OriginValidationError, SameSite, WebOrigin,

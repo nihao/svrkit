@@ -434,7 +434,9 @@ mod tests {
     use svrkit_core::IdempotencyPolicy;
     use tower::ServiceExt as _;
 
-    use crate::extract::Idempotent;
+    use svrkit_core::RequestDigest;
+
+    use crate::extract::RequiredIdempotencyKey;
     use crate::response::Reply;
     use crate::routing::{HttpPolicyConfig, RouterPolicyExt as _};
 
@@ -511,20 +513,23 @@ mod tests {
         let app = Router::new()
             .route(
                 "/items",
-                post(|idem: Idempotent<CreateItem>| async move {
-                    let op = idem.operation().to_owned();
-                    let key = idem.key().map(|k| k.as_str().to_owned());
-                    let sha = idem.body_sha256().to_owned();
-                    let name = idem.name.clone();
-                    Reply::created(serde_json::json!({
-                        "op": op,
-                        "key": key,
-                        "sha": sha,
-                        "name": name,
-                    }))
-                    .with_etag_version(1)
-                    .with_location("/items/1")
-                }),
+                post(
+                    |RequiredIdempotencyKey(key): RequiredIdempotencyKey,
+                     Json(item): Json<CreateItem>| async move {
+                        let sha = RequestDigest::from_canonical_json(&item)
+                            .expect("canonical digest")
+                            .as_str()
+                            .to_owned();
+                        Reply::created(serde_json::json!({
+                            "op": "items.create",
+                            "key": key.as_str(),
+                            "sha": sha,
+                            "name": item.name,
+                        }))
+                        .with_etag_version(1)
+                        .with_location("/items/1")
+                    },
+                ),
             )
             .route(
                 "/echo",
@@ -578,7 +583,7 @@ mod tests {
             serde_json::from_slice(&to_bytes(created.into_body(), 4096).await?)?;
         assert_eq!(
             parsed.get("op").and_then(serde_json::Value::as_str),
-            Some("POST /items")
+            Some("items.create")
         );
         assert_eq!(
             parsed.get("key").and_then(serde_json::Value::as_str),

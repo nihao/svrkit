@@ -5,7 +5,7 @@ use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
-pub use crate::protocol::problem::{
+use crate::protocol::problem::{
     HEADER_CORRELATION_ID, HEADER_REQUEST_ID, PROBLEM_JSON_CONTENT_TYPE,
 };
 use crate::protocol::{ProblemPolicy, ProblemRenderOptions, TraceIds, render_problem_with_options};

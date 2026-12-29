@@ -1,6 +1,6 @@
 //! HTTP protocol mapping (`422` vs `409`) for idempotency key mismatch outcomes.
 
-use svrkit_core::{ApplicationError, DigestBindingOutcome, IdempotencyOutcome};
+use svrkit_core::{ApplicationError, IdempotentExecution};
 
 /// Standard HTTP request header carrying a client-generated idempotency key.
 pub const HEADER_IDEMPOTENCY_KEY: &str = "idempotency-key";
@@ -44,31 +44,18 @@ impl IdempotencyMismatchPolicy {
         }
     }
 
-    /// Projects a pure [`IdempotencyOutcome<T>`] under this HTTP mismatch policy:
-    /// - [`IdempotencyOutcome::New`] -> `Ok(None)`
-    /// - [`IdempotencyOutcome::Replay`] -> `Ok(Some(receipt))`
-    /// - [`IdempotencyOutcome::Mismatch`] -> `Err(self.to_application_error())`
-    pub fn resolve_outcome<T>(
+    /// Projects a pure [`IdempotentExecution<T>`] under this HTTP mismatch policy:
+    /// - [`IdempotentExecution::Executed`] -> `Ok((receipt, false))`
+    /// - [`IdempotentExecution::Replayed`] -> `Ok((receipt, true))`
+    /// - [`IdempotentExecution::Mismatch`] -> `Err(self.to_application_error())`
+    pub fn resolve_execution<T>(
         self,
-        outcome: IdempotencyOutcome<T>,
-    ) -> Result<Option<T>, ApplicationError> {
-        match outcome {
-            IdempotencyOutcome::New => Ok(None),
-            IdempotencyOutcome::Replay(receipt) => Ok(Some(receipt)),
-            IdempotencyOutcome::Mismatch => Err(self.to_application_error()),
-        }
-    }
-
-    /// Projects a pure [`DigestBindingOutcome`] under this HTTP mismatch policy:
-    /// - [`DigestBindingOutcome::Matched`] -> `Ok(())`
-    /// - [`DigestBindingOutcome::Mismatch`] -> `Err(self.to_application_error())`
-    pub fn resolve_digest_binding(
-        self,
-        outcome: DigestBindingOutcome,
-    ) -> Result<(), ApplicationError> {
-        match outcome {
-            DigestBindingOutcome::Matched => Ok(()),
-            DigestBindingOutcome::Mismatch => Err(self.to_application_error()),
+        execution: IdempotentExecution<T>,
+    ) -> Result<(T, bool), ApplicationError> {
+        match execution {
+            IdempotentExecution::Executed(receipt) => Ok((receipt, false)),
+            IdempotentExecution::Replayed(receipt) => Ok((receipt, true)),
+            IdempotentExecution::Mismatch => Err(self.to_application_error()),
         }
     }
 }
@@ -102,31 +89,25 @@ mod tests {
 
         assert_eq!(
             IdempotencyMismatchPolicy::Rejected422
-                .resolve_outcome::<u32>(IdempotencyOutcome::New)
+                .resolve_execution(IdempotentExecution::Executed(7_u32))
                 .unwrap(),
-            None
+            (7, false)
         );
         assert_eq!(
             IdempotencyMismatchPolicy::Conflict409
-                .resolve_outcome(IdempotencyOutcome::Replay(42_u32))
+                .resolve_execution(IdempotentExecution::Replayed(42_u32))
                 .unwrap(),
-            Some(42)
+            (42, true)
         );
 
         let mismatch_422 = IdempotencyMismatchPolicy::Rejected422
-            .resolve_outcome::<u32>(IdempotencyOutcome::Mismatch)
+            .resolve_execution::<u32>(IdempotentExecution::Mismatch)
             .unwrap_err();
         assert_eq!(http_status(&mismatch_422).as_u16(), 422);
 
         let mismatch_409 = IdempotencyMismatchPolicy::Conflict409
-            .resolve_digest_binding(DigestBindingOutcome::Mismatch)
+            .resolve_execution::<u32>(IdempotentExecution::Mismatch)
             .unwrap_err();
         assert_eq!(http_status(&mismatch_409).as_u16(), 409);
-
-        assert!(
-            IdempotencyMismatchPolicy::Conflict409
-                .resolve_digest_binding(DigestBindingOutcome::Matched)
-                .is_ok()
-        );
     }
 }

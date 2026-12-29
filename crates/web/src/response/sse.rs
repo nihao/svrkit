@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-pub use crate::protocol::sse::SseFrame;
+use crate::protocol::sse::SseFrame;
 use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::Response;
@@ -22,11 +22,10 @@ use http_body::{Body as HttpBody, Frame};
 use pin_project_lite::pin_project;
 use serde::Serialize;
 use svrkit_core::runtime::cancel::{CancelOnDrop, CancellationToken};
-use svrkit_core::runtime::clock::EpochClock;
-use svrkit_core::{Clock as _, EpochMs};
+use svrkit_core::runtime::{ManualMonotonicClock, MonotonicClock as _};
 use thiserror::Error;
 use tokio::sync::futures::OwnedNotified;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 use tracing::Instrument as _;
 
 /// Default bounded per-connection SSE queue capacity.
@@ -47,65 +46,14 @@ pub enum SseBackpressure {
     DisconnectSlowSubscriber,
 }
 
-/// Deterministic manual clock for driving SSE heartbeats and idle timeouts in tests without wall
-/// clock sleeps.
-#[derive(Clone)]
-pub struct ManualSseClock {
-    clock: EpochClock,
-    notify: Arc<Notify>,
-}
-
-impl fmt::Debug for ManualSseClock {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ManualSseClock")
-            .field("now_millis", &self.clock.now_ms().as_millis())
-            .finish()
-    }
-}
-
-impl ManualSseClock {
-    /// Wraps a fixed [`EpochClock`] with wakeup notification for SSE timers.
-    #[must_use]
-    pub fn new(clock: EpochClock) -> Self {
-        Self {
-            clock,
-            notify: Arc::new(Notify::new()),
-        }
-    }
-
-    /// Creates a manual clock initialized to `initial_ms` milliseconds since UNIX epoch.
-    #[must_use]
-    pub fn fixed_millis(initial_ms: i64) -> Self {
-        Self::new(EpochClock::fixed(EpochMs::from_millis(initial_ms)))
-    }
-
-    /// Returns the underlying [`EpochClock`].
-    #[must_use]
-    pub const fn clock(&self) -> &EpochClock {
-        &self.clock
-    }
-
-    /// Returns the current clock timestamp in milliseconds.
-    #[must_use]
-    pub fn now_millis(&self) -> i64 {
-        self.clock.now_ms().as_millis()
-    }
-
-    /// Advances the clock by `delta` and wakes all SSE streams awaiting heartbeat/timeout deadlines.
-    pub fn advance(&self, delta: Duration) {
-        let _ = self.clock.advance(delta);
-        self.notify.notify_waiters();
-    }
-}
-
 /// Timer source driving SSE heartbeats and idle timeouts.
 #[derive(Debug, Clone, Default)]
 pub enum SseClock {
     /// Standard Tokio timer (compatible with `tokio::time::pause()`).
     #[default]
     Tokio,
-    /// Deterministic manual clock driven by [`ManualSseClock::advance`].
-    Manual(ManualSseClock),
+    /// Deterministic manual monotonic clock driven by [`ManualMonotonicClock::advance`].
+    Manual(ManualMonotonicClock),
 }
 
 pin_project! {
@@ -120,8 +68,8 @@ pin_project! {
             sleep: tokio::time::Sleep,
         },
         Manual {
-            clock: ManualSseClock,
-            deadline_ms: i64,
+            clock: ManualMonotonicClock,
+            deadline_ns: u128,
             #[pin]
             notified: OwnedNotified,
         },
@@ -138,12 +86,11 @@ impl SseTimer {
                 sleep: tokio::time::sleep(dur),
             },
             SseClock::Manual(manual) => {
-                let delta_ms = i64::try_from(dur.as_millis()).unwrap_or(i64::MAX);
-                let deadline_ms = manual.now_millis().saturating_add(delta_ms);
+                let deadline_ns = manual.now_nanos().saturating_add(dur.as_nanos());
                 Self::Manual {
                     clock: manual.clone(),
-                    deadline_ms,
-                    notified: Arc::clone(&manual.notify).notified_owned(),
+                    deadline_ns,
+                    notified: manual.notified_owned(),
                 }
             }
         }
@@ -158,12 +105,11 @@ impl SseTimer {
             }
             SseTimerProj::Manual {
                 clock,
-                deadline_ms,
+                deadline_ns,
                 mut notified,
             } => {
-                let delta_ms = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
-                *deadline_ms = clock.now_millis().saturating_add(delta_ms);
-                notified.set(Arc::clone(&clock.notify).notified_owned());
+                *deadline_ns = clock.now_nanos().saturating_add(duration.as_nanos());
+                notified.set(clock.notified_owned());
             }
         }
     }
@@ -174,16 +120,16 @@ impl SseTimer {
             SseTimerProj::Tokio { sleep } => sleep.poll(cx),
             SseTimerProj::Manual {
                 clock,
-                deadline_ms,
+                deadline_ns,
                 mut notified,
             } => loop {
                 let _ = notified.as_mut().enable();
-                if clock.now_millis() >= *deadline_ms {
+                if clock.now_nanos() >= *deadline_ns {
                     return Poll::Ready(());
                 }
                 match notified.as_mut().poll(cx) {
                     Poll::Ready(()) => {
-                        notified.set(Arc::clone(&clock.notify).notified_owned());
+                        notified.set(clock.notified_owned());
                     }
                     Poll::Pending => return Poll::Pending,
                 }

@@ -5,6 +5,8 @@ use http_body_util::{BodyExt as _, Full};
 use proptest::prelude::*;
 use tower::{ServiceBuilder, ServiceExt as _};
 
+use svrkit_core::runtime::ManualMonotonicClock;
+
 use super::*;
 
 #[test]

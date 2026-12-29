@@ -5,7 +5,7 @@ use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use serde::Serialize;
 
-use crate::layer::{HEADER_CORRELATION_ID, PROBLEM_JSON_CONTENT_TYPE};
+use crate::protocol::problem::{HEADER_CORRELATION_ID, PROBLEM_JSON_CONTENT_TYPE};
 
 const FALLBACK_SERIALIZATION_ERROR_BODY: &[u8] =
     br#"{"status":500,"title":"Internal Server Error","detail":"failed to serialize problem response"}"#;

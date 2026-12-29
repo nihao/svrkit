@@ -23,26 +23,26 @@ use svrkit_core::{
     ApplicationError, DiagnosticRedactor, IdempotencyPolicy, IdempotentExecution, ValidationErrors,
 };
 use svrkit_web::extract::{
-    ExtractedIdempotencyKey, ExtractedIdempotencyMismatchPolicy, HEADER_IDEMPOTENCY_KEY,
-    IdempotencyMismatchPolicyLayer, IdempotencyPolicyLayer, Json, PROBLEM_JSON_CONTENT_TYPE,
-    ParsedJson, Path, PreconditionHeaders, Query, RequiredIdempotencyKey,
+    ExtractedIdempotencyMismatchPolicy, IdempotencyMismatchPolicyLayer, IdempotencyPolicyLayer,
+    Json, OptionalIdempotencyKey, ParsedJson, Path, PreconditionHeaders, Query,
+    RequiredIdempotencyKey,
 };
 use svrkit_web::layer::{
     ConcurrencyBudget, CorsPolicy, CsrfEnforcementMode, CsrfOriginGuardLayer,
-    CsrfOriginGuardPolicy, HEADER_CORRELATION_ID, HEADER_REQUEST_ID, HttpMetricsCollector,
-    OriginGuardLayer, OriginGuardPolicy, ProblemObservation, RateLimitKeyExtractor,
-    RateLimitPolicy, RequestCompletion, RequestContext, RequestContextConfig, RequestContextHook,
-    ResponseMetaSlot, SecurityAuditEvent, SecurityAuditKind, SecurityAuditSink,
-    SecurityHeadersConfig, ShardedGcraRateLimiter as RateLimiter, UNMATCHED_ROUTE_LABEL,
+    CsrfOriginGuardPolicy, HttpMetricsCollector, OriginGuardLayer, OriginGuardPolicy,
+    ProblemObservation, RateLimitKeyExtractor, RateLimitPolicy, RequestCompletion, RequestContext,
+    RequestContextConfig, RequestContextHook, ResponseMetaSlot, SecurityAuditEvent,
+    SecurityAuditKind, SecurityAuditSink, SecurityHeadersConfig,
+    ShardedGcraRateLimiter as RateLimiter, UNMATCHED_ROUTE_LABEL,
 };
 use svrkit_web::protocol::{
-    CsrfPolicy, IdempotencyMismatchPolicy, OriginTlsPolicy, ProblemPolicy, SseFrame,
+    CsrfPolicy, HEADER_CORRELATION_ID, HEADER_IDEMPOTENCY_KEY, HEADER_REQUEST_ID,
+    IdempotencyMismatchPolicy, OriginTlsPolicy, PROBLEM_JSON_CONTENT_TYPE, ProblemPolicy, SseFrame,
     derive_csrf_token,
 };
 use svrkit_web::response::{
-    ApiError, ProblemPolicyLayer, ReplyWithEtag, SseBackpressure, SseConfig,
-    attachment_bytes_response, conditional_cookie_response, conditional_immutable_response,
-    spawn_sse_response,
+    ApiError, ProblemPolicyLayer, Reply, SseBackpressure, SseConfig, attachment_bytes_response,
+    conditional_cookie_response, conditional_immutable_response, spawn_sse_response,
 };
 use svrkit_web::routing::{HttpPolicyConfig, RouterPolicyExt as _, with_request_context};
 use tower::ServiceExt as _;
@@ -292,19 +292,19 @@ async fn preconditions_and_policy_idempotency_extractors_work_without_task_local
                 |RequiredIdempotencyKey(key): RequiredIdempotencyKey,
                  ExtractedIdempotencyMismatchPolicy(policy): ExtractedIdempotencyMismatchPolicy| async move {
                     if key.as_str() == "mismatch" {
-                        return ReplyWithEtag::<Value>::from_idempotent(
+                        return Reply::<Value>::from_idempotent(
                             IdempotentExecution::<()>::Mismatch,
                             policy,
-                            |()| ReplyWithEtag::ok(json!({}), "\"v1\""),
+                            |()| Reply::ok(json!({})).with_etag("\"v1\""),
                         );
                     }
-                    Ok(ReplyWithEtag::ok(json!({"key": key.as_str()}), "\"v1\""))
+                    Ok(Reply::ok(json!({"key": key.as_str()})).with_etag("\"v1\""))
                 },
             ),
         )
         .route(
             "/idem-ext",
-            post(|ExtractedIdempotencyKey(key): ExtractedIdempotencyKey| async move {
+            post(|OptionalIdempotencyKey(key): OptionalIdempotencyKey| async move {
                 key.map_or_else(|| "none".to_owned(), |k| k.into_inner())
             }),
         )

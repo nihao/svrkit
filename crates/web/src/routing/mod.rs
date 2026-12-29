@@ -5,9 +5,9 @@ pub mod limits;
 pub mod router;
 
 pub use health::{
-    HEALTH_CODE_LIVE, HEALTH_CODE_NOT_READY, HEALTH_CODE_READY, HEALTH_LIVE_PATH,
-    HEALTH_READY_PATH, HealthInfo, HealthLiveResponse, HealthReadyResponse, HealthRoutes,
-    health_router, liveness_response, liveness_router, readiness_response, readiness_router,
+    HEALTH_CODE_LIVE, HEALTH_CODE_NOT_READY, HEALTH_CODE_READY, HealthInfo, HealthLiveResponse,
+    HealthReadyResponse, HealthRoutes, health_router, liveness_response, liveness_router,
+    readiness_response, readiness_router,
 };
 pub use limits::{
     apply_body_limit_layer, apply_concurrency_budget_layer, apply_dual_concurrency_budget_layer,

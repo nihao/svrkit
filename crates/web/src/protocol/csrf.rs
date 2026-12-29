@@ -35,7 +35,7 @@ pub enum CsrfBindingFormat {
 
 /// Configuration error returned when constructing a [`CsrfPolicy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
-pub enum CsrfConfigError {
+pub enum CsrfPolicyError {
     /// Domain separator is empty, too long, ends with `:`, or contains whitespace/control/non-ASCII bytes.
     #[error(
         "CSRF domain separator must be 1..=128 printable ASCII bytes without whitespace, control characters, or trailing ':'"
@@ -96,7 +96,7 @@ impl CsrfPolicy {
     ///
     /// Defaults to [`CsrfBindingFormat::Base64Url256Bit`] because unkeyed hashing is only
     /// secure when the session binding itself carries high cryptographic entropy (256 bits).
-    pub fn sha256_domain(domain: impl Into<String>) -> Result<Self, CsrfConfigError> {
+    pub fn sha256_domain(domain: impl Into<String>) -> Result<Self, CsrfPolicyError> {
         let domain = validate_domain(domain.into())?;
         Ok(Self {
             domain,
@@ -113,11 +113,11 @@ impl CsrfPolicy {
     pub fn hmac_sha256(
         domain: impl Into<String>,
         secret: impl Into<Vec<u8>>,
-    ) -> Result<Self, CsrfConfigError> {
+    ) -> Result<Self, CsrfPolicyError> {
         let secret = Secret::new(secret.into());
         let domain = validate_domain(domain.into())?;
         if secret.expose().is_empty() {
-            return Err(CsrfConfigError::EmptySecret);
+            return Err(CsrfPolicyError::EmptySecret);
         }
         Ok(Self {
             domain,
@@ -211,13 +211,13 @@ pub fn verify_csrf_token(
     Ok(())
 }
 
-fn validate_domain(domain: String) -> Result<String, CsrfConfigError> {
+fn validate_domain(domain: String) -> Result<String, CsrfPolicyError> {
     if domain.is_empty()
         || domain.len() > MAX_CSRF_DOMAIN_LEN
         || domain.ends_with(':')
         || !domain.bytes().all(|b| b.is_ascii_graphic())
     {
-        return Err(CsrfConfigError::InvalidDomain);
+        return Err(CsrfPolicyError::InvalidDomain);
     }
     Ok(domain)
 }
@@ -323,13 +323,13 @@ mod tests {
         ] {
             assert_eq!(
                 CsrfPolicy::sha256_domain(bad_domain),
-                Err(CsrfConfigError::InvalidDomain),
+                Err(CsrfPolicyError::InvalidDomain),
                 "domain {bad_domain:?} must be rejected"
             );
         }
         assert_eq!(
             CsrfPolicy::hmac_sha256("app:csrf:v1", Vec::new()),
-            Err(CsrfConfigError::EmptySecret)
+            Err(CsrfPolicyError::EmptySecret)
         );
 
         let sha_policy = CsrfPolicy::sha256_domain("app:web:csrf:v1").unwrap();

@@ -1,10 +1,6 @@
 //! Strict HTTP header extractors for authorization, cookies, content-type, and ASCII tokens.
 
 use crate::protocol::auth_header::{BearerTokenError, parse_bearer_authorization};
-pub use crate::protocol::idempotency::{HEADER_IDEMPOTENCY_KEY, HEADER_IDEMPOTENCY_REPLAYED};
-pub use crate::protocol::problem::{
-    HEADER_CORRELATION_ID, HEADER_REQUEST_ID, PROBLEM_JSON_CONTENT_TYPE,
-};
 use axum::extract::MatchedPath;
 use axum::http::header::AsHeaderName;
 use axum::http::request::Parts;
@@ -143,6 +139,7 @@ mod tests {
     use crate::protocol::auth_header::{
         BasicAuthError, decode_basic_component, parse_basic_auth_str, valid_ascii_header_token,
     };
+    use crate::protocol::problem::HEADER_REQUEST_ID;
 
     use super::*;
 

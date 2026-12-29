@@ -10,16 +10,16 @@ use std::hash::BuildHasher as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::request::Parts;
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, header};
 use pin_project_lite::pin_project;
 use svrkit_core::ApplicationError;
+use svrkit_core::runtime::{MonotonicClock, SystemMonotonicClock};
 use tower::{Layer, Service};
 
 use crate::layer::context::render_problem_response;
@@ -35,82 +35,6 @@ const HEADER_RATELIMIT_LIMIT: &str = "x-ratelimit-limit";
 const HEADER_RATELIMIT_REMAINING: &str = "x-ratelimit-remaining";
 const HEADER_X_FORWARDED_FOR: &str = "x-forwarded-for";
 const MAX_KEY_BYTES: usize = 128;
-
-/// Monotonic nanosecond clock source immune to wall-clock / NTP jumps.
-pub trait MonotonicClock: Send + Sync + fmt::Debug + 'static {
-    /// Returns monotonic elapsed nanoseconds from an arbitrary fixed epoch.
-    fn now_nanos(&self) -> u128;
-}
-
-/// System monotonic clock backed by [`std::time::Instant`].
-#[derive(Debug, Clone)]
-pub struct SystemMonotonicClock {
-    origin: Instant,
-}
-
-impl Default for SystemMonotonicClock {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SystemMonotonicClock {
-    /// Creates a new [`SystemMonotonicClock`] anchored at `Instant::now()`.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            origin: Instant::now(),
-        }
-    }
-}
-
-impl MonotonicClock for SystemMonotonicClock {
-    fn now_nanos(&self) -> u128 {
-        self.origin.elapsed().as_nanos()
-    }
-}
-
-/// Deterministic manual monotonic clock for unit and property tests.
-#[derive(Debug, Clone)]
-pub struct ManualMonotonicClock {
-    nanos: Arc<AtomicU64>,
-}
-
-impl ManualMonotonicClock {
-    /// Creates a manual clock initialized to `initial_nanos`.
-    #[must_use]
-    pub fn new(initial_nanos: u64) -> Self {
-        Self {
-            nanos: Arc::new(AtomicU64::new(initial_nanos)),
-        }
-    }
-
-    /// Advances the manual clock by `delta`, saturating at `u64::MAX`.
-    pub fn advance(&self, delta: Duration) {
-        let delta_ns = u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX);
-        self.advance_nanos(delta_ns);
-    }
-
-    /// Advances the manual clock by `delta_nanos`, saturating at `u64::MAX`.
-    pub fn advance_nanos(&self, delta_nanos: u64) {
-        let _ = self
-            .nanos
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_add(delta_nanos))
-            });
-    }
-
-    /// Explicitly sets the manual clock timestamp in nanoseconds.
-    pub fn set_nanos(&self, nanos: u64) {
-        self.nanos.store(nanos, Ordering::Release);
-    }
-}
-
-impl MonotonicClock for ManualMonotonicClock {
-    fn now_nanos(&self) -> u128 {
-        u128::from(self.nanos.load(Ordering::Acquire))
-    }
-}
 
 /// Error returned when parsing a [`CidrRange`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -458,7 +382,7 @@ impl RateLimitPolicy {
         self
     }
 
-    /// Overrides the monotonic clock source (e.g. [`ManualMonotonicClock`] in tests).
+    /// Overrides the monotonic clock source (e.g. [`svrkit_core::runtime::ManualMonotonicClock`] in tests).
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
         self.clock = clock;

@@ -22,8 +22,11 @@ use svrkit_core::{
 use tower::{Layer, Service};
 
 use crate::layer::context::{
-    CorrelationIdStrategy, DiagnosticErrorExtension, HEADER_CORRELATION_ID, HEADER_REQUEST_ID,
-    PROBLEM_JSON_CONTENT_TYPE, ProblemObservation, RequestContext, UNMATCHED_ROUTE_LABEL,
+    CorrelationIdStrategy, DiagnosticErrorExtension, ProblemObservation, RequestContext,
+    UNMATCHED_ROUTE_LABEL,
+};
+use crate::protocol::problem::{
+    HEADER_CORRELATION_ID, HEADER_REQUEST_ID, PROBLEM_JSON_CONTENT_TYPE,
 };
 
 const FALLBACK_SERIALIZATION_ERROR_BODY: &[u8] =

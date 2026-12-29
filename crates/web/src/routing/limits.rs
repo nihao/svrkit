@@ -18,7 +18,7 @@ use http_body::Body as _;
 use http_body_util::Limited;
 use svrkit_core::ApplicationError;
 
-use crate::extract::headers::PROBLEM_JSON_CONTENT_TYPE;
+use crate::protocol::problem::PROBLEM_JSON_CONTENT_TYPE;
 use crate::response::ApiError;
 
 fn is_problem_json(response: &Response) -> bool {
