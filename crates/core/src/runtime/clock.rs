@@ -1,11 +1,115 @@
-//! Testable UNIX epoch clock ([`EpochClock`]) and OS-backed UUIDv7 generator ([`OsIdGenerator`]).
+//! Testable UNIX epoch clock ([`EpochClock`]), monotonic nanosecond clocks ([`MonotonicClock`],
+//! [`SystemMonotonicClock`], [`ManualMonotonicClock`]), and OS-backed UUIDv7 generator
+//! ([`OsIdGenerator`]).
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(feature = "rt")]
+use tokio::sync::{Notify, futures::OwnedNotified};
 
 use crate::{Clock, EpochMicros, EpochMs, EpochSecs};
+
+/// Monotonic nanosecond clock source immune to wall-clock / NTP jumps.
+pub trait MonotonicClock: Send + Sync + fmt::Debug + 'static {
+    /// Returns monotonic elapsed nanoseconds from an arbitrary fixed epoch.
+    fn now_nanos(&self) -> u128;
+}
+
+/// System monotonic clock backed by [`Instant`].
+#[derive(Debug, Clone)]
+pub struct SystemMonotonicClock {
+    origin: Instant,
+}
+
+impl Default for SystemMonotonicClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemMonotonicClock {
+    /// Creates a new [`SystemMonotonicClock`] anchored at `Instant::now()`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+
+impl MonotonicClock for SystemMonotonicClock {
+    fn now_nanos(&self) -> u128 {
+        self.origin.elapsed().as_nanos()
+    }
+}
+
+/// Deterministic manual monotonic clock for unit, property, and timer-driven tests.
+#[derive(Clone)]
+pub struct ManualMonotonicClock {
+    nanos: Arc<AtomicU64>,
+    #[cfg(feature = "rt")]
+    notify: Arc<Notify>,
+}
+
+impl fmt::Debug for ManualMonotonicClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManualMonotonicClock")
+            .field("nanos", &self.nanos.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl ManualMonotonicClock {
+    /// Creates a manual clock initialized to `initial_nanos`.
+    #[must_use]
+    pub fn new(initial_nanos: u64) -> Self {
+        Self {
+            nanos: Arc::new(AtomicU64::new(initial_nanos)),
+            #[cfg(feature = "rt")]
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Advances the manual clock by `delta`, saturating at `u64::MAX`, and wakes async waiters.
+    pub fn advance(&self, delta: Duration) {
+        let delta_ns = u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX);
+        self.advance_nanos(delta_ns);
+    }
+
+    /// Advances the manual clock by `delta_nanos`, saturating at `u64::MAX`, and wakes waiters.
+    pub fn advance_nanos(&self, delta_nanos: u64) {
+        let _ = self
+            .nanos
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_add(delta_nanos))
+            });
+        #[cfg(feature = "rt")]
+        self.notify.notify_waiters();
+    }
+
+    /// Explicitly sets the manual clock timestamp in nanoseconds and wakes async waiters.
+    pub fn set_nanos(&self, nanos: u64) {
+        self.nanos.store(nanos, Ordering::Release);
+        #[cfg(feature = "rt")]
+        self.notify.notify_waiters();
+    }
+
+    /// Subscribes to async wakeups triggered whenever [`Self::advance`], [`Self::advance_nanos`],
+    /// or [`Self::set_nanos`] mutates this clock.
+    #[cfg(feature = "rt")]
+    pub fn notified_owned(&self) -> OwnedNotified {
+        Arc::clone(&self.notify).notified_owned()
+    }
+}
+
+impl MonotonicClock for ManualMonotonicClock {
+    fn now_nanos(&self) -> u128 {
+        u128::from(self.nanos.load(Ordering::Acquire))
+    }
+}
 
 /// Wall-clock time source implementing [`crate::Clock`].
 ///
@@ -21,7 +125,11 @@ pub struct EpochClock {
 enum ClockKind {
     System,
     Fn(fn() -> EpochMicros),
-    Fixed(Arc<AtomicI64>),
+    Fixed {
+        micros: Arc<AtomicI64>,
+        #[cfg(feature = "rt")]
+        notify: Arc<Notify>,
+    },
 }
 
 impl Default for EpochClock {
@@ -35,9 +143,9 @@ impl fmt::Debug for EpochClock {
         match &self.kind {
             ClockKind::System => f.write_str("EpochClock::System"),
             ClockKind::Fn(_) => f.write_str("EpochClock::Fn(<fn>)"),
-            ClockKind::Fixed(atomic) => f
+            ClockKind::Fixed { micros, .. } => f
                 .debug_tuple("EpochClock::Fixed")
-                .field(&atomic.load(Ordering::Acquire))
+                .field(&micros.load(Ordering::Acquire))
                 .finish(),
         }
     }
@@ -64,41 +172,72 @@ impl EpochClock {
     #[must_use]
     pub fn fixed(ms: EpochMs) -> Self {
         Self {
-            kind: ClockKind::Fixed(Arc::new(AtomicI64::new(ms.to_micros().as_micros()))),
+            kind: ClockKind::Fixed {
+                micros: Arc::new(AtomicI64::new(ms.to_micros().as_micros())),
+                #[cfg(feature = "rt")]
+                notify: Arc::new(Notify::new()),
+            },
         }
     }
 
-    /// Advances a fixed clock by `delta` and returns the new [`EpochMs`].
+    /// Advances a fixed clock by `delta`, notifies async waiters, and returns the new [`EpochMs`].
     ///
     /// Returns `None` for non-fixed clocks (`system` / `from_fn`) or on `i64` overflow.
     pub fn advance(&self, delta: Duration) -> Option<EpochMs> {
         let delta_us = i64::try_from(delta.as_micros()).ok()?;
         match &self.kind {
-            ClockKind::Fixed(atomic) => {
+            ClockKind::Fixed {
+                micros,
+                #[cfg(feature = "rt")]
+                notify,
+            } => {
                 let mut updated = 0_i64;
-                atomic
+                let res = micros
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                         let next = cur.checked_add(delta_us)?;
                         updated = next;
                         Some(next)
                     })
                     .ok()
-                    .map(|_| EpochMicros::from_micros(updated).to_ms())
+                    .map(|_| EpochMicros::from_micros(updated).to_ms());
+                #[cfg(feature = "rt")]
+                if res.is_some() {
+                    notify.notify_waiters();
+                }
+                res
             }
             ClockKind::System | ClockKind::Fn(_) => None,
         }
     }
 
-    /// Sets a fixed clock to `ms`.
+    /// Sets a fixed clock to `ms` and notifies async waiters.
     ///
     /// Returns `true` if this is a fixed clock, or `false` for `system` / `from_fn`.
     pub fn set(&self, ms: EpochMs) -> bool {
         match &self.kind {
-            ClockKind::Fixed(atomic) => {
-                atomic.store(ms.to_micros().as_micros(), Ordering::Release);
+            ClockKind::Fixed {
+                micros,
+                #[cfg(feature = "rt")]
+                notify,
+            } => {
+                micros.store(ms.to_micros().as_micros(), Ordering::Release);
+                #[cfg(feature = "rt")]
+                notify.notify_waiters();
                 true
             }
             ClockKind::System | ClockKind::Fn(_) => false,
+        }
+    }
+
+    /// Subscribes to async wakeups triggered when a fixed [`EpochClock`] is advanced or set.
+    ///
+    /// Returns `None` for non-fixed clocks (`system` / `from_fn`).
+    #[cfg(feature = "rt")]
+    #[must_use]
+    pub fn notified_owned(&self) -> Option<OwnedNotified> {
+        match &self.kind {
+            ClockKind::Fixed { notify, .. } => Some(Arc::clone(notify).notified_owned()),
+            ClockKind::System | ClockKind::Fn(_) => None,
         }
     }
 
@@ -114,7 +253,9 @@ impl EpochClock {
                 }
             },
             ClockKind::Fn(source) => source(),
-            ClockKind::Fixed(atomic) => EpochMicros::from_micros(atomic.load(Ordering::Acquire)),
+            ClockKind::Fixed { micros, .. } => {
+                EpochMicros::from_micros(micros.load(Ordering::Acquire))
+            }
         }
     }
 }

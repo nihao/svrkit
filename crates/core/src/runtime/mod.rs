@@ -18,9 +18,9 @@ pub mod supervisor;
 pub mod telemetry;
 
 pub use cancel::{CancelOnDrop, CancellationToken, CancelledError};
-pub use clock::EpochClock;
 #[cfg(feature = "rt")]
 pub use clock::OsIdGenerator;
+pub use clock::{EpochClock, ManualMonotonicClock, MonotonicClock, SystemMonotonicClock};
 pub use readiness::{
     DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, ProbeCheckResult,
     ProbeCriticality, ProbeDiagnostic, ProbeOutcome, ProbeSpec, ReadinessCode,

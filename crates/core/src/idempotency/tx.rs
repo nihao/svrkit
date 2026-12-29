@@ -11,7 +11,7 @@ use serde::Serialize;
 use crate::canonical_json::canonical_serialize_sha256;
 use crate::crypto::constant_time_eq;
 use crate::id::is_valid_visible_token;
-use crate::idempotency::{IdempotencyScopeError, compute_legacy_payload_sha256};
+use crate::idempotency::{IdempotencyPrincipalError, MAX_SYSTEM_SCOPE_LEN};
 use crate::principal::PrincipalId;
 use crate::retry::{CommitPhase, RetryClass};
 use crate::time::EpochMs;
@@ -25,9 +25,6 @@ pub const MAX_IDEMPOTENT_TX_ATTEMPTS: u32 = 10;
 /// Default idempotency receipt retention TTL (`24h`).
 pub const DEFAULT_IDEMPOTENCY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Maximum UTF-8 byte length for a system idempotency scope token (`128`).
-const MAX_SYSTEM_SCOPE_LEN: usize = 128;
-
 /// Validated 64-character lowercase SHA-256 hex digest of a canonical JSON request payload.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RequestDigest(String);
@@ -38,12 +35,6 @@ impl RequestDigest {
     /// `serde_json/preserve_order`).
     pub fn from_canonical_json<T: Serialize>(command: &T) -> Result<Self, serde_json::Error> {
         canonical_serialize_sha256(command).map(Self)
-    }
-
-    /// Computes the pre-0.9.0 non-canonical JSON SHA-256 digest (`serde_json` declaration order)
-    /// for dual-accept replay compatibility during one receipt TTL rollout window.
-    pub fn from_legacy_json<T: Serialize>(command: &T) -> Result<Self, serde_json::Error> {
-        compute_legacy_payload_sha256(command).map(Self)
     }
 
     /// Borrows the 64-character lowercase SHA-256 hex digest string.
@@ -74,7 +65,7 @@ pub enum IdempotencyPrincipal<'a> {
 
 impl IdempotencyPrincipal<'_> {
     /// Formats and validates the persisted `principal_scope` string.
-    pub fn format_scope(self) -> Result<String, IdempotencyScopeError> {
+    pub fn format_scope(self) -> Result<String, IdempotencyPrincipalError> {
         match self {
             Self::Authenticated(pid) => Ok(format!("principal:{}", pid.as_str())),
             Self::SystemScope(scope) => {
@@ -82,7 +73,7 @@ impl IdempotencyPrincipal<'_> {
                     || scope.len() > MAX_SYSTEM_SCOPE_LEN
                     || !is_valid_visible_token(scope)
                 {
-                    return Err(IdempotencyScopeError::InvalidScopeKey);
+                    return Err(IdempotencyPrincipalError::InvalidSystemScope);
                 }
                 Ok(format!("system:{scope}"))
             }
@@ -294,11 +285,6 @@ mod tests {
         let d_non_alpha = RequestDigest::from_canonical_json(&non_alpha).unwrap();
         let d_alpha = RequestDigest::from_canonical_json(&alpha).unwrap();
         assert_eq!(d_non_alpha, d_alpha);
-
-        // Pre-0.9.0 legacy digest preserves declaration order (`sku` before `qty`), so it differs
-        // from the canonical digest for non-alphabetical structs.
-        let legacy = RequestDigest::from_legacy_json(&non_alpha).unwrap();
-        assert_ne!(legacy, d_non_alpha);
     }
 
     #[test]

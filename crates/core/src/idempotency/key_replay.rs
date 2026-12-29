@@ -1,15 +1,14 @@
-//! Pure, protocol- and database-agnostic idempotency key/scope validation, payload hashing,
+//! Pure, protocol- and database-agnostic idempotency key validation, payload hashing,
 //! and replay/mismatch/corruption evaluation.
 
 use core::borrow::Borrow;
 use core::fmt;
 use core::ops::Deref;
-use std::borrow::Cow;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 
 use crate::canonical_json::{canonical_serialize_sha256, canonical_serialize_sha256_bytes};
-use crate::crypto::{Sha256Writer, constant_time_eq};
+use crate::crypto::constant_time_eq;
 use crate::error::{ApplicationError, DataIntegrityError};
 
 /// Maximum length for printable-ASCII optional idempotency keys (`128` bytes).
@@ -18,14 +17,8 @@ pub const MAX_PRINTABLE_IDEMPOTENCY_KEY_LEN: usize = 128;
 /// Maximum length for strict ASCII-safe required idempotency keys (`160` bytes).
 pub const MAX_SAFE_IDEMPOTENCY_KEY_LEN: usize = 160;
 
-/// Reserved global idempotency scope kind (must always pair with an empty scope key).
-pub const GLOBAL_SCOPE_KIND: &str = "GLOBAL";
-
-/// Maximum byte length of a non-empty idempotency scope kind.
-pub const MAX_SCOPE_KIND_LEN: usize = 64;
-
-/// Maximum byte length of a non-GLOBAL idempotency scope key.
-pub const MAX_SCOPE_KEY_LEN: usize = 160;
+/// Maximum UTF-8 byte length for a system idempotency principal scope token (`128`).
+pub const MAX_SYSTEM_SCOPE_LEN: usize = 128;
 
 /// Allowed character set for validating an [`IdempotencyKey`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -342,141 +335,19 @@ impl<'de> Deserialize<'de> for IdempotencyKey {
     }
 }
 
-/// Validation error returned when constructing an [`IdempotencyScope`].
+/// Validation error returned when formatting an [`crate::IdempotencyPrincipal`] scope.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum IdempotencyScopeError {
-    #[error("idempotency scope kind must trim to 1..={MAX_SCOPE_KIND_LEN} non-control bytes")]
-    InvalidScopeKind,
-    #[error("GLOBAL idempotency scope must use an empty scope key")]
-    GlobalScopeMustHaveEmptyKey,
+pub enum IdempotencyPrincipalError {
     #[error(
-        "non-GLOBAL idempotency scope key must trim to 1..={MAX_SCOPE_KEY_LEN} non-control bytes"
+        "system idempotency scope must be 1..={MAX_SYSTEM_SCOPE_LEN} non-whitespace visible ASCII bytes"
     )]
-    InvalidScopeKey,
+    InvalidSystemScope,
 }
 
-impl From<IdempotencyScopeError> for ApplicationError {
-    fn from(err: IdempotencyScopeError) -> Self {
+impl From<IdempotencyPrincipalError> for ApplicationError {
+    fn from(err: IdempotencyPrincipalError) -> Self {
         Self::bad_request("INVALID_IDEMPOTENCY_SCOPE", "Invalid idempotency scope")
             .with_detail(err.to_string())
-    }
-}
-
-/// Validated idempotency scope enforcing the `GLOBAL` empty-key invariant and bounded
-/// non-control characters for scoped kinds/keys.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct IdempotencyScope {
-    scope_kind: Cow<'static, str>,
-    scope_key: Cow<'static, str>,
-}
-
-impl IdempotencyScope {
-    /// Global scope (`scope_kind = "GLOBAL"`, `scope_key = ""`).
-    pub const GLOBAL: Self = Self {
-        scope_kind: Cow::Borrowed(GLOBAL_SCOPE_KIND),
-        scope_key: Cow::Borrowed(""),
-    };
-
-    /// Validates and constructs an [`IdempotencyScope`].
-    pub fn new(scope_kind: &str, scope_key: &str) -> Result<Self, IdempotencyScopeError> {
-        let is_valid = |s: &str, max: usize| {
-            !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control)
-        };
-
-        let kind = scope_kind.trim();
-        if !is_valid(kind, MAX_SCOPE_KIND_LEN) {
-            return Err(IdempotencyScopeError::InvalidScopeKind);
-        }
-        if kind == GLOBAL_SCOPE_KIND {
-            return if scope_key.is_empty() {
-                Ok(Self::GLOBAL)
-            } else {
-                Err(IdempotencyScopeError::GlobalScopeMustHaveEmptyKey)
-            };
-        }
-
-        let key = scope_key.trim();
-        if !is_valid(key, MAX_SCOPE_KEY_LEN) {
-            return Err(IdempotencyScopeError::InvalidScopeKey);
-        }
-        Ok(Self {
-            scope_kind: Cow::Owned(kind.to_owned()),
-            scope_key: Cow::Owned(key.to_owned()),
-        })
-    }
-
-    #[must_use]
-    pub fn scope_kind(&self) -> &str {
-        self.scope_kind.as_ref()
-    }
-
-    #[must_use]
-    pub fn scope_key(&self) -> &str {
-        self.scope_key.as_ref()
-    }
-
-    #[must_use]
-    pub fn is_global(&self) -> bool {
-        self.scope_kind.as_ref() == GLOBAL_SCOPE_KIND
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawIdempotencyScope {
-    scope_kind: String,
-    scope_key: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RawIdempotencyScopeRef<'a> {
-    scope_kind: &'a str,
-    scope_key: &'a str,
-}
-
-impl Serialize for IdempotencyScope {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        RawIdempotencyScopeRef {
-            scope_kind: self.scope_kind.as_ref(),
-            scope_key: self.scope_key.as_ref(),
-        }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for IdempotencyScope {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = RawIdempotencyScope::deserialize(deserializer)?;
-        Self::new(&raw.scope_kind, &raw.scope_key).map_err(serde::de::Error::custom)
-    }
-}
-
-/// Pure, protocol-agnostic decision from evaluating a stored idempotency record.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IdempotencyOutcome<T> {
-    /// No prior record exists; caller should execute the mutation and persist the receipt.
-    New,
-    /// Exact `(operation, request_digest)` match found; caller should replay the decoded receipt.
-    Replay(T),
-    /// Key was previously bound to a different operation or request digest.
-    Mismatch,
-}
-
-impl<T> IdempotencyOutcome<T> {
-    #[must_use]
-    pub const fn is_new(&self) -> bool {
-        matches!(self, Self::New)
-    }
-
-    #[must_use]
-    pub const fn is_replay(&self) -> bool {
-        matches!(self, Self::Replay(_))
-    }
-
-    #[must_use]
-    pub const fn is_mismatch(&self) -> bool {
-        matches!(self, Self::Mismatch)
     }
 }
 
@@ -561,27 +432,6 @@ impl<R> IdempotentExecution<R> {
     }
 }
 
-/// Pure, protocol-agnostic decision from validating a stored binary 32-byte digest binding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DigestBindingOutcome {
-    /// Stored `(operation, request_digest)` matches the incoming request.
-    Matched,
-    /// Stored record binds the key to a different operation or request digest.
-    Mismatch,
-}
-
-impl DigestBindingOutcome {
-    #[must_use]
-    pub const fn is_matched(self) -> bool {
-        matches!(self, Self::Matched)
-    }
-
-    #[must_use]
-    pub const fn is_mismatch(self) -> bool {
-        matches!(self, Self::Mismatch)
-    }
-}
-
 /// Snapshot of a persisted idempotency record retaining its historical operation, request digest,
 /// and opaque serialized receipt payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -605,47 +455,20 @@ pub fn compute_payload_sha256_bytes<P: Serialize>(
     canonical_serialize_sha256_bytes(payload)
 }
 
-/// Computes the pre-0.9.0 non-canonical JSON SHA-256 hex digest (`serde_json` declaration order)
-/// by streaming directly into SHA-256 without intermediate buffer allocation.
-///
-/// Intended solely for the dual-accept compatibility window during a 0.8 -> 0.9 rollout (one
-/// receipt TTL cycle) so in-flight retries against receipts persisted before 0.9.0 continue to
-/// replay cleanly. New writes must always persist [`compute_payload_sha256`].
-pub fn compute_legacy_payload_sha256<P: Serialize>(
-    payload: &P,
-) -> Result<String, serde_json::Error> {
-    let mut writer = Sha256Writer::new();
-    serde_json::to_writer(&mut writer, payload)?;
-    Ok(writer.finalize_hex())
-}
-
-/// Computes the pre-0.9.0 non-canonical raw 32-byte JSON SHA-256 digest (`serde_json` declaration
-/// order) by streaming directly into SHA-256 without intermediate buffer allocation.
-///
-/// Intended solely for the dual-accept compatibility window during a 0.8 -> 0.9 rollout (one
-/// receipt TTL cycle). New writes must always persist [`compute_payload_sha256_bytes`].
-pub fn compute_legacy_payload_sha256_bytes<P: Serialize>(
-    payload: &P,
-) -> Result<[u8; 32], serde_json::Error> {
-    let mut writer = Sha256Writer::new();
-    serde_json::to_writer(&mut writer, payload)?;
-    Ok(writer.finalize_bytes())
-}
-
 /// Evaluates an optional stored idempotency record against the incoming `(operation, request_digest)`.
 ///
-/// - Missing record -> `Ok(IdempotencyOutcome::New)`.
+/// - Missing record -> `Ok(None)`.
 /// - Blank stored `operation`, `request_digest`, or `payload_json` -> `Err(DataIntegrityError)`.
-/// - Different `operation` or `request_digest` -> `Ok(IdempotencyOutcome::Mismatch)`.
+/// - Different `operation` or `request_digest` -> `Ok(Some(IdempotentExecution::Mismatch))`.
 /// - Matching record with invalid JSON payload -> `Err(DataIntegrityError)`.
-/// - Matching record with valid JSON payload -> `Ok(IdempotencyOutcome::Replay(receipt))`.
+/// - Matching record with valid JSON payload -> `Ok(Some(IdempotentExecution::Replayed(receipt)))`.
 ///
 /// # Examples
 ///
 /// ```
 /// use serde::{Deserialize, Serialize};
 /// use svrkit_core::{
-///     IdempotencyOutcome, StoredIdempotencyRecord, compute_payload_sha256,
+///     IdempotentExecution, StoredIdempotencyRecord, compute_payload_sha256,
 ///     evaluate_idempotency_replay,
 /// };
 ///
@@ -660,31 +483,20 @@ pub fn compute_legacy_payload_sha256_bytes<P: Serialize>(
 ///     request_digest: &digest,
 ///     payload_json: r#"{"id":"ord-1"}"#,
 /// };
-/// let out: IdempotencyOutcome<Receipt> =
+/// let out: Option<IdempotentExecution<Receipt>> =
 ///     evaluate_idempotency_replay("create_order", &digest, Some(record)).expect("valid record");
-/// assert_eq!(out, IdempotencyOutcome::Replay(Receipt { id: "ord-1".into() }));
+/// assert_eq!(
+///     out,
+///     Some(IdempotentExecution::Replayed(Receipt { id: "ord-1".into() }))
+/// );
 /// ```
 pub fn evaluate_idempotency_replay<T: DeserializeOwned>(
     operation: &str,
     request_digest: &str,
     stored: Option<StoredIdempotencyRecord<'_>>,
-) -> Result<IdempotencyOutcome<T>, DataIntegrityError> {
-    evaluate_idempotency_replay_with_legacy(operation, request_digest, None, stored)
-}
-
-/// Evaluates an optional stored idempotency record against `(operation, request_digest)` while
-/// optionally accepting a pre-0.9.0 `legacy_request_digest` during a rollout TTL window.
-///
-/// All fail-closed corruption checks (blank stored fields, invalid stored JSON) remain identical
-/// to [`evaluate_idempotency_replay`].
-pub fn evaluate_idempotency_replay_with_legacy<T: DeserializeOwned>(
-    operation: &str,
-    request_digest: &str,
-    legacy_request_digest: Option<&str>,
-    stored: Option<StoredIdempotencyRecord<'_>>,
-) -> Result<IdempotencyOutcome<T>, DataIntegrityError> {
+) -> Result<Option<IdempotentExecution<T>>, DataIntegrityError> {
     let Some(record) = stored else {
-        return Ok(IdempotencyOutcome::New);
+        return Ok(None);
     };
 
     if record.operation.trim().is_empty() {
@@ -709,50 +521,29 @@ pub fn evaluate_idempotency_replay_with_legacy<T: DeserializeOwned>(
         ));
     }
 
-    let digest_matched =
-        constant_time_eq(record.request_digest.as_bytes(), request_digest.as_bytes())
-            || legacy_request_digest.is_some_and(|legacy| {
-                constant_time_eq(record.request_digest.as_bytes(), legacy.as_bytes())
-            });
-    if record.operation != operation || !digest_matched {
-        return Ok(IdempotencyOutcome::Mismatch);
+    if record.operation != operation
+        || !constant_time_eq(record.request_digest.as_bytes(), request_digest.as_bytes())
+    {
+        return Ok(Some(IdempotentExecution::Mismatch));
     }
 
     let receipt: T = serde_json::from_str(record.payload_json)
         .map_err(|err| DataIntegrityError::decode("idempotency_receipts", "payload_json", err))?;
 
-    Ok(IdempotencyOutcome::Replay(receipt))
+    Ok(Some(IdempotentExecution::Replayed(receipt)))
 }
 
 /// Validates a binary 32-byte digest + operation binding (for resource-ID / receipt stores).
 ///
 /// - Corrupt stored operation (blank) or non-32-byte digest -> `Err(DataIntegrityError)`.
-/// - Mismatched operation or digest -> `Ok(DigestBindingOutcome::Mismatch)`.
-/// - Exact match -> `Ok(DigestBindingOutcome::Matched)`.
+/// - Mismatched operation or digest -> `Ok(IdempotentExecution::Mismatch)`.
+/// - Exact match -> `Ok(IdempotentExecution::Replayed(()))`.
 pub fn evaluate_digest_binding(
     operation: &str,
     request_digest: &[u8; 32],
     stored_operation: &str,
     stored_digest: &[u8],
-) -> Result<DigestBindingOutcome, DataIntegrityError> {
-    evaluate_digest_binding_with_legacy(
-        operation,
-        request_digest,
-        None,
-        stored_operation,
-        stored_digest,
-    )
-}
-
-/// Validates a binary 32-byte digest + operation binding while optionally accepting a pre-0.9.0
-/// `legacy_request_digest` during a rollout TTL window.
-pub fn evaluate_digest_binding_with_legacy(
-    operation: &str,
-    request_digest: &[u8; 32],
-    legacy_request_digest: Option<&[u8; 32]>,
-    stored_operation: &str,
-    stored_digest: &[u8],
-) -> Result<DigestBindingOutcome, DataIntegrityError> {
+) -> Result<IdempotentExecution<()>, DataIntegrityError> {
     if stored_operation.trim().is_empty() {
         return Err(DataIntegrityError::new(
             "idempotency_receipts",
@@ -770,12 +561,10 @@ pub fn evaluate_digest_binding_with_legacy(
             ),
         ));
     }
-    let digest_matched = constant_time_eq(stored_digest, request_digest)
-        || legacy_request_digest.is_some_and(|legacy| constant_time_eq(stored_digest, legacy));
-    if stored_operation != operation || !digest_matched {
-        return Ok(DigestBindingOutcome::Mismatch);
+    if stored_operation != operation || !constant_time_eq(stored_digest, request_digest) {
+        return Ok(IdempotentExecution::Mismatch);
     }
-    Ok(DigestBindingOutcome::Matched)
+    Ok(IdempotentExecution::Replayed(()))
 }
 
 #[cfg(test)]

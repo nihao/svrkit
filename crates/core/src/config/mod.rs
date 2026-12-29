@@ -13,7 +13,6 @@ mod validation;
 #[cfg(test)]
 mod tests;
 
-pub use crate::secret::{Secret, SecretString, deserialize_optional_secret};
 #[cfg(feature = "toml")]
 pub use de::ConfigDeError;
 #[cfg(feature = "toml")]
@@ -28,11 +27,7 @@ pub use env_policy::{
     validate_dotenv_allowlist, validate_secret_env_template,
 };
 #[cfg(feature = "toml")]
-pub use loader::{
-    ConfigLoadError, ConfigSource, TomlConfigLoader, interpolate_toml_value, load_toml,
-    load_toml_with_map, parse_toml_str, parse_toml_with_env, parse_toml_with_lookup,
-    parse_toml_with_map, try_interpolate_toml_value,
-};
+pub use loader::{ConfigLoadError, ConfigSource, TomlConfigLoader, load_toml, load_toml_with_map};
 pub use template::{ConfigTemplateError, expand_env_template, try_expand_env_template};
 pub use validation::{
     ConfigIssues, ConfigValidationError, ValidateConfig, require_host_port, require_http_url,

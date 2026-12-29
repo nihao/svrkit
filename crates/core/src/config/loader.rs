@@ -17,7 +17,7 @@ use super::de::{ConfigDeError, ConfigValue};
 #[cfg(feature = "dotenv")]
 use super::env::{merged_env_lookup, read_dotenv_default, read_dotenv_file};
 use super::os_env_lookup;
-use super::template::{ConfigTemplateError, try_expand_env_template};
+use super::template::ConfigTemplateError;
 use super::validation::{ConfigValidationError, ValidateConfig};
 
 /// Origin of the raw TOML document resolved by [`TomlConfigLoader`].
@@ -83,55 +83,13 @@ pub enum ConfigLoadError {
 }
 
 /// Parses a raw TOML string into `T` without environment variable interpolation.
-pub fn parse_toml_str<T: DeserializeOwned>(raw: &str) -> Result<T, toml::de::Error> {
+#[cfg(test)]
+pub(crate) fn parse_toml_str<T: DeserializeOwned>(raw: &str) -> Result<T, toml::de::Error> {
     toml::from_str(raw)
 }
 
-/// Recursively expands `${...}` placeholders across all string leaf nodes in a [`toml::Value`].
-pub fn interpolate_toml_value<F>(
-    value: &mut toml::Value,
-    lookup: F,
-) -> Result<(), ConfigTemplateError>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    try_interpolate_toml_value(value, &|key| Ok(lookup(key)))
-}
-
-/// Fallible counterpart to [`interpolate_toml_value`] for lookups that may return [`ConfigTemplateError`].
-pub fn try_interpolate_toml_value<F>(
-    value: &mut toml::Value,
-    lookup: &F,
-) -> Result<(), ConfigTemplateError>
-where
-    F: Fn(&str) -> Result<Option<String>, ConfigTemplateError>,
-{
-    match value {
-        toml::Value::String(text) => {
-            if text.contains('$') {
-                *text = try_expand_env_template(text, lookup)?;
-            }
-        }
-        toml::Value::Array(items) => {
-            for item in items {
-                try_interpolate_toml_value(item, lookup)?;
-            }
-        }
-        toml::Value::Table(table) => {
-            for (_, entry) in table.iter_mut() {
-                try_interpolate_toml_value(entry, lookup)?;
-            }
-        }
-        toml::Value::Integer(_)
-        | toml::Value::Float(_)
-        | toml::Value::Boolean(_)
-        | toml::Value::Datetime(_) => {}
-    }
-    Ok(())
-}
-
 /// Parses `raw_toml`, expands `${...}` string placeholders using `lookup`, and deserializes `T`.
-pub fn parse_toml_with_lookup<T, F>(raw_toml: &str, lookup: F) -> Result<T, ConfigLoadError>
+pub(crate) fn parse_toml_with_lookup<T, F>(raw_toml: &str, lookup: F) -> Result<T, ConfigLoadError>
 where
     T: DeserializeOwned,
     F: Fn(&str) -> Option<String>,
@@ -144,7 +102,7 @@ where
 }
 
 /// Hermetic helper that parses `raw_toml` and expands `${...}` placeholders against `vars`.
-pub fn parse_toml_with_map<T, K, V, S>(
+pub(crate) fn parse_toml_with_map<T, K, V, S>(
     raw_toml: &str,
     vars: &HashMap<K, V, S>,
 ) -> Result<T, ConfigLoadError>
@@ -155,16 +113,6 @@ where
     S: BuildHasher,
 {
     parse_toml_with_lookup(raw_toml, |key| vars.get(key).map(|v| v.as_ref().to_owned()))
-}
-
-/// Parses `raw_toml`, expands `${...}` string placeholders against process environment variables,
-/// and deserializes `T`.
-pub fn parse_toml_with_env<T: DeserializeOwned>(raw_toml: &str) -> Result<T, ConfigLoadError> {
-    parse_source_toml(
-        ConfigSource::Embedded { name: "<inline>" },
-        raw_toml,
-        &os_env_lookup,
-    )
 }
 
 fn parse_source_toml<T, F>(
@@ -333,6 +281,22 @@ impl<'a> TomlConfigLoader<'a> {
         let lookup = |key: &str| Ok(vars.get(key).map(|v| v.as_ref().to_owned()));
         let (source_desc, raw_toml) = self.resolve_raw_toml(&lookup, false)?;
         parse_source_toml(source_desc, &raw_toml, &lookup)
+    }
+
+    /// Hermetically loads and validates configuration against an explicit variable map.
+    pub fn load_validated_with_map<T, K, V, S>(
+        &self,
+        vars: &HashMap<K, V, S>,
+    ) -> Result<T, ConfigLoadError>
+    where
+        T: DeserializeOwned + ValidateConfig,
+        K: Borrow<str> + Eq + Hash,
+        V: AsRef<str>,
+        S: BuildHasher,
+    {
+        let cfg: T = self.load_with_map(vars)?;
+        cfg.validate_all()?;
+        Ok(cfg)
     }
 
     /// Loads configuration using process environment variables, returning both the typed config

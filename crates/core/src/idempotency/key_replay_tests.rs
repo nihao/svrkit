@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::ErrorKind;
-use crate::retry::{ClassifyRetry as _, RetryClass};
+use crate::retry::{CommitPhase, RetryClass, SafeDiagnosticError as _};
 
 use super::*;
 
@@ -165,68 +165,6 @@ fn idempotency_key_policies_table_driven_validation() {
 }
 
 #[test]
-fn idempotency_scope_enforces_global_empty_key_and_bounds() {
-    assert_eq!(
-        IdempotencyScope::new("GLOBAL", "").unwrap(),
-        IdempotencyScope::GLOBAL
-    );
-    assert!(IdempotencyScope::GLOBAL.is_global());
-
-    let over_kind = "K".repeat(MAX_SCOPE_KIND_LEN + 1);
-    let over_key = "v".repeat(MAX_SCOPE_KEY_LEN + 1);
-    let cases = [
-        (
-            "GLOBAL",
-            "non-empty",
-            IdempotencyScopeError::GlobalScopeMustHaveEmptyKey,
-        ),
-        (
-            "GLOBAL",
-            " ",
-            IdempotencyScopeError::GlobalScopeMustHaveEmptyKey,
-        ),
-        ("", "k", IdempotencyScopeError::InvalidScopeKind),
-        ("   ", "k", IdempotencyScopeError::InvalidScopeKind),
-        ("KIND\x1fBAD", "k", IdempotencyScopeError::InvalidScopeKind),
-        (
-            over_kind.as_str(),
-            "k",
-            IdempotencyScopeError::InvalidScopeKind,
-        ),
-        ("TENANT", "", IdempotencyScopeError::InvalidScopeKey),
-        ("TENANT", "   ", IdempotencyScopeError::InvalidScopeKey),
-        ("TENANT", "a\x1fb", IdempotencyScopeError::InvalidScopeKey),
-        (
-            "TENANT",
-            over_key.as_str(),
-            IdempotencyScopeError::InvalidScopeKey,
-        ),
-    ];
-    for (kind, key, expected) in cases {
-        assert_eq!(IdempotencyScope::new(kind, key), Err(expected));
-    }
-
-    let max_key = "v".repeat(MAX_SCOPE_KEY_LEN);
-    let scoped = IdempotencyScope::new(" TENANT ", &format!(" {max_key} ")).unwrap();
-    assert_eq!(scoped.scope_kind(), "TENANT");
-    assert_eq!(scoped.scope_key(), max_key);
-    assert!(!scoped.is_global());
-
-    // Serde round-trip validates on deserialize.
-    let json = serde_json::to_string(&scoped).unwrap();
-    assert_eq!(
-        serde_json::from_str::<IdempotencyScope>(&json).unwrap(),
-        scoped
-    );
-    assert!(
-        serde_json::from_str::<IdempotencyScope>(
-            r#"{"scopeKind":"GLOBAL","scopeKey":"forbidden"}"#
-        )
-        .is_err()
-    );
-}
-
-#[test]
 fn evaluate_idempotency_replay_and_digest_binding_table_driven() {
     let valid_json = r#"{"order_id":"ord-7"}"#;
     let rec = StoredIdempotencyRecord {
@@ -235,31 +173,38 @@ fn evaluate_idempotency_replay_and_digest_binding_table_driven() {
         payload_json: valid_json,
     };
 
-    // 1. New
+    // 1. New (no prior record)
     let fresh = evaluate_idempotency_replay::<Resp>("create_order", "digest-a", None).unwrap();
-    assert_eq!(fresh, IdempotencyOutcome::New);
-    assert!(fresh.is_new());
+    assert_eq!(fresh, None);
 
     // 2. Exact Replay
     let replay =
         evaluate_idempotency_replay::<Resp>("create_order", "digest-a", Some(rec)).unwrap();
     assert_eq!(
         replay,
-        IdempotencyOutcome::Replay(Resp {
+        Some(IdempotentExecution::Replayed(Resp {
             order_id: "ord-7".into(),
-        })
+        }))
     );
-    assert!(replay.is_replay());
+    assert!(
+        replay
+            .as_ref()
+            .is_some_and(IdempotentExecution::is_replayed)
+    );
 
     // 3. Mismatch (digest or operation) returns pure Mismatch without turning into HTTP status.
     let diff_digest =
         evaluate_idempotency_replay::<Resp>("create_order", "digest-b", Some(rec)).unwrap();
-    assert_eq!(diff_digest, IdempotencyOutcome::Mismatch);
-    assert!(diff_digest.is_mismatch());
+    assert_eq!(diff_digest, Some(IdempotentExecution::Mismatch));
+    assert!(
+        diff_digest
+            .as_ref()
+            .is_some_and(IdempotentExecution::is_mismatch)
+    );
 
     let diff_op =
         evaluate_idempotency_replay::<Resp>("other_operation", "digest-a", Some(rec)).unwrap();
-    assert_eq!(diff_op, IdempotencyOutcome::Mismatch);
+    assert_eq!(diff_op, Some(IdempotentExecution::Mismatch));
 
     // 4. Corrupt stored rows short-circuit to Err(DataIntegrityError) (Permanent retry class).
     for bad_rec in [
@@ -283,7 +228,10 @@ fn evaluate_idempotency_replay_and_digest_binding_table_driven() {
         let err = evaluate_idempotency_replay::<Resp>("create_order", "digest-a", Some(bad_rec))
             .unwrap_err();
         assert_eq!(err.entity, "idempotency_receipts");
-        assert_eq!(err.retry_class(), RetryClass::Permanent);
+        assert_eq!(
+            err.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
         let app = ApplicationError::from(err);
         assert!(app.is_corrupt_fact());
         assert!(app.is_internal());
@@ -305,14 +253,14 @@ fn evaluate_idempotency_replay_and_digest_binding_table_driven() {
     // 5. Historical request digest is retained across mismatch and subsequent valid replay.
     assert_eq!(
         evaluate_idempotency_replay::<Resp>("create_order", "digest-other", Some(rec)).unwrap(),
-        IdempotencyOutcome::Mismatch
+        Some(IdempotentExecution::Mismatch)
     );
     assert_eq!(rec.request_digest, "digest-a");
     assert_eq!(
         evaluate_idempotency_replay::<Resp>("create_order", "digest-a", Some(rec)).unwrap(),
-        IdempotencyOutcome::Replay(Resp {
+        Some(IdempotentExecution::Replayed(Resp {
             order_id: "ord-7".into(),
-        })
+        }))
     );
 
     // 6. Binary 32-byte digest binding evaluation.
@@ -320,16 +268,16 @@ fn evaluate_idempotency_replay_and_digest_binding_table_driven() {
     let dig_b = [0xBB_u8; 32];
     assert_eq!(
         evaluate_digest_binding("CREATE_ORDER", &dig_a, "CREATE_ORDER", &dig_a).unwrap(),
-        DigestBindingOutcome::Matched
+        IdempotentExecution::Replayed(())
     );
     assert!(
         evaluate_digest_binding("CREATE_ORDER", &dig_a, "CREATE_ORDER", &dig_a)
             .unwrap()
-            .is_matched()
+            .is_replayed()
     );
     assert_eq!(
         evaluate_digest_binding("CREATE_ORDER", &dig_a, "CREATE_ORDER", &dig_b).unwrap(),
-        DigestBindingOutcome::Mismatch
+        IdempotentExecution::Mismatch
     );
     assert!(
         evaluate_digest_binding("CREATE_ORDER", &dig_a, "OTHER_OP", &dig_a)
@@ -340,121 +288,10 @@ fn evaluate_idempotency_replay_and_digest_binding_table_driven() {
         let err = evaluate_digest_binding("CREATE_ORDER", &dig_a, "CREATE_ORDER", bad_digest)
             .unwrap_err();
         assert_eq!(err.entity, "idempotency_receipts");
-        assert_eq!(err.retry_class(), RetryClass::Permanent);
+        assert_eq!(
+            err.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
     }
     assert!(evaluate_digest_binding("CREATE_ORDER", &dig_a, "  ", &dig_a).is_err());
-}
-
-#[test]
-fn dual_accept_legacy_digest_window_matches_canonical_and_legacy_only() {
-    #[derive(Serialize)]
-    struct NonAlpha {
-        sku: String,
-        qty: u32,
-    }
-
-    let cmd = NonAlpha {
-        sku: "SKU-9".into(),
-        qty: 4,
-    };
-    let canonical_hex = compute_payload_sha256(&cmd).unwrap();
-    let legacy_hex = compute_legacy_payload_sha256(&cmd).unwrap();
-    let canonical_bytes = compute_payload_sha256_bytes(&cmd).unwrap();
-    let legacy_bytes = compute_legacy_payload_sha256_bytes(&cmd).unwrap();
-    assert_ne!(canonical_hex, legacy_hex);
-    assert_ne!(canonical_bytes, legacy_bytes);
-
-    let legacy_rec = StoredIdempotencyRecord {
-        operation: "create_order",
-        request_digest: &legacy_hex,
-        payload_json: r#"{"order_id":"ord-legacy"}"#,
-    };
-    let canonical_rec = StoredIdempotencyRecord {
-        operation: "create_order",
-        request_digest: &canonical_hex,
-        payload_json: r#"{"order_id":"ord-canonical"}"#,
-    };
-
-    // Strict replay rejects legacy stored digest; dual-accept replay accepts both.
-    assert_eq!(
-        evaluate_idempotency_replay::<Resp>("create_order", &canonical_hex, Some(legacy_rec))
-            .unwrap(),
-        IdempotencyOutcome::Mismatch
-    );
-    assert_eq!(
-        evaluate_idempotency_replay_with_legacy::<Resp>(
-            "create_order",
-            &canonical_hex,
-            Some(&legacy_hex),
-            Some(legacy_rec),
-        )
-        .unwrap(),
-        IdempotencyOutcome::Replay(Resp {
-            order_id: "ord-legacy".into(),
-        })
-    );
-    assert_eq!(
-        evaluate_idempotency_replay_with_legacy::<Resp>(
-            "create_order",
-            &canonical_hex,
-            Some(&legacy_hex),
-            Some(canonical_rec),
-        )
-        .unwrap(),
-        IdempotencyOutcome::Replay(Resp {
-            order_id: "ord-canonical".into(),
-        })
-    );
-
-    // Wrong operation still mismatches even when legacy digest matches.
-    assert_eq!(
-        evaluate_idempotency_replay_with_legacy::<Resp>(
-            "other_op",
-            &canonical_hex,
-            Some(&legacy_hex),
-            Some(legacy_rec),
-        )
-        .unwrap(),
-        IdempotencyOutcome::Mismatch
-    );
-
-    // Corrupt blank digest still fails closed even with legacy fallback supplied.
-    let corrupt_rec = StoredIdempotencyRecord {
-        operation: "create_order",
-        request_digest: "  ",
-        payload_json: r#"{"order_id":"ord-1"}"#,
-    };
-    assert!(
-        evaluate_idempotency_replay_with_legacy::<Resp>(
-            "create_order",
-            &canonical_hex,
-            Some(&legacy_hex),
-            Some(corrupt_rec),
-        )
-        .is_err()
-    );
-
-    // Binary 32-byte dual-accept binding evaluation.
-    assert_eq!(
-        evaluate_digest_binding_with_legacy(
-            "create_order",
-            &canonical_bytes,
-            Some(&legacy_bytes),
-            "create_order",
-            &legacy_bytes,
-        )
-        .unwrap(),
-        DigestBindingOutcome::Matched
-    );
-    assert_eq!(
-        evaluate_digest_binding_with_legacy(
-            "create_order",
-            &canonical_bytes,
-            Some(&legacy_bytes),
-            "create_order",
-            &[0xFF; 32],
-        )
-        .unwrap(),
-        DigestBindingOutcome::Mismatch
-    );
 }

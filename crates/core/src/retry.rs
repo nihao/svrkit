@@ -92,11 +92,6 @@ impl UnknownOutcomeError {
     }
 }
 
-/// Trait implemented by domain/core error types that classify their own retryability.
-pub trait ClassifyRetry: Error + Send + Sync + 'static {
-    fn retry_class(&self) -> RetryClass;
-}
-
 /// Phase-aware diagnostic & retryability contract for structured error types.
 pub trait SafeDiagnosticError: Error + Send + Sync + 'static {
     /// Classifies retryability accounting for whether failure occurred before or during commit.
@@ -109,14 +104,14 @@ impl SafeDiagnosticError for ApplicationError {
     }
 }
 
-impl ClassifyRetry for DataIntegrityError {
-    fn retry_class(&self) -> RetryClass {
+impl SafeDiagnosticError for DataIntegrityError {
+    fn retry_class(&self, _phase: CommitPhase) -> RetryClass {
         RetryClass::Permanent
     }
 }
 
-impl ClassifyRetry for UnknownOutcomeError {
-    fn retry_class(&self) -> RetryClass {
+impl SafeDiagnosticError for UnknownOutcomeError {
+    fn retry_class(&self, _phase: CommitPhase) -> RetryClass {
         if contains_corrupt_fact(self) {
             return RetryClass::Permanent;
         }
@@ -124,18 +119,12 @@ impl ClassifyRetry for UnknownOutcomeError {
     }
 }
 
-impl ClassifyRetry for io::Error {
-    fn retry_class(&self) -> RetryClass {
+impl SafeDiagnosticError for io::Error {
+    fn retry_class(&self, phase: CommitPhase) -> RetryClass {
         if contains_corrupt_fact(self) {
             return RetryClass::Permanent;
         }
-        classify_io_error(self)
-    }
-}
-
-impl ClassifyRetry for ApplicationError {
-    fn retry_class(&self) -> RetryClass {
-        classify_application_error_in_phase(self, CommitPhase::BeforeCommit)
+        classify_io_error_in_phase(self, phase)
     }
 }
 
@@ -197,30 +186,6 @@ fn classify_application_error_checked(err: &ApplicationError, phase: CommitPhase
             | ErrorKind::Validation
             | ErrorKind::PreconditionRequired,
         ) => RetryClass::Permanent,
-    }
-}
-
-impl ClassifyRetry for serde_json::Error {
-    fn retry_class(&self) -> RetryClass {
-        RetryClass::Permanent
-    }
-}
-
-impl ClassifyRetry for std::fmt::Error {
-    fn retry_class(&self) -> RetryClass {
-        RetryClass::Permanent
-    }
-}
-
-impl ClassifyRetry for std::str::Utf8Error {
-    fn retry_class(&self) -> RetryClass {
-        RetryClass::Permanent
-    }
-}
-
-impl ClassifyRetry for std::string::FromUtf8Error {
-    fn retry_class(&self) -> RetryClass {
-        RetryClass::Permanent
     }
 }
 
@@ -386,7 +351,10 @@ mod tests {
     fn corrupt_fact_short_circuits_permanent_at_any_depth_in_source_chain() {
         // 1. Direct DataIntegrityError
         let direct = DataIntegrityError::new("orders", "status", "invalid enum");
-        assert_eq!(direct.retry_class(), RetryClass::Permanent);
+        assert_eq!(
+            direct.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
         assert_eq!(classify_error_chain(&direct), RetryClass::Permanent);
 
         // 2. DataIntegrityError wrapping a transient IO error (DataIntegrityError is outer)
@@ -405,7 +373,10 @@ mod tests {
             io::ErrorKind::BrokenPipe,
             DataIntegrityError::new("orders", "checksum", "mismatch"),
         );
-        assert_eq!(io_wrapping_corrupt.retry_class(), RetryClass::Permanent);
+        assert_eq!(
+            io_wrapping_corrupt.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
         assert_eq!(
             classify_error_chain(&io_wrapping_corrupt),
             RetryClass::Permanent
@@ -420,7 +391,10 @@ mod tests {
                 ))),
             ),
         );
-        assert_eq!(ClassifyRetry::retry_class(&deep), RetryClass::Permanent);
+        assert_eq!(
+            SafeDiagnosticError::retry_class(&deep, CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
         assert_eq!(
             SafeDiagnosticError::retry_class(&deep, CommitPhase::DuringCommit),
             RetryClass::Permanent
@@ -494,13 +468,24 @@ mod tests {
 
         // UnknownOutcomeError must never be retried blindly.
         let unknown = UnknownOutcomeError::new("socket closed after COMMIT sent");
-        assert_eq!(unknown.retry_class(), RetryClass::UnknownOutcome);
-        assert!(!unknown.retry_class().may_retry_safely());
-        assert!(unknown.retry_class().is_unknown_outcome());
+        assert_eq!(
+            unknown.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::UnknownOutcome
+        );
+        assert!(
+            !unknown
+                .retry_class(CommitPhase::BeforeCommit)
+                .may_retry_safely()
+        );
+        assert!(
+            unknown
+                .retry_class(CommitPhase::BeforeCommit)
+                .is_unknown_outcome()
+        );
 
         let app_unknown = ApplicationError::internal_with_source(unknown);
         assert_eq!(
-            ClassifyRetry::retry_class(&app_unknown),
+            SafeDiagnosticError::retry_class(&app_unknown, CommitPhase::BeforeCommit),
             RetryClass::UnknownOutcome
         );
         assert_eq!(
@@ -510,11 +495,17 @@ mod tests {
 
         // ApplicationError semantic kinds.
         assert_eq!(
-            ClassifyRetry::retry_class(&ApplicationError::rate_limited("RATE", "slow down")),
+            SafeDiagnosticError::retry_class(
+                &ApplicationError::rate_limited("RATE", "slow down"),
+                CommitPhase::BeforeCommit
+            ),
             RetryClass::Transient
         );
         assert_eq!(
-            ClassifyRetry::retry_class(&ApplicationError::service_not_ready("not ready")),
+            SafeDiagnosticError::retry_class(
+                &ApplicationError::service_not_ready("not ready"),
+                CommitPhase::BeforeCommit
+            ),
             RetryClass::Transient
         );
         for permanent_err in [
@@ -524,7 +515,7 @@ mod tests {
             ApplicationError::internal("BUG", "boom"),
         ] {
             assert_eq!(
-                ClassifyRetry::retry_class(&permanent_err),
+                SafeDiagnosticError::retry_class(&permanent_err, CommitPhase::BeforeCommit),
                 RetryClass::Permanent
             );
             assert_eq!(
@@ -533,10 +524,13 @@ mod tests {
             );
         }
         assert_eq!(
-            ClassifyRetry::retry_class(&ApplicationError::internal_with_source(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "reset"
-            ))),
+            SafeDiagnosticError::retry_class(
+                &ApplicationError::internal_with_source(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "reset"
+                )),
+                CommitPhase::BeforeCommit
+            ),
             RetryClass::Transient
         );
 
@@ -588,7 +582,7 @@ mod tests {
 
         // serde_json error is permanent.
         let json_err = serde_json::from_str::<serde_json::Value>("{bad").unwrap_err();
-        assert_eq!(json_err.retry_class(), RetryClass::Permanent);
+        assert_eq!(classify_error_chain(&json_err), RetryClass::Permanent);
     }
 
     #[derive(Debug, thiserror::Error)]

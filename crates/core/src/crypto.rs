@@ -25,11 +25,6 @@ impl Sha256Writer {
     pub(crate) fn finalize_bytes(self) -> [u8; 32] {
         self.0.finalize().into()
     }
-
-    #[must_use]
-    pub(crate) fn finalize_hex(self) -> String {
-        hex_lower(&self.finalize_bytes())
-    }
 }
 
 impl io::Write for Sha256Writer {

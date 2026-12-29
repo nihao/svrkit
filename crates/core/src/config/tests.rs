@@ -1,5 +1,9 @@
 use std::error::Error as _;
 
+#[cfg(feature = "toml")]
+use super::loader::{parse_toml_str, parse_toml_with_map};
+use crate::SecretString;
+
 use super::*;
 
 #[test]

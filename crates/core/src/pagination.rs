@@ -12,7 +12,7 @@ use crate::error::ApplicationError;
 /// Default page size used by [`PageLimit::DEFAULT`].
 pub const DEFAULT_PAGE_LIMIT: usize = 50;
 
-/// Default upper bound enforced by [`PageLimit::new`] and [`PageLimit`] deserialization.
+/// Default upper bound enforced by [`PageLimit::try_new`] and [`PageLimit`] deserialization.
 pub const DEFAULT_MAX_PAGE_LIMIT: usize = 200;
 
 /// Hard ceiling for any configured maximum page limit so `limit + 1` never overflows `usize`,
@@ -119,7 +119,7 @@ impl From<PageLimitError> for ApplicationError {
 /// ```
 /// use svrkit_core::{CursorPage, PageLimit};
 ///
-/// let limit = PageLimit::new(2).expect("valid limit");
+/// let limit = PageLimit::try_new(2).expect("valid limit");
 /// assert_eq!(limit.fetch_limit(), 3);
 ///
 /// let page = limit.paginate(vec![10, 20, 30], |last| format!("id:{last}"));
@@ -187,12 +187,12 @@ impl PageLimit {
     pub const DEFAULT_MAX: usize = DEFAULT_MAX_PAGE_LIMIT;
 
     /// Creates a [`PageLimit`] validated against `1..=DEFAULT_MAX` (`200`).
-    pub fn new(value: usize) -> Result<Self, PageLimitError> {
-        Self::new_with_max(value, Self::DEFAULT_MAX)
+    pub fn try_new(value: usize) -> Result<Self, PageLimitError> {
+        Self::try_new_with_max(value, Self::DEFAULT_MAX)
     }
 
     /// Creates a [`PageLimit`] validated against `1..=max` where `1 <= max <= MAX_PAGE_LIMIT_CEILING`.
-    pub fn new_with_max(value: usize, max: usize) -> Result<Self, PageLimitError> {
+    pub fn try_new_with_max(value: usize, max: usize) -> Result<Self, PageLimitError> {
         if max == 0 || max > MAX_PAGE_LIMIT_CEILING {
             return Err(PageLimitError::InvalidMax {
                 max,
@@ -217,7 +217,7 @@ impl PageLimit {
         default: usize,
         max: usize,
     ) -> Result<Self, PageLimitError> {
-        Self::new_with_max(requested.unwrap_or(default), max)
+        Self::try_new_with_max(requested.unwrap_or(default), max)
     }
 
     /// Returns the guaranteed non-zero page size.
@@ -299,7 +299,7 @@ impl TryFrom<u16> for PageLimit {
     type Error = PageLimitError;
 
     fn try_from(value: u16) -> Result<Self, Self::Error> {
-        Self::new(usize::from(value))
+        Self::try_new(usize::from(value))
     }
 }
 
@@ -313,7 +313,7 @@ impl TryFrom<u32> for PageLimit {
                 actual: usize::MAX,
             });
         };
-        Self::new(as_usize)
+        Self::try_new(as_usize)
     }
 }
 
@@ -321,7 +321,7 @@ impl TryFrom<usize> for PageLimit {
     type Error = PageLimitError;
 
     fn try_from(value: usize) -> Result<Self, Self::Error> {
-        Self::new(value)
+        Self::try_new(value)
     }
 }
 
@@ -352,7 +352,7 @@ impl Serialize for PageLimit {
 impl<'de> Deserialize<'de> for PageLimit {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = usize::deserialize(deserializer)?;
-        Self::new(raw).map_err(serde::de::Error::custom)
+        Self::try_new(raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -447,35 +447,35 @@ mod tests {
     fn page_limit_enforces_non_zero_bounds_and_prevents_overflow() {
         assert_eq!(PageLimit::default().get(), DEFAULT_PAGE_LIMIT);
         assert_eq!(
-            PageLimit::new(0),
+            PageLimit::try_new(0),
             Err(PageLimitError::OutOfRange {
                 max: DEFAULT_MAX_PAGE_LIMIT,
                 actual: 0
             })
         );
         assert_eq!(
-            PageLimit::new(DEFAULT_MAX_PAGE_LIMIT + 1),
+            PageLimit::try_new(DEFAULT_MAX_PAGE_LIMIT + 1),
             Err(PageLimitError::OutOfRange {
                 max: DEFAULT_MAX_PAGE_LIMIT,
                 actual: DEFAULT_MAX_PAGE_LIMIT + 1
             })
         );
         assert_eq!(
-            PageLimit::new_with_max(1, 0),
+            PageLimit::try_new_with_max(1, 0),
             Err(PageLimitError::InvalidMax {
                 max: 0,
                 ceiling: MAX_PAGE_LIMIT_CEILING
             })
         );
         assert_eq!(
-            PageLimit::new_with_max(1, usize::MAX),
+            PageLimit::try_new_with_max(1, usize::MAX),
             Err(PageLimitError::InvalidMax {
                 max: usize::MAX,
                 ceiling: MAX_PAGE_LIMIT_CEILING
             })
         );
 
-        let max_limit = PageLimit::new_with_max(MAX_PAGE_LIMIT_CEILING, MAX_PAGE_LIMIT_CEILING)
+        let max_limit = PageLimit::try_new_with_max(MAX_PAGE_LIMIT_CEILING, MAX_PAGE_LIMIT_CEILING)
             .expect("ceiling is valid");
         assert_eq!(max_limit.fetch_limit(), MAX_PAGE_LIMIT_CEILING + 1);
         assert_eq!(
@@ -495,7 +495,7 @@ mod tests {
 
     #[test]
     fn paginate_and_grid_page_handle_boundaries_without_overflow() {
-        let limit = PageLimit::new(2).unwrap();
+        let limit = PageLimit::try_new(2).unwrap();
         assert_eq!(
             limit.paginate(Vec::<u32>::new(), |x| *x),
             CursorPage::<u32, u32>::empty()
@@ -599,7 +599,7 @@ mod tests {
             crate::error::ErrorKind::Internal
         );
         assert_eq!(
-            ApplicationError::from(PageLimit::new(0).unwrap_err()).kind(),
+            ApplicationError::from(PageLimit::try_new(0).unwrap_err()).kind(),
             crate::error::ErrorKind::BadRequest
         );
     }
