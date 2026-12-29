@@ -2,7 +2,7 @@
 
 本文档定义 `svrkit` `0.9.0` 纯虚拟工作区的 **8 库包扁平拓扑**（`crates/<name>`）、三层角色 DAG（`core` → `capability` → `testing`）、包内模块单向依赖门禁、One Canonical Way、双分类 `*Config`/`*Policy` 规则、原生 PostgreSQL/SQLite 存储不变量，以及机械守门人 `xtask` 的验证边界。
 
-> **Version Migration**：`0.8.0 → 0.9.0` 变更（全仓 `*Config`/`*Policy` 双分类硬门禁收口、真规范化 JSON 幂等摘要、`rust_decimal` 去重与旧别名清理）见 [docs/migration/0.8-to-0.9.md](migration/0.8-to-0.9.md)；`0.7.0 → 0.8.0` 历史拓扑演进归档见 [docs/archive/migration/0.7-to-0.8.md](archive/migration/0.7-to-0.8.md)，外部机制组合契约见 [docs/extending.md](extending.md)。
+> **Version Migration**：`0.8.0 → 0.9.0` 变更（全仓 `*Config`/`*Policy` 双分类硬门禁收口、真规范化 JSON 幂等摘要、`rust_decimal` 去重与旧别名清理）见 [docs/migration/0.8-to-0.9.md](migration/0.8-to-0.9.md)；`0.7.0 → 0.8.0` 历史拓扑演进归档见 [docs/archive/migration/0.7-to-0.8.md](archive/migration/0.7-to-0.8.md)，外部机制组合契约见 [docs/extending.md](extending.md)，全仓权威术语与命名契约见 [docs/glossary.md](glossary.md)。
 
 ---
 
@@ -76,7 +76,7 @@ pg/ (feature = "postgres")  sqlite/ (feature = "sqlite")
 `ApplicationError` 保持严格的 **8 字节指针大小**（`Box<ApplicationErrorInner>`）与 Fail-Closed RFC 9457 渲染语义。
 
 - `ApplicationErrorInner` 内嵌 `retry_snapshot: Option<[RetryClass; 2]>`，覆盖 `CommitPhase::{BeforeCommit, DuringCommit}`；
-- `ApplicationError::internal_with_diagnostic(code, err)` 在构造时捕获实现 `SafeDiagnosticError` 错误的两阶段重试分类（例如 PostgreSQL `40001`/`40P01`、SQLite `SQLITE_BUSY`/`SQLITE_LOCKED` 判为 `Transient`，提交阶段 I/O 断连判为 `UnknownOutcome`）；
+- `ApplicationError::internal_with_diagnostic(err)` 在构造时捕获实现 `SafeDiagnosticError` 错误的两阶段重试分类（例如 PostgreSQL `40001`/`40P01`、SQLite `SQLITE_BUSY`/`SQLITE_LOCKED` 判为 `Transient`，提交阶段 I/O 断连判为 `UnknownOutcome`）；
 - `DataIntegrityError`（数据库/持久化事实损坏）在错误链任意深度短路为 `RetryClass::Permanent`；
 - `From<PgError> for ApplicationError` 与 `From<SqliteError> for ApplicationError` 均通过 `internal_with_diagnostic` 保留分类，使 `idempotent_write_tx` 闭包与 HTTP Handler 全程使用 `?` 传播 `ApplicationError`，彻底消灭手写聚合 `*TxError` 枚举。
 

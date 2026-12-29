@@ -44,9 +44,10 @@ modules/<feature>/
 
 ```rust,ignore
 use serde::{Deserialize, Serialize};
-use svrkit_core::{ApplicationError, EpochMs, ValidationErrors, define_id_type};
+use svrkit_core::{ApplicationError, EpochMs, Id, ValidationErrors};
 
-define_id_type!(pub OrderId, OrderIdTag);
+pub struct OrderIdTag;
+pub type OrderId = Id<OrderIdTag>;
 
 #[derive(Debug, Deserialize)]
 pub struct CreateOrderSpec {

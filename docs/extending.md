@@ -104,7 +104,7 @@ use svrkit_core::{ApplicationError, CommitPhase, RetryClass, SafeDiagnosticError
 
 impl From<MyStorageError> for ApplicationError {
     fn from(err: MyStorageError) -> Self {
-        ApplicationError::internal_with_diagnostic("MY_STORAGE_ERROR", err)
+        ApplicationError::internal_with_diagnostic(err)
     }
 }
 ```

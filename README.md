@@ -247,6 +247,7 @@ SVRKIT_TEST_PG_URL=postgres://user:pass@127.0.0.1:5432/svrkit_test \
 ## 文档导航
 
 - 架构设计与模块方向门禁：[docs/architecture.md](docs/architecture.md)
+- 全局术语表与词源统一规范：[docs/glossary.md](docs/glossary.md)
 - 外部机制与下游扩展指南：[docs/extending.md](docs/extending.md)
 - DOP / FCIS 工程实践：[docs/dop-fcis-guide.md](docs/dop-fcis-guide.md)
 - 迁移指南：[0.8 → 0.9](docs/migration/0.8-to-0.9.md)（历史归档：[0.7 → 0.8](docs/archive/migration/0.7-to-0.8.md) | [0.6 → 0.7](docs/archive/migration/0.6-to-0.7.md)）
