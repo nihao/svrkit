@@ -16,7 +16,7 @@ use svrkit_core::runtime::readiness::{ProbeSpec, ReadinessRegistry};
 
 use crate::storage::{
     ObjectStorage, PutOptions, StorageConcurrency, StorageError, get_content_addressed,
-    put_content_addressed, register_storage_readiness,
+    put_content_addressed,
 };
 use crate::{ByteRange, ListObjectsOptions, ObjectKey, RangeError, Sha256Digest};
 
@@ -196,14 +196,14 @@ async fn local_fs_range_reads_enforce_exact_bounds_and_limits() {
         .expect("put");
 
     let r = storage
-        .get_range(&key, ByteRange::new(2, 6).unwrap())
+        .get_range(&key, ByteRange::try_new(2, 6).unwrap())
         .await
         .expect("valid range");
     assert_eq!(r.bytes, Bytes::from_static(b"23456"));
     assert_eq!(r.total_len, 10);
 
     let too_big = storage
-        .get_range(&key, ByteRange::new(0, 5).unwrap())
+        .get_range(&key, ByteRange::try_new(0, 5).unwrap())
         .await
         .expect_err("range exceeds max_range_bytes");
     assert!(matches!(
@@ -212,7 +212,7 @@ async fn local_fs_range_reads_enforce_exact_bounds_and_limits() {
     ));
 
     let oob_end = storage
-        .get_range(&key, ByteRange::new(8, 10).unwrap())
+        .get_range(&key, ByteRange::try_new(8, 10).unwrap())
         .await
         .expect_err("end out of bounds");
     assert!(matches!(
@@ -225,7 +225,7 @@ async fn local_fs_range_reads_enforce_exact_bounds_and_limits() {
     ));
 
     let oob_start = storage
-        .get_range(&key, ByteRange::new(10, 12).unwrap())
+        .get_range(&key, ByteRange::try_new(10, 12).unwrap())
         .await
         .expect_err("start out of bounds");
     assert!(matches!(
@@ -243,7 +243,7 @@ async fn local_fs_range_reads_enforce_exact_bounds_and_limits() {
         .await
         .expect("put empty");
     let oob_empty = storage
-        .get_range(&empty_key, ByteRange::new(0, 0).unwrap())
+        .get_range(&empty_key, ByteRange::try_new(0, 0).unwrap())
         .await
         .expect_err("empty file range oob");
     assert!(matches!(
@@ -424,12 +424,15 @@ async fn local_fs_readiness_probe_integrates_with_runtime_readiness_registry() {
         Duration::from_secs(5),
         Duration::from_secs(15),
     );
-    register_storage_readiness(
-        &registry,
-        ProbeSpec::critical("local-storage", Duration::from_secs(2)),
-        Arc::clone(&storage),
-    )
-    .expect("register probe");
+    registry
+        .register_probe(
+            ProbeSpec::critical("local-storage", Duration::from_secs(2)),
+            move || {
+                let storage = Arc::clone(&storage);
+                async move { storage.check_readiness().await }
+            },
+        )
+        .expect("register probe");
 
     let report = registry.refresh_all().await;
     assert!(report.public.ready);

@@ -519,7 +519,7 @@ fn object_key_and_content_addressed_key_validate_strictly() {
 
 #[test]
 fn byte_range_and_content_range_enforce_strict_bounds() {
-    let r = ByteRange::new(10, 19).unwrap();
+    let r = ByteRange::try_new(10, 19).unwrap();
     assert_eq!(r.len(), 10);
     assert_eq!(r.to_http_header(), "bytes=10-19");
     assert_eq!(r.validate_max_bytes(10).unwrap(), 10);
@@ -537,14 +537,14 @@ fn byte_range_and_content_range_enforce_strict_bounds() {
         Err(RangeError::Empty)
     ));
     assert!(matches!(
-        ByteRange::new(20, 10),
+        ByteRange::try_new(20, 10),
         Err(RangeError::Inverted {
             start: 20,
             end_inclusive: 10
         })
     ));
     assert!(matches!(
-        ByteRange::new(0, u64::MAX),
+        ByteRange::try_new(0, u64::MAX),
         Err(RangeError::Overflow)
     ));
     assert!(matches!(

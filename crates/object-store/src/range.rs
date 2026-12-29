@@ -31,7 +31,7 @@ pub struct ByteRange {
 impl ByteRange {
     /// Creates an inclusive byte range `[start, end_inclusive]`, rejecting inverted or
     /// overflowing (`0..=u64::MAX`) spans.
-    pub fn new(start: u64, end_inclusive: u64) -> Result<Self, RangeError> {
+    pub fn try_new(start: u64, end_inclusive: u64) -> Result<Self, RangeError> {
         if start > end_inclusive {
             return Err(RangeError::Inverted {
                 start,
@@ -57,7 +57,7 @@ impl ByteRange {
             return Err(RangeError::Empty);
         }
         let end_inclusive = offset.checked_add(len - 1).ok_or(RangeError::Overflow)?;
-        Self::new(offset, end_inclusive)
+        Self::try_new(offset, end_inclusive)
     }
 
     /// Inclusive start byte offset.
@@ -162,7 +162,7 @@ pub fn parse_content_range(header: &str) -> Result<ContentRange, RangeError> {
         .parse()
         .map_err(|_| RangeError::InvalidContentRange("end offset overflow"))?;
 
-    let _ = ByteRange::new(start, end_inclusive)?;
+    let _ = ByteRange::try_new(start, end_inclusive)?;
     if end_inclusive >= total_len {
         return Err(RangeError::InvalidContentRange(
             "end offset must be strictly less than total length",

@@ -1,18 +1,15 @@
 //! Asynchronous [`ObjectStorage`] boundary, bounded streaming primitives (`ObjectByteStream`,
-//! `BoxByteStream`), shared metadata/error types, single-pass content-addressed SHA-256 helpers,
-//! and [`svrkit_core::runtime::ReadinessRegistry`] probe integration.
+//! `BoxByteStream`), shared metadata/error types, and single-pass content-addressed SHA-256 helpers.
 
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures_core::Stream;
 use sha2::{Digest as _, Sha256};
-use svrkit_core::runtime::readiness::{ProbeSpec, ReadinessRegistrationError, ReadinessRegistry};
 #[cfg(feature = "s3")]
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
@@ -20,7 +17,7 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 
 use crate::key::{ObjectKey, Sha256Digest, content_addressed_key_for_digest};
-use crate::list::{ListObjectsOptions, ListObjectsPage};
+use crate::list::{ListCursorError, ListObjectsOptions, ListObjectsPage};
 use crate::range::{ByteRange, RangeError};
 use crate::sigv4::PresignError;
 
@@ -435,7 +432,7 @@ pub enum StorageError {
         actual: Sha256Digest,
     },
     #[error("invalid continuation cursor: {0}")]
-    InvalidCursor(&'static str),
+    InvalidCursor(#[from] ListCursorError),
     #[error("path security violation: {0}")]
     PathSecurity(&'static str),
     #[error("operation cancelled")]
@@ -629,7 +626,7 @@ pub trait ObjectStorage: Send + Sync {
         options: &'a ListObjectsOptions,
     ) -> impl Future<Output = Result<ListObjectsPage, StorageError>> + Send + 'a;
 
-    /// Performs a bounded readiness check suitable for [`ReadinessRegistry`].
+    /// Performs a bounded readiness check suitable for [`svrkit_core::runtime::ReadinessRegistry`].
     fn check_readiness<'a>(&'a self) -> impl Future<Output = Result<(), StorageError>> + Send + 'a;
 }
 
@@ -675,19 +672,4 @@ pub async fn get_content_addressed<S: ObjectStorage + ?Sized>(
 ) -> Result<ObjectData, StorageError> {
     let expected = key.content_addressed_digest()?;
     storage.get(key, Some(expected)).await
-}
-
-/// Registers an [`ObjectStorage`] backend's [`ObjectStorage::check_readiness`] probe with a
-/// [`svrkit_core::runtime::ReadinessRegistry`].
-///
-/// Works for concrete backends (`Arc<LocalFsStorage>`, `Arc<S3Storage>`, `Arc<ObjectStore>`).
-pub fn register_storage_readiness<S: ObjectStorage + ?Sized + 'static>(
-    registry: &ReadinessRegistry,
-    spec: ProbeSpec,
-    storage: Arc<S>,
-) -> Result<(), ReadinessRegistrationError> {
-    registry.register_probe(spec, move || {
-        let storage = Arc::clone(&storage);
-        async move { storage.check_readiness().await }
-    })
 }

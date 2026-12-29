@@ -20,6 +20,18 @@ pub const MAX_CONTINUATION_TOKEN_LEN: usize = 2_048;
 #[cfg(feature = "s3")]
 const MAX_S3_ERROR_CODE_LEN: usize = 64;
 
+/// Validation error returned when an object listing continuation cursor violates bounds or
+/// contains control characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ListCursorError {
+    /// Continuation token is empty or exceeds [`MAX_CONTINUATION_TOKEN_LEN`].
+    #[error("continuation token must be 1..={MAX_CONTINUATION_TOKEN_LEN} bytes")]
+    InvalidLength,
+    /// Continuation token contains ASCII control characters.
+    #[error("continuation token must not contain control characters")]
+    ControlCharacter,
+}
+
 /// Pure pagination parameters supplied to object prefix listing operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListObjectsOptions {
@@ -98,13 +110,13 @@ impl ListObjectsOptions {
 
     /// Validates that any supplied continuation token is non-empty, bounded, and free of control
     /// characters.
-    pub fn validate_cursor(&self) -> Result<(), &'static str> {
+    pub fn validate_cursor(&self) -> Result<(), ListCursorError> {
         if let Some(token) = &self.continuation_token {
             if token.is_empty() || token.len() > MAX_CONTINUATION_TOKEN_LEN {
-                return Err("continuation token must be 1..=2048 bytes");
+                return Err(ListCursorError::InvalidLength);
             }
             if token.bytes().any(|b| b < 0x20 || b == 0x7f) {
-                return Err("continuation token must not contain control characters");
+                return Err(ListCursorError::ControlCharacter);
             }
         }
         Ok(())

@@ -14,7 +14,7 @@ use tokio::net::TcpListener;
 
 use crate::storage::{
     ObjectStorage, PutOptions, StorageConcurrency, StorageError, get_content_addressed,
-    put_content_addressed, register_storage_readiness,
+    put_content_addressed,
 };
 use crate::{
     ByteRange, ListObjectsOptions, ObjectKey, RangeError, S3AddressingStyle, Sha256Digest,
@@ -608,14 +608,16 @@ async fn s3_strict_range_validation_and_negative_server_responses() {
         .expect("put");
 
     let ok = storage
-        .get_range(&key, ByteRange::new(2, 5).unwrap())
+        .get_range(&key, ByteRange::try_new(2, 5).unwrap())
         .await
         .expect("valid range");
     assert_eq!(ok.bytes, Bytes::from_static(b"2345"));
     assert_eq!(ok.total_len, 10);
 
     assert!(matches!(
-        storage.get_range(&key, ByteRange::new(0, 6).unwrap()).await,
+        storage
+            .get_range(&key, ByteRange::try_new(0, 6).unwrap())
+            .await,
         Err(StorageError::InvalidRange(
             RangeError::ExceedsMaxBytes { .. }
         ))
@@ -623,7 +625,7 @@ async fn s3_strict_range_validation_and_negative_server_responses() {
 
     assert!(matches!(
         storage
-            .get_range(&key, ByteRange::new(10, 12).unwrap())
+            .get_range(&key, ByteRange::try_new(10, 12).unwrap())
             .await,
         Err(StorageError::RangeOutOfBounds {
             start: 10,
@@ -634,7 +636,7 @@ async fn s3_strict_range_validation_and_negative_server_responses() {
 
     assert!(matches!(
         storage
-            .get_range(&key, ByteRange::new(8, 11).unwrap())
+            .get_range(&key, ByteRange::try_new(8, 11).unwrap())
             .await,
         Err(StorageError::RangeOutOfBounds {
             start: 8,
@@ -645,25 +647,33 @@ async fn s3_strict_range_validation_and_negative_server_responses() {
 
     *server.state.range_fault.lock().unwrap() = RangeFault::Return200FullBody;
     assert!(matches!(
-        storage.get_range(&key, ByteRange::new(2, 5).unwrap()).await,
+        storage
+            .get_range(&key, ByteRange::try_new(2, 5).unwrap())
+            .await,
         Err(StorageError::InvalidServerResponse(_))
     ));
 
     *server.state.range_fault.lock().unwrap() = RangeFault::WrongContentRange;
     assert!(matches!(
-        storage.get_range(&key, ByteRange::new(2, 5).unwrap()).await,
+        storage
+            .get_range(&key, ByteRange::try_new(2, 5).unwrap())
+            .await,
         Err(StorageError::InvalidServerResponse(_))
     ));
 
     *server.state.range_fault.lock().unwrap() = RangeFault::TruncatedBody;
     assert!(matches!(
-        storage.get_range(&key, ByteRange::new(2, 5).unwrap()).await,
+        storage
+            .get_range(&key, ByteRange::try_new(2, 5).unwrap())
+            .await,
         Err(StorageError::InvalidServerResponse(_))
     ));
 
     *server.state.range_fault.lock().unwrap() = RangeFault::ExtraBytesBody;
     assert!(matches!(
-        storage.get_range(&key, ByteRange::new(2, 5).unwrap()).await,
+        storage
+            .get_range(&key, ByteRange::try_new(2, 5).unwrap())
+            .await,
         Err(StorageError::InvalidServerResponse(_))
     ));
 
@@ -771,12 +781,15 @@ async fn s3_rejects_redirects_enforces_concurrency_and_integrates_readiness() {
         Duration::from_secs(5),
         Duration::from_secs(15),
     );
-    register_storage_readiness(
-        &registry,
-        ProbeSpec::critical("s3-storage", Duration::from_secs(2)),
-        Arc::clone(&storage),
-    )
-    .expect("register s3 readiness");
+    registry
+        .register_probe(
+            ProbeSpec::critical("s3-storage", Duration::from_secs(2)),
+            move || {
+                let storage = Arc::clone(&storage);
+                async move { storage.check_readiness().await }
+            },
+        )
+        .expect("register s3 readiness");
 
     let report_ok = registry.refresh_all().await;
     assert!(report_ok.public.ready);

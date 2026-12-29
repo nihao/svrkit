@@ -64,8 +64,8 @@ pub use key::{
     validate_safe_path_segment,
 };
 pub use list::{
-    DEFAULT_LIST_MAX_KEYS, DEFAULT_MAX_LIST_RESPONSE_BYTES, ListObjectsOptions, ListObjectsPage,
-    ListedObject, MAX_CONTINUATION_TOKEN_LEN, MAX_LIST_KEYS_PER_PAGE,
+    DEFAULT_LIST_MAX_KEYS, DEFAULT_MAX_LIST_RESPONSE_BYTES, ListCursorError, ListObjectsOptions,
+    ListObjectsPage, ListedObject, MAX_CONTINUATION_TOKEN_LEN, MAX_LIST_KEYS_PER_PAGE,
 };
 #[cfg(feature = "s3")]
 pub use list::{S3ListXmlError, extract_s3_xml_error_code, parse_s3_list_objects_v2_xml};
@@ -86,7 +86,6 @@ pub use storage::{
     DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, ObjectByteStream, ObjectData, ObjectMeta,
     ObjectStorage, PutOptions, RangeRead, StorageConcurrency, StorageError,
     byte_stream_from_chunks, get_content_addressed, put_content_addressed,
-    register_storage_readiness,
 };
 
 // Unified ObjectStore handle & configuration slice (`local-fs` or `s3`).
