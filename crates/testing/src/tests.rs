@@ -15,15 +15,16 @@ use svrkit_authn::{ExpiringClaims, SignedTokenCodec, SignedTokenError};
 use svrkit_core::runtime::clock::EpochClock;
 use svrkit_core::{ApplicationError, Clock as _, EpochMs, EpochSecs};
 use svrkit_web::extract::PreconditionHeaders;
-use svrkit_web::extract::{HEADER_IDEMPOTENCY_KEY, cookie_value, extract_optional_bearer_str};
 use svrkit_web::extract::{clear_host_cookie_header, set_host_cookie_header};
+use svrkit_web::extract::{cookie_value, extract_optional_bearer_str};
 use svrkit_web::layer::DEFAULT_CSRF_HEADER;
 use svrkit_web::layer::RequestContext;
+use svrkit_web::protocol::HEADER_IDEMPOTENCY_KEY;
 use svrkit_web::protocol::SseFrame;
 use svrkit_web::protocol::{HostCookieAttributes, ProblemPolicy};
 use svrkit_web::response::{
-    ApiError, ManualSseClock, ReplyWithEtag, SequencedSseHub, SseClock, SseConfig,
-    conditional_immutable_response, spawn_sequenced_sse_response, spawn_sse_response,
+    ApiError, Reply, SequencedSseHub, SseConfig, conditional_immutable_response,
+    spawn_sequenced_sse_response, spawn_sse_response,
 };
 use svrkit_web::routing::{HealthRoutes, health_router, liveness_router};
 use svrkit_web::routing::{HttpPolicyConfig, RouterPolicyExt as _};
@@ -339,32 +340,33 @@ async fn all_http_verbs_headers_etag_idempotency_and_conditional_requests() {
     let client = ctx.build_stateless_app(|_ctx, app| {
         app.route(
             "/items",
-            get(|| async { ReplyWithEtag::ok(json!({"list": true}), "\"rev-1\"") })
+            get(|| async { Reply::ok(json!({"list": true})).with_etag("\"rev-1\"") })
                 .post(|headers: HeaderMap, Json(body): Json<Value>| async move {
                     let replayed = headers
                         .get(HEADER_IDEMPOTENCY_KEY)
                         .and_then(|v| v.to_str().ok())
                         == Some("idem-replay");
-                    ReplyWithEtag::created(body, "\"rev-2\"")
+                    Reply::created(body)
+                        .with_etag("\"rev-2\"")
                         .with_location("/items/2")
                         .with_idempotency_replayed(replayed)
                 })
                 .put(
                     |pre: PreconditionHeaders, Json(body): Json<Value>| async move {
                         pre.require_if_match(Some("\"rev-2\""))?;
-                        Ok::<_, ApiError>(ReplyWithEtag::ok(
-                            json!({"method": "PUT", "body": body}),
-                            "\"rev-3\"",
-                        ))
+                        Ok::<_, ApiError>(
+                            Reply::ok(json!({"method": "PUT", "body": body}))
+                                .with_etag("\"rev-3\""),
+                        )
                     },
                 )
                 .patch(
                     |pre: PreconditionHeaders, Json(body): Json<Value>| async move {
                         pre.require_if_match(Some("\"rev-3\""))?;
-                        Ok::<_, ApiError>(ReplyWithEtag::ok(
-                            json!({"method": "PATCH", "body": body}),
-                            "\"rev-4\"",
-                        ))
+                        Ok::<_, ApiError>(
+                            Reply::ok(json!({"method": "PATCH", "body": body}))
+                                .with_etag("\"rev-4\""),
+                        )
                     },
                 )
                 .delete(|| async { (StatusCode::NO_CONTENT, ()) })
@@ -666,7 +668,9 @@ async fn csrf_explicit_header_and_custom_policy_strategy_work_without_auth_featu
     // 2. Custom policy strategy with custom header name, auto-attached cookie, and error path.
     let mut custom_cfg = TestCsrfConfig::custom(|c| {
         if c.is_empty() {
-            Err("empty cookie binding".to_owned())
+            Err(crate::TestCsrfError::DerivationFailed(
+                "empty cookie binding".to_owned(),
+            ))
         } else {
             Ok(format!("sig:{c}"))
         }
@@ -802,11 +806,10 @@ async fn csrf_auth_policy_strategy_and_cookie_jar_pass_csrf_origin_guard_end_to_
 async fn sse_multiline_parsing_streaming_limits_and_active_disconnect_cancellation() {
     let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel::<()>();
     let cancelled_slot = Arc::new(tokio::sync::Mutex::new(Some(cancelled_tx)));
-    let sse_clock = ManualSseClock::fixed_millis(1_760_000_000_000);
-    let sse_clock_for_route = sse_clock.clone();
 
     let ctx = TestContext::new(EpochMs::from_millis(1_760_000_000_000));
-    let client = ctx.build_stateless_app(|_ctx, app| {
+    let client = ctx.build_stateless_app(|ctx, app| {
+        let sse_clock_for_route = ctx.sse_clock();
         app.route(
             "/sse/finite",
             get(|| async {
@@ -833,7 +836,7 @@ async fn sse_multiline_parsing_streaming_limits_and_active_disconnect_cancellati
                     async move {
                         let mut cfg = SseConfig::new(4);
                         cfg.heartbeat = Some(Duration::from_secs(5));
-                        cfg.clock = SseClock::Manual(sse_clock);
+                        cfg.clock = sse_clock;
                         spawn_sse_response(cfg, move |tx, cancel| async move {
                             let _ = tx
                                 .send(SseFrame::event("tick", "alpha\nbeta").with_id("10"))
@@ -877,12 +880,12 @@ async fn sse_multiline_parsing_streaming_limits_and_active_disconnect_cancellati
         vec![SseFrame::event("tick", "alpha\nbeta").with_id("10")]
     );
 
-    // Trigger deterministic heartbeat and read as `SseItem::Comment`.
+    // Trigger deterministic heartbeat via TestContext's unified clock and read as `SseItem::Comment`.
     let wake = tokio::spawn({
-        let sse_clock = sse_clock.clone();
+        let mono = ctx.monotonic_clock().clone();
         async move {
             tokio::task::yield_now().await;
-            sse_clock.advance(Duration::from_secs(5));
+            mono.advance(Duration::from_secs(5));
         }
     });
     let hb = stream

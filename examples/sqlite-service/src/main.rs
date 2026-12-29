@@ -344,7 +344,7 @@ mod tests {
             .check_status(StatusCode::OK)?;
 
         let task_cmd = CreateTaskRequest {
-            title: "Ship v0.8.0".to_owned(),
+            title: "Ship v0.9.0".to_owned(),
             priority: 1,
         };
         client
@@ -365,7 +365,7 @@ mod tests {
         assert!(!r1.is_idempotency_replayed());
         assert_eq!(r1.correlation_id(), Some("corr-task-1"));
         let created1: CreateTaskResponse = r1.json()?;
-        assert_eq!(created1.title, "Ship v0.8.0");
+        assert_eq!(created1.title, "Ship v0.9.0");
 
         let r2 = client
             .post_json("/v1/tasks", &task_cmd)?

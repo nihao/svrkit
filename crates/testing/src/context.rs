@@ -9,12 +9,13 @@ use std::time::Duration;
 use axum::Router;
 use svrkit_core::runtime::clock::EpochClock;
 use svrkit_core::runtime::{
-    DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, Lifecycle, ReadinessRegistry,
-    ShutdownSignal,
+    DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, Lifecycle, ManualMonotonicClock,
+    ReadinessRegistry, ShutdownSignal,
 };
 use svrkit_core::{Clock as _, EpochMs, EpochSecs};
 use svrkit_web::layer::{HttpMetricsCollector, HttpMetricsSnapshot};
 use svrkit_web::layer::{RequestContextConfig, RequestContextHook};
+use svrkit_web::response::SseClock;
 use svrkit_web::routing::{HttpPolicyConfig, RouterPolicyExt as _};
 
 use crate::client::TestClient;
@@ -34,6 +35,7 @@ use crate::response::DEFAULT_MAX_RESPONSE_BYTES;
 #[derive(Debug)]
 pub struct TestContext {
     clock: EpochClock,
+    monotonic_clock: ManualMonotonicClock,
     lifecycle: Arc<Lifecycle>,
     shutdown: ShutdownSignal,
     readiness: ReadinessRegistry,
@@ -72,6 +74,7 @@ impl TestContext {
         );
         Self {
             clock,
+            monotonic_clock: ManualMonotonicClock::new(0),
             lifecycle,
             shutdown,
             readiness,
@@ -132,6 +135,19 @@ impl TestContext {
         &self.clock
     }
 
+    /// Returns a reference to the shared [`ManualMonotonicClock`] used by rate limiters and SSE
+    /// timers; advances automatically whenever [`Self::advance_clock`] is called.
+    #[must_use]
+    pub const fn monotonic_clock(&self) -> &ManualMonotonicClock {
+        &self.monotonic_clock
+    }
+
+    /// Returns an [`SseClock::Manual`] bound to this context's shared [`ManualMonotonicClock`].
+    #[must_use]
+    pub fn sse_clock(&self) -> SseClock {
+        SseClock::Manual(self.monotonic_clock.clone())
+    }
+
     /// Returns the current clock timestamp in milliseconds since UNIX epoch.
     #[must_use]
     pub fn now_ms(&self) -> EpochMs {
@@ -144,9 +160,11 @@ impl TestContext {
         self.clock.now_secs()
     }
 
-    /// Advances the shared fixed [`EpochClock`] by `delta`.
+    /// Advances both the shared fixed [`EpochClock`] and the shared [`ManualMonotonicClock`]
+    /// (waking any SSE/rate-limit waiters) by `delta`.
     pub fn advance_clock(&self, delta: Duration) {
         let _ = self.clock.advance(delta);
+        self.monotonic_clock.advance(delta);
     }
 
     /// Sets the shared fixed [`EpochClock`] to `at`.

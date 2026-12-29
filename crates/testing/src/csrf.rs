@@ -8,7 +8,7 @@ use svrkit_web::layer::DEFAULT_CSRF_HEADER;
 use svrkit_web::protocol::{CsrfPolicy, derive_csrf_token};
 
 /// Custom pure CSRF token derivation callback.
-pub type CustomCsrfDeriver = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+pub type CustomCsrfDeriver = Arc<dyn Fn(&str) -> Result<String, TestCsrfError> + Send + Sync>;
 
 /// Error returned when deriving a CSRF header value in [`TestCsrfConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -97,7 +97,7 @@ impl TestCsrfConfig {
     #[must_use]
     pub fn custom<F>(derive: F) -> Self
     where
-        F: Fn(&str) -> Result<String, String> + Send + Sync + 'static,
+        F: Fn(&str) -> Result<String, TestCsrfError> + Send + Sync + 'static,
     {
         Self {
             header_name: HeaderName::from_static(DEFAULT_CSRF_HEADER),
@@ -113,7 +113,7 @@ impl TestCsrfConfig {
             TestCsrfMode::ExplicitHeader => Ok(cookie.to_owned()),
             TestCsrfMode::Policy(policy) => derive_csrf_token(policy, cookie)
                 .map_err(|err| TestCsrfError::DerivationFailed(err.to_string())),
-            TestCsrfMode::Custom(func) => func(cookie).map_err(TestCsrfError::DerivationFailed),
+            TestCsrfMode::Custom(func) => func(cookie),
         }
     }
 }

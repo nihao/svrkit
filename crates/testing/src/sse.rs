@@ -26,6 +26,7 @@ impl From<SseDecodeError> for SseParseError {
 
 /// Bounds enforced when incrementally reading SSE frames or items from
 /// [`crate::TestStreamResponse`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SseReadLimits {
     /// Maximum number of frames/items to read before returning early (without waiting for EOF).
@@ -55,27 +56,6 @@ impl SseReadLimits {
             max_bytes,
             timeout,
         }
-    }
-
-    /// Overrides the maximum number of frames/items to read before returning.
-    #[must_use]
-    pub const fn with_max_frames(mut self, max_frames: usize) -> Self {
-        self.max_frames = max_frames;
-        self
-    }
-
-    /// Overrides the maximum raw bytes allowed during this read operation.
-    #[must_use]
-    pub const fn with_max_bytes(mut self, max_bytes: usize) -> Self {
-        self.max_bytes = max_bytes;
-        self
-    }
-
-    /// Overrides the timeout for this read operation.
-    #[must_use]
-    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
     }
 }
 

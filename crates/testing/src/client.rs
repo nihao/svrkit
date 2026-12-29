@@ -12,10 +12,10 @@ use serde::Serialize;
 use serde_json::Value;
 use svrkit_core::runtime::clock::EpochClock;
 use svrkit_core::{Clock as _, EpochMs};
-use svrkit_web::extract::{HEADER_CORRELATION_ID, HEADER_IDEMPOTENCY_KEY, HEADER_REQUEST_ID};
 use svrkit_web::layer::DEFAULT_CSRF_HEADER;
 use svrkit_web::layer::{HttpMetricsCollector, HttpMetricsSnapshot};
 use svrkit_web::protocol::{CsrfError, CsrfPolicy, derive_csrf_token};
+use svrkit_web::protocol::{HEADER_CORRELATION_ID, HEADER_IDEMPOTENCY_KEY, HEADER_REQUEST_ID};
 use tower::ServiceExt as _;
 
 use crate::cookies::CookieJar;
