@@ -1,5 +1,5 @@
 //! Zero-`Box::pin` (`pin_project_lite`) `Origin` allowlist and Double-Submit CSRF guard Tower
-//! layers backed by `svrkit-http`'s pure [`WebOrigin`] and constant-time [`CsrfPolicy`].
+//! layers backed by `protocol`'s pure [`WebOrigin`] and constant-time [`CsrfPolicy`].
 
 use std::borrow::Cow;
 use std::fmt;

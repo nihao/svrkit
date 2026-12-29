@@ -321,7 +321,7 @@ pub struct ProblemObservation {
     pub safe_diagnostic: Option<String>,
 }
 
-/// Response extension attached by fail-safe error responders (such as `svrkit-axum`'s `ApiError`)
+/// Response extension attached by fail-safe error responders (such as `response::ApiError`)
 /// enabling outer [`crate::RequestContextService`] to log `5xx` diagnostics once with redaction
 /// and re-render RFC 9457 Problem Details according to the configured [`ProblemPolicy`] and
 /// request `correlation_id`.

@@ -198,22 +198,22 @@ impl TestContext {
         self.metrics.snapshot()
     }
 
-    /// Builds an [`RequestContextConfig`] pre-wired with this context's shared [`EpochClock`] and
+    /// Builds a [`RequestContextConfig`] pre-wired with this context's shared [`EpochClock`] and
     /// [`HttpMetricsCollector`] hook.
     #[must_use]
-    pub fn observation_config(&self) -> RequestContextConfig {
+    pub fn request_context_config(&self) -> RequestContextConfig {
         let mut cfg = RequestContextConfig::new();
         cfg.clock = self.clock.clone();
         cfg.hook = Some(Arc::clone(&self.metrics) as Arc<dyn RequestContextHook>);
         cfg
     }
 
-    /// Builds an [`HttpPolicyConfig`] pre-configured with [`TestContext::observation_config`],
-    /// guaranteeing a single observation layer.
+    /// Builds an [`HttpPolicyConfig`] pre-configured with [`TestContext::request_context_config`],
+    /// guaranteeing a single request-context layer.
     #[must_use]
     pub fn http_policy(&self) -> HttpPolicyConfig {
         let mut policy = HttpPolicyConfig::default();
-        policy.request_context = Some(self.observation_config());
+        policy.request_context = Some(self.request_context_config());
         policy
     }
 
@@ -257,14 +257,14 @@ impl TestContext {
         self.client_for_router(router)
     }
 
-    /// Builds a raw [`Router`] receiving `(&self, observation_config)` and wraps it into a
-    /// [`TestClient`] without adding any extra observation middleware.
+    /// Builds a raw [`Router`] receiving `(&self, request_context_config)` and wraps it into a
+    /// [`TestClient`] without adding any extra request-context middleware.
     #[must_use]
     pub fn build_router<F>(&self, build: F) -> TestClient
     where
         F: FnOnce(&Self, RequestContextConfig) -> Router,
     {
-        let router = build(self, self.observation_config());
+        let router = build(self, self.request_context_config());
         self.client_for_router(router)
     }
 

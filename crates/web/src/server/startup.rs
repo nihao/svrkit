@@ -1,4 +1,4 @@
-//! Pre-allocated bootstrap [`StartupContext`] and application assembly output [`ServerParts`].
+//! Pre-allocated bootstrap [`RuntimeScope`] and application assembly output [`ServerParts`].
 
 use std::fmt;
 use std::future::Future;
@@ -13,23 +13,20 @@ use svrkit_core::runtime::{
 use crate::server::host::BoxError;
 use crate::server::shutdown::{ShutdownHook, box_shutdown_hook};
 
-/// Ergonomic alias for [`StartupContext`] used in [`crate::Server::run`] closures.
-pub type RuntimeScope = StartupContext;
-
 /// Lifecycle primitives pre-allocated by [`crate::Server`] before application construction,
 /// eliminating circular bootstrap dependencies between router state, readiness probes, and
 /// background workers.
-pub struct StartupContext {
+pub struct RuntimeScope {
     pub lifecycle: Arc<Lifecycle>,
     pub shutdown: ShutdownSignal,
     pub readiness: ReadinessRegistry,
     on_close_hooks: Arc<Mutex<Vec<ShutdownHook>>>,
 }
 
-impl fmt::Debug for StartupContext {
+impl fmt::Debug for RuntimeScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let on_close_len = self.on_close_hooks.lock().map_or(0, |hooks| hooks.len());
-        f.debug_struct("StartupContext")
+        f.debug_struct("RuntimeScope")
             .field("lifecycle", &self.lifecycle)
             .field("shutdown", &self.shutdown)
             .field("readiness", &self.readiness)
@@ -38,14 +35,14 @@ impl fmt::Debug for StartupContext {
     }
 }
 
-impl Default for StartupContext {
+impl Default for RuntimeScope {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl StartupContext {
-    /// Creates a [`StartupContext`] with default readiness intervals.
+impl RuntimeScope {
+    /// Creates a [`RuntimeScope`] with default readiness intervals.
     #[must_use]
     pub fn new() -> Self {
         Self::with_readiness_intervals(
@@ -54,7 +51,7 @@ impl StartupContext {
         )
     }
 
-    /// Creates a [`StartupContext`] with custom readiness intervals sharing the same
+    /// Creates a [`RuntimeScope`] with custom readiness intervals sharing the same
     /// [`ShutdownSignal`].
     #[must_use]
     pub fn with_readiness_intervals(refresh_interval: Duration, max_age: Duration) -> Self {
@@ -235,10 +232,10 @@ impl<E: 'static> ServerParts<E> {
     /// AFTER `supervisor.join_all()` completes (or aborts on cleanup timeout), inside the server's
     /// `close_timeout` budget.
     ///
-    /// Use this (or [`StartupContext::on_close`]) to close database pools (`pool.close().await`)
+    /// Use this (or [`RuntimeScope::on_close`]) to close database pools (`pool.close().await`)
     /// so background workers flushing final writes during Stage 3 never observe `PoolClosed`.
     /// `on_close` hooks run in deterministic LIFO order (`ServerParts` reverse ->
-    /// `StartupContext` reverse -> `Server` reverse).
+    /// `RuntimeScope` reverse -> `Server` reverse).
     #[must_use]
     pub fn with_on_close<F, Fut>(mut self, hook: F) -> Self
     where

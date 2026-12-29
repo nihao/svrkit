@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Reference single-node SQLite service built on the 0.8.0 four-crate svrkit foundation"
+description = "Reference single-node SQLite service built on the svrkit 0.9.0 four-crate foundation"
 
 [package.metadata.svrkit]
 role = "example"

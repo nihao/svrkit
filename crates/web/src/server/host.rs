@@ -20,7 +20,7 @@ use crate::server::shutdown::{
     GRACEFUL_SHUTDOWN_TIMEOUT, ProtocolLimits, ServeError, ShutdownHook, box_shutdown_hook,
     run_shutdown_hooks, serve_with_graceful_shutdown_and_before_drain,
 };
-use crate::server::startup::{ServerParts, StartupContext};
+use crate::server::startup::{RuntimeScope, ServerParts};
 
 /// Erased sendable error type used as the default error parameter for [`ServerError`] and
 /// [`ServerParts`].
@@ -172,7 +172,7 @@ impl Server {
     }
 
     /// Overrides the readiness probe refresh interval and staleness window propagated to
-    /// [`StartupContext::readiness`].
+    /// [`RuntimeScope::readiness`].
     #[must_use]
     pub const fn with_readiness_intervals(
         mut self,
@@ -271,7 +271,7 @@ impl Server {
 
     /// Appends a server-level Stage 4 `on_close` hook executed AFTER HTTP drain AND AFTER
     /// `supervisor.join_all()` finishes, in deterministic LIFO order (`ServerParts` reverse ->
-    /// `StartupContext` reverse -> `Server` reverse).
+    /// `RuntimeScope` reverse -> `Server` reverse).
     #[must_use]
     pub fn with_on_close<F, Fut>(mut self, hook: F) -> Self
     where
@@ -290,13 +290,13 @@ impl Server {
             .await
     }
 
-    /// Builds the application with a pre-created [`StartupContext`], installs OS signal listeners,
+    /// Builds the application with a pre-created [`RuntimeScope`], installs OS signal listeners,
     /// binds `self.bind`, primes and verifies registered critical readiness probes before
     /// accepting traffic, serves hardened HTTP/1.1 + HTTP/2 traffic, and cleanly drains supervised
     /// tasks on shutdown.
     pub async fn run<F, Fut, E>(self, build: F) -> Result<(), ServerError<E>>
     where
-        F: FnOnce(StartupContext) -> Fut,
+        F: FnOnce(RuntimeScope) -> Fut,
         Fut: Future<Output = Result<ServerParts<E>, E>>,
         E: Send + 'static,
     {
@@ -311,7 +311,7 @@ impl Server {
         build: F,
     ) -> Result<(), ServerError<E>>
     where
-        F: FnOnce(StartupContext) -> Fut,
+        F: FnOnce(RuntimeScope) -> Fut,
         Fut: Future<Output = Result<ServerParts<E>, E>>,
         S: Future<Output = ()> + Send + 'static,
         E: Send + 'static,
@@ -330,13 +330,13 @@ impl Server {
         build: F,
     ) -> Result<(), ServerError<E>>
     where
-        F: FnOnce(StartupContext) -> Fut,
+        F: FnOnce(RuntimeScope) -> Fut,
         Fut: Future<Output = Result<ServerParts<E>, E>>,
         S: Future<Output = ()> + Send + 'static,
         E: Send + 'static,
     {
         let local_addr = listener.local_addr()?;
-        let ctx = StartupContext::with_readiness_intervals(
+        let ctx = RuntimeScope::with_readiness_intervals(
             self.readiness_refresh_interval,
             self.readiness_max_age,
         );

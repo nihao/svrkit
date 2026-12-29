@@ -1,4 +1,4 @@
-//! Declarative, serde-deserializable [`ServerConfig`] slice for `svrkit-server`.
+//! Declarative, serde-deserializable [`ServerConfig`] slice for `svrkit-web`.
 
 use std::net::{AddrParseError, SocketAddr};
 use std::time::Duration;
@@ -10,7 +10,6 @@ use svrkit_core::config::{
 };
 use svrkit_core::runtime::TelemetryConfig;
 
-use crate::server::host::Server;
 use crate::server::shutdown::{GRACEFUL_SHUTDOWN_TIMEOUT, ProtocolLimits};
 
 pub use svrkit_core::config::RuntimeEnv;
@@ -284,11 +283,6 @@ impl ServerConfig {
             http2_initial_stream_window_size: self.http2_initial_stream_window_size(),
             http2_initial_connection_window_size: self.http2_initial_connection_window_size(),
         }
-    }
-
-    /// Builds a configured [`Server`] from this config slice.
-    pub fn into_server(&self) -> Result<Server, AddrParseError> {
-        Server::from_config(self)
     }
 }
 

@@ -1,4 +1,4 @@
-//! End-to-end HTTP contracts for `svrkit-axum` (extractors, ProblemPolicy re-rendering,
+//! End-to-end HTTP contracts for `svrkit-web` (extractors, ProblemPolicy re-rendering,
 //! preconditions, idempotency, CORS, rate-limiting, security headers, conditional ETag/attachment,
 //! SSE backpressure/cancellation, CSRF/Origin guards, and body-lifetime concurrency budgets).
 

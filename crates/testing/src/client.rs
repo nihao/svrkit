@@ -605,7 +605,7 @@ impl<'a> TestRequestBuilder<'a> {
         self.header(header_name, value)
     }
 
-    /// Derives and attaches `x-csrf-token` using `svrkit-axum`'s [`CsrfPolicy`] for
+    /// Derives and attaches `x-csrf-token` using `svrkit-web`'s [`CsrfPolicy`] for
     /// `session_cookie`.
     pub fn with_csrf_policy(
         self,

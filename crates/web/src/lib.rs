@@ -44,5 +44,5 @@ pub use routing::{
 };
 pub use server::{
     BoxError, GRACEFUL_SHUTDOWN_TIMEOUT, RuntimeScope, ServeError, Server, ServerConfig,
-    ServerError, ServerParts, StartupContext, serve_with_graceful_shutdown,
+    ServerError, ServerParts, serve_with_graceful_shutdown,
 };

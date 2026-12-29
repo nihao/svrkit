@@ -18,4 +18,4 @@ pub use config::{
 };
 pub use host::{BoxError, Server, ServerError};
 pub use shutdown::{GRACEFUL_SHUTDOWN_TIMEOUT, ServeError, serve_with_graceful_shutdown};
-pub use startup::{RuntimeScope, ServerParts, StartupContext};
+pub use startup::{RuntimeScope, ServerParts};

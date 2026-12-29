@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Reference single-node SQLite service built on the `svrkit` 0.8.0 four-crate foundation
+//! Reference single-node SQLite service built on the `svrkit` 0.9.0 four-crate foundation
 //! (`svrkit-core` + `svrkit-web` + `svrkit-db` + `svrkit-authn`).
 
 use std::net::SocketAddr;

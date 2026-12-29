@@ -200,7 +200,7 @@ impl ApiError {
         self
     }
 
-    /// Overrides the rendered HTTP [`StatusCode`] subject to `svrkit-http` fail-closed rules.
+    /// Overrides the rendered HTTP [`StatusCode`] subject to `protocol::problem` fail-closed rules.
     #[must_use]
     pub fn with_status(mut self, status: StatusCode) -> Self {
         self.0.render_options = self.0.render_options.with_status_override(status.as_u16());

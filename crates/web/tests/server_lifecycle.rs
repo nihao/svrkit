@@ -1083,7 +1083,7 @@ async fn http1_slowloris_incomplete_headers_times_out_within_configured_budget()
     let mut config = ServerConfig::new(addr.to_string());
     config.drain_timeout_ms = 2_000;
     config.http1_header_read_timeout_ms = 120;
-    let server = config.into_server().expect("server from config");
+    let server = Server::from_config(&config).expect("server from config");
 
     let server_task = tokio::spawn(async move {
         server
@@ -1279,5 +1279,5 @@ fn server_config_serde_and_getters_enforce_safe_bounds() {
         Some(Duration::from_secs(15))
     );
     assert_eq!(cfg.http2_keep_alive_timeout(), Duration::from_secs(4));
-    assert!(cfg.into_server().is_ok());
+    assert!(Server::from_config(&cfg).is_ok());
 }

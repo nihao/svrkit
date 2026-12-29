@@ -2,7 +2,7 @@
 //!
 //! Supports arbitrary multi-header signature schemes (such as HMAC-SHA256 `t=...,v1=...`,
 //! RSA/ECDSA payment gateway callbacks, etc.) through the synchronous [`WebhookVerifier`]
-//! contract without pulling heavy asymmetric crypto dependencies into `svrkit-http`.
+//! contract without pulling heavy asymmetric crypto dependencies into `svrkit-web::protocol`.
 
 use std::fmt::Write as _;
 
@@ -490,8 +490,8 @@ mod tests {
 
     #[test]
     fn hmac_verifier_validates_signature_rotation_replay_and_duplicate_headers() {
-        let primary = SecretString::from_str_value("whsec_primary_key");
-        let rotated = SecretString::from_str_value("whsec_old_key");
+        let primary = SecretString::new("whsec_primary_key");
+        let rotated = SecretString::new("whsec_old_key");
         let verifier = HmacSha256WebhookVerifier::new("demo-hook", primary)
             .with_rotation_secret(rotated.clone())
             .with_event_id_header("x-event-id")
@@ -556,9 +556,9 @@ mod tests {
 
     #[test]
     fn hmac_webhook_rejects_duplicate_timestamp_and_supports_multiple_v1_signatures() {
-        let primary = SecretString::from_str_value("whsec_primary_key");
-        let rotated = SecretString::from_str_value("whsec_new_key");
-        let other = SecretString::from_str_value("whsec_unrelated_key");
+        let primary = SecretString::new("whsec_primary_key");
+        let rotated = SecretString::new("whsec_new_key");
+        let other = SecretString::new("whsec_unrelated_key");
         let ts = EpochSecs::from_secs(1_700_000_000);
         let now = EpochMs::from_millis(1_700_000_010_000);
         let body = br#"{"event":"order.paid"}"#;

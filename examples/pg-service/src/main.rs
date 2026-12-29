@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Reference PostgreSQL service built on the `svrkit` 0.8.0 four-crate foundation
+//! Reference PostgreSQL service built on the `svrkit` 0.9.0 four-crate foundation
 //! (`svrkit-core` + `svrkit-web` + `svrkit-db` + `svrkit-authn`).
 //!
 //! Demonstrates One Canonical Way end-to-end:

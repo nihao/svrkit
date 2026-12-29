@@ -307,7 +307,7 @@ mod tests {
 
     #[tokio::test]
     async fn verified_webhook_accepts_valid_and_rejects_oversized_stale_or_unconfigured() {
-        let secret = SecretString::from_str_value("whsec_axum_test");
+        let secret = SecretString::new("whsec_axum_test");
         let verifier = Arc::new(
             HmacSha256WebhookVerifier::new("acme", secret.clone())
                 .with_event_id_header("x-event-id")
