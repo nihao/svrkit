@@ -45,6 +45,17 @@ impl PgPoolHandle {
         Self::connect_with_options(connect_options, config).await
     }
 
+    /// Connects a hardened PostgreSQL pool using `config.url`.
+    pub async fn connect_config(config: PgPoolConfig) -> Result<Self, PgError> {
+        let url = config
+            .url
+            .as_ref()
+            .map(|s| s.expose_secret().to_owned())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| PgError::InvalidConfig("PgPoolConfig.url is required".to_owned()))?;
+        Self::connect(&url, config).await
+    }
+
     /// Connects a hardened PostgreSQL pool using pre-parsed [`PgConnectOptions`].
     pub async fn connect_with_options(
         mut connect_options: PgConnectOptions,
@@ -65,7 +76,7 @@ impl PgPoolHandle {
         Ok(Self {
             pool,
             default_schema: config.default_schema.clone(),
-            search_path: config.session.search_path.clone(),
+            search_path: config.search_path.clone(),
             clock: config.clock.clone(),
             id_generator: Arc::new(OsIdGenerator::new()),
         })
@@ -207,7 +218,7 @@ impl PgPoolHandle {
 /// clamped timeouts) and **zero extra `after_release` network RTT** (local buffer trim only).
 pub fn build_pool_options(config: &PgPoolConfig) -> Result<PgPoolOptions, PgError> {
     config.validate()?;
-    let init_sql = config.session.build_init_sql();
+    let init_sql = config.build_session_init_sql();
 
     let opts = PgPoolOptions::new()
         .max_connections(config.max_connections)

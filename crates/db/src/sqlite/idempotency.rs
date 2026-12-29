@@ -123,12 +123,11 @@ pub async fn purge_expired_idempotency_receipts(
     Ok(res.rows_affected())
 }
 
-struct KeyedAttempt<'a, Cmd> {
+struct KeyedAttempt<'a> {
     principal_scope: &'a str,
     operation: &'a str,
     key: &'a str,
     request_sha256: &'a str,
-    legacy_fallback_command: Option<&'a Cmd>,
     now: EpochMs,
     expires_at: EpochMs,
 }
@@ -196,10 +195,6 @@ where
                         operation: request.operation,
                         key: key.as_str(),
                         request_sha256: owned_digest.as_str(),
-                        legacy_fallback_command: request
-                            .precomputed_digest
-                            .is_none()
-                            .then_some(request.command),
                         now,
                         expires_at,
                     };
@@ -248,13 +243,12 @@ where
     }
 }
 
-async fn execute_with_key<Cmd, T, E, F>(
+async fn execute_with_key<T, E, F>(
     tx: &mut SqliteTx<'_>,
-    params: &KeyedAttempt<'_, Cmd>,
+    params: &KeyedAttempt<'_>,
     work: &mut F,
 ) -> Result<IdempotentExecution<IdempotencyReceipt<T>>, E>
 where
-    Cmd: Serialize,
     T: Serialize + DeserializeOwned + Send,
     E: From<SqliteError>,
     F: for<'tx, 'c> AsyncFnMut(&'tx mut SqliteTx<'c>) -> Result<IdempotencyReceipt<T>, E>,
@@ -325,41 +319,22 @@ where
     )))
 }
 
-fn replay_existing<Cmd, T, E>(
-    params: &KeyedAttempt<'_, Cmd>,
+fn replay_existing<T, E>(
+    params: &KeyedAttempt<'_>,
     existing: RawStoredReceipt,
 ) -> Result<IdempotentExecution<IdempotencyReceipt<T>>, E>
 where
-    Cmd: Serialize,
     T: DeserializeOwned,
     E: From<SqliteError>,
 {
-    let legacy = if let Some(cmd) = params.legacy_fallback_command
-        && !svrkit_core::crypto::constant_time_eq(
-            existing.request_sha256.as_bytes(),
-            params.request_sha256.as_bytes(),
-        ) {
-        Some(
-            RequestDigest::from_legacy_json(cmd)
-                .map_err(SqliteError::Serialization)
-                .map_err(E::from)?,
-        )
-    } else {
-        None
-    };
-    project_replay::<T>(
-        params.operation,
-        params.request_sha256,
-        legacy.as_ref().map(RequestDigest::as_str),
-        existing,
-    )
-    .map_err(SqliteError::DataIntegrity)
-    .map_err(E::from)
+    project_replay::<T>(params.operation, params.request_sha256, existing)
+        .map_err(SqliteError::DataIntegrity)
+        .map_err(E::from)
 }
 
-async fn load_active_receipt<Cmd>(
+async fn load_active_receipt(
     conn: &mut SqliteConnection,
-    params: &KeyedAttempt<'_, Cmd>,
+    params: &KeyedAttempt<'_>,
 ) -> Result<Option<RawStoredReceipt>, SqliteError> {
     let row: Option<(String, i64, String)> = sqlx::query_as(
         "SELECT request_sha256, status_code, response_body \

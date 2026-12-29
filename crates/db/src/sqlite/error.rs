@@ -2,7 +2,7 @@
 //! [`classify_sqlite_error`].
 
 use svrkit_core::{
-    ApplicationError, CommitPhase, DataIntegrityError, IdempotencyScopeError,
+    ApplicationError, CommitPhase, DataIntegrityError, IdempotencyPrincipalError,
     MigrationVerificationError, RetryClass, SafeDiagnosticError, UnknownOutcomeError,
     classify_error_chain_in_phase, classify_io_error_in_phase, contains_corrupt_fact,
 };
@@ -65,8 +65,8 @@ pub enum SqliteError {
     Database(#[from] sqlx::Error),
 }
 
-impl From<IdempotencyScopeError> for SqliteError {
-    fn from(err: IdempotencyScopeError) -> Self {
+impl From<IdempotencyPrincipalError> for SqliteError {
+    fn from(err: IdempotencyPrincipalError) -> Self {
         Self::InvalidConfig(err.to_string())
     }
 }

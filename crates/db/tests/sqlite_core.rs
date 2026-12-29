@@ -605,7 +605,7 @@ async fn namespaced_migrations_upgrade_legacy_table_and_allow_orthogonal_version
 }
 
 #[tokio::test]
-async fn sqlite_idempotent_write_tx_canonicalizes_hashmap_and_accepts_legacy_digest()
+async fn sqlite_idempotent_write_tx_canonicalizes_hashmap_across_insertion_order()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::HashMap;
 
@@ -689,72 +689,20 @@ async fn sqlite_idempotent_write_tx_canonicalizes_hashmap_and_accepts_legacy_dig
         ))
     );
 
-    // Pre-0.9.0 legacy receipt stored with declaration-order `serde_json::to_vec` digest replays
-    // cleanly during the dual-accept rollout window.
-    #[derive(Serialize)]
-    struct LegacyNonAlphaCmd {
-        sku: String,
-        amount_cents: i64,
-    }
-    let legacy_cmd = LegacyNonAlphaCmd {
-        sku: "SKU-LEGACY".into(),
-        amount_cents: 900,
-    };
-    let legacy_digest = svrkit_core::RequestDigest::from_legacy_json(&legacy_cmd)?;
-    let canonical_digest = svrkit_core::RequestDigest::from_canonical_json(&legacy_cmd)?;
-    assert_ne!(legacy_digest, canonical_digest);
-
-    let key_legacy = IdempotencyPolicy::REQUIRED_160_SAFE.parse_key("idem-legacy-1")?;
-    let mut tx = pool.begin().await?;
-    sqlx::query(
-        "INSERT INTO idempotency_receipts \
-            (principal_scope, operation, idempotency_key, request_sha256, status_code, response_body, created_at_ms, expires_at_ms) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-    )
-    .bind("principal:user-canonical")
-    .bind("orders.create")
-    .bind(key_legacy.as_str())
-    .bind(legacy_digest.as_str())
-    .bind(201_i64)
-    .bind(r#"{"order_seq":42}"#)
-    .bind(clock.now_ms().as_millis())
-    .bind(clock.now_ms().as_millis() + 60_000)
-    .execute(tx.conn())
-    .await?;
-    tx.commit().await?;
-
-    let req_legacy = IdempotentTxRequest::new(
-        IdempotencyPrincipal::Authenticated(&p1),
-        "orders.create",
-        &legacy_cmd,
-    )
-    .with_idempotency_key(Some(&key_legacy));
-    let exec_legacy = idempotent_write_tx(&pool, &req_legacy, async |_tx| {
-        Ok::<_, SqliteError>(IdempotencyReceipt::with_code(
-            201,
-            OrderReceipt { order_seq: 100 },
-        ))
-    })
-    .await?;
-    assert_eq!(
-        exec_legacy,
-        IdempotentExecution::Replayed(IdempotencyReceipt::with_code(
-            201,
-            OrderReceipt { order_seq: 42 }
-        ))
-    );
-
-    // Different payload against the legacy stored receipt must still mismatch.
-    let different_cmd = LegacyNonAlphaCmd {
-        sku: "SKU-LEGACY".into(),
-        amount_cents: 901,
+    // Different payload under the same key must deterministically mismatch.
+    let mut tags_diff = HashMap::new();
+    tags_diff.insert("alpha".to_owned(), "2".to_owned());
+    let cmd_diff = TaggedOrderCmd {
+        sku: "SKU-HASH".to_owned(),
+        amount_cents: 500,
+        tags: tags_diff,
     };
     let req_diff = IdempotentTxRequest::new(
         IdempotencyPrincipal::Authenticated(&p1),
         "orders.create",
-        &different_cmd,
+        &cmd_diff,
     )
-    .with_idempotency_key(Some(&key_legacy));
+    .with_idempotency_key(Some(&key_map));
     let exec_diff = idempotent_write_tx(&pool, &req_diff, async |_tx| {
         Ok::<_, SqliteError>(IdempotencyReceipt::with_code(
             201,

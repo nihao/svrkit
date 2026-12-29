@@ -24,8 +24,8 @@ pub use audit::{
 };
 pub use config::{
     DEFAULT_IDLE_IN_TX_TIMEOUT, DEFAULT_LOCK_TIMEOUT, DEFAULT_POOL_ACQUIRE_TIMEOUT,
-    DEFAULT_POOL_IDLE_TIMEOUT, DEFAULT_POOL_MAX_LIFETIME, DEFAULT_STATEMENT_TIMEOUT,
-    PgDatabaseConfig, PgPoolConfig, PgSessionConfig, clamp_timeout_ms,
+    DEFAULT_POOL_IDLE_TIMEOUT, DEFAULT_POOL_MAX_LIFETIME, DEFAULT_STATEMENT_TIMEOUT, PgPoolConfig,
+    clamp_timeout_ms,
 };
 pub use error::{PgError, classify_pg_error, decode_checked_int, extract_sqlstate};
 pub use idempotency::{
