@@ -11,6 +11,5 @@ pub use binding::{
 pub use session::{
     AccessSessionRecord, ActiveAccessSession, PresentedRefreshCredential, RefreshDecision,
     RefreshRotationPolicy, RefreshSessionRecord, SessionPolicyError, SessionRejectReason,
-    decide_refresh_rotation, encode_refresh_token, evaluate_access_session, hash_opaque_token,
-    parse_refresh_token,
+    decide_refresh_rotation, encode_refresh_token, evaluate_access_session, parse_refresh_token,
 };

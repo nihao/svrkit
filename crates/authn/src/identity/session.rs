@@ -32,7 +32,7 @@ use svrkit_core::crypto::constant_time_eq;
 use thiserror::Error;
 use uuid::Uuid;
 
-pub use crate::credential::hash_opaque_token;
+use crate::credential::hash_opaque_token;
 
 /// Configuration error returned when constructing a [`RefreshRotationPolicy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
@@ -60,7 +60,10 @@ pub struct RefreshRotationPolicy {
 
 impl RefreshRotationPolicy {
     /// Constructs a validated rotation policy with strictly positive millisecond TTLs.
-    pub const fn new(access_ttl_ms: i64, refresh_ttl_ms: i64) -> Result<Self, SessionPolicyError> {
+    pub const fn try_new(
+        access_ttl_ms: i64,
+        refresh_ttl_ms: i64,
+    ) -> Result<Self, SessionPolicyError> {
         if access_ttl_ms <= 0 {
             return Err(SessionPolicyError::NonPositiveAccessTtl);
         }
@@ -738,7 +741,7 @@ mod tests {
     fn generation_counter_detects_replay_after_2_5_and_20_rotations()
     -> Result<(), Box<dyn std::error::Error>> {
         let fam = Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0002);
-        let policy = RefreshRotationPolicy::new(5_000, 60_000)?;
+        let policy = RefreshRotationPolicy::try_new(5_000, 60_000)?;
         let mut history = Vec::new();
 
         let tok0 = encode_refresh_token(fam, 0, "secret-0")?;
@@ -824,7 +827,7 @@ mod tests {
             replay_gen_ratio in 0_u64..1000_u64,
         ) {
             let fam = Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0099);
-            let policy = RefreshRotationPolicy::new(10_000, 120_000).map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let policy = RefreshRotationPolicy::try_new(10_000, 120_000).map_err(|e| TestCaseError::fail(e.to_string()))?;
 
             let mut history = Vec::new();
             let t0 = encode_refresh_token(fam, 0, "tok-0").map_err(|e| TestCaseError::fail(e.to_string()))?;
