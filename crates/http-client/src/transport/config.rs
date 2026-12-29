@@ -4,8 +4,11 @@ use std::fmt;
 use std::time::Duration;
 
 use crate::outbound::{OutboundUrlError, OutboundUrlPolicy};
+use crate::retry::classify_http_status_code;
 use svrkit_core::runtime::cancel::CancellationToken;
-use svrkit_core::{ApplicationError, ErrorKind, SecretString};
+use svrkit_core::{
+    ApplicationError, CommitPhase, ErrorKind, RetryClass, SafeDiagnosticError, SecretString,
+};
 
 use crate::url::HttpBaseUrlError;
 
@@ -155,6 +158,51 @@ impl TransportError {
     }
 }
 
+impl SafeDiagnosticError for TransportError {
+    fn retry_class(&self, phase: CommitPhase) -> RetryClass {
+        match self {
+            Self::FirstByteTimeout { .. }
+            | Self::ChunkIdleTimeout { .. }
+            | Self::TotalWallTimeout { .. } => match phase {
+                CommitPhase::BeforeCommit => RetryClass::Transient,
+                CommitPhase::DuringCommit => RetryClass::UnknownOutcome,
+            },
+            Self::Transport { kind } => match (phase, kind) {
+                (
+                    CommitPhase::DuringCommit,
+                    TransportFailureKind::Timeout
+                    | TransportFailureKind::Body
+                    | TransportFailureKind::Other,
+                ) => RetryClass::UnknownOutcome,
+                (
+                    _,
+                    TransportFailureKind::Connect
+                    | TransportFailureKind::Timeout
+                    | TransportFailureKind::Body,
+                ) => RetryClass::Transient,
+                _ => RetryClass::Permanent,
+            },
+            Self::HttpStatus { status } => match (phase, classify_http_status_code(*status)) {
+                (CommitPhase::DuringCommit, RetryClass::Transient)
+                    if matches!(*status, 408 | 502 | 504) =>
+                {
+                    RetryClass::UnknownOutcome
+                }
+                (_, class) => class,
+            },
+            Self::InvalidUrl(_)
+            | Self::OutboundPolicyDenied { .. }
+            | Self::TlsConfig
+            | Self::InvalidRequest { .. }
+            | Self::RequestSerialization
+            | Self::Cancelled
+            | Self::ResponseTooLarge { .. }
+            | Self::InvalidUtf8
+            | Self::ResponseDeserialization => RetryClass::Permanent,
+        }
+    }
+}
+
 impl From<TransportError> for ApplicationError {
     fn from(err: TransportError) -> Self {
         match &err {
@@ -204,7 +252,7 @@ impl From<TransportError> for ApplicationError {
             | TransportError::OutboundPolicyDenied { .. }
             | TransportError::TlsConfig
             | TransportError::InvalidRequest { .. }
-            | TransportError::RequestSerialization => Self::internal_with_source(err),
+            | TransportError::RequestSerialization => Self::internal_with_diagnostic(err),
         }
     }
 }

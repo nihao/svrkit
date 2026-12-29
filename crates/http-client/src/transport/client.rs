@@ -23,26 +23,25 @@ use super::config::{TransportError, TransportFailureKind};
 /// Cap on upfront `Vec` preallocation from an untrusted `Content-Length` header (`64 KiB`).
 const MAX_INITIAL_RESPONSE_PREALLOC: usize = 64 * 1024;
 
-/// Flat dual-class configuration for constructing a local-TLS `reqwest::Client`.
+/// Internal configuration for constructing a local-TLS `reqwest::Client`.
 ///
 /// Defaults to `no_proxy = true` and `max_redirects = 0`.
-#[non_exhaustive]
 #[derive(Clone, PartialEq, Eq)]
-pub struct HardenedClientConfig {
+pub(crate) struct HardenedClientConfig {
     /// Whether ambient system/environment HTTP proxy resolution is disabled (default: `true`).
-    pub no_proxy: bool,
+    pub(crate) no_proxy: bool,
     /// Optional TCP/TLS connect timeout on the underlying `reqwest::Client`.
-    pub connect_timeout: Option<Duration>,
+    pub(crate) connect_timeout: Option<Duration>,
     /// Optional end-to-end request timeout (headers + body) on the underlying `reqwest::Client`.
-    pub request_timeout: Option<Duration>,
+    pub(crate) request_timeout: Option<Duration>,
     /// Maximum number of HTTP redirects to follow (default: `0`, disabled).
-    pub max_redirects: usize,
+    pub(crate) max_redirects: usize,
     /// Restricts followed redirects to the original `(scheme, host, port)` origin.
-    pub same_origin_redirects_only: bool,
+    pub(crate) same_origin_redirects_only: bool,
     /// Optional [`OutboundUrlPolicy`] enforced on resolved DNS IPs and every redirect hop.
-    pub outbound_policy: Option<OutboundUrlPolicy>,
+    pub(crate) outbound_policy: Option<OutboundUrlPolicy>,
     /// Optional PEM-encoded custom root CA certificates trusted alongside `webpki-roots`.
-    pub root_ca_pems: Vec<Vec<u8>>,
+    pub(crate) root_ca_pems: Vec<Vec<u8>>,
 }
 
 impl fmt::Debug for HardenedClientConfig {
@@ -323,7 +322,7 @@ fn build_rustls_client_config(
 ///   are configured.
 /// - Disables automatic retries (`reqwest::retry::never()`).
 /// - Honors `no_proxy` (default `true`), `connect_timeout`, and `request_timeout`.
-pub fn build_hardened_reqwest_client(
+pub(crate) fn build_hardened_reqwest_client(
     config: &HardenedClientConfig,
 ) -> Result<reqwest::Client, TransportError> {
     build_hardened_reqwest_client_with_resolver(config, SystemDnsResolver)

@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use crate::outbound::{OutboundUrlError, OutboundUrlPolicy};
 use oauth2::{AsyncHttpClient, HttpRequest, HttpResponse};
-use svrkit_core::{ApplicationError, ErrorKind};
+use svrkit_core::{ApplicationError, CommitPhase, ErrorKind, RetryClass, SafeDiagnosticError};
 use url::Url;
 
 use crate::transport::TransportFailureKind;
@@ -121,6 +121,36 @@ pub enum OidcHttpError {
     Transport { kind: TransportFailureKind },
 }
 
+impl SafeDiagnosticError for OidcHttpError {
+    fn retry_class(&self, phase: CommitPhase) -> RetryClass {
+        match self {
+            Self::Timeout => match phase {
+                CommitPhase::BeforeCommit => RetryClass::Transient,
+                CommitPhase::DuringCommit => RetryClass::UnknownOutcome,
+            },
+            Self::Transport { kind } => match (phase, kind) {
+                (
+                    CommitPhase::DuringCommit,
+                    TransportFailureKind::Timeout
+                    | TransportFailureKind::Body
+                    | TransportFailureKind::Other,
+                ) => RetryClass::UnknownOutcome,
+                (
+                    _,
+                    TransportFailureKind::Connect
+                    | TransportFailureKind::Timeout
+                    | TransportFailureKind::Body,
+                ) => RetryClass::Transient,
+                _ => RetryClass::Permanent,
+            },
+            Self::InvalidConfig { .. }
+            | Self::TlsConfig
+            | Self::Boundary { .. }
+            | Self::ResponseTooLarge { .. } => RetryClass::Permanent,
+        }
+    }
+}
+
 impl From<OidcHttpError> for ApplicationError {
     fn from(err: OidcHttpError) -> Self {
         match &err {
@@ -138,7 +168,7 @@ impl From<OidcHttpError> for ApplicationError {
             .with_source(err),
             OidcHttpError::InvalidConfig { .. }
             | OidcHttpError::TlsConfig
-            | OidcHttpError::Boundary { .. } => Self::internal_with_source(err),
+            | OidcHttpError::Boundary { .. } => Self::internal_with_diagnostic(err),
         }
     }
 }

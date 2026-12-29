@@ -12,8 +12,8 @@ mod stream;
 mod tests;
 
 pub use client::{
-    BoundedReadError, HardenedClientConfig, PolicyDnsResolver, SystemDnsResolver,
-    build_hardened_reqwest_client, classify_reqwest_failure_kind, read_bounded_response_bytes,
+    BoundedReadError, PolicyDnsResolver, SystemDnsResolver, classify_reqwest_failure_kind,
+    read_bounded_response_bytes,
 };
 pub use config::{
     DEFAULT_CHUNK_IDLE_TIMEOUT, DEFAULT_FIRST_BYTE_TIMEOUT, DEFAULT_MAX_REDIRECTS,

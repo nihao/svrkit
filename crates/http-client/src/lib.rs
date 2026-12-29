@@ -50,9 +50,9 @@ pub use token_cache::{FetchedToken, SingleflightTokenCache};
 pub use transport::{
     BoundedReadError, DEFAULT_CHUNK_IDLE_TIMEOUT, DEFAULT_FIRST_BYTE_TIMEOUT,
     DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TOTAL_WALL_TIMEOUT,
-    ExchangeResponse, HardenedClientConfig, HttpClient, HttpClientConfig, OutboundBodyStream,
-    OutboundExchange, PolicyDnsResolver, RawHttpResponse, RequestOptions, StreamResponse,
-    SystemDnsResolver, TransportError, TransportFailureKind, build_hardened_reqwest_client,
-    classify_reqwest_failure_kind, read_bounded_response_bytes,
+    ExchangeResponse, HttpClient, HttpClientConfig, OutboundBodyStream, OutboundExchange,
+    PolicyDnsResolver, RawHttpResponse, RequestOptions, StreamResponse, SystemDnsResolver,
+    TransportError, TransportFailureKind, classify_reqwest_failure_kind,
+    read_bounded_response_bytes,
 };
 pub use url::{HttpBaseUrl, HttpBaseUrlError};
