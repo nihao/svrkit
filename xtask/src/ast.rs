@@ -1,6 +1,7 @@
 //! AST & layout audits:
 //! - `SK-AR-02` purity, core/DB protocol isolation, DDL allowlist, PG `<schema>.` hygiene
 //! - `SK-AR-07` product neutrality
+//! - Static redlines: forbid `tokio::task_local!`, `pub fn *_for_tests`, public `Result<_, String>` / `Result<_, &str>`, and cross-module `pub use crate::` duplicates
 //! - Dual-class `*Config` / `*Policy` encapsulation:
 //!   - `*Policy`: 100% private fields (Parse, don't validate)
 //!   - `*Config`: 100% `pub` fields + `#[non_exhaustive]` + `impl Default` + no `pub fn with_*`
@@ -573,27 +574,56 @@ impl<'ast> Visit<'ast> for FileAuditor<'_> {
         visit::visit_item_struct(self, item);
     }
 
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if matches!(item.vis, syn::Visibility::Public(_)) {
+            self.audit_public_sig(&item.sig, None);
+        }
+        visit::visit_item_fn(self, item);
+    }
+
+    fn visit_item_type(&mut self, item: &'ast syn::ItemType) {
+        if matches!(item.vis, syn::Visibility::Public(_)) {
+            self.audit_public_type_for_result_string(
+                &item.ty,
+                item.ident.span().start().line,
+                &format!("type `{}`", item.ident),
+            );
+        }
+        visit::visit_item_type(self, item);
+    }
+
+    fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
+        if matches!(item.vis, syn::Visibility::Public(_)) {
+            let trait_name = item.ident.to_string();
+            for trait_item in &item.items {
+                if let syn::TraitItem::Fn(func) = trait_item {
+                    self.audit_public_sig(&func.sig, Some(&trait_name));
+                }
+            }
+        }
+        visit::visit_item_trait(self, item);
+    }
+
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
         if item.trait_.is_none()
             && let Type::Path(tp) = item.self_ty.as_ref()
             && let Some(seg) = tp.path.segments.last()
         {
             let type_name = seg.ident.to_string();
-            if type_name.ends_with("Config") {
-                for impl_item in &item.items {
-                    if let syn::ImplItem::Fn(func) = impl_item
-                        && matches!(func.vis, syn::Visibility::Public(_))
-                    {
-                        let fn_name = func.sig.ident.to_string();
-                        if fn_name.starts_with("with_") {
-                            self.push_err(
-                                "Config-DualClass",
-                                func.sig.ident.span().start().line,
-                                format!(
-                                    "`{type_name}::{fn_name}` mechanical builder forbidden on pub-field `*Config` (mutate fields directly)"
-                                ),
-                            );
-                        }
+            for impl_item in &item.items {
+                if let syn::ImplItem::Fn(func) = impl_item
+                    && matches!(func.vis, syn::Visibility::Public(_))
+                {
+                    self.audit_public_sig(&func.sig, Some(&type_name));
+                    let fn_name = func.sig.ident.to_string();
+                    if type_name.ends_with("Config") && fn_name.starts_with("with_") {
+                        self.push_err(
+                            "Config-DualClass",
+                            func.sig.ident.span().start().line,
+                            format!(
+                                "`{type_name}::{fn_name}` mechanical builder forbidden on pub-field `*Config` (mutate fields directly)"
+                            ),
+                        );
                     }
                 }
             }
@@ -631,7 +661,19 @@ impl<'ast> Visit<'ast> for FileAuditor<'_> {
         let mut paths = Vec::new();
         flatten_use_tree(&item_use.tree, Vec::new(), &mut paths);
         let line = item_use.use_token.span.start().line;
+        let is_pub = matches!(item_use.vis, syn::Visibility::Public(_));
+        let is_root_lib = self.rel_path.file_name().and_then(|n| n.to_str()) == Some("lib.rs");
         for segs in paths {
+            if is_pub && !is_root_lib && segs.first().map(String::as_str) == Some("crate") {
+                self.push_err(
+                    "Single-Import-Path",
+                    line,
+                    format!(
+                        "cross-module `pub use {}` creates duplicate public import path",
+                        segs.join("::")
+                    ),
+                );
+            }
             self.check_path(&segs, line);
         }
         visit::visit_item_use(self, item_use);
@@ -645,6 +687,23 @@ impl<'ast> Visit<'ast> for FileAuditor<'_> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if mac
+            .path
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "task_local")
+        {
+            let line = mac
+                .path
+                .segments
+                .first()
+                .map_or(1, |s| s.ident.span().start().line);
+            self.push_err(
+                "No-TaskLocal",
+                line,
+                "`task_local!` is forbidden across svrkit",
+            );
+        }
         self.scan_macro_tokens(mac.tokens.clone());
         visit::visit_macro(self, mac);
     }
@@ -654,6 +713,134 @@ impl FileAuditor<'_> {
     fn push_err(&mut self, tag: &str, line: usize, detail: impl std::fmt::Display) {
         let p = self.rel_path.display();
         self.errors.push(format!("{tag}: {p}:{line} {detail}"));
+    }
+
+    fn audit_public_sig(&mut self, sig: &syn::Signature, owner: Option<&str>) {
+        let fn_name = sig.ident.to_string();
+        let line = sig.ident.span().start().line;
+        let label = match owner {
+            Some(ty) => format!("`{ty}::{fn_name}`"),
+            None => format!("`{fn_name}`"),
+        };
+        if fn_name.ends_with("_for_tests") {
+            self.push_err(
+                "No-Test-Backdoor",
+                line,
+                format!("public test backdoor {label} is forbidden"),
+            );
+        }
+        if let syn::ReturnType::Type(_, ret_ty) = &sig.output {
+            self.audit_public_type_for_result_string(ret_ty, line, &label);
+        }
+        for input in &sig.inputs {
+            if let syn::FnArg::Typed(pat_ty) = input {
+                self.audit_public_type_for_result_string(&pat_ty.ty, line, &label);
+            }
+        }
+        for param in &sig.generics.params {
+            if let syn::GenericParam::Type(tp) = param {
+                for bound in &tp.bounds {
+                    self.audit_type_param_bound_for_result_string(bound, line, &label);
+                }
+            }
+        }
+        if let Some(where_clause) = &sig.generics.where_clause {
+            for pred in &where_clause.predicates {
+                if let syn::WherePredicate::Type(pt) = pred {
+                    for bound in &pt.bounds {
+                        self.audit_type_param_bound_for_result_string(bound, line, &label);
+                    }
+                }
+            }
+        }
+    }
+
+    fn audit_type_param_bound_for_result_string(
+        &mut self,
+        bound: &syn::TypeParamBound,
+        line: usize,
+        label: &str,
+    ) {
+        if let syn::TypeParamBound::Trait(tb) = bound {
+            self.audit_path_for_result_string(&tb.path, line, label);
+        }
+    }
+
+    fn audit_public_type_for_result_string(&mut self, ty: &Type, line: usize, label: &str) {
+        match ty {
+            Type::Path(tp) => self.audit_path_for_result_string(&tp.path, line, label),
+            Type::Reference(tr) => self.audit_public_type_for_result_string(&tr.elem, line, label),
+            Type::Tuple(tt) => {
+                for elem in &tt.elems {
+                    self.audit_public_type_for_result_string(elem, line, label);
+                }
+            }
+            Type::Slice(ts) => self.audit_public_type_for_result_string(&ts.elem, line, label),
+            Type::Array(ta) => self.audit_public_type_for_result_string(&ta.elem, line, label),
+            Type::Group(tg) => self.audit_public_type_for_result_string(&tg.elem, line, label),
+            Type::Paren(tp) => self.audit_public_type_for_result_string(&tp.elem, line, label),
+            Type::ImplTrait(it) => {
+                for bound in &it.bounds {
+                    self.audit_type_param_bound_for_result_string(bound, line, label);
+                }
+            }
+            Type::TraitObject(to) => {
+                for bound in &to.bounds {
+                    self.audit_type_param_bound_for_result_string(bound, line, label);
+                }
+            }
+            Type::BareFn(bf) => {
+                if let syn::ReturnType::Type(_, ret_ty) = &bf.output {
+                    self.audit_public_type_for_result_string(ret_ty, line, label);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn audit_path_for_result_string(&mut self, path: &SynPath, line: usize, label: &str) {
+        for seg in &path.segments {
+            match &seg.arguments {
+                syn::PathArguments::AngleBracketed(ab) => {
+                    if seg.ident == "Result" {
+                        let type_args: Vec<&Type> = ab
+                            .args
+                            .iter()
+                            .filter_map(|arg| match arg {
+                                syn::GenericArgument::Type(t) => Some(t),
+                                _ => None,
+                            })
+                            .collect();
+                        if let Some(err_ty) = type_args.get(1)
+                            && is_bare_string_error_type(err_ty)
+                        {
+                            self.push_err(
+                                "No-Result-String",
+                                line,
+                                format!("public API {label} exposes bare string error `Result<_, String/&str>`"),
+                            );
+                        }
+                    }
+                    for arg in &ab.args {
+                        match arg {
+                            syn::GenericArgument::Type(t) => {
+                                self.audit_public_type_for_result_string(t, line, label);
+                            }
+                            syn::GenericArgument::AssocType(at) => {
+                                self.audit_public_type_for_result_string(&at.ty, line, label);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                syn::PathArguments::Parenthesized(pa) => {
+                    if let syn::ReturnType::Type(_, ret_ty) = &pa.output {
+                        self.audit_public_type_for_result_string(ret_ty, line, label);
+                    }
+                }
+                syn::PathArguments::None => {}
+            }
+        }
     }
 
     fn audit_str_lit(&mut self, val: &str, line: usize) {
@@ -683,6 +870,13 @@ impl FileAuditor<'_> {
     fn check_path(&mut self, segs: &[String], line: usize) {
         let first = segs.first().map(String::as_str).unwrap_or("");
         let second = segs.get(1).map(String::as_str).unwrap_or("");
+        if first == "tokio" && second == "task_local" {
+            self.push_err(
+                "No-TaskLocal",
+                line,
+                "`tokio::task_local!` is forbidden across svrkit",
+            );
+        }
         if self.is_pure {
             if PURE_CRATES.contains(&first) {
                 self.push_err("SK-AR-02", line, format!("pure file uses `{first}`"));
@@ -809,6 +1003,28 @@ impl FileAuditor<'_> {
                 _ => {}
             }
         }
+    }
+}
+
+fn is_bare_string_error_type(ty: &Type) -> bool {
+    match ty {
+        Type::Path(tp) => tp
+            .path
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "String" && seg.arguments.is_empty()),
+        Type::Reference(tr) => matches!(
+            tr.elem.as_ref(),
+            Type::Path(tp)
+                if tp
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|seg| seg.ident == "str" && seg.arguments.is_empty())
+        ),
+        Type::Group(tg) => is_bare_string_error_type(&tg.elem),
+        Type::Paren(tp) => is_bare_string_error_type(&tp.elem),
+        _ => false,
     }
 }
 
