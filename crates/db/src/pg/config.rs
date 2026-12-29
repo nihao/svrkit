@@ -1,4 +1,4 @@
-//! Hardened PostgreSQL pool and session configuration (100% private fields + builders).
+//! Hardened PostgreSQL pool and session configuration (flat dual-class `*Config` option bags).
 
 use std::fmt;
 use std::time::Duration;
@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use svrkit_core::SecretString;
 use svrkit_core::config::{
-    ConfigIssues, require_non_empty, require_positive_u32, require_positive_u64,
+    ConfigIssues, ValidateConfig, require_non_empty, require_positive_u32, require_positive_u64,
 };
 use svrkit_core::runtime::EpochClock;
 
@@ -376,6 +376,12 @@ impl PgDatabaseConfig {
     }
 }
 
+impl ValidateConfig for PgDatabaseConfig {
+    fn validate(&self, issues: &mut ConfigIssues) {
+        Self::validate(self, issues);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +407,7 @@ mod tests {
         let mut issues = ConfigIssues::new();
         cfg.validate(&mut issues);
         assert!(issues.is_empty());
+        assert!(ValidateConfig::validate_all(&cfg).is_ok());
         Ok(())
     }
 }
