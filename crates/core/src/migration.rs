@@ -80,8 +80,7 @@ impl NamespacedMigration {
         &self.checksum_sha256
     }
 
-    #[must_use]
-    pub fn to_record(&self) -> MigrationRecord {
+    pub(crate) fn to_record(&self) -> MigrationRecord {
         MigrationRecord {
             version: self.version,
             name: self.description.clone(),
@@ -173,18 +172,18 @@ pub fn migration_checksum_sha256(sql: &str) -> String {
     }
 }
 
-/// Expected schema migration descriptor declared by the application or crate.
+/// Internal single-track schema migration descriptor used by [`verify_namespaced_migrations`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MigrationRecord {
+pub(crate) struct MigrationRecord {
     pub version: i64,
     pub name: String,
     pub checksum_sha256: String,
 }
 
+#[cfg(test)]
 impl MigrationRecord {
-    /// Constructs a [`MigrationRecord`] computing [`migration_checksum_sha256`] from `sql`.
     #[must_use]
-    pub fn from_sql(version: i64, name: impl Into<String>, sql: &str) -> Self {
+    pub(crate) fn from_sql(version: i64, name: impl Into<String>, sql: &str) -> Self {
         Self {
             version,
             name: name.into(),
@@ -193,9 +192,9 @@ impl MigrationRecord {
     }
 }
 
-/// Historical migration row previously recorded in `_schema_migrations`.
+/// Internal single-track applied migration row used by [`verify_namespaced_migrations`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppliedMigrationRecord {
+pub(crate) struct AppliedMigrationRecord {
     pub version: i64,
     pub name: String,
     pub checksum_sha256: String,
@@ -235,9 +234,9 @@ pub enum MigrationVerificationError {
     },
 }
 
-/// Verifies `applied` migration history against strictly ascending `expected` migrations and
-/// returns the ordered list of pending [`MigrationRecord`]s yet to be applied.
-pub fn verify_applied_migrations(
+/// Verifies single-track `applied` migration history against strictly ascending `expected`
+/// migrations and returns the ordered list of pending [`MigrationRecord`]s yet to be applied.
+pub(crate) fn verify_applied_migrations(
     expected: &[MigrationRecord],
     applied: &[AppliedMigrationRecord],
 ) -> Result<Vec<MigrationRecord>, MigrationVerificationError> {

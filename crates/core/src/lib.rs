@@ -59,9 +59,9 @@ pub use idempotency::{
     evaluate_idempotency_replay_with_legacy,
 };
 pub use migration::{
-    AppliedMigrationRecord, AppliedNamespacedMigration, DEFAULT_MIGRATION_NAMESPACE,
-    MigrationRecord, MigrationReport, MigrationVerificationError, NamespacedMigration,
-    migration_checksum_sha256, verify_applied_migrations, verify_namespaced_migrations,
+    AppliedNamespacedMigration, DEFAULT_MIGRATION_NAMESPACE, MigrationReport,
+    MigrationVerificationError, NamespacedMigration, migration_checksum_sha256,
+    verify_namespaced_migrations,
 };
 pub use pagination::{
     CursorError, CursorPage, NumberedPage, PageLimit, PageLimitError, decode_bounded_json_cursor,
