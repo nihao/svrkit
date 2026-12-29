@@ -86,12 +86,6 @@ impl SecretString {
     /// Constructs a redacted [`SecretString`] from any string-like value.
     #[must_use]
     pub fn new(value: impl Into<String>) -> Self {
-        Self::from_str_value(value)
-    }
-
-    /// Constructs a redacted [`SecretString`] from any string-like value.
-    #[must_use]
-    pub fn from_str_value(value: impl Into<String>) -> Self {
         Self(SecretBox::new(value.into().into_boxed_str()))
     }
 
@@ -107,12 +101,6 @@ impl SecretString {
     #[must_use]
     pub fn expose_secret(&self) -> &str {
         self.0.expose_secret()
-    }
-
-    /// Alias for [`Self::expose_secret`].
-    #[must_use]
-    pub fn expose(&self) -> &str {
-        self.expose_secret()
     }
 }
 
@@ -296,7 +284,7 @@ mod tests {
             "trimmed"
         );
 
-        let cfg_secret = SecretString::from_str_value("top-secret-token");
+        let cfg_secret = SecretString::new("top-secret-token");
         let secrecy_str: secrecy::SecretString = cfg_secret.clone().into();
         assert_eq!(secrecy_str.expose_secret(), "top-secret-token");
 

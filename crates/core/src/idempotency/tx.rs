@@ -40,7 +40,7 @@ impl RequestDigest {
         canonical_serialize_sha256(command).map(Self)
     }
 
-    /// Computes the pre-0.8.2 non-canonical JSON SHA-256 digest (`serde_json` declaration order)
+    /// Computes the pre-0.9.0 non-canonical JSON SHA-256 digest (`serde_json` declaration order)
     /// for dual-accept replay compatibility during one receipt TTL rollout window.
     pub fn from_legacy_json<T: Serialize>(command: &T) -> Result<Self, serde_json::Error> {
         compute_legacy_payload_sha256(command).map(Self)
@@ -295,7 +295,7 @@ mod tests {
         let d_alpha = RequestDigest::from_canonical_json(&alpha).unwrap();
         assert_eq!(d_non_alpha, d_alpha);
 
-        // Pre-0.8.2 legacy digest preserves declaration order (`sku` before `qty`), so it differs
+        // Pre-0.9.0 legacy digest preserves declaration order (`sku` before `qty`), so it differs
         // from the canonical digest for non-alphabetical structs.
         let legacy = RequestDigest::from_legacy_json(&non_alpha).unwrap();
         assert_ne!(legacy, d_non_alpha);

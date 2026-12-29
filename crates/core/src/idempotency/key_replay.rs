@@ -605,12 +605,12 @@ pub fn compute_payload_sha256_bytes<P: Serialize>(
     canonical_serialize_sha256_bytes(payload)
 }
 
-/// Computes the pre-0.8.2 non-canonical JSON SHA-256 hex digest (`serde_json` declaration order)
+/// Computes the pre-0.9.0 non-canonical JSON SHA-256 hex digest (`serde_json` declaration order)
 /// by streaming directly into SHA-256 without intermediate buffer allocation.
 ///
-/// Intended solely for the dual-accept compatibility window during a 0.8.2 rollout (one receipt
-/// TTL cycle) so in-flight retries against receipts persisted before 0.8.2 continue to replay
-/// cleanly. New writes must always persist [`compute_payload_sha256`].
+/// Intended solely for the dual-accept compatibility window during a 0.8 -> 0.9 rollout (one
+/// receipt TTL cycle) so in-flight retries against receipts persisted before 0.9.0 continue to
+/// replay cleanly. New writes must always persist [`compute_payload_sha256`].
 pub fn compute_legacy_payload_sha256<P: Serialize>(
     payload: &P,
 ) -> Result<String, serde_json::Error> {
@@ -619,11 +619,11 @@ pub fn compute_legacy_payload_sha256<P: Serialize>(
     Ok(writer.finalize_hex())
 }
 
-/// Computes the pre-0.8.2 non-canonical raw 32-byte JSON SHA-256 digest (`serde_json` declaration
+/// Computes the pre-0.9.0 non-canonical raw 32-byte JSON SHA-256 digest (`serde_json` declaration
 /// order) by streaming directly into SHA-256 without intermediate buffer allocation.
 ///
-/// Intended solely for the dual-accept compatibility window during a 0.8.2 rollout (one receipt
-/// TTL cycle). New writes must always persist [`compute_payload_sha256_bytes`].
+/// Intended solely for the dual-accept compatibility window during a 0.8 -> 0.9 rollout (one
+/// receipt TTL cycle). New writes must always persist [`compute_payload_sha256_bytes`].
 pub fn compute_legacy_payload_sha256_bytes<P: Serialize>(
     payload: &P,
 ) -> Result<[u8; 32], serde_json::Error> {
@@ -673,7 +673,7 @@ pub fn evaluate_idempotency_replay<T: DeserializeOwned>(
 }
 
 /// Evaluates an optional stored idempotency record against `(operation, request_digest)` while
-/// optionally accepting a pre-0.8.2 `legacy_request_digest` during a rollout TTL window.
+/// optionally accepting a pre-0.9.0 `legacy_request_digest` during a rollout TTL window.
 ///
 /// All fail-closed corruption checks (blank stored fields, invalid stored JSON) remain identical
 /// to [`evaluate_idempotency_replay`].
@@ -744,7 +744,7 @@ pub fn evaluate_digest_binding(
     )
 }
 
-/// Validates a binary 32-byte digest + operation binding while optionally accepting a pre-0.8.2
+/// Validates a binary 32-byte digest + operation binding while optionally accepting a pre-0.9.0
 /// `legacy_request_digest` during a rollout TTL window.
 pub fn evaluate_digest_binding_with_legacy(
     operation: &str,
