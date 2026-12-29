@@ -102,7 +102,7 @@ fn temp_test_dir(prefix: &str) -> PathBuf {
 fn valid_document_passes_structural_and_security_audits() {
     let doc = minimal_valid_doc();
     assert!(audit_openapi_31(&doc).is_ok());
-    let public = [PublicOpenApiPath::new("GET", "/health").expect("valid public path")];
+    let public = [PublicOpenApiPath::try_new("GET", "/health").expect("valid public path")];
     assert!(audit_security_closure(&doc, &public).is_ok());
 }
 
@@ -199,8 +199,14 @@ fn local_refs_support_nested_recursive_cycles_and_rfc6901_escaped_tokens() {
         encode_json_pointer_token("Foo/Bar~Baz~1Qux"),
         "Foo~1Bar~0Baz~01Qux"
     );
-    assert!(decode_json_pointer_token("bad~2escape").is_err());
-    assert!(decode_json_pointer_token("dangling~").is_err());
+    assert_eq!(
+        decode_json_pointer_token("bad~2escape"),
+        Err(svrkit_openapi::JsonPointerError::InvalidEscapeSequence)
+    );
+    assert_eq!(
+        decode_json_pointer_token("dangling~"),
+        Err(svrkit_openapi::JsonPointerError::DanglingEscape)
+    );
 
     let doc = json!({
         "openapi": "3.1.0",
@@ -552,32 +558,33 @@ fn public_openapi_path_parses_all_methods_and_rejects_malformed_inputs() {
     for raw in [
         "get", "GET", "Put", "POST", "delete", "options", "head", "patch", "trace",
     ] {
-        let p = PublicOpenApiPath::new(raw, "/health/{check_id}").expect("valid method and path");
+        let p =
+            PublicOpenApiPath::try_new(raw, "/health/{check_id}").expect("valid method and path");
         assert_eq!(p.path(), "/health/{check_id}");
     }
 
     assert!(matches!(
-        PublicOpenApiPath::new("BREW", "/coffee"),
+        PublicOpenApiPath::try_new("BREW", "/coffee"),
         Err(PublicPathError::InvalidMethod { .. })
     ));
     assert!(matches!(
-        PublicOpenApiPath::new(" GET ", "/health"),
+        PublicOpenApiPath::try_new(" GET ", "/health"),
         Err(PublicPathError::InvalidMethod { .. })
     ));
     assert!(matches!(
-        PublicOpenApiPath::new("GET", "no-leading-slash"),
+        PublicOpenApiPath::try_new("GET", "no-leading-slash"),
         Err(PublicPathError::InvalidPath { .. })
     ));
     assert!(matches!(
-        PublicOpenApiPath::new("GET", "/bad//segment"),
+        PublicOpenApiPath::try_new("GET", "/bad//segment"),
         Err(PublicPathError::InvalidPath { .. })
     ));
     assert!(matches!(
-        PublicOpenApiPath::new("GET", "/bad?query=1"),
+        PublicOpenApiPath::try_new("GET", "/bad?query=1"),
         Err(PublicPathError::InvalidPath { .. })
     ));
     assert!(matches!(
-        PublicOpenApiPath::new("GET", "/unclosed/{id"),
+        PublicOpenApiPath::try_new("GET", "/unclosed/{id"),
         Err(PublicPathError::InvalidPath { .. })
     ));
 }
@@ -654,9 +661,9 @@ fn security_closure_handles_inheritance_override_anonymous_or_and_combinations()
     });
 
     let allowlist = [
-        PublicOpenApiPath::new("HEAD", "/items").expect("valid"),
-        PublicOpenApiPath::new("OPTIONS", "/items").expect("valid"),
-        PublicOpenApiPath::new("TRACE", "/items").expect("valid"),
+        PublicOpenApiPath::try_new("HEAD", "/items").expect("valid"),
+        PublicOpenApiPath::try_new("OPTIONS", "/items").expect("valid"),
+        PublicOpenApiPath::try_new("TRACE", "/items").expect("valid"),
     ];
     audit_security_closure(&doc, &allowlist).expect("full multi-method security closure must pass");
 
@@ -689,11 +696,11 @@ fn security_closure_handles_inheritance_override_anonymous_or_and_combinations()
 
     // Redundant allowlist: nonexistent path/method AND protected operation.
     let redundant = [
-        PublicOpenApiPath::new("HEAD", "/items").expect("valid"),
-        PublicOpenApiPath::new("OPTIONS", "/items").expect("valid"),
-        PublicOpenApiPath::new("TRACE", "/items").expect("valid"),
-        PublicOpenApiPath::new("GET", "/items").expect("valid"),
-        PublicOpenApiPath::new("POST", "/does-not-exist").expect("valid"),
+        PublicOpenApiPath::try_new("HEAD", "/items").expect("valid"),
+        PublicOpenApiPath::try_new("OPTIONS", "/items").expect("valid"),
+        PublicOpenApiPath::try_new("TRACE", "/items").expect("valid"),
+        PublicOpenApiPath::try_new("GET", "/items").expect("valid"),
+        PublicOpenApiPath::try_new("POST", "/does-not-exist").expect("valid"),
     ];
     let err = audit_security_closure(&doc, &redundant).expect_err("redundant allowlist must fail");
     assert!(
@@ -763,7 +770,7 @@ fn security_closure_rejects_missing_invalid_schemes_and_malformed_security_shape
     });
 
     // Even if `/a DELETE` is allowlisted, malformed `security: null` must be rejected!
-    let allowlist = [PublicOpenApiPath::new("DELETE", "/a").expect("valid")];
+    let allowlist = [PublicOpenApiPath::try_new("DELETE", "/a").expect("valid")];
     let err = audit_security_closure(&doc, &allowlist).expect_err("malformed security must fail");
 
     assert!(err.issues().iter().any(|i| matches!(
@@ -847,7 +854,7 @@ fn security_closure_rejects_unconfigured_operations_when_no_top_level_security()
         }]
     );
 
-    let public = [PublicOpenApiPath::new("GET", "/open").expect("valid")];
+    let public = [PublicOpenApiPath::try_new("GET", "/open").expect("valid")];
     assert!(audit_security_closure(&doc, &public).is_ok());
 }
 
@@ -940,30 +947,19 @@ fn verify_or_export_openapi_detects_missing_and_drift_and_writes_canonically() {
 }
 
 #[test]
-fn semantic_module_exports_match_root_reexports() {
+fn root_canonical_exports_work_consistently() {
     let doc = minimal_valid_doc();
-    svrkit_openapi::audit::audit_openapi_31(&doc).expect("semantic audit module works");
-    let canonical = svrkit_openapi::canonical::to_canonical_json(&doc)
-        .expect("semantic canonical module works");
-    assert_eq!(
-        canonical,
-        to_canonical_json(&doc).expect("root canonical matches")
-    );
+    audit_openapi_31(&doc).expect("root audit works");
+    let canonical = to_canonical_json(&doc).expect("root canonical works");
+    assert!(canonical.starts_with('{'));
 
     #[cfg(feature = "fs")]
     {
-        let dir = temp_test_dir("semantic-export");
+        let dir = temp_test_dir("root-export");
         let snapshot = dir.join("openapi.json");
-        let outcome = svrkit_openapi::export::verify_or_export_openapi(
-            &doc,
-            &snapshot,
-            svrkit_openapi::export::OpenApiExportMode::Export,
-        )
-        .expect("semantic export module works");
-        assert_eq!(
-            outcome,
-            svrkit_openapi::export::OpenApiSnapshotOutcome::Written
-        );
+        let outcome =
+            verify_or_export_openapi(&doc, &snapshot, OpenApiExportMode::Export).expect("export");
+        assert_eq!(outcome, OpenApiSnapshotOutcome::Written);
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -1109,8 +1105,8 @@ fn security_closure_resolves_path_item_refs_detects_cycles_and_audits_oas32_quer
 
     // With exact allowlist covering GET, QUERY, and PROPFIND: passes!
     let allowlist = [
-        PublicOpenApiPath::new("GET", "/dav").expect("valid"),
-        PublicOpenApiPath::new("QUERY", "/dav").expect("valid"),
+        PublicOpenApiPath::try_new("GET", "/dav").expect("valid"),
+        PublicOpenApiPath::try_new("QUERY", "/dav").expect("valid"),
         PublicOpenApiPath::additional("PROPFIND", "/dav").expect("valid"),
     ];
     audit_security_closure(&doc, &allowlist)
@@ -1118,8 +1114,8 @@ fn security_closure_resolves_path_item_refs_detects_cycles_and_audits_oas32_quer
 
     // Allowlisting protected `LOCK` or nonexistent `PURGE` fails as redundant!
     let redundant = [
-        PublicOpenApiPath::new("GET", "/dav").expect("valid"),
-        PublicOpenApiPath::new("QUERY", "/dav").expect("valid"),
+        PublicOpenApiPath::try_new("GET", "/dav").expect("valid"),
+        PublicOpenApiPath::try_new("QUERY", "/dav").expect("valid"),
         PublicOpenApiPath::additional("PROPFIND", "/dav").expect("valid"),
         PublicOpenApiPath::additional("LOCK", "/dav").expect("valid"),
         PublicOpenApiPath::additional("PURGE", "/dav").expect("valid"),

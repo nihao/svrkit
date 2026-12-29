@@ -114,7 +114,7 @@ mod utoipa_tests {
         let value = serde_json::to_value(&merged).expect("serialize merged");
 
         audit_openapi_31(&value).expect("merged utoipa doc must pass OAS 3.1 audit");
-        let public = [PublicOpenApiPath::new("GET", "/health").expect("valid")];
+        let public = [PublicOpenApiPath::try_new("GET", "/health").expect("valid")];
         audit_security_closure(&value, &public)
             .expect("merged utoipa doc must pass security closure");
     }
@@ -614,7 +614,7 @@ mod axum_tests {
 
         let app_a: Router = Router::<AppState>::new()
             .merge(
-                svrkit_openapi::axum::openapi_router::<AppState>("/openapi.json", &doc_a)
+                openapi_router::<AppState>("/openapi.json", &doc_a)
                     .expect("compliant doc_a mounts cleanly"),
             )
             .with_state(AppState);

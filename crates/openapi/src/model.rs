@@ -143,7 +143,10 @@ impl PublicOpenApiPath {
     /// (`GET`, `PUT`, `POST`, `DELETE`, `OPTIONS`, `HEAD`, `PATCH`, `TRACE`, `QUERY`).
     /// `path` must start with `'/'`, contain no whitespace, control characters, query (`?`),
     /// fragment (`#`), or empty interior segments (`//`), and have balanced `{param}` braces.
-    pub fn new(method: impl AsRef<str>, path: impl AsRef<str>) -> Result<Self, PublicPathError> {
+    pub fn try_new(
+        method: impl AsRef<str>,
+        path: impl AsRef<str>,
+    ) -> Result<Self, PublicPathError> {
         let parsed_method = OpenApiHttpMethod::parse(method.as_ref())?;
         Self::from_method(parsed_method, path)
     }

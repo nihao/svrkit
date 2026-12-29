@@ -37,8 +37,19 @@ pub(crate) fn first_differing_line(expected: &str, actual: &str) -> Option<usize
 
 // ---------- JSON Pointer RFC 6901 Helpers ----------
 
+/// Error returned when decoding an RFC 6901 JSON Pointer reference token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum JsonPointerError {
+    /// Escape sequence other than `~0` or `~1` was encountered.
+    #[error("invalid RFC 6901 escape sequence (only `~0` and `~1` are valid)")]
+    InvalidEscapeSequence,
+    /// Trailing `~` without a following escape character.
+    #[error("dangling `~` escape at end of JSON pointer token")]
+    DanglingEscape,
+}
+
 /// Decodes a single RFC 6901 JSON Pointer reference token (`~1` -> `/`, `~0` -> `~`).
-pub fn decode_json_pointer_token(token: &str) -> Result<String, &'static str> {
+pub fn decode_json_pointer_token(token: &str) -> Result<String, JsonPointerError> {
     let mut out = String::with_capacity(token.len());
     let mut chars = token.chars();
     while let Some(ch) = chars.next() {
@@ -46,10 +57,8 @@ pub fn decode_json_pointer_token(token: &str) -> Result<String, &'static str> {
             match chars.next() {
                 Some('0') => out.push('~'),
                 Some('1') => out.push('/'),
-                Some(_) => {
-                    return Err("invalid RFC 6901 escape sequence (only `~0` and `~1` are valid)");
-                }
-                None => return Err("dangling `~` escape at end of JSON pointer token"),
+                Some(_) => return Err(JsonPointerError::InvalidEscapeSequence),
+                None => return Err(JsonPointerError::DanglingEscape),
             }
         } else {
             out.push(ch);
@@ -82,7 +91,13 @@ pub(crate) fn parse_local_json_pointer(reference: &str) -> Result<Vec<String>, &
     };
     let mut tokens = Vec::new();
     for raw_token in rest.split('/') {
-        tokens.push(decode_json_pointer_token(raw_token)?);
+        let decoded = decode_json_pointer_token(raw_token).map_err(|err| match err {
+            JsonPointerError::InvalidEscapeSequence => {
+                "invalid RFC 6901 escape sequence (only `~0` and `~1` are valid)"
+            }
+            JsonPointerError::DanglingEscape => "dangling `~` escape at end of JSON pointer token",
+        })?;
+        tokens.push(decoded);
     }
     Ok(tokens)
 }
