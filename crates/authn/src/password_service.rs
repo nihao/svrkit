@@ -6,9 +6,9 @@
 
 use std::fmt;
 
-use svrkit_core::ApplicationError;
 use svrkit_core::runtime::{BlockingError, BlockingExecutor};
 use svrkit_core::secret::SecretString;
+use svrkit_core::{ApplicationError, CommitPhase, RetryClass, SafeDiagnosticError};
 use thiserror::Error;
 
 use crate::credential::password::{
@@ -25,6 +25,17 @@ pub enum PasswordServiceError {
     Blocking(#[from] BlockingError),
 }
 
+impl SafeDiagnosticError for PasswordServiceError {
+    fn retry_class(&self, _phase: CommitPhase) -> RetryClass {
+        match self {
+            Self::Blocking(BlockingError::PoolBusy | BlockingError::AcquireTimeout { .. }) => {
+                RetryClass::Transient
+            }
+            Self::Password(_) | Self::Blocking(_) => RetryClass::Permanent,
+        }
+    }
+}
+
 impl From<PasswordServiceError> for ApplicationError {
     fn from(err: PasswordServiceError) -> Self {
         match err {
@@ -35,7 +46,7 @@ impl From<PasswordServiceError> for ApplicationError {
                 "PASSWORD_SERVICE_BUSY",
                 "Password verification capacity temporarily exhausted",
             ),
-            PasswordServiceError::Blocking(other) => Self::internal_with_source(other),
+            other @ PasswordServiceError::Blocking(_) => Self::internal_with_diagnostic(other),
         }
     }
 }
