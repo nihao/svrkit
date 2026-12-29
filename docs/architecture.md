@@ -1,8 +1,8 @@
-# `svrkit` (`0.8.0`) 架构设计规范
+# `svrkit` (`0.9.0`) 架构设计规范
 
-本文档定义 `svrkit` `0.8.0` 纯虚拟工作区的 **8 库包扁平拓扑**（`crates/<name>`）、三层角色 DAG（`core` → `capability` → `testing`）、包内模块单向依赖门禁、One Canonical Way、双分类 `*Config` 规则、原生 PostgreSQL/SQLite 存储不变量，以及机械守门人 `xtask` 的验证边界。
+本文档定义 `svrkit` `0.9.0` 纯虚拟工作区的 **8 库包扁平拓扑**（`crates/<name>`）、三层角色 DAG（`core` → `capability` → `testing`）、包内模块单向依赖门禁、One Canonical Way、双分类 `*Config`/`*Policy` 规则、原生 PostgreSQL/SQLite 存储不变量，以及机械守门人 `xtask` 的验证边界。
 
-> **Version Migration（`0.7.0 → 0.8.0`）**：`0.8.0` 将领域机制与厂商适配器（`crates/mech/*`、`crates/providers/*`）整体抽离至独立仓 `bizkit`，并将核心底座从 25 个碎包收敛为 **8 个内聚库包**（核心 6 包 + 边缘 2 包）。完整升级映射与前后对照见 [docs/migration/0.7-to-0.8.md](migration/0.7-to-0.8.md)，外部机制组合契约见 [docs/extending.md](extending.md)。
+> **Version Migration**：`0.8.0 → 0.9.0` 变更（全仓 `*Config`/`*Policy` 双分类硬门禁收口、真规范化 JSON 幂等摘要、`rust_decimal` 去重与旧别名清理）见 [docs/migration/0.8-to-0.9.md](migration/0.8-to-0.9.md)；`0.7.0 → 0.8.0` 历史拓扑演进归档见 [docs/archive/migration/0.7-to-0.8.md](archive/migration/0.7-to-0.8.md)，外部机制组合契约见 [docs/extending.md](extending.md)。
 
 ---
 
@@ -18,7 +18,7 @@
 | **`example`** | `publish = false`；标准服务只引入 `<= 5` 个 `svrkit-*` 依赖（当前基准均为 4 个） | `pg-service`、`sqlite-service` |
 | **`tooling`** | `publish = false`；无工作区库依赖 | `xtask` |
 
-### 1.1 `0.8.0` 直接依赖 DAG
+### 1.1 `0.9.0` 直接依赖 DAG
 
 约定：**`A → B`** 表示 crate `A` 在 `[dependencies]`（normal 生产依赖）中直接依赖工作区 crate `B`；`(opt: <feature>)` 表示按 Feature 按需启用。
 
@@ -94,10 +94,10 @@ pg/ (feature = "postgres")  sqlite/ (feature = "sqlite")
 | 鉴权 | `svrkit_web::Authenticator` + `Router::with_auth` + `AuthClaims<T>` | `IdentityAuthenticator` / `AuthenticateLayer` / Bridge |
 | 幂等 | `RequiredIdempotencyKey` + `Json<Cmd>` + `idempotent_write_tx` + `Reply::from_idempotent` | 原始字节摘要与手写 Header 解析 |
 
-### 4.2 双分类 `*Config` 门禁
+### 4.2 双分类 `*Config` / `*Policy` 门禁
 
-- **扁平运行配置包**（如 `TelemetryConfig`、`IdempotentTxConfig`、`ServerConfig`、`HttpClientConfig`、`AuthnConfig`）：标注 `#[non_exhaustive]` + `pub` 字段 + `impl Default`（+ 可选 `ValidateConfig`），通过 `Default::default()` 与字段赋值或 serde 反序列化构造，消除机械 setter/getter；
-- **安全/语法不变量值对象**（如 `Id<Tag>`、`PgSchema`、`WebOrigin`、`SignedTokenCodec`、`OutboundUrlPolicy`、`RateLimitPolicy`）：保持私有字段 + 解析构造（Parse, don't validate）。
+- **扁平运行配置包（`*Config`）**（如 `TelemetryConfig`、`IdempotentTxConfig`、`BlockingExecutorConfig`、`ServerConfig`、`HttpPolicyConfig`、`RequestContextConfig`、`HttpClientConfig`、`HardenedClientConfig`、`AuthnConfig`、`PgPoolConfig`、`SqlitePoolConfig`、`OutboxWorkerConfig`、`ScalarConfig`）：强制 100% 公开字段 + `#[non_exhaustive]` + `impl Default` 且禁止 `pub fn with_*` 机械 builder，通过 `Default::default()` 与字段赋值或 serde 反序列化 + `validate()` 使用；`ObjectStoreConfig` 采用带标签枚举（`#[serde(tag = "backend")]`）；
+- **安全/语法不变量值对象（`*Policy` 与解析值对象）**（如 `Id<Tag>`、`PgSchema`、`WebOrigin`、`SignedTokenCodec`、`OutboundUrlPolicy`、`RateLimitPolicy`、`OriginGuardPolicy`、`CsrfOriginGuardPolicy`、`WebhookVerifyPolicy`）：强制 100% 私有字段 + 解析构造（Parse, don't validate）。
 
 ---
 
@@ -110,6 +110,6 @@ pg/ (feature = "postgres")  sqlite/ (feature = "sqlite")
    - `SK-AR-02` 纯核边界（零 Tokio/I/O/隐式时钟）、`svrkit-db` 零 HTTP 耦合、全仓零 `tokio::task_local!`、零 `*_for_tests` 后门、零公开 `Result<_, String>`；
    - PostgreSQL `<schema>.` 全限定表名卫生检查与基础设施 DDL 白名单；
    - **G2 薄 `mod.rs`**（仅允许 `//!`、`mod`、`pub use`/`use`）与 **G7 单一模块布局**（禁 `<topic>.rs` + `<topic>/` 并存）；
-   - **双分类 `*Config` 门禁**、**包内模块方向门禁**（`svrkit-web` / `svrkit-db`）、**`DB-No-Erasure` 门禁**、**单一导入路径门禁**与文件 `<= 1,100` SLOC 上限；
+   - **双分类 `*Config` / `*Policy` 门禁**、**包内模块方向门禁**（`svrkit-web` / `svrkit-db`）、**`DB-No-Erasure` 门禁**、**单一导入路径与重复 `pub const` 门禁**、生产代码 `<= 1,100` SLOC 与非测试文件 `<= 1,200` 物理行上限；
 3. **`cargo tree` 隔离校验**：验证 `svrkit-core --no-default-features`、`svrkit-authn --no-default-features` 零 Tokio，以及 `svrkit-db --all-features` 零 HTTP/Web 依赖；
 4. **`cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、全量单测/集成测试与 Doctest（含 `README.md` 代码块编译真值校验）**。

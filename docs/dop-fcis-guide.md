@@ -1,6 +1,6 @@
-# DOP / FCIS 弹性分层与 `3+1` 切片指南（`svrkit` `0.8.0`）
+# DOP / FCIS 弹性分层与 `3+1` 切片指南（`svrkit` `0.9.0`）
 
-`svrkit` `0.8.0` 推荐下游业务采用 **面向数据编程（DOP）+ 函数式核心 / 命令式外壳（FCIS）** 作为工程实践：让多分支状态决策可零 I/O 秒级穷举测试，让副作用与失败边界清晰可控。**按复杂度弹性选用，不为简单 CRUD 强造空心样板层。** 架构拓扑与门禁见 [docs/architecture.md](./architecture.md)，外部机制扩展见 [docs/extending.md](./extending.md)。
+`svrkit` `0.9.0` 推荐下游业务采用 **面向数据编程（DOP）+ 函数式核心 / 命令式外壳（FCIS）** 作为工程实践：让多分支状态决策可零 I/O 秒级穷举测试，让副作用与失败边界清晰可控。**按复杂度弹性选用，不为简单 CRUD 强造空心样板层。** 架构拓扑与门禁见 [docs/architecture.md](./architecture.md)，外部机制扩展见 [docs/extending.md](./extending.md)。
 
 ---
 
@@ -38,7 +38,7 @@ modules/<feature>/
 
 ---
 
-## 3. `0.8.0` 正例代码
+## 3. `0.9.0` 正例代码
 
 ### 3.1 Parse, Don't Validate + L2 纯状态决策（`model.rs`）
 

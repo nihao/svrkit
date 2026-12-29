@@ -7,7 +7,7 @@
 > - **真规范化 JSON 幂等摘要**：`RequestDigest::from_canonical_json` / `compute_payload_sha256` 改为流式递归排序键 SHA-256（免疫 `HashMap` 随机序、字段声明序与 `serde_json/preserve_order`），并在 DB 层提供零热路径开销的旧摘要双接受窗口；
 > - **`svrkit-db/postgres` 去重减负**：移除未在底座使用的强制依赖 `rust_decimal`（下游按需直接启用 `sqlx/rust_decimal`）。
 >
-> 完整迁移对照见 [docs/migration/0.8-to-0.9.md](docs/migration/0.8-to-0.9.md) 与 [docs/migration/0.7-to-0.8.md](docs/migration/0.7-to-0.8.md)，外部机制扩展契约见 [docs/extending.md](docs/extending.md)。
+> 完整迁移对照见 [docs/migration/0.8-to-0.9.md](docs/migration/0.8-to-0.9.md)（历史迁移已归档于 [docs/archive/migration/0.7-to-0.8.md](docs/archive/migration/0.7-to-0.8.md)），外部机制扩展契约见 [docs/extending.md](docs/extending.md)。
 
 ---
 
@@ -32,7 +32,7 @@
 
 ## One Canonical Way（唯一标准写法）
 
-| 关注点 | `0.8.0` 唯一推荐写法 |
+| 关注点 | `0.9.0` 唯一推荐写法 |
 | :--- | :--- |
 | 服务启动 | `Server::from_config(&cfg)?.init_tracing()?.run(\|rt\| ...)` |
 | 资源托管 | `rt.manage("postgres", timeout, pool, \|p\| async move { p.ping().await }, \|p\| async move { p.close().await })` |
@@ -55,10 +55,10 @@ axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "json"] }
-svrkit-core = { version = "0.8.0", features = ["rt", "telemetry"] }
-svrkit-web = "0.8.0"
-svrkit-db = { version = "0.8.0", features = ["postgres"] }
-svrkit-authn = { version = "0.8.0", features = ["web"] }
+svrkit-core = { version = "0.9.0", features = ["rt", "telemetry"] }
+svrkit-web = "0.9.0"
+svrkit-db = { version = "0.9.0", features = ["postgres"] }
+svrkit-authn = { version = "0.9.0", features = ["web"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 ```
 
@@ -249,5 +249,5 @@ SVRKIT_TEST_PG_URL=postgres://user:pass@127.0.0.1:5432/svrkit_test \
 - 架构设计与模块方向门禁：[docs/architecture.md](docs/architecture.md)
 - 外部机制与下游扩展指南：[docs/extending.md](docs/extending.md)
 - DOP / FCIS 工程实践：[docs/dop-fcis-guide.md](docs/dop-fcis-guide.md)
-- 迁移指南：[0.8 → 0.9](docs/migration/0.8-to-0.9.md) | [0.7 → 0.8](docs/migration/0.7-to-0.8.md) | [0.6 → 0.7](docs/migration/0.6-to-0.7.md)
+- 迁移指南：[0.8 → 0.9](docs/migration/0.8-to-0.9.md)（历史归档：[0.7 → 0.8](docs/archive/migration/0.7-to-0.8.md) | [0.6 → 0.7](docs/archive/migration/0.6-to-0.7.md)）
 - 下游适配参考：[sport](docs/downstream/sport.md) | [tproject](docs/downstream/tproject.md)

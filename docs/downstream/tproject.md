@@ -1,15 +1,15 @@
-# `tproject` 服务端边缘适配与迁移指南（`svrkit` `0.8.0`）
+# `tproject` 服务端边缘适配与迁移指南（`svrkit` `0.9.0`）
 
-本文档面向 `tproject` 仓库，给出对齐至 `svrkit` `0.8.0`（8 包纯粹服务端底座）的依赖映射与核心边缘适配模式。领域机制与 MCP/LLM 适配包已抽离至独立生态仓 `bizkit`，其组合接缝见 [外部机制与下游扩展指南](../extending.md)，完整 `0.7 → 0.8` 变更见 [0.7 → 0.8 迁移指南](../migration/0.7-to-0.8.md)。
+本文档面向 `tproject` 仓库，给出对齐至 `svrkit` `0.9.0`（8 包纯粹服务端底座）的依赖映射与核心边缘适配模式。领域机制与 MCP/LLM 适配包已抽离至独立生态仓 `bizkit`，其组合接缝见 [外部机制与下游扩展指南](../extending.md)，最新变更见 [0.8 → 0.9 迁移指南](../migration/0.8-to-0.9.md)（`0.7 → 0.8` 历史归档见 [0.7 → 0.8 迁移指南](../archive/migration/0.7-to-0.8.md)）。
 
 > **核心原则：零领域层耦合。**
 > `crates/foundation/{primitives,document,spreadsheet}`、`crates/erp/*`、`crates/epm/*`、`crates/datahub/*` 及业务域 crate **全部保持零 `svrkit` 依赖**；仅在 `crates/platform/*`、`crates/foundation/security` 适配点与 `apps/server` 组合根直连所需核心/边缘包。
 
 ---
 
-## 1. `0.8.0` 依赖映射
+## 1. `0.9.0` 依赖映射
 
-| `tproject` 现有模块 / 职责 | `svrkit` `0.8.0` 对应包与核心类型 | 说明 |
+| `tproject` 现有模块 / 职责 | `svrkit` `0.9.0` 对应包与核心类型 | 说明 |
 | :--- | :--- | :--- |
 | 纯核、配置与运行时 | `svrkit-core`（`rt`, `telemetry`, `toml`） | `Id<Tag>`、`Clock`、`ApplicationError`（内置重试快照）、`load_toml`、`ValidateConfig`、`ReadinessRegistry` |
 | HTTP 治理、路由与宿主（`apps/server`, `transport`） | `svrkit-web` | `Server::from_config(&cfg)?.init_tracing()?.run(\|rt\| ...)`、`rt.manage(...)`、`RouterPolicyExt`、`HttpPolicyConfig`、`ApiError`、`SequencedSseHub`、零 `Box::pin` `Authenticator` |
@@ -22,7 +22,7 @@
 
 ---
 
-## 2. 关键边缘适配配方（`0.8.0`）
+## 2. 关键边缘适配配方（`0.9.0`）
 
 ### 2.1 `(issuer, audience)` 绑定 + `(application, environment)` 自定义 Claims 谓词
 
@@ -86,10 +86,10 @@ pub fn build_router<S: Clone + Send + Sync + 'static>(
     audit_openapi_31_with_policy(&doc, &OpenApiAuditPolicy::strict())?;
     audit_security_closure(&doc, &[PublicOpenApiPath::new("GET", "/health/live")?])?;
 
-    let policy = HttpPolicyConfig::default().with_request_context(Some(
-        RequestContextConfig::default()
-            .with_problem_policy(ProblemPolicy::new("urn:bytron:problem:")),
-    ));
+    let mut req_ctx = RequestContextConfig::default();
+    req_ctx.problem_policy = ProblemPolicy::new("urn:bytron:problem:");
+    let mut policy = HttpPolicyConfig::default();
+    policy.request_context = Some(req_ctx);
     let docs_router = scalar_docs_router_with_policy(
         doc,
         ScalarConfig::default(),
@@ -99,7 +99,7 @@ pub fn build_router<S: Clone + Send + Sync + 'static>(
     Ok(router
         .with_state(state)
         .merge(docs_router)
-        .with_health_routes("tproject-server", "0.8.0", readiness)
+        .with_health_routes("tproject-server", "0.9.0", readiness)
         .with_http_policy(policy))
 }
 ```
