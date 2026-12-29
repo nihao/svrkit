@@ -7,7 +7,7 @@
 //!
 //! [`HttpBaseUrl::parse`] validates syntactic base-URL hygiene only (strict `http`/`https`,
 //! non-empty host, no userinfo/query/fragment/ambiguous paths). Attach an [`OutboundUrlPolicy`]
-//! via [`HttpClientConfig::outbound_policy`] (or `OidcHttpConfig::outbound_url_policy`)
+//! via [`HttpClientConfig::outbound_policy`] (or `OidcHttpConfig::outbound_policy`)
 //! to enforce host/scheme allowlisting, post-DNS resolved IP verification, and per-hop redirect
 //! validation prior to any network I/O.
 //!

@@ -11,7 +11,7 @@
 //! responses.
 //!
 //! Products assemble outbound host allowlists (or controlled local test policies) via
-//! [`OidcHttpConfig::outbound_url_policy`] or [`OidcHttpClient::with_outbound_url_policy`].
+//! [`OidcHttpConfig::outbound_policy`].
 
 use std::fmt;
 use std::future::Future;
@@ -47,7 +47,7 @@ pub struct OidcHttpConfig {
     /// Maximum allowed response body size in bytes.
     pub max_response_bytes: usize,
     /// Optional [`OutboundUrlPolicy`] enforced on URL boundaries and post-DNS socket IPs.
-    pub outbound_url_policy: Option<OutboundUrlPolicy>,
+    pub outbound_policy: Option<OutboundUrlPolicy>,
 }
 
 impl Default for OidcHttpConfig {
@@ -56,7 +56,7 @@ impl Default for OidcHttpConfig {
             connect_timeout: DEFAULT_OIDC_CONNECT_TIMEOUT,
             total_timeout: DEFAULT_OIDC_TOTAL_TIMEOUT,
             max_response_bytes: DEFAULT_OIDC_MAX_RESPONSE_BYTES,
-            outbound_url_policy: None,
+            outbound_policy: None,
         }
     }
 }
@@ -287,7 +287,7 @@ impl OidcHttpClient {
     pub fn new(config: OidcHttpConfig) -> Result<Self, OidcHttpError> {
         config.validate()?;
         let effective_policy = config
-            .outbound_url_policy
+            .outbound_policy
             .clone()
             .unwrap_or_else(|| OutboundUrlPolicy::new().allow_any_public_host());
         let mut client_cfg = HardenedClientConfig::new();
@@ -305,16 +305,6 @@ impl OidcHttpClient {
         Self::new(OidcHttpConfig::default())
     }
 
-    /// Attaches a unified [`OutboundUrlPolicy`] evaluated on both URL boundaries and post-DNS
-    /// resolved socket IPs.
-    pub fn with_outbound_url_policy(
-        mut self,
-        policy: OutboundUrlPolicy,
-    ) -> Result<Self, OidcHttpError> {
-        self.config.outbound_url_policy = Some(policy);
-        Self::new(self.config)
-    }
-
     #[must_use]
     pub const fn config(&self) -> &OidcHttpConfig {
         &self.config
@@ -323,7 +313,7 @@ impl OidcHttpClient {
     /// Executes a bounded raw HTTP request and returns raw status, headers, and bounded body.
     pub async fn send(&self, request: HttpRequest) -> Result<HttpResponse, OidcHttpError> {
         let url =
-            parse_and_validate_request_uri(request.uri(), self.config.outbound_url_policy.as_ref())
+            parse_and_validate_request_uri(request.uri(), self.config.outbound_policy.as_ref())
                 .map_err(|violation| OidcHttpError::Boundary { violation })?;
 
         let (parts, body) = request.into_parts();
@@ -397,7 +387,7 @@ mod tests {
     }
 
     fn test_client(mut cfg: OidcHttpConfig) -> OidcHttpClient {
-        cfg.outbound_url_policy = Some(loopback_policy());
+        cfg.outbound_policy = Some(loopback_policy());
         OidcHttpClient::new(cfg).expect("test client")
     }
 
@@ -463,7 +453,7 @@ mod tests {
         assert_eq!(client.config().connect_timeout, Duration::from_secs(1));
         assert_eq!(client.config().total_timeout, Duration::from_secs(2));
         assert_eq!(client.config().max_response_bytes, 65536);
-        assert!(client.config().outbound_url_policy.is_none());
+        assert!(client.config().outbound_policy.is_none());
 
         for bad in [
             OidcHttpConfig {
@@ -528,10 +518,11 @@ mod tests {
             assert_redacted(&err, &[secret, "idp.example"]);
         }
 
-        let gated = OidcHttpClient::with_defaults()
-            .expect("client")
-            .with_outbound_url_policy(OutboundUrlPolicy::new().allow_host("allowed.idp.example"))
-            .expect("policy client");
+        let gated_cfg = OidcHttpConfig {
+            outbound_policy: Some(OutboundUrlPolicy::new().allow_host("allowed.idp.example")),
+            ..OidcHttpConfig::default()
+        };
+        let gated = OidcHttpClient::new(gated_cfg).expect("policy client");
         let denied = gated
             .send(req(
                 Method::POST,
