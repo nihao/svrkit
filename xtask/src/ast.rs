@@ -1565,47 +1565,97 @@ fn check_from_clause_targets(
     let mut idx = from_idx + 1;
 
     while let Some(&tok) = toks.get(idx) {
-        if paren_depth == 0 {
-            let trimmed = tok.trim_matches(|c: char| matches!(c, ',' | ';'));
-            if is_from_clause_terminator(trimmed) {
-                break;
-            }
-            if expect_target {
-                if trimmed.eq_ignore_ascii_case("ONLY") || trimmed.eq_ignore_ascii_case("LATERAL") {
-                    idx += 1;
-                    continue;
-                }
-                check_pg_table_target(tok, "FROM", cte_names, rel, line, errors);
-                expect_target = false;
-            }
-        }
+        let mut seg_start = 0;
+        let mut seg_started_at_zero = paren_depth == 0;
 
-        let mut broke_on_close = false;
-        let mut saw_top_comma = false;
-        for ch in tok.chars() {
+        for (pos, ch) in tok.char_indices() {
             match ch {
                 '(' => paren_depth += 1,
                 ')' => {
                     paren_depth -= 1;
                     if paren_depth < 0 {
-                        broke_on_close = true;
-                        break;
+                        if seg_started_at_zero {
+                            let seg = tok.get(seg_start..pos).unwrap_or("");
+                            let _ = handle_from_segment(
+                                seg,
+                                &mut expect_target,
+                                cte_names,
+                                rel,
+                                line,
+                                errors,
+                            );
+                        }
+                        return;
                     }
                 }
+                ';' if paren_depth == 0 => {
+                    if seg_started_at_zero {
+                        let seg = tok.get(seg_start..pos).unwrap_or("");
+                        let _ = handle_from_segment(
+                            seg,
+                            &mut expect_target,
+                            cte_names,
+                            rel,
+                            line,
+                            errors,
+                        );
+                    }
+                    return;
+                }
                 ',' if paren_depth == 0 => {
-                    saw_top_comma = true;
+                    if seg_started_at_zero {
+                        let seg = tok.get(seg_start..pos).unwrap_or("");
+                        if handle_from_segment(
+                            seg,
+                            &mut expect_target,
+                            cte_names,
+                            rel,
+                            line,
+                            errors,
+                        ) {
+                            return;
+                        }
+                    }
+                    expect_target = true;
+                    seg_start = pos + 1;
+                    seg_started_at_zero = true;
                 }
                 _ => {}
             }
         }
-        if broke_on_close || (paren_depth == 0 && tok.ends_with(';')) {
-            break;
-        }
-        if saw_top_comma {
-            expect_target = true;
+
+        if seg_started_at_zero {
+            let seg = tok.get(seg_start..).unwrap_or("");
+            if handle_from_segment(seg, &mut expect_target, cte_names, rel, line, errors) {
+                return;
+            }
         }
         idx += 1;
     }
+}
+
+fn handle_from_segment(
+    seg: &str,
+    expect_target: &mut bool,
+    cte_names: &BTreeSet<String>,
+    rel: &Path,
+    line: usize,
+    errors: &mut Vec<String>,
+) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    if is_from_clause_terminator(seg) {
+        return true;
+    }
+    if *expect_target {
+        if seg.eq_ignore_ascii_case("ONLY") || seg.eq_ignore_ascii_case("LATERAL") {
+            return false;
+        }
+        check_pg_table_target(seg, "FROM", cte_names, rel, line, errors);
+        *expect_target = false;
+    }
+    false
 }
 
 fn is_from_clause_terminator(tok: &str) -> bool {
@@ -1894,6 +1944,9 @@ mod tests {
             "SELECT * FROM orders",
             "SELECT a.id FROM app.orders a JOIN outbox_jobs j ON j.id = a.id",
             "SELECT * FROM \"app\".orders a, bare_table b WHERE a.id = b.id",
+            "SELECT * FROM \"app\".orders,bare_table",
+            "SELECT * FROM app.orders,bare_table WHERE true",
+            "SELECT * FROM {table},bare_no_space;",
             "SELECT * FROM {table} a, bare_second b",
             "SELECT * FROM (SELECT 1) sub, bare_after_sub b",
             "ALTER TABLE outbox_jobs ADD COLUMN x INT",
@@ -1931,6 +1984,7 @@ mod tests {
             "SELECT count(*) FROM ROWS FROM (pg_catalog.unnest($1::text[])) AS r(name)",
             "SELECT EXTRACT(EPOCH FROM created_at) FROM {table} WHERE a IS DISTINCT FROM b",
             "SELECT * FROM {table} a, pg_catalog.pg_class b WHERE a.id = b.oid",
+            "SELECT * FROM {table},pg_catalog.pg_class WHERE true",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_jobs_topic_dedup ON {table} (topic, dedup_key)",
             "CREATE INDEX idx_q ON \"app\".\"orders\"(id)",
             "INSERT INTO \"app\".\"orders\"(id) VALUES ($1)",
