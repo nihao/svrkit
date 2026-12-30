@@ -89,7 +89,7 @@ pub fn log_err(msg: &str) {
     let _ = writeln!(io::stderr(), "{msg}");
 }
 
-fn is_offline_env() -> bool {
+pub fn is_offline_env() -> bool {
     env::var("CARGO_NET_OFFLINE")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))

@@ -220,7 +220,7 @@ impl<T: Serialize> IntoResponse for Reply<T> {
 /// When `cache_control` is `None`:
 /// - Requests carrying `Cookie` or `Authorization` default to `private, no-cache` with matching
 ///   `Vary` (`Cookie` / `Authorization`) to avoid caching personalized resources publicly.
-/// - Requests without `Cookie` or `Authorization` default to `public, max-age=31536000, immutable`.
+/// - Requests without `Cookie` or `Authorization` default to [`DEFAULT_IMMUTABLE_CACHE_CONTROL`].
 /// - Pass `Some(DEFAULT_IMMUTABLE_CACHE_CONTROL)` (or another explicit directive) to opt public
 ///   resources into public caching regardless of ambient request headers.
 pub async fn conditional_immutable_response<F, Fut, E>(

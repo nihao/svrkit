@@ -33,7 +33,7 @@ pub use timer::{MAX_TIMER_DURATION, clamp_timer_duration};
 #[cfg(feature = "rt")]
 pub use blocking::{
     BlockingContext, BlockingDrainTimeout, BlockingError, BlockingExecutor, BlockingExecutorConfig,
-    BlockingExecutorStats, BlockingOptions,
+    BlockingExecutorStats, BlockingOptions, DEFAULT_BLOCKING_MAX_CONCURRENCY,
 };
 #[cfg(feature = "rt")]
 pub use lifecycle::{Lifecycle, ShutdownListener, ShutdownSignal};

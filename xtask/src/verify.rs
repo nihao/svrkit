@@ -98,8 +98,15 @@ fn run_optional_external_gates(root: &Path) -> Result<(), String> {
     }
 
     if has_cargo_subcommand(root, "deny") {
-        log_out("==> [Deny] Running `cargo deny check`");
-        run_cargo_output(root, &owned(&["deny", "check"]), None)?;
+        let deny_toml = root.join("deny.toml");
+        if !deny_toml.is_file() {
+            log_out("cargo-deny supply-chain check: skipped (deny.toml not present)");
+        } else if crate::is_offline_env() {
+            log_out("cargo-deny supply-chain check: skipped (CARGO_NET_OFFLINE set)");
+        } else {
+            log_out("==> [Deny] Running `cargo deny check`");
+            run_cargo_output(root, &owned(&["deny", "check"]), None)?;
+        }
     } else {
         log_out("cargo-deny supply-chain check: skipped (cargo-deny not installed)");
     }

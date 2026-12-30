@@ -464,8 +464,15 @@ fn check_test_mods_in_items(
         let item_is_cfg_test = inside_cfg_test || has_cfg_test_attr(item);
         if let Item::Mod(m) = item {
             let name = m.ident.to_string();
-            let is_test_file_mod =
-                m.content.is_none() && (name == "tests" || name.ends_with("_tests"));
+            let path_attr = extract_path_attr(&m.attrs);
+            let path_is_test_file = path_attr.as_deref().is_some_and(|raw| {
+                Path::new(raw)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|fname| fname == "tests.rs" || fname.ends_with("_tests.rs"))
+            });
+            let is_test_file_mod = m.content.is_none()
+                && (name == "tests" || name.ends_with("_tests") || path_is_test_file);
             if is_test_file_mod && !item_is_cfg_test {
                 errors.push(format!(
                     "Test-Module-Gate: {}:{} `mod {name};` mounts a test file without `#[cfg(test)]`",
@@ -478,6 +485,22 @@ fn check_test_mods_in_items(
             }
         }
     }
+}
+
+fn extract_path_attr(attrs: &[Attribute]) -> Option<String> {
+    attrs.iter().find_map(|attr| {
+        if !attr.path().is_ident("path") {
+            return None;
+        }
+        if let Meta::NameValue(nv) = &attr.meta
+            && let Expr::Lit(ExprLit {
+                lit: Lit::Str(lit), ..
+            }) = &nv.value
+        {
+            return Some(lit.value());
+        }
+        None
+    })
 }
 
 fn cfg_signature(attrs: &[Attribute]) -> String {
@@ -685,6 +708,16 @@ impl<'ast> Visit<'ast> for FileAuditor<'_> {
     fn visit_item(&mut self, item: &'ast Item) {
         if !has_cfg_test_attr(item) {
             visit::visit_item(self, item);
+        }
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if item.content.is_some() {
+            self.mod_depth += 1;
+            visit::visit_item_mod(self, item);
+            self.mod_depth -= 1;
+        } else {
+            visit::visit_item_mod(self, item);
         }
     }
 
@@ -1272,7 +1305,7 @@ fn resolve_internal_top_mod<'a>(
     }
     if first == "super" && mod_depth > 0 {
         let super_count = segs.iter().take_while(|s| s.as_str() == "super").count();
-        if super_count >= mod_depth {
+        if super_count == mod_depth {
             return segs.get(super_count).map(String::as_str);
         }
     }
@@ -1443,8 +1476,9 @@ fn check_sql_hygiene(
                             scan + 1
                         };
                         if let Some(&raw) = toks.get(target_idx) {
+                            let target = raw.split('(').next().unwrap_or(raw);
                             check_pg_table_target(
-                                raw,
+                                target,
                                 "CREATE INDEX ON",
                                 &cte_names,
                                 rel,
@@ -1466,7 +1500,8 @@ fn check_sql_hygiene(
         // INSERT INTO <table>, DELETE FROM [ONLY] <table>, UPDATE [ONLY] <table>
         if eq(i, "INSERT") && eq(i + 1, "INTO") {
             if let Some(&raw) = toks.get(i + 2) {
-                check_pg_table_target(raw, "INSERT", &cte_names, rel, line, errors);
+                let target = raw.split('(').next().unwrap_or(raw);
+                check_pg_table_target(target, "INSERT", &cte_names, rel, line, errors);
             }
             continue;
         }
@@ -1485,8 +1520,8 @@ fn check_sql_hygiene(
             continue;
         }
 
-        // FROM <table> / JOIN <table> (excluding DELETE FROM, DISTINCT FROM, EXTRACT(... FROM ...),
-        // ROWS FROM (...), LATERAL, subqueries `(`, functions `fn(...)`, CTEs, and prose)
+        // FROM <table> [, <table> ...] / JOIN <table> (excluding DELETE FROM, DISTINCT FROM,
+        // EXTRACT(... FROM ...), ROWS FROM (...), LATERAL, subqueries `(`, functions `fn(...)`, CTEs, and prose)
         if eq(i, "FROM") {
             if i > 0 && eq(i - 1, "DELETE") {
                 continue;
@@ -1497,10 +1532,7 @@ fn check_sql_hygiene(
             if is_non_table_from_context(&toks, i) {
                 continue;
             }
-            let target_idx = if eq(i + 1, "ONLY") { i + 2 } else { i + 1 };
-            if let Some(&raw) = toks.get(target_idx) {
-                check_pg_table_target(raw, "FROM", &cte_names, rel, line, errors);
-            }
+            check_from_clause_targets(&toks, i, &cte_names, rel, line, errors);
             continue;
         }
 
@@ -1520,40 +1552,191 @@ fn check_sql_hygiene(
     }
 }
 
+fn check_from_clause_targets(
+    toks: &[&str],
+    from_idx: usize,
+    cte_names: &BTreeSet<String>,
+    rel: &Path,
+    line: usize,
+    errors: &mut Vec<String>,
+) {
+    let mut paren_depth: i32 = 0;
+    let mut expect_target = true;
+    let mut idx = from_idx + 1;
+
+    while let Some(&tok) = toks.get(idx) {
+        if paren_depth == 0 {
+            let trimmed = tok.trim_matches(|c: char| matches!(c, ',' | ';'));
+            if is_from_clause_terminator(trimmed) {
+                break;
+            }
+            if expect_target {
+                if trimmed.eq_ignore_ascii_case("ONLY") || trimmed.eq_ignore_ascii_case("LATERAL") {
+                    idx += 1;
+                    continue;
+                }
+                check_pg_table_target(tok, "FROM", cte_names, rel, line, errors);
+                expect_target = false;
+            }
+        }
+
+        let mut broke_on_close = false;
+        let mut saw_top_comma = false;
+        for ch in tok.chars() {
+            match ch {
+                '(' => paren_depth += 1,
+                ')' => {
+                    paren_depth -= 1;
+                    if paren_depth < 0 {
+                        broke_on_close = true;
+                        break;
+                    }
+                }
+                ',' if paren_depth == 0 => {
+                    saw_top_comma = true;
+                }
+                _ => {}
+            }
+        }
+        if broke_on_close || (paren_depth == 0 && tok.ends_with(';')) {
+            break;
+        }
+        if saw_top_comma {
+            expect_target = true;
+        }
+        idx += 1;
+    }
+}
+
+fn is_from_clause_terminator(tok: &str) -> bool {
+    let upper = tok.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "WHERE"
+            | "JOIN"
+            | "LEFT"
+            | "RIGHT"
+            | "INNER"
+            | "OUTER"
+            | "CROSS"
+            | "FULL"
+            | "NATURAL"
+            | "GROUP"
+            | "ORDER"
+            | "HAVING"
+            | "LIMIT"
+            | "OFFSET"
+            | "UNION"
+            | "INTERSECT"
+            | "EXCEPT"
+            | "FOR"
+            | "WINDOW"
+            | "RETURNING"
+            | "SET"
+            | "ON"
+            | "USING"
+    )
+}
+
 fn extract_cte_names(toks: &[&str]) -> BTreeSet<String> {
     let mut ctes = BTreeSet::new();
     let eq = |idx: usize, w: &str| toks.get(idx).is_some_and(|t| t.eq_ignore_ascii_case(w));
-    for i in 0..toks.len() {
-        if eq(i, "WITH") {
-            let mut cursor = i + 1;
-            if eq(cursor, "RECURSIVE") {
-                cursor += 1;
+    let mut i = 0;
+    while i < toks.len() {
+        if !eq(i, "WITH") {
+            i += 1;
+            continue;
+        }
+        let mut cursor = i + 1;
+        if eq(cursor, "RECURSIVE") {
+            cursor += 1;
+        }
+        // Parse one or more CTE entries: `<name> [(cols...)] AS [MATERIALIZED | NOT MATERIALIZED] (...)`
+        while let Some(&raw_name) = toks.get(cursor) {
+            let name_prefix = raw_name.split('(').next().unwrap_or(raw_name);
+            let cleaned = clean_sql_ident(name_prefix);
+            if cleaned.is_empty() {
+                break;
             }
-            if let Some(name) = toks.get(cursor)
-                && toks
-                    .get(cursor + 1)
-                    .is_some_and(|t| t.eq_ignore_ascii_case("AS") || t.starts_with('('))
-            {
-                let cleaned = clean_sql_ident(name);
-                if !cleaned.is_empty() {
-                    ctes.insert(cleaned.to_ascii_lowercase());
+            // Advance past optional column list `(a, b)` attached to or following the CTE name.
+            let mut scan = cursor;
+            let mut col_depth: i32 = 0;
+            for ch in raw_name.chars() {
+                if ch == '(' {
+                    col_depth += 1;
+                } else if ch == ')' {
+                    col_depth -= 1;
                 }
             }
-        }
-        // Additional CTEs in a WITH list: `), cte_name AS (`
-        if i > 0
-            && toks
-                .get(i - 1)
-                .is_some_and(|prev| prev.ends_with("),") || prev.eq_ignore_ascii_case(","))
-            && eq(i + 1, "AS")
-            && toks.get(i + 2).is_some_and(|t| t.starts_with('('))
-            && let Some(tok) = toks.get(i)
-        {
-            let cleaned = clean_sql_ident(tok);
-            if !cleaned.is_empty() {
-                ctes.insert(cleaned.to_ascii_lowercase());
+            scan += 1;
+            while col_depth > 0 {
+                let Some(&t) = toks.get(scan) else { break };
+                for ch in t.chars() {
+                    if ch == '(' {
+                        col_depth += 1;
+                    } else if ch == ')' {
+                        col_depth -= 1;
+                    }
+                }
+                scan += 1;
+            }
+            if col_depth == 0 && toks.get(scan).is_some_and(|t| t.starts_with('(')) {
+                while let Some(&t) = toks.get(scan) {
+                    for ch in t.chars() {
+                        if ch == '(' {
+                            col_depth += 1;
+                        } else if ch == ')' {
+                            col_depth -= 1;
+                        }
+                    }
+                    scan += 1;
+                    if col_depth <= 0 {
+                        break;
+                    }
+                }
+            }
+            if !eq(scan, "AS") {
+                break;
+            }
+            scan += 1;
+            if eq(scan, "NOT") && eq(scan + 1, "MATERIALIZED") {
+                scan += 2;
+            } else if eq(scan, "MATERIALIZED") {
+                scan += 1;
+            }
+            if !toks.get(scan).is_some_and(|t| t.starts_with('(')) {
+                break;
+            }
+            ctes.insert(cleaned.to_ascii_lowercase());
+
+            // Skip balanced CTE body `(...)` and check for trailing `,` for another CTE.
+            let mut body_depth: i32 = 0;
+            let mut has_next_cte = false;
+            while let Some(&t) = toks.get(scan) {
+                for ch in t.chars() {
+                    if ch == '(' {
+                        body_depth += 1;
+                    } else if ch == ')' {
+                        body_depth -= 1;
+                    }
+                }
+                scan += 1;
+                if body_depth <= 0 {
+                    if t.ends_with(',') {
+                        has_next_cte = true;
+                    } else if toks.get(scan).is_some_and(|next| *next == ",") {
+                        has_next_cte = true;
+                        scan += 1;
+                    }
+                    break;
+                }
+            }
+            cursor = scan;
+            if !has_next_cte {
+                break;
             }
         }
+        i = cursor.max(i + 1);
     }
     ctes
 }
@@ -1710,15 +1893,23 @@ mod tests {
         for bad in [
             "SELECT * FROM orders",
             "SELECT a.id FROM app.orders a JOIN outbox_jobs j ON j.id = a.id",
+            "SELECT * FROM \"app\".orders a, bare_table b WHERE a.id = b.id",
+            "SELECT * FROM {table} a, bare_second b",
+            "SELECT * FROM (SELECT 1) sub, bare_after_sub b",
             "ALTER TABLE outbox_jobs ADD COLUMN x INT",
             "ALTER TABLE IF EXISTS ONLY outbox_jobs DROP COLUMN x",
             "DROP TABLE outbox_jobs",
             "DROP TABLE IF EXISTS orders",
             "CREATE INDEX idx_orders ON outbox_jobs (created_at)",
+            "CREATE INDEX idx_orders ON orders(id)",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_dedup ON outbox_jobs (topic, dedup_key)",
+            "CREATE UNIQUE INDEX idx_dedup ON outbox_jobs(topic, dedup_key)",
             "INSERT INTO outbox_jobs (id) VALUES ($1)",
+            "INSERT INTO orders(id) VALUES ($1)",
             "DELETE FROM outbox_jobs WHERE id = $1",
             "UPDATE outbox_jobs SET status = 'pending'",
+            // Without WITH, `), bare AS (` must NOT be treated as a CTE.
+            "SELECT * FROM (SELECT 1), bare AS (SELECT 2)",
         ] {
             let errs = run_sql_hygiene(bad);
             assert!(
@@ -1732,12 +1923,17 @@ mod tests {
     fn sql_hygiene_allows_qualified_tables_ctes_catalog_and_sql_expressions() {
         for good in [
             "WITH due AS (SELECT job_id FROM {table} FOR UPDATE SKIP LOCKED) UPDATE {table} AS t SET status = 'leased' FROM due WHERE t.job_id = due.job_id",
+            "WITH cte(x) AS (SELECT 1 FROM {table}) SELECT * FROM cte",
+            "WITH cte (x, y) AS MATERIALIZED (SELECT 1, 2 FROM {table}) SELECT * FROM cte",
             "WITH first_cte AS (SELECT 1), second_cte AS (SELECT 2) SELECT * FROM first_cte JOIN second_cte ON true",
             "SELECT 1 FROM pg_catalog.pg_class r JOIN pg_catalog.pg_namespace s ON s.oid = r.relnamespace",
             "SELECT count(*) FROM pg_catalog.unnest($1::text[]) AS s(name)",
             "SELECT count(*) FROM ROWS FROM (pg_catalog.unnest($1::text[])) AS r(name)",
             "SELECT EXTRACT(EPOCH FROM created_at) FROM {table} WHERE a IS DISTINCT FROM b",
+            "SELECT * FROM {table} a, pg_catalog.pg_class b WHERE a.id = b.oid",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_jobs_topic_dedup ON {table} (topic, dedup_key)",
+            "CREATE INDEX idx_q ON \"app\".\"orders\"(id)",
+            "INSERT INTO \"app\".\"orders\"(id) VALUES ($1)",
             "ALTER TABLE IF EXISTS {table} ADD COLUMN x INT",
             "DROP TABLE IF EXISTS \"app\".\"outbox_jobs\"",
             "SELECT * FROM (SELECT 1) AS sub",
@@ -1761,6 +1957,40 @@ mod tests {
         assert!(
             errs.iter().any(|e| e.contains("Module-Direction:")),
             "expected super:: bypass error, got {errs:?}"
+        );
+
+        // Inline nested mod increases depth: inside `protocol/problem.rs::inner`, `super::super`
+        // points to `protocol`, while `super::super::super::layer` reaches `crate::layer`.
+        let errs = audit_snippet(
+            "svrkit-web",
+            "protocol/problem.rs",
+            "mod inner { use super::super::super::layer::RequestContext; }",
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("Module-Direction:")),
+            "expected inline mod super::super::super:: bypass error, got {errs:?}"
+        );
+
+        // Inside inline mod, `super::super::layer` stays inside `protocol::layer` (not crate root).
+        let errs = audit_snippet(
+            "svrkit-web",
+            "protocol/problem.rs",
+            "mod inner { use super::super::layer::LocalHelper; }",
+        );
+        assert!(
+            errs.is_empty(),
+            "expected inline mod super::super:: to stay within top_mod, got {errs:?}"
+        );
+
+        // Excessive `super::` beyond crate root does not misclassify an inner segment.
+        let errs = audit_snippet(
+            "svrkit-web",
+            "protocol/problem.rs",
+            "use super::super::super::layer::NotCrateRoot;",
+        );
+        assert!(
+            errs.is_empty(),
+            "expected super_count > mod_depth not to match crate root, got {errs:?}"
         );
 
         let errs = audit_snippet(
@@ -1888,6 +2118,36 @@ mod tests {
         assert!(
             errs.iter().any(|e| e.contains("Test-Module-Gate:")),
             "expected Test-Module-Gate error for bare `pub mod rate_limit_tests;`, got {errs:?}"
+        );
+
+        let errs = audit_snippet(
+            "svrkit-web",
+            "layer/rate_limit.rs",
+            r#"#[path = "foo_tests.rs"] mod sneaky;"#,
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("Test-Module-Gate:")),
+            "expected Test-Module-Gate error for #[path = \"foo_tests.rs\"] mod sneaky;, got {errs:?}"
+        );
+
+        let errs = audit_snippet(
+            "svrkit-web",
+            "layer/rate_limit.rs",
+            r#"#[path = "sub/tests.rs"] pub mod hidden;"#,
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("Test-Module-Gate:")),
+            "expected Test-Module-Gate error for #[path = \"sub/tests.rs\"] pub mod hidden;, got {errs:?}"
+        );
+
+        let errs = audit_snippet(
+            "svrkit-web",
+            "layer/rate_limit.rs",
+            r#"#[cfg(test)] #[path = "foo_tests.rs"] mod sneaky;"#,
+        );
+        assert!(
+            errs.is_empty(),
+            "expected #[cfg(test)] #[path = \"foo_tests.rs\"] mod sneaky; to pass, got {errs:?}"
         );
 
         let errs = audit_snippet("svrkit-web", "server/mod.rs", "#[cfg(test)] mod tests;");
