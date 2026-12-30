@@ -23,7 +23,7 @@ pub use context::{
     is_canonical_uuid, is_exempt_health_probe, is_health_probe_path, sanitize_request_id,
 };
 pub(crate) use context::{
-    DiagnosticErrorExtension, build_problem_observation, serialize_problem_bytes,
+    DiagnosticErrorExtension, build_problem_observation, redactor_addr, serialize_problem_bytes,
 };
 pub use cors::{CorsLayer, CorsPolicy, CorsPolicyError};
 pub use csrf::{

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::layer::{
     DiagnosticErrorExtension, RequestContext, RequestContextConfig, RequestContextLayer,
-    RequestContextService, build_problem_observation, serialize_problem_bytes,
+    RequestContextService, build_problem_observation, redactor_addr, serialize_problem_bytes,
 };
 use crate::protocol::problem::{HEADER_CORRELATION_ID, PROBLEM_JSON_CONTENT_TYPE};
 use crate::protocol::{
@@ -283,44 +283,49 @@ impl ApiError {
         if this.0.trace_ids.is_none() {
             this.0.trace_ids = Some(trace_ids.clone());
         }
-        this.render_into_response(policy, trace_ids, true)
+        let redactor = this.0.redactor;
+        this.render_into_response(policy, trace_ids, redactor, true)
     }
 
     /// Renders this error using any [`ProblemPolicy`], [`DiagnosticRedactor`], or
     /// [`RequestContext`] attached to `extensions`, falling back cleanly to fail-closed defaults.
+    ///
+    /// Ambient values borrowed from `extensions` are used only for this initial render and cached
+    /// as `rendered_for_context` — they never overwrite caller-specified `ApiError::with_*`
+    /// overrides, so an outer [`RequestContextLayer`] with a different policy or redactor can
+    /// still re-render cleanly.
     #[must_use]
-    pub fn into_response_for_extensions(mut self, extensions: &axum::http::Extensions) -> Response {
+    pub fn into_response_for_extensions(self, extensions: &axum::http::Extensions) -> Response {
         let ext_policy = extensions.get::<ProblemPolicy>();
         let ext_ctx = extensions.get::<RequestContext>();
-        if self.0.policy.is_none()
-            && let Some(policy) = ext_policy
-        {
-            self.0.policy = Some(policy.clone());
-        }
-        if self.0.redactor.is_none()
-            && let Some(redactor) = extensions.get::<DiagnosticRedactor>()
-        {
-            self.0.redactor = Some(*redactor);
-        }
-        if self.0.trace_ids.is_none()
-            && let Some(ctx) = ext_ctx
-        {
-            self.0.trace_ids = Some(ctx.to_trace_ids());
-        }
-        let rendered_for_context = self.0.policy.is_some() && self.0.trace_ids.is_some();
-        let policy = self.0.policy.clone().unwrap_or_default();
+        let ext_redactor = extensions.get::<DiagnosticRedactor>().copied();
+
+        let has_policy = self.0.policy.is_some() || ext_policy.is_some();
+        let has_trace = self.0.trace_ids.is_some() || ext_ctx.is_some();
+        let rendered_for_context = has_policy && has_trace;
+
+        let policy = self
+            .0
+            .policy
+            .clone()
+            .or_else(|| ext_policy.cloned())
+            .unwrap_or_default();
         let trace_ids = self
             .0
             .trace_ids
             .clone()
+            .or_else(|| ext_ctx.map(RequestContext::to_trace_ids))
             .unwrap_or_else(|| TraceIds::new(""));
-        self.render_into_response(&policy, &trace_ids, rendered_for_context)
+        let redactor = self.0.redactor.or(ext_redactor);
+
+        self.render_into_response(&policy, &trace_ids, redactor, rendered_for_context)
     }
 
     fn render_into_response(
         self,
         policy: &ProblemPolicy,
         trace_ids: &TraceIds,
+        redactor: Option<DiagnosticRedactor>,
         rendered_for_context: bool,
     ) -> Response {
         let inner = *self.0;
@@ -359,7 +364,7 @@ impl ApiError {
             response.headers_mut().insert(name, value);
         }
 
-        let observation = build_problem_observation(&inner.error, &doc, inner.redactor);
+        let observation = build_problem_observation(&inner.error, &doc, redactor);
         let arc_err = Arc::new(inner.error);
         let cloned_err = Arc::clone(&arc_err);
         let safe_diag_err: Arc<dyn SafeDiagnosticError> = cloned_err;
@@ -370,8 +375,11 @@ impl ApiError {
                 .with_explicit_trace_ids(inner.trace_ids)
                 .with_explicit_redactor(inner.redactor);
         if rendered_for_context {
-            diag_ext = diag_ext
-                .with_rendered_for_context(policy.clone(), effective_trace_ids.into_owned());
+            diag_ext = diag_ext.with_rendered_for_context(
+                policy.clone(),
+                effective_trace_ids.into_owned(),
+                redactor_addr(redactor),
+            );
         }
 
         let exts = response.extensions_mut();
@@ -392,7 +400,8 @@ impl IntoResponse for ApiError {
             .trace_ids
             .clone()
             .unwrap_or_else(|| TraceIds::new(""));
-        self.render_into_response(&policy, &trace_ids, rendered_for_context)
+        let redactor = self.0.redactor;
+        self.render_into_response(&policy, &trace_ids, redactor, rendered_for_context)
     }
 }
 

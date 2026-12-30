@@ -23,7 +23,7 @@ use tower::{Layer, Service};
 
 use crate::layer::context::{
     CorrelationIdStrategy, DiagnosticErrorExtension, RequestContext, ServerErrorLogged,
-    UNMATCHED_ROUTE_LABEL, build_problem_observation, serialize_problem_bytes,
+    UNMATCHED_ROUTE_LABEL, build_problem_observation, redactor_addr, serialize_problem_bytes,
 };
 use crate::protocol::problem::{
     HEADER_CORRELATION_ID, HEADER_REQUEST_ID, PROBLEM_JSON_CONTENT_TYPE,
@@ -356,6 +356,7 @@ pin_project! {
         guard: Option<CompletionGuard>,
         config: RequestContextConfig,
         ctx: RequestContext,
+        effective_redactor: Option<DiagnosticRedactor>,
     }
 }
 
@@ -398,8 +399,13 @@ where
         };
         let method = static_method_str(&parts.method);
 
+        let effective_redactor = self
+            .config
+            .diagnostic_redactor
+            .or_else(|| parts.extensions.get::<DiagnosticRedactor>().copied());
+
         parts.extensions.insert(self.config.problem_policy.clone());
-        if let Some(redactor) = self.config.diagnostic_redactor {
+        if let Some(redactor) = effective_redactor {
             parts.extensions.insert(redactor);
         }
         let req = Request::from_parts(parts, body);
@@ -440,6 +446,7 @@ where
             guard: Some(guard),
             config: self.config.clone(),
             ctx,
+            effective_redactor,
         }
     }
 }
@@ -459,8 +466,13 @@ where
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
             Poll::Ready(Ok(response)) => {
-                let finalized =
-                    finalize_response(response, this.ctx, this.config, this.guard.take());
+                let finalized = finalize_response(
+                    response,
+                    this.ctx,
+                    this.config,
+                    *this.effective_redactor,
+                    this.guard.take(),
+                );
                 Poll::Ready(Ok(finalized))
             }
         }
@@ -471,6 +483,7 @@ fn finalize_response<ResBody>(
     response: Response<ResBody>,
     ctx: &RequestContext,
     config: &RequestContextConfig,
+    effective_redactor: Option<DiagnosticRedactor>,
     mut guard: Option<CompletionGuard>,
 ) -> Response<CompletionBody<ResBody>>
 where
@@ -491,15 +504,16 @@ where
             Some(req_id) => base_trace.with_explicit_request_id(req_id.to_owned()),
             None => base_trace,
         };
-        let redactor = diag_ext.explicit_redactor().or(config.diagnostic_redactor);
+        let redactor = diag_ext.explicit_redactor().or(effective_redactor);
+        let redactor_id = redactor_addr(redactor);
 
-        let already_rendered = diag_ext.is_already_rendered_for(&policy, &effective_trace);
-        let obs = if already_rendered
+        let body_matches = diag_ext.is_body_rendered_for(&policy, &effective_trace);
+        let fully_matches = diag_ext.is_fully_rendered_for(&policy, &effective_trace, redactor_id);
+        let obs = if fully_matches
             && let Some(existing_obs) = parts
                 .extensions
                 .get::<crate::layer::context::ProblemObservation>()
                 .cloned()
-            && (diag_ext.explicit_redactor().is_some() || config.diagnostic_redactor.is_none())
         {
             existing_obs
         } else {
@@ -509,7 +523,7 @@ where
                 &policy,
                 diag_ext.render_options(),
             );
-            if !already_rendered {
+            if !body_matches {
                 let (final_status, rendered_bytes) = serialize_problem_bytes(&doc);
                 parts.status = final_status;
                 parts.headers.insert(
@@ -517,9 +531,12 @@ where
                     HeaderValue::from_static(PROBLEM_JSON_CONTENT_TYPE),
                 );
                 body = ResBody::from(rendered_bytes);
-                diag_ext =
-                    diag_ext.with_rendered_for_context(policy.clone(), effective_trace.clone());
             }
+            diag_ext = diag_ext.with_rendered_for_context(
+                policy.clone(),
+                effective_trace.clone(),
+                redactor_id,
+            );
             let built = build_problem_observation(diag_ext.application_error(), &doc, redactor);
             parts.extensions.insert(built.clone());
             built
@@ -549,7 +566,7 @@ where
         && parts.status.is_server_error()
         && parts.extensions.get::<ServerErrorLogged>().is_none()
     {
-        let diagnostic = format_safe_diagnostic(diag_err.as_ref(), config.diagnostic_redactor);
+        let diagnostic = format_safe_diagnostic(diag_err.as_ref(), effective_redactor);
         tracing::error!(
             status = parts.status.as_u16(),
             correlation_id = %ctx.correlation_id(),

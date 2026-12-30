@@ -159,8 +159,11 @@ impl ServerConfig {
         self.bind.trim().parse()
     }
 
-    /// Returns the effective graceful connection drain [`Duration`] (falling back to
-    /// [`GRACEFUL_SHUTDOWN_TIMEOUT`] if configured as zero).
+    /// Returns the effective graceful connection drain [`Duration`].
+    ///
+    /// [`ValidateConfig::validate`] and [`crate::Server::from_config`] reject `drain_timeout_ms == 0`
+    /// fail-closed; this getter defensively falls back to [`GRACEFUL_SHUTDOWN_TIMEOUT`] if called
+    /// directly on an unvalidated config.
     #[must_use]
     pub const fn drain_timeout(&self) -> Duration {
         if self.drain_timeout_ms == 0 {
@@ -170,7 +173,10 @@ impl ServerConfig {
         }
     }
 
-    /// Returns the optional post-drain cleanup [`Duration`] (`None` if unset or zero).
+    /// Returns the optional post-drain cleanup [`Duration`].
+    ///
+    /// [`ValidateConfig::validate`] and [`crate::Server::from_config`] reject `Some(0)` fail-closed;
+    /// this getter defensively treats `Some(0)` as `None` if called directly on an unvalidated config.
     #[must_use]
     pub const fn cleanup_timeout(&self) -> Option<Duration> {
         match self.cleanup_timeout_ms {
@@ -179,7 +185,10 @@ impl ServerConfig {
         }
     }
 
-    /// Returns the optional Stage 4 resource close [`Duration`] (`None` if unset or zero).
+    /// Returns the optional Stage 4 resource close [`Duration`].
+    ///
+    /// [`ValidateConfig::validate`] and [`crate::Server::from_config`] reject `Some(0)` fail-closed;
+    /// this getter defensively treats `Some(0)` as `None` if called directly on an unvalidated config.
     #[must_use]
     pub const fn close_timeout(&self) -> Option<Duration> {
         match self.close_timeout_ms {
@@ -188,8 +197,11 @@ impl ServerConfig {
         }
     }
 
-    /// Returns the effective HTTP/1.1 header read timeout (falling back to
-    /// [`DEFAULT_HTTP1_HEADER_READ_TIMEOUT`] if zero).
+    /// Returns the effective HTTP/1.1 header read timeout.
+    ///
+    /// [`ValidateConfig::validate`] and [`crate::Server::from_config`] reject
+    /// `http1_header_read_timeout_ms == 0` fail-closed; this getter defensively falls back to
+    /// [`DEFAULT_HTTP1_HEADER_READ_TIMEOUT`] if called directly on an unvalidated config.
     #[must_use]
     pub const fn http1_header_read_timeout(&self) -> Duration {
         if self.http1_header_read_timeout_ms == 0 {
@@ -199,8 +211,11 @@ impl ServerConfig {
         }
     }
 
-    /// Returns the effective HTTP/1.1 maximum per-connection buffer size (at least
-    /// [`MIN_HTTP1_MAX_BUF_SIZE`]).
+    /// Returns the effective HTTP/1.1 maximum per-connection buffer size.
+    ///
+    /// [`ValidateConfig::validate`] and [`crate::Server::from_config`] reject values below
+    /// [`MIN_HTTP1_MAX_BUF_SIZE`] fail-closed; this getter defensively clamps to
+    /// [`MIN_HTTP1_MAX_BUF_SIZE`] if called directly on an unvalidated config.
     #[must_use]
     pub const fn http1_max_buf_size(&self) -> usize {
         if self.http1_max_buf_size < MIN_HTTP1_MAX_BUF_SIZE {
@@ -210,7 +225,11 @@ impl ServerConfig {
         }
     }
 
-    /// Returns the effective HTTP/2 maximum concurrent streams per connection (at least `1`).
+    /// Returns the effective HTTP/2 maximum concurrent streams per connection.
+    ///
+    /// [`ValidateConfig::validate`] and [`crate::Server::from_config`] reject `0` fail-closed;
+    /// this getter defensively falls back to [`DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS`] if called
+    /// directly on an unvalidated config.
     #[must_use]
     pub const fn http2_max_concurrent_streams(&self) -> u32 {
         if self.http2_max_concurrent_streams == 0 {
@@ -220,7 +239,11 @@ impl ServerConfig {
         }
     }
 
-    /// Returns the effective HTTP/2 maximum local-error reset streams (at least `1`).
+    /// Returns the effective HTTP/2 maximum local-error reset streams.
+    ///
+    /// [`ValidateConfig::validate`] and [`crate::Server::from_config`] reject `0` fail-closed;
+    /// this getter defensively falls back to [`DEFAULT_HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS`] if
+    /// called directly on an unvalidated config.
     #[must_use]
     pub const fn http2_max_local_error_reset_streams(&self) -> usize {
         if self.http2_max_local_error_reset_streams == 0 {
@@ -230,7 +253,10 @@ impl ServerConfig {
         }
     }
 
-    /// Returns the optional HTTP/2 keep-alive PING interval (`None` if disabled or zero).
+    /// Returns the optional HTTP/2 keep-alive PING interval (`None` disables keep-alive PINGs).
+    ///
+    /// [`ValidateConfig::validate`] and [`crate::Server::from_config`] reject `Some(0)` fail-closed;
+    /// this getter defensively treats `Some(0)` as `None` if called directly on an unvalidated config.
     #[must_use]
     pub const fn http2_keep_alive_interval(&self) -> Option<Duration> {
         match self.http2_keep_alive_interval_ms {
@@ -239,8 +265,11 @@ impl ServerConfig {
         }
     }
 
-    /// Returns the effective HTTP/2 keep-alive PING timeout (falling back to
-    /// [`DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT`] if zero).
+    /// Returns the effective HTTP/2 keep-alive PING timeout.
+    ///
+    /// [`ValidateConfig::validate`] and [`crate::Server::from_config`] reject
+    /// `http2_keep_alive_timeout_ms == 0` fail-closed; this getter defensively falls back to
+    /// [`DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT`] if called directly on an unvalidated config.
     #[must_use]
     pub const fn http2_keep_alive_timeout(&self) -> Duration {
         if self.http2_keep_alive_timeout_ms == 0 {
@@ -251,6 +280,10 @@ impl ServerConfig {
     }
 
     /// Returns the effective HTTP/2 initial per-stream window size.
+    ///
+    /// [`ValidateConfig::validate`] and [`crate::Server::from_config`] reject `0` fail-closed;
+    /// this getter defensively falls back to [`DEFAULT_HTTP2_INITIAL_STREAM_WINDOW_SIZE`] if called
+    /// directly on an unvalidated config.
     #[must_use]
     pub const fn http2_initial_stream_window_size(&self) -> u32 {
         if self.http2_initial_stream_window_size == 0 {
@@ -261,6 +294,10 @@ impl ServerConfig {
     }
 
     /// Returns the effective HTTP/2 initial connection window size.
+    ///
+    /// [`ValidateConfig::validate`] and [`crate::Server::from_config`] reject `0` fail-closed;
+    /// this getter defensively falls back to [`DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE`] if
+    /// called directly on an unvalidated config.
     #[must_use]
     pub const fn http2_initial_connection_window_size(&self) -> u32 {
         if self.http2_initial_connection_window_size == 0 {

@@ -87,6 +87,13 @@ pub fn is_exempt_health_probe(method: &Method, path: &str) -> bool {
     matches!(*method, Method::GET | Method::HEAD) && is_health_probe_path(path)
 }
 
+/// Returns the function-pointer address of a [`DiagnosticRedactor`] for equality comparison of
+/// cached render context without mutating `explicit_*` overrides.
+#[must_use]
+pub(crate) fn redactor_addr(redactor: Option<DiagnosticRedactor>) -> Option<usize> {
+    redactor.map(|r| r.0 as usize)
+}
+
 /// Renders an RFC 9457 Problem Details HTTP [`Response`] using any [`ProblemPolicy`],
 /// [`DiagnosticRedactor`], and [`RequestContext`] already present in `extensions`, attaching
 /// [`ProblemObservation`], `Arc<dyn SafeDiagnosticError>`, and [`DiagnosticErrorExtension`] so
@@ -139,10 +146,9 @@ where
     let arc_err = Arc::new(app_error);
     let cloned_err = Arc::clone(&arc_err);
     let safe_diag_err: Arc<dyn SafeDiagnosticError> = cloned_err;
-    let mut diag_ext = DiagnosticErrorExtension::from_application_error(arc_err, options)
-        .with_explicit_redactor(ext_redactor);
+    let mut diag_ext = DiagnosticErrorExtension::from_application_error(arc_err, options);
     if ext_ctx.is_some() && ext_policy.is_some() {
-        diag_ext = diag_ext.with_rendered_for_context(policy, trace);
+        diag_ext = diag_ext.with_rendered_for_context(policy, trace, redactor_addr(ext_redactor));
     }
 
     let resp_exts = response.extensions_mut();
@@ -391,6 +397,7 @@ pub(crate) struct DiagnosticErrorExtension {
     explicit_redactor: Option<DiagnosticRedactor>,
     rendered_policy: Option<ProblemPolicy>,
     rendered_trace: Option<TraceIds>,
+    rendered_redactor_addr: Option<usize>,
     logged_server_error: bool,
 }
 
@@ -423,6 +430,7 @@ impl DiagnosticErrorExtension {
             explicit_redactor: None,
             rendered_policy: None,
             rendered_trace: None,
+            rendered_redactor_addr: None,
             logged_server_error: false,
         }
     }
@@ -451,20 +459,38 @@ impl DiagnosticErrorExtension {
         self
     }
 
-    /// Marks that the response body was already serialized using `(policy, trace)` so an outer
-    /// [`crate::RequestContextLayer`] matching the same `(policy, trace)` can skip redundant JSON
-    /// re-serialization.
+    /// Marks that the response body and [`ProblemObservation`] were already rendered using
+    /// `(policy, trace, redactor_addr)` so an outer [`crate::RequestContextLayer`] matching the
+    /// same tuple can skip redundant JSON re-serialization and observation rebuilds.
     #[must_use]
-    pub fn with_rendered_for_context(mut self, policy: ProblemPolicy, trace: TraceIds) -> Self {
+    pub fn with_rendered_for_context(
+        mut self,
+        policy: ProblemPolicy,
+        trace: TraceIds,
+        redactor_addr: Option<usize>,
+    ) -> Self {
         self.rendered_policy = Some(policy);
         self.rendered_trace = Some(trace);
+        self.rendered_redactor_addr = redactor_addr;
         self
     }
 
     /// Returns `true` when the response body was already serialized for `(policy, trace)`.
     #[must_use]
-    pub fn is_already_rendered_for(&self, policy: &ProblemPolicy, trace: &TraceIds) -> bool {
+    pub fn is_body_rendered_for(&self, policy: &ProblemPolicy, trace: &TraceIds) -> bool {
         self.rendered_policy.as_ref() == Some(policy) && self.rendered_trace.as_ref() == Some(trace)
+    }
+
+    /// Returns `true` when both the response body and [`ProblemObservation`] were already rendered
+    /// for `(policy, trace, redactor_addr)`.
+    #[must_use]
+    pub fn is_fully_rendered_for(
+        &self,
+        policy: &ProblemPolicy,
+        trace: &TraceIds,
+        redactor_addr: Option<usize>,
+    ) -> bool {
+        self.is_body_rendered_for(policy, trace) && self.rendered_redactor_addr == redactor_addr
     }
 
     /// Returns `true` if an inner [`crate::RequestContextLayer`] / `ProblemPolicyLayer` has
