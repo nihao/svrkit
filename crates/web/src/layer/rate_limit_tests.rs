@@ -1,11 +1,14 @@
 use std::convert::Infallible;
+use std::net::{IpAddr, Ipv4Addr};
 
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use http_body_util::{BodyExt as _, Full};
 use proptest::prelude::*;
 use tower::{ServiceBuilder, ServiceExt as _};
 
 use svrkit_core::runtime::ManualMonotonicClock;
+
+use crate::layer::proxy::{CidrRange, HEADER_X_FORWARDED_FOR};
 
 use super::*;
 

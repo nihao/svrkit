@@ -412,3 +412,139 @@ async fn json_query_and_path_extractors_never_leak_internal_rust_names_or_input_
     assert!(!path_text.contains("not_a_number_probe"));
     Ok(())
 }
+
+#[tokio::test]
+async fn http_policy_origin_and_csrf_guards_run_inside_request_context_with_correlation_id()
+-> Result<(), Box<dyn std::error::Error>> {
+    use svrkit_web::layer::{
+        CsrfOriginGuardPolicy, HttpMetricsCollector, OriginGuardPolicy, RequestContextHook,
+    };
+    use svrkit_web::protocol::csrf::CsrfPolicy;
+    use svrkit_web::protocol::origin::OriginTlsPolicy;
+
+    let metrics = Arc::new(HttpMetricsCollector::new());
+    let mut origin_hp = HttpPolicyConfig::default();
+    origin_hp.origin_guard = Some(OriginGuardPolicy::new(
+        &["https://app.example.com"],
+        OriginTlsPolicy::RequireHttps,
+    )?);
+    if let Some(ctx) = origin_hp.request_context.as_mut() {
+        ctx.http_trace = false;
+        ctx.hook = Some(Arc::clone(&metrics) as Arc<dyn RequestContextHook>);
+    }
+
+    let origin_app = Router::new()
+        .route("/mutate", post(|| async { "ok" }))
+        .with_http_policy(origin_hp);
+
+    let origin_403 = origin_app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mutate")
+                .header(header::ORIGIN, "https://evil.example.com")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(origin_403.status(), StatusCode::FORBIDDEN);
+    assert!(is_problem_json(&origin_403));
+    let header_corr = origin_403
+        .headers()
+        .get("x-correlation-id")
+        .and_then(|v| v.to_str().ok())
+        .ok_or("missing x-correlation-id header")?
+        .to_owned();
+    assert!(!header_corr.is_empty());
+    let origin_json = body_json(origin_403).await?;
+    assert_eq!(
+        origin_json.get("correlationId").and_then(|v| v.as_str()),
+        Some(header_corr.as_str())
+    );
+    assert_eq!(metrics.snapshot().requests_total, 1);
+
+    let csrf_policy = CsrfPolicy::hmac_sha256("router:csrf:v1", vec![0x77_u8; 32])?;
+    let mut csrf_hp = HttpPolicyConfig::default();
+    csrf_hp.csrf_guard = Some(CsrfOriginGuardPolicy::new(
+        &["https://app.example.com"],
+        OriginTlsPolicy::RequireHttps,
+        "__Host-sid",
+        csrf_policy,
+    )?);
+    if let Some(ctx) = csrf_hp.request_context.as_mut() {
+        ctx.http_trace = false;
+    }
+
+    let csrf_app = Router::new()
+        .route("/mutate", post(|| async { "ok" }))
+        .with_http_policy(csrf_hp);
+
+    let csrf_403 = csrf_app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mutate")
+                .header(header::ORIGIN, "https://app.example.com")
+                .header(header::COOKIE, "__Host-sid=sess-42")
+                .header("x-csrf-token", "invalid-token")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(csrf_403.status(), StatusCode::FORBIDDEN);
+    assert!(is_problem_json(&csrf_403));
+    let csrf_corr = csrf_403
+        .headers()
+        .get("x-correlation-id")
+        .and_then(|v| v.to_str().ok())
+        .ok_or("missing x-correlation-id header")?
+        .to_owned();
+    assert!(!csrf_corr.is_empty());
+    let csrf_json = body_json(csrf_403).await?;
+    assert_eq!(
+        csrf_json.get("correlationId").and_then(|v| v.as_str()),
+        Some(csrf_corr.as_str())
+    );
+    assert_eq!(
+        csrf_json.get("code").and_then(|v| v.as_str()),
+        Some("CSRF_INVALID")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_request_context_preserves_custom_route_extractor()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Mutex;
+    use svrkit_web::layer::{RequestCompletion, RequestContextConfig, RequestContextHook};
+
+    #[derive(Default)]
+    struct CaptureRoute(Mutex<Vec<String>>);
+    impl RequestContextHook for CaptureRoute {
+        fn on_finish(&self, completion: &RequestCompletion<'_>) {
+            if let Ok(mut guard) = self.0.lock() {
+                guard.push(completion.route.to_owned());
+            }
+        }
+    }
+
+    let hook = Arc::new(CaptureRoute::default());
+    let mut cfg = RequestContextConfig::new();
+    cfg.http_trace = false;
+    cfg.hook = Some(Arc::clone(&hook) as Arc<dyn RequestContextHook>);
+    cfg.route_extractor = Some(Arc::new(|parts| {
+        Some(format!("custom:{}", parts.uri.path()))
+    }));
+
+    let app = Router::new()
+        .route("/items/{id}", get(|| async { "ok" }))
+        .with_request_context(cfg);
+
+    let resp = app
+        .oneshot(Request::builder().uri("/items/99").body(Body::empty())?)
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    drop(resp);
+
+    let routes = hook.0.lock().map_err(|_| "lock poisoned")?.clone();
+    assert_eq!(routes, vec!["custom:/items/99".to_owned()]);
+    Ok(())
+}

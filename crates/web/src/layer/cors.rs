@@ -1,16 +1,18 @@
 //! Opinionated CORS policy builders producing [`tower_http::cors::CorsLayer`].
 
 use http::{HeaderName, HeaderValue, Method, header};
-use tower_http::cors::CorsLayer;
+pub use tower_http::cors::CorsLayer;
 
-/// Error returned when an origin string cannot be converted into an HTTP header value.
-#[derive(Debug, thiserror::Error)]
+use crate::protocol::origin::{OriginValidationError, WebOrigin};
+
+/// Error returned when a configured CORS origin fails [`WebOrigin`] validation.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CorsPolicyError {
-    #[error("invalid CORS origin header value `{origin}`")]
+    #[error("invalid CORS origin `{origin}`: {source}")]
     InvalidOrigin {
         origin: String,
         #[source]
-        source: http::header::InvalidHeaderValue,
+        source: OriginValidationError,
     },
 }
 
@@ -121,18 +123,26 @@ impl CorsPolicy {
         }
     }
 
-    /// Builds a [`CorsLayer`], validating each origin as a valid HTTP header value.
+    /// Builds a [`CorsLayer`], validating each configured origin as a pure [`WebOrigin`]
+    /// (`scheme://host[:port]` with no path, query, fragment, or userinfo).
     pub fn build(self) -> Result<CorsLayer, CorsPolicyError> {
-        let origins = self
-            .allowed_origins
-            .iter()
-            .map(|origin| {
-                HeaderValue::from_str(origin).map_err(|source| CorsPolicyError::InvalidOrigin {
+        let mut origins = Vec::with_capacity(self.allowed_origins.len());
+        for origin in &self.allowed_origins {
+            let parsed =
+                WebOrigin::parse_any(origin).map_err(|source| CorsPolicyError::InvalidOrigin {
                     origin: origin.clone(),
                     source,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+                })?;
+            let hv = HeaderValue::from_str(parsed.as_str()).map_err(|_| {
+                CorsPolicyError::InvalidOrigin {
+                    origin: origin.clone(),
+                    source: OriginValidationError::InvalidUrl {
+                        origin: origin.clone(),
+                    },
+                }
+            })?;
+            origins.push(hv);
+        }
         let mut layer = CorsLayer::new()
             .allow_origin(origins)
             .allow_methods(self.allowed_methods)
@@ -147,11 +157,12 @@ impl CorsPolicy {
 
 #[cfg(test)]
 mod tests {
-    use axum::Router;
-    use axum::body::Body;
-    use axum::routing::post;
-    use http::{Request, StatusCode};
-    use tower::ServiceExt as _;
+    use std::convert::Infallible;
+
+    use bytes::Bytes;
+    use http::{Request, Response, StatusCode};
+    use http_body_util::Full;
+    use tower::{ServiceBuilder, ServiceExt as _};
 
     use super::*;
 
@@ -166,17 +177,19 @@ mod tests {
         let post_layer = CorsPolicy::stateless_post(&origins, &[]).build().unwrap();
         let _perm = CorsPolicy::permissive();
 
-        let app = Router::new()
-            .route("/rest", post(|| async { "ok" }))
-            .layer(rest_layer);
+        let rest_svc = ServiceBuilder::new().layer(rest_layer).service_fn(
+            |_req: Request<Full<Bytes>>| async {
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+            },
+        );
 
         let req = Request::builder()
             .method(Method::POST)
             .uri("/rest")
             .header(header::ORIGIN, "https://app.example.com")
-            .body(Body::empty())
+            .body(Full::new(Bytes::new()))
             .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
+        let resp = rest_svc.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
@@ -187,16 +200,19 @@ mod tests {
             Some(&HeaderValue::from_static("true"))
         );
 
-        let mcp_app = Router::new()
-            .route("/mcp", post(|| async { "ok" }))
-            .layer(mcp_layer);
-        let mcp_resp = mcp_app
+        let mcp_svc =
+            ServiceBuilder::new()
+                .layer(mcp_layer)
+                .service_fn(|_req: Request<Full<Bytes>>| async {
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+                });
+        let mcp_resp = mcp_svc
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
                     .uri("/mcp")
                     .header(header::ORIGIN, "https://app.example.com")
-                    .body(Body::empty())
+                    .body(Full::new(Bytes::new()))
                     .unwrap(),
             )
             .await
@@ -212,16 +228,18 @@ mod tests {
                 .is_none()
         );
 
-        let post_app = Router::new()
-            .route("/rpc", post(|| async { "ok" }))
-            .layer(post_layer);
-        let post_resp = post_app
+        let post_svc = ServiceBuilder::new().layer(post_layer).service_fn(
+            |_req: Request<Full<Bytes>>| async {
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+            },
+        );
+        let post_resp = post_svc
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
                     .uri("/rpc")
                     .header(header::ORIGIN, "https://app.example.com")
-                    .body(Body::empty())
+                    .body(Full::new(Bytes::new()))
                     .unwrap(),
             )
             .await
@@ -231,7 +249,19 @@ mod tests {
             Some(&HeaderValue::from_static("https://app.example.com"))
         );
 
-        let bad = CorsPolicy::mcp(&["https://bad\norigin".to_owned()]).build();
-        assert!(matches!(bad, Err(CorsPolicyError::InvalidOrigin { .. })));
+        for bad_origin in [
+            "https://bad\norigin",
+            "https://example.com/path",
+            "https://example.com?q=1",
+            "https://user@example.com",
+            "not-an-origin",
+            "ftp://example.com",
+        ] {
+            let bad = CorsPolicy::mcp(&[bad_origin.to_owned()]).build();
+            assert!(
+                matches!(bad, Err(CorsPolicyError::InvalidOrigin { .. })),
+                "expected InvalidOrigin for {bad_origin:?}"
+            );
+        }
     }
 }

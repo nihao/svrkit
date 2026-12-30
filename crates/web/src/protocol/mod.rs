@@ -6,6 +6,7 @@ pub mod auth_header;
 pub mod csrf;
 pub mod disposition;
 pub mod etag;
+pub mod headers;
 pub mod host;
 pub mod idempotency;
 pub mod origin;
@@ -29,6 +30,11 @@ pub use etag::{
     IfNoneMatchOutcome, MAX_ETAG_HEADER_BYTES, MAX_ETAG_LIST_EMPTY_ITEMS, MAX_ETAG_LIST_ITEMS,
     PreconditionError, evaluate_if_match, evaluate_if_none_match, format_sha256_etag,
     format_weak_etag, parse_entity_tag_condition, require_if_match,
+};
+pub use headers::{
+    CookieHeaderError, CredentialConflictError, SingleHeaderError, check_conflicting_credentials,
+    extract_cookie_value, extract_optional_bearer_token, has_cookie_named, single_header_value,
+    split_cookie_pair,
 };
 pub use host::{
     AllowedHost, HostCheckError, HostValidationError, evaluate_host_and_authority,

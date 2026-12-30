@@ -12,26 +12,18 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::layer::{
-    DiagnosticErrorExtension, ProblemObservation, RequestContext, RequestContextConfig,
-    RequestContextLayer, RequestContextService,
+    DiagnosticErrorExtension, RequestContext, RequestContextConfig, RequestContextLayer,
+    RequestContextService, build_problem_observation, serialize_problem_bytes,
 };
+use crate::protocol::problem::{HEADER_CORRELATION_ID, PROBLEM_JSON_CONTENT_TYPE};
 use crate::protocol::{
     ProblemPolicy, ProblemRenderOptions, TraceIds, render_problem_with_options, resolve_status_code,
 };
+use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use svrkit_core::{
-    ApplicationError, DiagnosticRedactor, SafeDiagnosticError, format_safe_diagnostic,
-};
+use svrkit_core::{ApplicationError, DiagnosticRedactor, SafeDiagnosticError};
 use tower::Layer;
-
-use crate::response::problem::problem_json_response;
-
-/// Builds [`TraceIds`] from an active [`RequestContext`].
-#[must_use]
-pub fn trace_ids_from_request_context(ctx: &RequestContext) -> TraceIds {
-    ctx.to_trace_ids()
-}
 
 #[derive(Debug)]
 struct ApiErrorInner {
@@ -291,15 +283,17 @@ impl ApiError {
         if this.0.trace_ids.is_none() {
             this.0.trace_ids = Some(trace_ids.clone());
         }
-        this.render_into_response(policy, trace_ids)
+        this.render_into_response(policy, trace_ids, true)
     }
 
     /// Renders this error using any [`ProblemPolicy`], [`DiagnosticRedactor`], or
     /// [`RequestContext`] attached to `extensions`, falling back cleanly to fail-closed defaults.
     #[must_use]
     pub fn into_response_for_extensions(mut self, extensions: &axum::http::Extensions) -> Response {
+        let ext_policy = extensions.get::<ProblemPolicy>();
+        let ext_ctx = extensions.get::<RequestContext>();
         if self.0.policy.is_none()
-            && let Some(policy) = extensions.get::<ProblemPolicy>()
+            && let Some(policy) = ext_policy
         {
             self.0.policy = Some(policy.clone());
         }
@@ -309,14 +303,26 @@ impl ApiError {
             self.0.redactor = Some(*redactor);
         }
         if self.0.trace_ids.is_none()
-            && let Some(ctx) = extensions.get::<RequestContext>()
+            && let Some(ctx) = ext_ctx
         {
             self.0.trace_ids = Some(ctx.to_trace_ids());
         }
-        self.into_response()
+        let rendered_for_context = self.0.policy.is_some() && self.0.trace_ids.is_some();
+        let policy = self.0.policy.clone().unwrap_or_default();
+        let trace_ids = self
+            .0
+            .trace_ids
+            .clone()
+            .unwrap_or_else(|| TraceIds::new(""));
+        self.render_into_response(&policy, &trace_ids, rendered_for_context)
     }
 
-    fn render_into_response(self, policy: &ProblemPolicy, trace_ids: &TraceIds) -> Response {
+    fn render_into_response(
+        self,
+        policy: &ProblemPolicy,
+        trace_ids: &TraceIds,
+        rendered_for_context: bool,
+    ) -> Response {
         let inner = *self.0;
         let effective_trace_ids = match &inner.explicit_request_id {
             Some(req_id) => Cow::Owned(trace_ids.clone().with_explicit_request_id(req_id.clone())),
@@ -328,8 +334,21 @@ impl ApiError {
             policy,
             &inner.render_options,
         );
-        let status = StatusCode::from_u16(doc.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let mut response = problem_json_response(status, Some(&doc.correlation_id), &doc);
+        let (final_status, body_bytes) = serialize_problem_bytes(&doc);
+        let mut response = Response::new(Body::from(body_bytes));
+        *response.status_mut() = final_status;
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(PROBLEM_JSON_CONTENT_TYPE),
+        );
+        let corr = doc.correlation_id.trim();
+        if !corr.is_empty()
+            && let Ok(value) = HeaderValue::from_str(corr)
+        {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static(HEADER_CORRELATION_ID), value);
+        }
 
         if inner.no_store {
             response
@@ -340,41 +359,25 @@ impl ApiError {
             response.headers_mut().insert(name, value);
         }
 
-        let is_server_error = doc.status >= 500 || inner.error.is_internal();
-        let is_corrupt_fact = inner.error.is_corrupt_fact();
-        let safe_diagnostic = if is_server_error || is_corrupt_fact {
-            Some(format_safe_diagnostic(&inner.error, inner.redactor))
-        } else {
-            inner
-                .error
-                .diagnostic_source()
-                .map(|src| format_safe_diagnostic(src, inner.redactor))
-        };
-
-        let kind = inner.error.kind();
+        let observation = build_problem_observation(&inner.error, &doc, inner.redactor);
         let arc_err = Arc::new(inner.error);
         let cloned_err = Arc::clone(&arc_err);
         let safe_diag_err: Arc<dyn SafeDiagnosticError> = cloned_err;
-        let diag_ext =
+        let mut diag_ext =
             DiagnosticErrorExtension::from_application_error(arc_err, inner.render_options)
                 .with_explicit_request_id(inner.explicit_request_id)
                 .with_explicit_policy(inner.policy)
                 .with_explicit_trace_ids(inner.trace_ids)
                 .with_explicit_redactor(inner.redactor);
+        if rendered_for_context {
+            diag_ext = diag_ext
+                .with_rendered_for_context(policy.clone(), effective_trace_ids.into_owned());
+        }
 
         let exts = response.extensions_mut();
         exts.insert(safe_diag_err);
         exts.insert(diag_ext);
-        exts.insert(ProblemObservation {
-            status: doc.status,
-            kind,
-            code: doc.code,
-            title: doc.title,
-            problem_type: doc.problem_type,
-            is_server_error,
-            is_corrupt_fact,
-            safe_diagnostic,
-        });
+        exts.insert(observation);
 
         response
     }
@@ -382,13 +385,14 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let rendered_for_context = self.0.policy.is_some() && self.0.trace_ids.is_some();
         let policy = self.0.policy.clone().unwrap_or_default();
         let trace_ids = self
             .0
             .trace_ids
             .clone()
             .unwrap_or_else(|| TraceIds::new(""));
-        self.render_into_response(&policy, &trace_ids)
+        self.render_into_response(&policy, &trace_ids, rendered_for_context)
     }
 }
 
@@ -442,6 +446,8 @@ impl<S> Layer<S> for ProblemPolicyLayer {
 #[cfg(test)]
 mod tests {
     use axum::body::to_bytes;
+
+    use crate::layer::ProblemObservation;
 
     use super::*;
 

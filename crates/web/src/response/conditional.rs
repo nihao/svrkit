@@ -5,7 +5,7 @@ use std::future::Future;
 
 use crate::protocol::disposition::format_content_disposition_attachment;
 use crate::protocol::etag::{ConditionalMethod, IfNoneMatchOutcome, evaluate_if_none_match};
-use crate::protocol::idempotency::IdempotencyMismatchPolicy;
+use crate::protocol::idempotency::{HEADER_IDEMPOTENCY_REPLAYED, IdempotencyMismatchPolicy};
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -20,14 +20,10 @@ pub fn project_idempotent_execution<R>(
     execution: IdempotentExecution<R>,
     mismatch_policy: IdempotencyMismatchPolicy,
 ) -> Result<(R, bool), ApiError> {
-    match execution {
-        IdempotentExecution::Executed(receipt) => Ok((receipt, false)),
-        IdempotentExecution::Replayed(receipt) => Ok((receipt, true)),
-        IdempotentExecution::Mismatch => Err(ApiError::new(mismatch_policy.to_application_error())),
-    }
+    mismatch_policy
+        .resolve_execution(execution)
+        .map_err(ApiError::new)
 }
-
-use crate::protocol::idempotency::HEADER_IDEMPOTENCY_REPLAYED;
 
 /// Default `Cache-Control` for immutable public content-addressed representations (when no
 /// `Cookie` or `Authorization` request header is present).

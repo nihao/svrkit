@@ -13,7 +13,7 @@ use crate::protocol::{ProblemPolicy, render_problem_with_options};
 use bytes::Bytes;
 use http::request::Parts as RequestParts;
 use http::response::Parts as ResponseParts;
-use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
+use http::{HeaderName, HeaderValue, Method, Request, Response, header};
 use pin_project_lite::pin_project;
 use svrkit_core::runtime::{EpochClock, OsIdGenerator};
 use svrkit_core::{
@@ -22,15 +22,12 @@ use svrkit_core::{
 use tower::{Layer, Service};
 
 use crate::layer::context::{
-    CorrelationIdStrategy, DiagnosticErrorExtension, ProblemObservation, RequestContext,
-    UNMATCHED_ROUTE_LABEL,
+    CorrelationIdStrategy, DiagnosticErrorExtension, RequestContext, ServerErrorLogged,
+    UNMATCHED_ROUTE_LABEL, build_problem_observation, serialize_problem_bytes,
 };
 use crate::protocol::problem::{
     HEADER_CORRELATION_ID, HEADER_REQUEST_ID, PROBLEM_JSON_CONTENT_TYPE,
 };
-
-const FALLBACK_SERIALIZATION_ERROR_BODY: &[u8] =
-    br#"{"status":500,"title":"Internal Server Error","detail":"failed to serialize problem response"}"#;
 
 /// Terminal outcome of an observed HTTP request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,14 +377,20 @@ where
         let started_at = self.config.clock.now_ms();
 
         let (mut parts, body) = req.into_parts();
-        let mut ctx = self.config.strategy.resolve(
-            &parts.headers,
-            started_at,
-            self.config.id_generator.as_ref(),
-        );
-        if let Some(enricher) = &self.config.context_enricher {
-            enricher(&parts, &mut ctx);
-        }
+        let ctx = if let Some(existing_ctx) = parts.extensions.get::<RequestContext>().cloned() {
+            existing_ctx
+        } else {
+            let mut resolved = self.config.strategy.resolve(
+                &parts.headers,
+                started_at,
+                self.config.id_generator.as_ref(),
+            );
+            if let Some(enricher) = &self.config.context_enricher {
+                enricher(&parts, &mut resolved);
+            }
+            parts.extensions.insert(resolved.clone());
+            resolved
+        };
 
         let route = match &self.config.route_extractor {
             Some(extract) => extract(&parts).unwrap_or_else(|| UNMATCHED_ROUTE_LABEL.to_owned()),
@@ -395,7 +398,6 @@ where
         };
         let method = static_method_str(&parts.method);
 
-        parts.extensions.insert(ctx.clone());
         parts.extensions.insert(self.config.problem_policy.clone());
         if let Some(redactor) = self.config.diagnostic_redactor {
             parts.extensions.insert(redactor);
@@ -476,8 +478,11 @@ where
 {
     let (mut parts, mut body) = response.into_parts();
 
-    if let Some(diag_ext) = parts.extensions.get::<DiagnosticErrorExtension>().cloned() {
-        let policy = diag_ext.explicit_policy().unwrap_or(&config.problem_policy);
+    if let Some(mut diag_ext) = parts.extensions.get::<DiagnosticErrorExtension>().cloned() {
+        let policy = diag_ext
+            .explicit_policy()
+            .unwrap_or(&config.problem_policy)
+            .clone();
         let base_trace = diag_ext
             .explicit_trace_ids()
             .cloned()
@@ -486,72 +491,63 @@ where
             Some(req_id) => base_trace.with_explicit_request_id(req_id.to_owned()),
             None => base_trace,
         };
-
-        let doc = render_problem_with_options(
-            diag_ext.application_error(),
-            &effective_trace,
-            policy,
-            diag_ext.render_options(),
-        );
-        let (final_status, rendered_bytes) = match serde_json::to_vec(&doc) {
-            Ok(vec) => (doc.http_status(), Bytes::from(vec)),
-            Err(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Bytes::from_static(FALLBACK_SERIALIZATION_ERROR_BODY),
-            ),
-        };
-        parts.status = final_status;
-        parts.headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static(PROBLEM_JSON_CONTENT_TYPE),
-        );
-        body = ResBody::from(rendered_bytes);
-
-        let is_server_error = doc.status >= 500 || diag_ext.application_error().is_internal();
-        let is_corrupt_fact = diag_ext.application_error().is_corrupt_fact();
         let redactor = diag_ext.explicit_redactor().or(config.diagnostic_redactor);
-        let safe_diagnostic = if is_server_error || is_corrupt_fact {
-            Some(format_safe_diagnostic(
-                diag_ext.application_error(),
-                redactor,
-            ))
+
+        let already_rendered = diag_ext.is_already_rendered_for(&policy, &effective_trace);
+        let obs = if already_rendered
+            && let Some(existing_obs) = parts
+                .extensions
+                .get::<crate::layer::context::ProblemObservation>()
+                .cloned()
+            && (diag_ext.explicit_redactor().is_some() || config.diagnostic_redactor.is_none())
+        {
+            existing_obs
         } else {
-            diag_ext
-                .application_error()
-                .diagnostic_source()
-                .map(|src| format_safe_diagnostic(src, redactor))
+            let doc = render_problem_with_options(
+                diag_ext.application_error(),
+                &effective_trace,
+                &policy,
+                diag_ext.render_options(),
+            );
+            if !already_rendered {
+                let (final_status, rendered_bytes) = serialize_problem_bytes(&doc);
+                parts.status = final_status;
+                parts.headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static(PROBLEM_JSON_CONTENT_TYPE),
+                );
+                body = ResBody::from(rendered_bytes);
+                diag_ext =
+                    diag_ext.with_rendered_for_context(policy.clone(), effective_trace.clone());
+            }
+            let built = build_problem_observation(diag_ext.application_error(), &doc, redactor);
+            parts.extensions.insert(built.clone());
+            built
         };
 
-        if is_server_error || is_corrupt_fact {
-            let diagnostic = safe_diagnostic
+        if (obs.is_server_error || obs.is_corrupt_fact) && !diag_ext.is_server_error_logged() {
+            let diagnostic = obs
+                .safe_diagnostic
                 .as_deref()
                 .unwrap_or(svrkit_core::error::DEFAULT_SAFE_DIAGNOSTIC_FALLBACK);
             tracing::error!(
-                status = doc.status,
-                code = %doc.code,
+                status = obs.status,
+                code = %obs.code,
                 correlation_id = %effective_trace.correlation_id,
                 request_id = %ctx.request_id(),
-                is_corrupt_fact,
+                is_corrupt_fact = obs.is_corrupt_fact,
                 diagnostic = %diagnostic,
                 "http request failed with server error"
             );
+            diag_ext.mark_server_error_logged();
         }
-
-        parts.extensions.insert(ProblemObservation {
-            status: doc.status,
-            kind: diag_ext.application_error().kind(),
-            code: doc.code,
-            title: doc.title,
-            problem_type: doc.problem_type,
-            is_server_error,
-            is_corrupt_fact,
-            safe_diagnostic,
-        });
+        parts.extensions.insert(diag_ext);
     } else if let Some(diag_err) = parts
         .extensions
         .get::<Arc<dyn SafeDiagnosticError>>()
         .cloned()
         && parts.status.is_server_error()
+        && parts.extensions.get::<ServerErrorLogged>().is_none()
     {
         let diagnostic = format_safe_diagnostic(diag_err.as_ref(), config.diagnostic_redactor);
         tracing::error!(
@@ -561,6 +557,7 @@ where
             diagnostic = %diagnostic,
             "http request failed with server error"
         );
+        parts.extensions.insert(ServerErrorLogged);
     }
 
     if let Some(hook) = &config.hook {
@@ -604,7 +601,9 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    use crate::layer::context::ProblemObservation;
     use crate::protocol::{ProblemPolicy, ProblemRenderOptions};
+    use http::StatusCode;
     use http_body_util::{BodyExt as _, Full};
     use svrkit_core::{ApplicationError, DeterministicIdGenerator, DiagnosticRedactor, EpochMs};
     use tower::{ServiceBuilder, ServiceExt as _};

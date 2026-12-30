@@ -1714,6 +1714,149 @@ fn run_cancel_matrix_verifies_sqlite_idempotent_write_tx_cancellation_safety()
     Ok(())
 }
 
+#[test]
+fn run_cancel_matrix_verifies_body_limit_timeout_and_problem_fallbacks_middleware()
+-> Result<(), Box<dyn std::error::Error>> {
+    use bytes::Bytes;
+    use svrkit_web::layer::ConcurrencyBudget;
+    use svrkit_web::routing::RouterPolicyExt as _;
+    use tower::ServiceExt as _;
+
+    struct ActiveGuard(Arc<AtomicUsize>);
+    impl ActiveGuard {
+        fn enter(counter: &Arc<AtomicUsize>) -> Self {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Self(Arc::clone(counter))
+        }
+    }
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let _rt_guard = rt.enter();
+
+    let budget = ConcurrencyBudget::new(1);
+    let active_guards = Arc::new(AtomicUsize::new(0));
+
+    let make_app = || {
+        let counter = Arc::clone(&active_guards);
+        Router::new()
+            .route(
+                "/submit",
+                post(move |body: Bytes| {
+                    let counter = Arc::clone(&counter);
+                    async move {
+                        let _guard = ActiveGuard::enter(&counter);
+                        YieldOnce::new().await;
+                        YieldOnce::new().await;
+                        body.len().to_string()
+                    }
+                }),
+            )
+            .with_body_limit(Some(32))
+            .with_request_timeout(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(5))
+            .with_problem_fallbacks()
+            .with_concurrency_budget(budget.clone(), None)
+    };
+
+    // 1. Normal path through BodyLimit + RequestTimeout + ProblemFallbacks
+    let report_ok = run_cancel_matrix(
+        16,
+        || {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/submit")
+                .body(Body::from("hello"));
+            async move {
+                let req = req.map_err(|e| e.to_string())?;
+                let resp = make_app().oneshot(req).await.unwrap_or_else(|e| match e {});
+                Ok::<_, String>(resp.status())
+            }
+        },
+        |drop_step| -> Result<(), Box<dyn std::error::Error>> {
+            assert_eq!(
+                budget.available_permits(),
+                1,
+                "permit leaked on ok path at drop_step {drop_step}"
+            );
+            assert_eq!(
+                active_guards.load(Ordering::SeqCst),
+                0,
+                "guard leaked on ok path at drop_step {drop_step}"
+            );
+            Ok(())
+        },
+    )?;
+    assert!(report_ok.total_pending_steps >= 2);
+    assert_eq!(report_ok.final_output, Ok(StatusCode::OK));
+
+    // 2. Oversized body path through BodyLimit (413)
+    let report_413 = run_cancel_matrix(
+        8,
+        || {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/submit")
+                .body(Body::from(vec![b'x'; 64]));
+            async move {
+                let req = req.map_err(|e| e.to_string())?;
+                let resp = make_app().oneshot(req).await.unwrap_or_else(|e| match e {});
+                Ok::<_, String>(resp.status())
+            }
+        },
+        |drop_step| -> Result<(), Box<dyn std::error::Error>> {
+            assert_eq!(
+                budget.available_permits(),
+                1,
+                "permit leaked on 413 path at drop_step {drop_step}"
+            );
+            assert_eq!(active_guards.load(Ordering::SeqCst), 0);
+            Ok(())
+        },
+    )?;
+    assert_eq!(report_413.final_output, Ok(StatusCode::PAYLOAD_TOO_LARGE));
+
+    // 3. Fallback 404 / 405 paths through ProblemFallbacks
+    for (method, uri, expected) in [
+        (Method::GET, "/does-not-exist", StatusCode::NOT_FOUND),
+        (Method::GET, "/submit", StatusCode::METHOD_NOT_ALLOWED),
+    ] {
+        let report_fb = run_cancel_matrix(
+            8,
+            || {
+                let req = Request::builder()
+                    .method(method.clone())
+                    .uri(uri)
+                    .body(Body::empty());
+                async move {
+                    let req = req.map_err(|e| e.to_string())?;
+                    let resp = make_app().oneshot(req).await.unwrap_or_else(|e| match e {});
+                    Ok::<_, String>(resp.status())
+                }
+            },
+            |drop_step| -> Result<(), Box<dyn std::error::Error>> {
+                assert_eq!(
+                    budget.available_permits(),
+                    1,
+                    "permit leaked on fallback {expected} at drop_step {drop_step}"
+                );
+                assert_eq!(active_guards.load(Ordering::SeqCst), 0);
+                Ok(())
+            },
+        )?;
+        assert_eq!(report_fb.final_output, Ok(expected));
+    }
+
+    assert_eq!(budget.available_permits(), 1);
+    assert_eq!(active_guards.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
 #[tokio::test]
 #[should_panic(expected = "expected ProblemDetails code")]
 async fn assert_problem_panics_with_helpful_message_on_code_mismatch() {

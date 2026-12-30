@@ -3,7 +3,6 @@
 
 pub mod api_error;
 pub mod conditional;
-pub(crate) mod problem;
 pub mod sse;
 
 pub use api_error::{ApiError, IntoApiResult, ProblemPolicyLayer};

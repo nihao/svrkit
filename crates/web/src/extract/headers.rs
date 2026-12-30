@@ -1,6 +1,10 @@
 //! Strict HTTP header extractors for authorization, cookies, content-type, and ASCII tokens.
 
-use crate::protocol::auth_header::{BearerTokenError, parse_bearer_authorization};
+use crate::protocol::auth_header::BearerTokenError;
+use crate::protocol::headers::{
+    CookieHeaderError, SingleHeaderError, extract_cookie_value, extract_optional_bearer_token,
+    single_header_value,
+};
 use axum::extract::MatchedPath;
 use axum::http::header::AsHeaderName;
 use axum::http::request::Parts;
@@ -27,36 +31,18 @@ pub fn target_uri(parts: &Parts) -> &str {
         .map_or(parts.uri.path(), |pq| pq.as_str())
 }
 
-/// Errors produced when reading a single-valued HTTP header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum SingleHeaderError {
-    #[error("header value is not valid ASCII/UTF-8")]
-    InvalidText,
-    #[error("duplicate HTTP header")]
-    Duplicate,
-}
-
 /// Extracts at most one header value for `name`, rejecting duplicates and non-UTF8 bytes.
 pub fn single_header<K: AsHeaderName>(
     headers: &HeaderMap,
     name: K,
 ) -> Result<Option<&str>, SingleHeaderError> {
-    let mut values = headers.get_all(name).iter();
-    let value = values
-        .next()
-        .map(axum::http::HeaderValue::to_str)
-        .transpose()
-        .map_err(|_| SingleHeaderError::InvalidText)?;
-    if values.next().is_some() {
-        return Err(SingleHeaderError::Duplicate);
-    }
-    Ok(value)
+    single_header_value(headers, name)
 }
 
 /// Extracts the bare media type (before any `;` parameters) from a single `Content-Type` header.
 #[must_use]
 pub fn content_type(headers: &HeaderMap) -> Option<&str> {
-    let media_type = single_header(headers, header::CONTENT_TYPE)
+    let media_type = single_header_value(headers, header::CONTENT_TYPE)
         .ok()??
         .split(';')
         .next()?
@@ -64,18 +50,12 @@ pub fn content_type(headers: &HeaderMap) -> Option<&str> {
     (!media_type.is_empty()).then_some(media_type)
 }
 
-/// Error returned when reading or validating a `Cookie` header fails.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("invalid or duplicate cookie header")]
-pub struct CookieHeaderError;
-
 /// Extracts a required `Authorization: Bearer <token>` matching visible non-whitespace ASCII
 /// (`0x21..=0x7e`, `1..=4096` bytes).
 pub fn bearer_token_raw(headers: &HeaderMap) -> Result<String, BearerTokenError> {
-    let raw = single_header(headers, header::AUTHORIZATION)
-        .map_err(|_| BearerTokenError)?
-        .ok_or(BearerTokenError)?;
-    parse_bearer_authorization(raw).map(str::to_owned)
+    extract_optional_bearer_token(headers)?
+        .map(str::to_owned)
+        .ok_or(BearerTokenError)
 }
 
 /// Extracts a required `Bearer` token while rejecting `Cookie` and any caller-specified
@@ -102,33 +82,13 @@ pub fn bearer_token_strict(
 /// - Accepts any printable non-whitespace ASCII token (`0x21..=0x7e`), including structured
 ///   tokens such as `tok_...` or `TOK1.payload.sig`.
 pub fn extract_optional_bearer_str(headers: &HeaderMap) -> Result<Option<&str>, BearerTokenError> {
-    let Some(raw) = single_header(headers, header::AUTHORIZATION).map_err(|_| BearerTokenError)?
-    else {
-        return Ok(None);
-    };
-    parse_bearer_authorization(raw).map(Some)
+    extract_optional_bearer_token(headers)
 }
 
 /// Extracts a single named cookie value across all `Cookie` headers, rejecting duplicates
 /// or empty values for `name`.
 pub fn cookie_value(headers: &HeaderMap, name: &str) -> Result<Option<String>, CookieHeaderError> {
-    let mut found: Option<String> = None;
-    for header_val in headers.get_all(header::COOKIE) {
-        let raw = header_val.to_str().map_err(|_| CookieHeaderError)?;
-        for pair in raw.split(';') {
-            let Some((k, v)) = pair.trim().split_once('=') else {
-                continue;
-            };
-            if k.trim() == name {
-                let value = v.trim();
-                if found.is_some() || value.is_empty() {
-                    return Err(CookieHeaderError);
-                }
-                found = Some(value.to_owned());
-            }
-        }
-    }
-    Ok(found)
+    extract_cookie_value(headers, name).map(|opt| opt.map(str::to_owned))
 }
 
 #[cfg(test)]

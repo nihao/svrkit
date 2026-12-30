@@ -5,13 +5,19 @@ use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::protocol::headers::single_header_value;
 use crate::protocol::problem::{
     HEADER_CORRELATION_ID, HEADER_REQUEST_ID, PROBLEM_JSON_CONTENT_TYPE,
 };
-use crate::protocol::{ProblemPolicy, ProblemRenderOptions, TraceIds, render_problem_with_options};
+use crate::protocol::{
+    ProblemDetails, ProblemPolicy, ProblemRenderOptions, TraceIds, render_problem_with_options,
+};
 use bytes::Bytes;
 use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, header};
-use svrkit_core::{ApplicationError, DiagnosticRedactor, EpochMs, ErrorKind, IdGenerator};
+use svrkit_core::{
+    ApplicationError, DiagnosticRedactor, EpochMs, ErrorKind, IdGenerator, SafeDiagnosticError,
+    format_safe_diagnostic,
+};
 use uuid::Uuid;
 
 /// Maximum accepted byte length for incoming request or correlation IDs.
@@ -26,6 +32,49 @@ pub const HEALTH_READY_PATH: &str = "/health/ready";
 const FALLBACK_PROBLEM_BODY: &[u8] =
     br#"{"status":500,"title":"Internal Server Error","detail":"failed to serialize problem response"}"#;
 
+/// Serializes an RFC 9457 [`ProblemDetails`] document to `(StatusCode, Bytes)`, falling back to a
+/// static `500 Internal Server Error` payload if JSON serialization fails.
+#[must_use]
+pub(crate) fn serialize_problem_bytes(doc: &ProblemDetails) -> (StatusCode, Bytes) {
+    match serde_json::to_vec(doc) {
+        Ok(vec) => (doc.http_status(), Bytes::from(vec)),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Bytes::from_static(FALLBACK_PROBLEM_BODY),
+        ),
+    }
+}
+
+/// Builds a [`ProblemObservation`] for `app_error` and its rendered `doc` using optional
+/// `redactor`.
+#[must_use]
+pub(crate) fn build_problem_observation(
+    app_error: &ApplicationError,
+    doc: &ProblemDetails,
+    redactor: Option<DiagnosticRedactor>,
+) -> ProblemObservation {
+    let is_server_error = doc.status >= 500 || app_error.is_internal();
+    let is_corrupt_fact = app_error.is_corrupt_fact();
+    let safe_diagnostic = if is_server_error || is_corrupt_fact {
+        Some(format_safe_diagnostic(app_error, redactor))
+    } else {
+        app_error
+            .diagnostic_source()
+            .map(|src| format_safe_diagnostic(src, redactor))
+    };
+
+    ProblemObservation {
+        status: doc.status,
+        kind: app_error.kind(),
+        code: doc.code.clone(),
+        title: doc.title.clone(),
+        problem_type: doc.problem_type.clone(),
+        is_server_error,
+        is_corrupt_fact,
+        safe_diagnostic,
+    }
+}
+
 /// Returns `true` when `path` is a standard `/health/live` or `/health/ready` probe path.
 #[must_use]
 pub fn is_health_probe_path(path: &str) -> bool {
@@ -38,9 +87,10 @@ pub fn is_exempt_health_probe(method: &Method, path: &str) -> bool {
     matches!(*method, Method::GET | Method::HEAD) && is_health_probe_path(path)
 }
 
-/// Renders an RFC 9457 Problem Details HTTP [`Response`] using any [`ProblemPolicy`] and
-/// [`RequestContext`] already present in `extensions`, attaching [`DiagnosticErrorExtension`] so
-/// an outer [`crate::RequestContextLayer`] can re-render and record [`ProblemObservation`].
+/// Renders an RFC 9457 Problem Details HTTP [`Response`] using any [`ProblemPolicy`],
+/// [`DiagnosticRedactor`], and [`RequestContext`] already present in `extensions`, attaching
+/// [`ProblemObservation`], `Arc<dyn SafeDiagnosticError>`, and [`DiagnosticErrorExtension`] so
+/// behavior is consistent with or without an outer [`crate::RequestContextLayer`].
 pub(crate) fn render_problem_response<ResBody>(
     app_error: ApplicationError,
     extensions: &Extensions,
@@ -50,23 +100,18 @@ pub(crate) fn render_problem_response<ResBody>(
 where
     ResBody: From<Bytes>,
 {
-    let policy = extensions
-        .get::<ProblemPolicy>()
-        .cloned()
-        .unwrap_or_default();
-    let trace = extensions.get::<RequestContext>().map_or_else(
+    let ext_policy = extensions.get::<ProblemPolicy>();
+    let ext_ctx = extensions.get::<RequestContext>();
+    let ext_redactor = extensions.get::<DiagnosticRedactor>().copied();
+
+    let policy = ext_policy.cloned().unwrap_or_default();
+    let trace = ext_ctx.map_or_else(
         || TraceIds::new(String::new()),
         RequestContext::to_trace_ids,
     );
     let options = ProblemRenderOptions::new();
     let doc = render_problem_with_options(&app_error, &trace, &policy, &options);
-    let (status, body_bytes) = match serde_json::to_vec(&doc) {
-        Ok(vec) => (doc.http_status(), Bytes::from(vec)),
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Bytes::from_static(FALLBACK_PROBLEM_BODY),
-        ),
-    };
+    let (status, body_bytes) = serialize_problem_bytes(&doc);
 
     let mut response = Response::new(ResBody::from(body_bytes));
     *response.status_mut() = status;
@@ -74,6 +119,13 @@ where
         header::CONTENT_TYPE,
         HeaderValue::from_static(PROBLEM_JSON_CONTENT_TYPE),
     );
+    if !doc.correlation_id.is_empty()
+        && let Ok(val) = HeaderValue::from_str(&doc.correlation_id)
+    {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static(HEADER_CORRELATION_ID), val);
+    }
     if no_store {
         response
             .headers_mut()
@@ -82,12 +134,21 @@ where
     for (name, value) in extra_headers {
         response.headers_mut().insert(name.clone(), value.clone());
     }
-    response
-        .extensions_mut()
-        .insert(DiagnosticErrorExtension::from_application_error(
-            Arc::new(app_error),
-            options,
-        ));
+
+    let observation = build_problem_observation(&app_error, &doc, ext_redactor);
+    let arc_err = Arc::new(app_error);
+    let cloned_err = Arc::clone(&arc_err);
+    let safe_diag_err: Arc<dyn SafeDiagnosticError> = cloned_err;
+    let mut diag_ext = DiagnosticErrorExtension::from_application_error(arc_err, options)
+        .with_explicit_redactor(ext_redactor);
+    if ext_ctx.is_some() && ext_policy.is_some() {
+        diag_ext = diag_ext.with_rendered_for_context(policy, trace);
+    }
+
+    let resp_exts = response.extensions_mut();
+    resp_exts.insert(safe_diag_err);
+    resp_exts.insert(diag_ext);
+    resp_exts.insert(observation);
     response
 }
 
@@ -114,12 +175,7 @@ pub fn sanitize_request_id(raw: &str) -> Option<String> {
 /// Duplicate, non-UTF8, empty, overlong, or invalid-character headers return `None`.
 #[must_use]
 pub fn extract_sanitized_header(headers: &HeaderMap, name: &HeaderName) -> Option<String> {
-    let mut values = headers.get_all(name).iter();
-    let first = values.next()?;
-    if values.next().is_some() {
-        return None;
-    }
-    let raw = first.to_str().ok()?;
+    let raw = single_header_value(headers, name).ok()??;
     sanitize_request_id(raw)
 }
 
@@ -333,6 +389,9 @@ pub(crate) struct DiagnosticErrorExtension {
     explicit_policy: Option<ProblemPolicy>,
     explicit_trace_ids: Option<TraceIds>,
     explicit_redactor: Option<DiagnosticRedactor>,
+    rendered_policy: Option<ProblemPolicy>,
+    rendered_trace: Option<TraceIds>,
+    logged_server_error: bool,
 }
 
 impl fmt::Debug for DiagnosticErrorExtension {
@@ -342,6 +401,8 @@ impl fmt::Debug for DiagnosticErrorExtension {
             .field("is_corrupt_fact", &self.application_error.is_corrupt_fact())
             .field("has_explicit_policy", &self.explicit_policy.is_some())
             .field("has_explicit_trace_ids", &self.explicit_trace_ids.is_some())
+            .field("already_rendered", &self.rendered_policy.is_some())
+            .field("logged_server_error", &self.logged_server_error)
             .finish()
     }
 }
@@ -360,6 +421,9 @@ impl DiagnosticErrorExtension {
             explicit_policy: None,
             explicit_trace_ids: None,
             explicit_redactor: None,
+            rendered_policy: None,
+            rendered_trace: None,
+            logged_server_error: false,
         }
     }
 
@@ -385,6 +449,35 @@ impl DiagnosticErrorExtension {
     pub const fn with_explicit_redactor(mut self, redactor: Option<DiagnosticRedactor>) -> Self {
         self.explicit_redactor = redactor;
         self
+    }
+
+    /// Marks that the response body was already serialized using `(policy, trace)` so an outer
+    /// [`crate::RequestContextLayer`] matching the same `(policy, trace)` can skip redundant JSON
+    /// re-serialization.
+    #[must_use]
+    pub fn with_rendered_for_context(mut self, policy: ProblemPolicy, trace: TraceIds) -> Self {
+        self.rendered_policy = Some(policy);
+        self.rendered_trace = Some(trace);
+        self
+    }
+
+    /// Returns `true` when the response body was already serialized for `(policy, trace)`.
+    #[must_use]
+    pub fn is_already_rendered_for(&self, policy: &ProblemPolicy, trace: &TraceIds) -> bool {
+        self.rendered_policy.as_ref() == Some(policy) && self.rendered_trace.as_ref() == Some(trace)
+    }
+
+    /// Returns `true` if an inner [`crate::RequestContextLayer`] / `ProblemPolicyLayer` has
+    /// already emitted the single `5xx` diagnostic error log for this response.
+    #[must_use]
+    pub const fn is_server_error_logged(&self) -> bool {
+        self.logged_server_error
+    }
+
+    /// Marks that the `5xx` diagnostic error log has been emitted (preventing duplicate logs when
+    /// multiple `ProblemPolicyLayer` / `RequestContextLayer` layers are stacked).
+    pub const fn mark_server_error_logged(&mut self) {
+        self.logged_server_error = true;
     }
 
     #[must_use]
@@ -417,3 +510,9 @@ impl DiagnosticErrorExtension {
         self.explicit_redactor
     }
 }
+
+/// Marker inserted into response extensions once an inner `RequestContextLayer` /
+/// `ProblemPolicyLayer` has emitted the single `5xx` diagnostic log for a non-`ApiError`
+/// `Arc<dyn SafeDiagnosticError>` response.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ServerErrorLogged;

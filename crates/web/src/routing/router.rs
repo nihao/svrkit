@@ -18,10 +18,11 @@ use crate::extract::{
     IdempotencyMismatchPolicyLayer, IdempotencyPolicyLayer, TrustedProxyPolicyLayer,
 };
 use crate::layer::{
-    ConcurrencyBudget, CorsLayer, RequestConcurrencyBudget, RequestContextConfig,
-    RequestContextLayer, SecurityHeadersConfig, SecurityHeadersLayer,
-    ShardedGcraRateLimitLayer as RateLimitLayer, ShardedGcraRateLimiter as RateLimiter,
-    StreamSubscriptionBudget, TrustedProxyPolicy, UNMATCHED_ROUTE_LABEL,
+    ConcurrencyBudget, CorsLayer, CsrfOriginGuardLayer, CsrfOriginGuardPolicy, OriginGuardLayer,
+    OriginGuardPolicy, RequestConcurrencyBudget, RequestContextConfig, RequestContextLayer,
+    SecurityHeadersConfig, SecurityHeadersLayer, ShardedGcraRateLimitLayer as RateLimitLayer,
+    ShardedGcraRateLimiter as RateLimiter, StreamSubscriptionBudget, TrustedProxyPolicy,
+    UNMATCHED_ROUTE_LABEL,
 };
 use crate::protocol::IdempotencyMismatchPolicy;
 use crate::routing::health::health_router;
@@ -36,19 +37,22 @@ use axum::http::StatusCode;
 use svrkit_core::IdempotencyPolicy;
 use svrkit_core::runtime::ReadinessRegistry;
 
-/// Attaches Axum's [`MatchedPath`] route-template extractor to `config` (collapsing unmatched
-/// `404` requests to [`UNMATCHED_ROUTE_LABEL`] `"__unmatched__"` to prevent high-cardinality
-/// metric/span label explosions) and installs [`RequestContextLayer`] on `router`.
+/// Attaches Axum's [`MatchedPath`] route-template extractor to `config` when
+/// `config.route_extractor` is `None` (collapsing unmatched `404` requests to
+/// [`UNMATCHED_ROUTE_LABEL`] `"__unmatched__"` to prevent high-cardinality metric/span label
+/// explosions) and installs [`RequestContextLayer`] on `router`.
 pub fn with_request_context<S>(router: Router<S>, mut config: RequestContextConfig) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    config.route_extractor = Some(std::sync::Arc::new(|parts| {
-        Some(parts.extensions.get::<MatchedPath>().map_or_else(
-            || UNMATCHED_ROUTE_LABEL.to_owned(),
-            |matched| matched.as_str().to_owned(),
-        ))
-    }));
+    if config.route_extractor.is_none() {
+        config.route_extractor = Some(std::sync::Arc::new(|parts| {
+            Some(parts.extensions.get::<MatchedPath>().map_or_else(
+                || UNMATCHED_ROUTE_LABEL.to_owned(),
+                |matched| matched.as_str().to_owned(),
+            ))
+        }));
+    }
     router.layer(RequestContextLayer::new(config))
 }
 
@@ -78,6 +82,10 @@ pub struct HttpPolicyConfig {
     pub request_timeout: Option<(StatusCode, Duration)>,
     /// Optional global CORS layer.
     pub cors: Option<CorsLayer>,
+    /// Optional unsafe-method `Origin` allowlist guard mounted inside [`RequestContextLayer`].
+    pub origin_guard: Option<OriginGuardPolicy>,
+    /// Optional Double-Submit CSRF + `Origin` guard mounted inside [`RequestContextLayer`].
+    pub csrf_guard: Option<CsrfOriginGuardPolicy>,
     /// Optional baseline security response headers configuration.
     pub security_headers: Option<SecurityHeadersConfig>,
     /// Optional global bounded keyed GCRA [`RateLimiter`].
@@ -102,6 +110,8 @@ impl Default for HttpPolicyConfig {
             max_stream_subscriptions: Some(DEFAULT_MAX_STREAM_SUBSCRIPTIONS),
             request_timeout: Some((DEFAULT_TIMEOUT_STATUS, DEFAULT_REQUEST_TIMEOUT)),
             cors: None,
+            origin_guard: None,
+            csrf_guard: None,
             security_headers: Some(SecurityHeadersConfig::default()),
             rate_limiter: None,
             idempotency_policy: None,
@@ -129,6 +139,8 @@ impl HttpPolicyConfig {
             max_stream_subscriptions: None,
             request_timeout: None,
             cors: None,
+            origin_guard: None,
+            csrf_guard: None,
             security_headers: None,
             rate_limiter: None,
             idempotency_policy: None,
@@ -291,6 +303,12 @@ where
                 max_in_flight,
                 policy.max_stream_subscriptions,
             );
+        }
+        if let Some(origin_guard) = policy.origin_guard {
+            router = router.layer(OriginGuardLayer::new(origin_guard));
+        }
+        if let Some(csrf_guard) = policy.csrf_guard {
+            router = router.layer(CsrfOriginGuardLayer::new(csrf_guard));
         }
         if let Some(cors) = policy.cors {
             router = router.layer(cors);

@@ -309,5 +309,62 @@ impl ValidateConfig for ServerConfig {
                 self.close_timeout_ms,
             ),
         );
+        let _ = issues.record(
+            "server.http1_header_read_timeout_ms",
+            require_non_zero_duration_ms(
+                "server",
+                "http1_header_read_timeout_ms",
+                self.http1_header_read_timeout_ms,
+            ),
+        );
+        if self.http1_max_buf_size < MIN_HTTP1_MAX_BUF_SIZE {
+            issues.push(
+                "server.http1_max_buf_size",
+                format!(
+                    "http1_max_buf_size must be at least {MIN_HTTP1_MAX_BUF_SIZE} bytes (got {})",
+                    self.http1_max_buf_size
+                ),
+            );
+        }
+        if self.http2_max_concurrent_streams == 0 {
+            issues.push(
+                "server.http2_max_concurrent_streams",
+                "http2_max_concurrent_streams must be greater than zero",
+            );
+        }
+        if self.http2_max_local_error_reset_streams == 0 {
+            issues.push(
+                "server.http2_max_local_error_reset_streams",
+                "http2_max_local_error_reset_streams must be greater than zero",
+            );
+        }
+        let _ = issues.record(
+            "server.http2_keep_alive_interval_ms",
+            require_optional_non_zero_duration_ms(
+                "server",
+                "http2_keep_alive_interval_ms",
+                self.http2_keep_alive_interval_ms,
+            ),
+        );
+        let _ = issues.record(
+            "server.http2_keep_alive_timeout_ms",
+            require_non_zero_duration_ms(
+                "server",
+                "http2_keep_alive_timeout_ms",
+                self.http2_keep_alive_timeout_ms,
+            ),
+        );
+        if self.http2_initial_stream_window_size == 0 {
+            issues.push(
+                "server.http2_initial_stream_window_size",
+                "http2_initial_stream_window_size must be greater than zero",
+            );
+        }
+        if self.http2_initial_connection_window_size == 0 {
+            issues.push(
+                "server.http2_initial_connection_window_size",
+                "http2_initial_connection_window_size must be greater than zero",
+            );
+        }
     }
 }

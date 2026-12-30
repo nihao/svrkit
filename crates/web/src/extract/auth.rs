@@ -25,6 +25,7 @@ use pin_project_lite::pin_project;
 use tower::{Layer, Service};
 
 use crate::protocol::auth_header::parse_bearer_authorization;
+use crate::protocol::headers::{SingleHeaderError, single_header_value};
 use crate::response::ApiError;
 
 /// Single canonical request authenticator mounted via [`AuthLayer`] or
@@ -144,22 +145,27 @@ where
 }
 
 fn extract_bearer_token(parts: &Parts) -> Result<String, ApiError> {
-    let mut iter = parts.headers.get_all(AUTHORIZATION).iter();
-    let Some(first) = iter.next() else {
-        return Err(ApiError::unauthenticated(
-            "UNAUTHENTICATED",
-            "Authentication required",
-        ));
+    let raw = match single_header_value(&parts.headers, AUTHORIZATION) {
+        Ok(Some(val)) => val,
+        Ok(None) => {
+            return Err(ApiError::unauthenticated(
+                "UNAUTHENTICATED",
+                "Authentication required",
+            ));
+        }
+        Err(SingleHeaderError::Duplicate) => {
+            return Err(ApiError::unauthenticated(
+                "UNAUTHENTICATED",
+                "Duplicate Authorization header",
+            ));
+        }
+        Err(SingleHeaderError::InvalidText) => {
+            return Err(ApiError::unauthenticated(
+                "UNAUTHENTICATED",
+                "Invalid Authorization header",
+            ));
+        }
     };
-    if iter.next().is_some() {
-        return Err(ApiError::unauthenticated(
-            "UNAUTHENTICATED",
-            "Duplicate Authorization header",
-        ));
-    }
-    let raw = first.to_str().map_err(|_| {
-        ApiError::unauthenticated("UNAUTHENTICATED", "Invalid Authorization header")
-    })?;
     let token = parse_bearer_authorization(raw)
         .map_err(|_| ApiError::unauthenticated("UNAUTHENTICATED", "Invalid Bearer credentials"))?;
     Ok(token.to_owned())

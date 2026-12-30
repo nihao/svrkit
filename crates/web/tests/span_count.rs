@@ -39,6 +39,7 @@ impl tracing::field::Visit for EnduserVisitor {
 struct GlobalSpanCounter {
     next_id: AtomicU64,
     http_request_spans: AtomicUsize,
+    server_error_events: AtomicUsize,
     sse_probe_parent: Mutex<Option<&'static str>>,
     recorded_enduser_id: Mutex<Option<String>>,
     metas: Mutex<HashMap<u64, &'static tracing::Metadata<'static>>>,
@@ -85,6 +86,11 @@ impl tracing::Subscriber for GlobalSpanCounter {
     fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() == tracing::Level::ERROR
+            && event.metadata().target() == "svrkit_web::layer::request_context"
+        {
+            self.server_error_events.fetch_add(1, Ordering::SeqCst);
+        }
         if event.metadata().target() == "sse_probe" {
             let top = ENTERED_STACK.with(|s| s.borrow().last().cloned());
             let name = top.and_then(|id| {
@@ -132,6 +138,7 @@ fn counter() -> &'static Arc<GlobalSpanCounter> {
         let c = Arc::new(GlobalSpanCounter {
             next_id: AtomicU64::new(1),
             http_request_spans: AtomicUsize::new(0),
+            server_error_events: AtomicUsize::new(0),
             sse_probe_parent: Mutex::new(None),
             recorded_enduser_id: Mutex::new(None),
             metas: Mutex::new(HashMap::new()),
@@ -275,5 +282,28 @@ async fn router_policy_ext_emits_at_most_one_http_request_span_and_propagates_to
         .map_err(|_| "lock poisoned")?
         .clone();
     assert_eq!(recorded_sub.as_deref(), Some("user-alice-42"));
+
+    // 6. Stacking ProblemPolicyLayer inside RequestContextLayer logs 5xx exactly once.
+    use svrkit_web::protocol::ProblemPolicy;
+    use svrkit_web::response::ProblemPolicyLayer;
+
+    let stacked = Router::new()
+        .route(
+            "/boom",
+            get(|| async { ApiError::internal("BOOM", "internal failure") }),
+        )
+        .layer(ProblemPolicyLayer::new(ProblemPolicy::new("urn:inner:")))
+        .with_http_policy(HttpPolicyConfig::default());
+
+    c.server_error_events.store(0, Ordering::SeqCst);
+    let boom = stacked
+        .oneshot(Request::builder().uri("/boom").body(Body::empty())?)
+        .await?;
+    assert_eq!(boom.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        c.server_error_events.load(Ordering::SeqCst),
+        1,
+        "stacked ProblemPolicyLayer + RequestContextLayer must log 5xx exactly once"
+    );
     Ok(())
 }

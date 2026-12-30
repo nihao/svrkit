@@ -8,7 +8,7 @@ description = "Cohesive HTTP protocol semantics, Tower middleware, Axum extracto
 [package.metadata.svrkit]
 role = "capability"
 pure = false
-pure_modules = ["protocol"]
+pure_modules = ["protocol", "layer/proxy"]
 
 [features]
 default = []
@@ -32,7 +32,7 @@ svrkit-core = { workspace = true, features = ["rt", "telemetry"] }
 thiserror.workspace = true
 tokio.workspace = true
 tower = { workspace = true, features = ["util"] }
-tower-http = { workspace = true, features = ["cors", "limit"] }
+tower-http = { workspace = true, features = ["cors"] }
 tracing.workspace = true
 utoipa = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["v7"] }

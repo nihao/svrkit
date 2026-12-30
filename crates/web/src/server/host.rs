@@ -4,12 +4,13 @@
 
 use std::fmt;
 use std::future::Future;
-use std::net::{AddrParseError, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use svrkit_core::config::{ConfigIssues, ConfigValidationError, ValidateConfig as _};
 use svrkit_core::runtime::{
     DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, ProbeCriticality, ReadinessCode,
     ShutdownListener, TaskSupervisionError, TelemetryConfig, TracingInitError, try_init_tracing,
@@ -113,9 +114,19 @@ impl Server {
         }
     }
 
-    /// Creates a [`Server`] configured from a [`ServerConfig`] slice.
-    pub fn from_config(config: &ServerConfig) -> Result<Self, AddrParseError> {
-        let addr = config.parse_bind_addr()?;
+    /// Validates `config` via [`ValidateConfig::validate_all`] and creates a [`Server`]
+    /// configured from it.
+    pub fn from_config(config: &ServerConfig) -> Result<Self, ConfigValidationError> {
+        config.validate_all()?;
+        let addr = match config.parse_bind_addr() {
+            Ok(addr) => addr,
+            Err(err) => {
+                let mut issues = ConfigIssues::new();
+                issues.push("server.bind", err);
+                issues.into_result()?;
+                unreachable!("non-empty ConfigIssues always fails into_result")
+            }
+        };
         let mut server = Self::new(addr).with_drain_timeout(config.drain_timeout());
         if let Some(cleanup) = config.cleanup_timeout() {
             server = server.with_cleanup_timeout(cleanup);

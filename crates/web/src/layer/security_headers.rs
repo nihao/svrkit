@@ -1,5 +1,5 @@
-//! Stateless HTTP hardening Tower layers: `tower-http` [`CorsLayer`] and
-//! [`RequestBodyLimitLayer`] re-exports plus zero-`Box::pin` [`SecurityHeadersLayer`].
+//! Zero-`Box::pin` HTTP security response headers middleware ([`SecurityHeadersLayer`],
+//! [`SecurityHeadersConfig`], [`HstsConfig`]).
 
 use std::borrow::Cow;
 use std::future::Future;
@@ -10,9 +10,6 @@ use std::task::{Context, Poll};
 use http::{HeaderName, HeaderValue, Request, Response, header};
 use pin_project_lite::pin_project;
 use tower::{Layer, Service};
-
-pub use tower_http::cors::CorsLayer;
-pub use tower_http::limit::RequestBodyLimitLayer;
 
 /// Strict-Transport-Security (`HSTS`) configuration.
 #[non_exhaustive]

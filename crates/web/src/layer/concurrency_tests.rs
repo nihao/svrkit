@@ -251,3 +251,65 @@ async fn bounded_waiter_timeout_and_cancel_safety_release_all_permits()
     assert_eq!(budget.available_waiters(), 2);
     Ok(())
 }
+
+async fn wait_for_queued(b: &ConcurrencyBudget, max_waiters: usize) {
+    while b.available_waiters() == max_waiters {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn concurrency_budget_timeout_cancellation_queue_cap_and_close()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::error::Error as _;
+
+    let b = ConcurrencyBudget::with_max_waiters(1, 2);
+    let s1 = b.try_acquire()?;
+    let bc = b.clone();
+    let w = tokio::spawn(async move { bc.acquire_timeout(Duration::from_secs(2)).await });
+    wait_for_queued(&b, 2).await;
+    assert_eq!(b.available_waiters(), 1);
+    drop(s1);
+    let s2 = w.await??;
+    assert_eq!((b.available_permits(), b.available_waiters()), (0, 2));
+    drop(s2);
+    assert_eq!((b.available_permits(), b.available_waiters()), (1, 2));
+
+    let s1 = b.try_acquire()?;
+    let win = Duration::from_millis(30);
+    let Err(err) = b.acquire_timeout(win).await else {
+        return Err("expected timeout".into());
+    };
+    assert!(matches!(err, BudgetAcquireError::Timeout { timeout, .. } if timeout == win));
+    assert!(err.source().is_some() && b.available_waiters() == 2);
+    drop(s1);
+    assert!(b.available_permits() == 1 && b.try_acquire().is_ok());
+
+    let b = ConcurrencyBudget::with_max_waiters(1, 1);
+    let s1 = b.try_acquire()?;
+    let bc = b.clone();
+    let h = tokio::spawn(async move { bc.acquire_timeout(Duration::from_secs(5)).await });
+    wait_for_queued(&b, 1).await;
+    h.abort();
+    let _ = h.await;
+    assert_eq!(b.available_waiters(), 1);
+    drop(s1);
+    assert!(b.available_permits() == 1 && b.try_acquire().is_ok());
+
+    let _s1 = b.try_acquire()?;
+    let bc = b.clone();
+    let q = tokio::spawn(async move { bc.acquire_timeout(Duration::from_secs(5)).await });
+    wait_for_queued(&b, 1).await;
+    assert!(matches!(
+        b.acquire_timeout(Duration::from_secs(5)).await,
+        Err(BudgetAcquireError::QueueFull { max_waiters: 1 })
+    ));
+    b.close();
+    assert!(matches!(q.await?, Err(BudgetAcquireError::Closed)));
+    assert_eq!(b.available_waiters(), 1);
+    assert!(matches!(
+        b.acquire_timeout(Duration::from_secs(5)).await,
+        Err(BudgetAcquireError::Closed)
+    ));
+    Ok(())
+}

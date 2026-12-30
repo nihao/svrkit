@@ -1356,5 +1356,11 @@ fn server_config_serde_and_getters_enforce_safe_bounds() {
         Some(Duration::from_secs(15))
     );
     assert_eq!(cfg.http2_keep_alive_timeout(), Duration::from_secs(4));
-    assert!(Server::from_config(&cfg).is_ok());
+    // `http1_max_buf_size: 1024` is below `MIN_HTTP1_MAX_BUF_SIZE` so `from_config` fails validation.
+    let err = Server::from_config(&cfg).expect_err("sub-minimum http1_max_buf_size must fail");
+    assert!(err.to_string().contains("server.http1_max_buf_size"));
+
+    let mut valid_cfg = cfg;
+    valid_cfg.http1_max_buf_size = MIN_HTTP1_MAX_BUF_SIZE;
+    assert!(Server::from_config(&valid_cfg).is_ok());
 }

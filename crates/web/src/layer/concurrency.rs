@@ -21,7 +21,9 @@ use tokio::sync::futures::OwnedNotified;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tower::{Layer, Service};
 
-use crate::layer::context::{is_exempt_health_probe, render_problem_response};
+use crate::layer::context::{
+    DiagnosticErrorExtension, is_exempt_health_probe, render_problem_response,
+};
 
 const DEFAULT_MAX_WAITERS_MULTIPLIER: usize = 8;
 const MIN_DEFAULT_MAX_WAITERS: usize = 16;
@@ -565,7 +567,10 @@ where
 {
     let (mut parts, body) = response.into_parts();
     let timed_out = parts.extensions.remove::<RequestTimedOut>().is_some();
-    if timed_out || body.is_end_stream() {
+    if timed_out
+        || body.is_end_stream()
+        || parts.extensions.get::<DiagnosticErrorExtension>().is_some()
+    {
         drop(permit);
         return Response::from_parts(parts, PermitBoundBody::untracked(body));
     }

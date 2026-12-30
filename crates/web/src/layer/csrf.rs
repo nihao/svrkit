@@ -9,12 +9,15 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use crate::protocol::csrf::{CsrfPolicy, verify_csrf_token};
+use crate::protocol::headers::{
+    check_conflicting_credentials as protocol_check_conflicting_credentials, extract_cookie_value,
+    single_header_value,
+};
 use crate::protocol::origin::{
     HostCookieError, OriginCheckError, OriginTlsPolicy, OriginValidationError, WebOrigin,
     evaluate_origin_allowlist, is_safe_method, parse_allowed_origins, validate_host_cookie_name,
 };
 use bytes::Bytes;
-use http::header::AsHeaderName;
 use http::{HeaderMap, HeaderName, Method, Request, Response, header};
 use pin_project_lite::pin_project;
 use svrkit_core::ApplicationError;
@@ -96,70 +99,6 @@ pub fn emit_security_audit(
             detail: detail.into(),
         });
     }
-}
-
-fn single_header_value<K: AsHeaderName>(headers: &HeaderMap, name: K) -> Result<Option<&str>, ()> {
-    let mut values = headers.get_all(name).iter();
-    let first = values
-        .next()
-        .map(|v| v.to_str().map_err(|_| ()))
-        .transpose()?;
-    if values.next().is_some() {
-        return Err(());
-    }
-    Ok(first)
-}
-
-fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Result<Option<String>, ()> {
-    let mut found: Option<String> = None;
-    for header_val in headers.get_all(header::COOKIE) {
-        let raw = header_val.to_str().map_err(|_| ())?;
-        for pair in raw.split(';') {
-            let Some((k, v)) = pair.trim().split_once('=') else {
-                continue;
-            };
-            if k.trim() == name {
-                let value = v.trim();
-                if found.is_some() || value.is_empty() {
-                    return Err(());
-                }
-                found = Some(value.to_owned());
-            }
-        }
-    }
-    Ok(found)
-}
-
-fn check_conflicting_credentials(
-    headers: &HeaderMap,
-    session_cookie_name: Option<&str>,
-    forbidden_headers: &[HeaderName],
-) -> Result<(), ApplicationError> {
-    let has_auth = headers.contains_key(header::AUTHORIZATION);
-    let has_session_cookie = match session_cookie_name {
-        Some(name) => match extract_cookie_value(headers, name) {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
-            Err(()) => {
-                return Err(ApplicationError::unauthenticated(
-                    "INVALID_COOKIE",
-                    "Invalid or duplicate session cookie",
-                ));
-            }
-        },
-        None => headers.contains_key(header::COOKIE),
-    };
-    let has_forbidden = forbidden_headers
-        .iter()
-        .any(|name| headers.contains_key(name));
-
-    if (has_auth && has_session_cookie) || ((has_auth || has_session_cookie) && has_forbidden) {
-        return Err(ApplicationError::unauthenticated(
-            "CONFLICTING_CREDENTIALS",
-            "Conflicting authentication credentials presented",
-        ));
-    }
-    Ok(())
 }
 
 /// Configuration for [`OriginGuardLayer`] enforcing `Origin` allowlists on state-changing HTTP
@@ -244,7 +183,7 @@ fn verify_unsafe_origin_inner(
 
     let origin_header = match single_header_value(headers, header::ORIGIN) {
         Ok(val) => val,
-        Err(()) => {
+        Err(_) => {
             emit_security_audit(
                 audit_sink,
                 SecurityAuditKind::OriginRejected,
@@ -421,7 +360,7 @@ pub fn verify_origin_and_csrf_headers(
     correlation_id: Option<&str>,
 ) -> Result<(), ApplicationError> {
     if config.reject_conflicting_credentials
-        && let Err(err) = check_conflicting_credentials(
+        && let Err(err) = protocol_check_conflicting_credentials(
             headers,
             Some(&config.session_cookie_name),
             &config.forbidden_headers,
@@ -435,7 +374,7 @@ pub fn verify_origin_and_csrf_headers(
             correlation_id,
             "conflicting authentication credentials rejected",
         );
-        return Err(err);
+        return Err(err.to_application_error());
     }
 
     if is_safe_method(method) {
@@ -444,7 +383,7 @@ pub fn verify_origin_and_csrf_headers(
 
     let session_cookie = match extract_cookie_value(headers, &config.session_cookie_name) {
         Ok(val) => val,
-        Err(()) => {
+        Err(_) => {
             emit_security_audit(
                 config.audit_sink.as_ref(),
                 SecurityAuditKind::InvalidHostCookie,
@@ -492,7 +431,7 @@ pub fn verify_origin_and_csrf_headers(
 
     let csrf_header = match single_header_value(headers, &config.csrf_header_name) {
         Ok(Some(val)) => val,
-        Ok(None) | Err(()) => {
+        Ok(None) | Err(_) => {
             emit_security_audit(
                 config.audit_sink.as_ref(),
                 SecurityAuditKind::CsrfRejected,
@@ -508,7 +447,7 @@ pub fn verify_origin_and_csrf_headers(
         }
     };
 
-    if verify_csrf_token(&config.csrf_policy, &session_binding, csrf_header).is_err() {
+    if verify_csrf_token(&config.csrf_policy, session_binding, csrf_header).is_err() {
         emit_security_audit(
             config.audit_sink.as_ref(),
             SecurityAuditKind::CsrfRejected,

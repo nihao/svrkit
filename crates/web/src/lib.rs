@@ -23,8 +23,8 @@ pub use extract::{
 };
 pub use layer::{
     ConcurrencyLimitBodyLayer, CorsLayer, CorsPolicy, CsrfOriginGuardLayer, CsrfOriginGuardPolicy,
-    HttpMetricsCollector, OriginGuardLayer, OriginGuardPolicy, RateLimitKeyExtractor,
-    RateLimitPolicy, RequestBodyLimitLayer, RequestContext, RequestContextConfig,
+    ExtensionLayer, HttpMetricsCollector, OriginGuardLayer, OriginGuardPolicy,
+    RateLimitKeyExtractor, RateLimitPolicy, RequestContext, RequestContextConfig,
     RequestContextHook, RequestContextLayer, SecurityHeadersConfig, SecurityHeadersLayer,
     ShardedGcraRateLimitLayer, ShardedGcraRateLimiter, TrustedProxyPolicy,
 };

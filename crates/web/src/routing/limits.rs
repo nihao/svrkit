@@ -1,7 +1,10 @@
 //! Unified Problem-JSON request body limit (`413`), request timeout (`408`), concurrency
 //! admission (`503`, backed by [`crate::layer::ConcurrencyLimitBodyLayer`]), and fallback
-//! (`404`/`405` preserving RFC 9110 `Allow`) middleware.
+//! (`404`/`405` preserving RFC 9110 `Allow`) zero-`Box::pin` Tower middleware.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::layer::{
@@ -12,11 +15,12 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::{StatusCode, header};
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse as _, Response};
+use axum::response::Response;
 use http_body::Body as _;
 use http_body_util::Limited;
+use pin_project_lite::pin_project;
 use svrkit_core::ApplicationError;
+use tower::{Layer, Service};
 
 use crate::protocol::problem::PROBLEM_JSON_CONTENT_TYPE;
 use crate::response::ApiError;
@@ -34,15 +38,15 @@ fn is_problem_json(response: &Response) -> bool {
         })
 }
 
-fn payload_too_large_response(max_bytes: usize) -> Response {
+fn payload_too_large_response(max_bytes: usize, extensions: &axum::http::Extensions) -> Response {
     ApiError::new(
         ApplicationError::payload_too_large("PAYLOAD_TOO_LARGE", "Payload Too Large")
             .with_detail(format!("Request body exceeds maximum of {max_bytes} bytes")),
     )
-    .into_response()
+    .into_response_for_extensions(extensions)
 }
 
-fn request_timeout_response(status: StatusCode) -> Response {
+fn request_timeout_response(status: StatusCode, extensions: &axum::http::Extensions) -> Response {
     let api_error = match status {
         StatusCode::REQUEST_TIMEOUT => ApiError::new(ApplicationError::timeout(
             "REQUEST_TIMEOUT",
@@ -58,17 +62,138 @@ fn request_timeout_response(status: StatusCode) -> Response {
         ))
         .with_status(other),
     };
-    let mut response = api_error.into_response();
+    let mut response = api_error.into_response_for_extensions(extensions);
     response.extensions_mut().insert(RequestTimedOut);
     response
 }
 
-async fn problem_not_found_handler() -> Response {
+fn not_found_problem_response(extensions: &axum::http::Extensions) -> Response {
     ApiError::new(ApplicationError::not_found(
         "ROUTE_NOT_FOUND",
         "Route not found",
     ))
-    .into_response()
+    .into_response_for_extensions(extensions)
+}
+
+fn clone_problem_extensions(ext: &axum::http::Extensions) -> axum::http::Extensions {
+    let mut out = axum::http::Extensions::new();
+    if let Some(ctx) = ext.get::<crate::layer::RequestContext>() {
+        out.insert(ctx.clone());
+    }
+    if let Some(policy) = ext.get::<crate::protocol::ProblemPolicy>() {
+        out.insert(policy.clone());
+    }
+    if let Some(redactor) = ext.get::<svrkit_core::DiagnosticRedactor>() {
+        out.insert(*redactor);
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BodyLimitLayer {
+    max_bytes: usize,
+}
+
+impl<S> Layer<S> for BodyLimitLayer {
+    type Service = BodyLimitService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        BodyLimitService {
+            inner,
+            max_bytes: self.max_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BodyLimitService<S> {
+    inner: S,
+    max_bytes: usize,
+}
+
+pin_project! {
+    #[project = BodyLimitFutureProj]
+    enum BodyLimitFuture<F> {
+        Immediate {
+            response: Option<Response>,
+        },
+        Inner {
+            #[pin]
+            fut: F,
+            max_bytes: usize,
+            extensions: axum::http::Extensions,
+        },
+    }
+}
+
+impl<F, E> Future for BodyLimitFuture<F>
+where
+    F: Future<Output = Result<Response, E>>,
+{
+    type Output = Result<Response, E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.project() {
+            BodyLimitFutureProj::Immediate { response } => match response.take() {
+                Some(resp) => Poll::Ready(Ok(resp)),
+                None => Poll::Pending,
+            },
+            BodyLimitFutureProj::Inner {
+                fut,
+                max_bytes,
+                extensions,
+            } => match fut.poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                Poll::Ready(Ok(response)) => {
+                    if response.status() == StatusCode::PAYLOAD_TOO_LARGE
+                        && !is_problem_json(&response)
+                    {
+                        Poll::Ready(Ok(payload_too_large_response(*max_bytes, extensions)))
+                    } else {
+                        Poll::Ready(Ok(response))
+                    }
+                }
+            },
+        }
+    }
+}
+
+impl<S> Service<Request> for BodyLimitService<S>
+where
+    S: Service<Request, Response = Response>,
+{
+    type Response = Response;
+    type Error = S::Error;
+    type Future = BodyLimitFuture<S::Future>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request) -> Self::Future {
+        if let Some(content_len) = req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            && content_len > self.max_bytes
+        {
+            let response = payload_too_large_response(self.max_bytes, req.extensions());
+            return BodyLimitFuture::Immediate {
+                response: Some(response),
+            };
+        }
+
+        let extensions = clone_problem_extensions(req.extensions());
+        let (parts, body) = req.into_parts();
+        let limited_req = Request::from_parts(parts, Body::new(Limited::new(body, self.max_bytes)));
+        BodyLimitFuture::Inner {
+            fut: self.inner.call(limited_req),
+            max_bytes: self.max_bytes,
+            extensions,
+        }
+    }
 }
 
 /// Applies per-router/per-group request body byte limit returning unified `413 PAYLOAD_TOO_LARGE`
@@ -83,44 +208,95 @@ where
     match max_bytes {
         Some(limit) => router
             .layer(DefaultBodyLimit::max(limit))
-            .layer(middleware::from_fn(
-                move |req: Request, next: Next| async move {
-                    enforce_body_limit(limit, req, next).await
-                },
-            )),
+            .layer(BodyLimitLayer { max_bytes: limit }),
         None => router.layer(DefaultBodyLimit::disable()),
     }
 }
 
-async fn enforce_body_limit(max_bytes: usize, req: Request, next: Next) -> Response {
-    if let Some(content_len) = req
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        && content_len > max_bytes
-    {
-        return payload_too_large_response(max_bytes);
+#[derive(Debug, Clone, Copy)]
+struct RequestTimeoutLayer {
+    status: StatusCode,
+    duration: Duration,
+}
+
+impl<S> Layer<S> for RequestTimeoutLayer {
+    type Service = RequestTimeoutService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        RequestTimeoutService {
+            inner,
+            status: self.status,
+            duration: self.duration,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RequestTimeoutService<S> {
+    inner: S,
+    status: StatusCode,
+    duration: Duration,
+}
+
+pin_project! {
+    struct RequestTimeoutFuture<F> {
+        #[pin]
+        fut: F,
+        #[pin]
+        sleep: tokio::time::Sleep,
+        status: StatusCode,
+        extensions: axum::http::Extensions,
+    }
+}
+
+impl<F, E> Future for RequestTimeoutFuture<F>
+where
+    F: Future<Output = Result<Response, E>>,
+{
+    type Output = Result<Response, E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        if let Poll::Ready(res) = this.fut.poll(cx) {
+            return Poll::Ready(res);
+        }
+        if this.sleep.poll(cx).is_ready() {
+            return Poll::Ready(Ok(request_timeout_response(*this.status, this.extensions)));
+        }
+        Poll::Pending
+    }
+}
+
+impl<S> Service<Request> for RequestTimeoutService<S>
+where
+    S: Service<Request, Response = Response>,
+{
+    type Response = Response;
+    type Error = S::Error;
+    type Future = RequestTimeoutFuture<S::Future>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
     }
 
-    let (parts, body) = req.into_parts();
-    let limited_req = Request::from_parts(parts, Body::new(Limited::new(body, max_bytes)));
-    let response = next.run(limited_req).await;
-
-    if response.status() == StatusCode::PAYLOAD_TOO_LARGE && !is_problem_json(&response) {
-        return payload_too_large_response(max_bytes);
+    fn call(&mut self, req: Request) -> Self::Future {
+        let extensions = clone_problem_extensions(req.extensions());
+        RequestTimeoutFuture {
+            fut: self.inner.call(req),
+            sleep: tokio::time::sleep(self.duration),
+            status: self.status,
+            extensions,
+        }
     }
-
-    response
 }
 
 /// Applies a per-router/per-group request header timeout returning unified
 /// `application/problem+json` (default `408 REQUEST_TIMEOUT`).
 ///
-/// This timeout bounds time-to-response-headers (`next.run(req)`), not post-header response body
-/// streaming duration. For SSE / long-lived streaming endpoints, disable per-router request
-/// timeouts via [`crate::routing::HttpPolicyConfig::request_timeout`] (`None`) or size this
-/// duration for handshake only, and enforce post-header idle limits via
+/// This timeout bounds time-to-response-headers, not post-header response body streaming duration.
+/// For SSE / long-lived streaming endpoints, disable per-router request timeouts via
+/// [`crate::routing::HttpPolicyConfig::request_timeout`] (`None`) or size this duration for
+/// handshake only, and enforce post-header idle limits via
 /// [`crate::response::SseConfig::idle_timeout`].
 pub fn apply_timeout_layer<S>(
     router: Router<S>,
@@ -130,14 +306,7 @@ pub fn apply_timeout_layer<S>(
 where
     S: Clone + Send + Sync + 'static,
 {
-    router.layer(middleware::from_fn(
-        move |req: Request, next: Next| async move {
-            match tokio::time::timeout(duration, next.run(req)).await {
-                Ok(response) => response,
-                Err(_) => request_timeout_response(status),
-            }
-        },
-    ))
+    router.layer(RequestTimeoutLayer { status, duration })
 }
 
 /// Applies a per-router/per-group [`ConcurrencyBudget`] admission layer backed by
@@ -208,21 +377,73 @@ where
     router.layer(layer)
 }
 
-/// Installs unified RFC 9457 Problem-JSON fallbacks for default empty `404 ROUTE_NOT_FOUND` and
-/// RFC 9110 `405 METHOD_NOT_ALLOWED` (preserving the exact `Allow` header generated by Axum).
-///
-/// Existing custom fallbacks or handlers that return a non-empty body or explicit `Content-Type`
-/// are preserved untouched rather than overwritten.
-pub fn with_problem_fallbacks<S>(router: Router<S>) -> Router<S>
-where
-    S: Clone + Send + Sync + 'static,
-{
-    router.layer(middleware::from_fn(normalize_fallback_responses))
+#[derive(Debug, Clone, Copy)]
+struct ProblemFallbacksLayer;
+
+impl<S> Layer<S> for ProblemFallbacksLayer {
+    type Service = ProblemFallbacksService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        ProblemFallbacksService { inner }
+    }
 }
 
-async fn normalize_fallback_responses(req: Request, next: Next) -> Response {
-    let response = next.run(req).await;
+#[derive(Debug, Clone)]
+struct ProblemFallbacksService<S> {
+    inner: S,
+}
 
+pin_project! {
+    struct ProblemFallbacksFuture<F> {
+        #[pin]
+        fut: F,
+        extensions: axum::http::Extensions,
+    }
+}
+
+impl<F, E> Future for ProblemFallbacksFuture<F>
+where
+    F: Future<Output = Result<Response, E>>,
+{
+    type Output = Result<Response, E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        match this.fut.poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Ready(Ok(response)) => {
+                Poll::Ready(Ok(normalize_fallback_response(response, this.extensions)))
+            }
+        }
+    }
+}
+
+impl<S> Service<Request> for ProblemFallbacksService<S>
+where
+    S: Service<Request, Response = Response>,
+{
+    type Response = Response;
+    type Error = S::Error;
+    type Future = ProblemFallbacksFuture<S::Future>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request) -> Self::Future {
+        let extensions = clone_problem_extensions(req.extensions());
+        ProblemFallbacksFuture {
+            fut: self.inner.call(req),
+            extensions,
+        }
+    }
+}
+
+fn normalize_fallback_response(
+    response: Response,
+    extensions: &axum::http::Extensions,
+) -> Response {
     if response.status() == StatusCode::METHOD_NOT_ALLOWED
         && !is_problem_json(&response)
         && response.headers().get(header::CONTENT_TYPE).is_none()
@@ -238,7 +459,7 @@ async fn normalize_fallback_responses(req: Request, next: Next) -> Response {
             "METHOD_NOT_ALLOWED",
             "Method Not Allowed",
         ))
-        .into_response();
+        .into_response_for_extensions(extensions);
         for allow in allow_values {
             problem.headers_mut().append(header::ALLOW, allow);
         }
@@ -251,8 +472,20 @@ async fn normalize_fallback_responses(req: Request, next: Next) -> Response {
         && response.headers().get(header::CONTENT_TYPE).is_none()
         && response.body().is_end_stream()
     {
-        return problem_not_found_handler().await;
+        return not_found_problem_response(extensions);
     }
 
     response
+}
+
+/// Installs unified RFC 9457 Problem-JSON fallbacks for default empty `404 ROUTE_NOT_FOUND` and
+/// RFC 9110 `405 METHOD_NOT_ALLOWED` (preserving the exact `Allow` header generated by Axum).
+///
+/// Existing custom fallbacks or handlers that return a non-empty body or explicit `Content-Type`
+/// are preserved untouched rather than overwritten.
+pub fn with_problem_fallbacks<S>(router: Router<S>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router.layer(ProblemFallbacksLayer)
 }

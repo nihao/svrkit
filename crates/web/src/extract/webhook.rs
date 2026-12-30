@@ -7,8 +7,8 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
+use crate::layer::{ExtensionLayer, ExtensionService};
 use crate::protocol::{
     VerifiedWebhookMeta, WebhookHeaders, WebhookVerificationError, WebhookVerifier,
 };
@@ -18,7 +18,6 @@ use axum::http::header;
 use serde::de::DeserializeOwned;
 use svrkit_core::runtime::clock::EpochClock;
 use svrkit_core::{ApplicationError, Clock as _};
-use tower::{Layer, Service};
 
 use crate::extract::body::is_length_limit_error;
 use crate::response::ApiError;
@@ -81,53 +80,10 @@ impl WebhookVerifyPolicy {
 }
 
 /// Tower layer attaching [`WebhookVerifyPolicy`] to request extensions for [`VerifiedWebhook`].
-#[derive(Debug, Clone)]
-pub struct WebhookVerifyLayer {
-    config: WebhookVerifyPolicy,
-}
-
-impl WebhookVerifyLayer {
-    #[must_use]
-    pub const fn new(config: WebhookVerifyPolicy) -> Self {
-        Self { config }
-    }
-}
-
-impl<S> Layer<S> for WebhookVerifyLayer {
-    type Service = WebhookVerifyService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        WebhookVerifyService {
-            inner,
-            config: self.config.clone(),
-        }
-    }
-}
+pub type WebhookVerifyLayer = ExtensionLayer<WebhookVerifyPolicy>;
 
 /// Tower service produced by [`WebhookVerifyLayer`].
-#[derive(Debug, Clone)]
-pub struct WebhookVerifyService<S> {
-    inner: S,
-    config: WebhookVerifyPolicy,
-}
-
-impl<S, ReqBody> Service<axum::http::Request<ReqBody>> for WebhookVerifyService<S>
-where
-    S: Service<axum::http::Request<ReqBody>>,
-{
-    type Response = S::Response;
-    type Error = S::Error;
-    type Future = S::Future;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, mut req: axum::http::Request<ReqBody>) -> Self::Future {
-        req.extensions_mut().insert(self.config.clone());
-        self.inner.call(req)
-    }
-}
+pub type WebhookVerifyService<S> = ExtensionService<S, WebhookVerifyPolicy>;
 
 /// Authenticated, bounded inbound webhook request extracted by [`FromRequest`].
 ///

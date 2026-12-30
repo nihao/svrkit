@@ -1,4 +1,5 @@
-//! Sanitized Problem-JSON Axum 0.8 extractors: [`Json`], [`Query`], [`Path`], and [`ParsedJson`].
+//! Sanitized Problem-JSON Axum 0.8 serde extractors: [`Json`], [`Query`], [`Path`], and
+//! [`ParsedJson`].
 //!
 //! Raw `serde` / Axum rejection messages are NEVER reflected verbatim in client-facing RFC 9457
 //! `detail` strings (preventing internal Rust struct/field/variant disclosure and input reflection),
@@ -7,21 +8,17 @@
 
 use core::fmt;
 use core::marker::PhantomData;
-use core::net::{IpAddr, SocketAddr};
 use core::ops::{Deref, DerefMut};
-use std::task::{Context, Poll};
 
-use crate::layer::{PeerIp, TrustedProxyPolicy};
 use axum::body::Body;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
-use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Request};
+use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use svrkit_core::ApplicationError;
-use tower::{Layer, Service};
 
 use crate::extract::body::is_length_limit_error;
 use crate::response::ApiError;
@@ -304,203 +301,22 @@ where
     }
 }
 
-fn resolve_client_ip(parts: &Parts) -> Option<IpAddr> {
-    let policy = parts
-        .extensions
-        .get::<TrustedProxyPolicy>()
-        .cloned()
-        .unwrap_or_else(TrustedProxyPolicy::direct);
-    let peer_ip = parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip())
-        .or_else(|| parts.extensions.get::<PeerIp>().map(|p| p.0));
-    policy.extract_client_ip(&parts.headers, peer_ip)
-}
-
-/// Client IP extractor honoring the route's layered [`TrustedProxyPolicy`] (defaulting fail-closed
-/// to [`TrustedProxyPolicy::direct`], which ignores spoofed `X-Forwarded-For` headers).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ClientIp(pub IpAddr);
-
-impl ClientIp {
-    /// Returns the resolved client [`IpAddr`].
-    #[must_use]
-    pub const fn ip(self) -> IpAddr {
-        self.0
-    }
-}
-
-impl Deref for ClientIp {
-    type Target = IpAddr;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        resolve_client_ip(parts)
-            .map(Self)
-            .ok_or_else(|| ApiError::internal("MISSING_PEER_IP", "Peer socket IP unavailable"))
-    }
-}
-
-/// Optional variant of [`ClientIp`] returning `OptionalClientIp(None)` when neither
-/// `ConnectInfo<SocketAddr>` nor [`PeerIp`] is present on the request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct OptionalClientIp(pub Option<IpAddr>);
-
-impl OptionalClientIp {
-    /// Unwraps the optional resolved [`IpAddr`].
-    #[must_use]
-    pub const fn into_inner(self) -> Option<IpAddr> {
-        self.0
-    }
-}
-
-impl<S: Send + Sync> FromRequestParts<S> for OptionalClientIp {
-    type Rejection = std::convert::Infallible;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(resolve_client_ip(parts)))
-    }
-}
-
-/// Zero-allocation Tower [`Layer`] attaching a [`TrustedProxyPolicy`] to request extensions for
-/// downstream [`ClientIp`] and [`OptionalClientIp`] extractors.
-#[derive(Debug, Clone)]
-pub struct TrustedProxyPolicyLayer {
-    policy: TrustedProxyPolicy,
-}
-
-impl TrustedProxyPolicyLayer {
-    /// Creates a [`TrustedProxyPolicyLayer`] with `policy`.
-    #[must_use]
-    pub const fn new(policy: TrustedProxyPolicy) -> Self {
-        Self { policy }
-    }
-}
-
-impl<S> Layer<S> for TrustedProxyPolicyLayer {
-    type Service = TrustedProxyPolicyService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        TrustedProxyPolicyService {
-            inner,
-            policy: self.policy.clone(),
-        }
-    }
-}
-
-/// Tower [`Service`] produced by [`TrustedProxyPolicyLayer`].
-#[derive(Debug, Clone)]
-pub struct TrustedProxyPolicyService<S> {
-    inner: S,
-    policy: TrustedProxyPolicy,
-}
-
-impl<S, ReqBody> Service<axum::http::Request<ReqBody>> for TrustedProxyPolicyService<S>
-where
-    S: Service<axum::http::Request<ReqBody>>,
-{
-    type Response = S::Response;
-    type Error = S::Error;
-    type Future = S::Future;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, mut req: axum::http::Request<ReqBody>) -> Self::Future {
-        req.extensions_mut().insert(self.policy.clone());
-        self.inner.call(req)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr};
-
     use crate::protocol::IdempotencyMismatchPolicy;
     use axum::Router;
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
-    use axum::routing::{get, post};
+    use axum::routing::post;
     use serde::{Deserialize, Serialize};
-    use svrkit_core::IdempotencyPolicy;
+    use svrkit_core::{IdempotencyPolicy, RequestDigest};
     use tower::ServiceExt as _;
-
-    use svrkit_core::RequestDigest;
 
     use crate::extract::RequiredIdempotencyKey;
     use crate::response::Reply;
     use crate::routing::{HttpPolicyConfig, RouterPolicyExt as _};
 
     use super::*;
-
-    #[tokio::test]
-    async fn client_ip_rejects_spoofed_xff_by_default_and_extracts_under_loopback_preset()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let handler = get(|ClientIp(ip): ClientIp| async move { ip.to_string() });
-
-        // 1. Default HttpPolicyConfig uses TrustedProxyPolicy::direct() -> ignores X-Forwarded-For!
-        let mut no_trace = HttpPolicyConfig::default();
-        if let Some(ctx) = no_trace.request_context.as_mut() {
-            ctx.http_trace = false;
-        }
-        let direct_app = Router::new()
-            .route("/ip", handler.clone())
-            .with_http_policy(no_trace.clone());
-
-        let mut req = Request::builder()
-            .uri("/ip")
-            .header("x-forwarded-for", "203.0.113.50")
-            .body(Body::empty())?;
-        req.extensions_mut()
-            .insert(PeerIp(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-        let resp = direct_app.oneshot(req).await?;
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(to_bytes(resp.into_body(), 64).await?.as_ref(), b"127.0.0.1");
-
-        // 2. Opt-in TrustedProxyPolicy::loopback() trusts 127.0.0.1 and reads rightmost XFF!
-        let mut loopback_policy = no_trace;
-        loopback_policy.trusted_proxies = TrustedProxyPolicy::loopback();
-        let loopback_app = Router::new()
-            .route("/ip", handler)
-            .with_http_policy(loopback_policy);
-
-        let mut req2 = Request::builder()
-            .uri("/ip")
-            .header("x-forwarded-for", "198.51.100.1, 203.0.113.50")
-            .body(Body::empty())?;
-        req2.extensions_mut()
-            .insert(PeerIp(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-        let resp2 = loopback_app.clone().oneshot(req2).await?;
-        assert_eq!(resp2.status(), StatusCode::OK);
-        assert_eq!(
-            to_bytes(resp2.into_body(), 64).await?.as_ref(),
-            b"203.0.113.50"
-        );
-
-        // 3. Direct non-loopback peer STILL cannot spoof X-Forwarded-For even under loopback()!
-        let mut req3 = Request::builder()
-            .uri("/ip")
-            .header("x-forwarded-for", "10.0.0.1")
-            .body(Body::empty())?;
-        req3.extensions_mut()
-            .insert(PeerIp(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99))));
-        let resp3 = loopback_app.oneshot(req3).await?;
-        assert_eq!(resp3.status(), StatusCode::OK);
-        assert_eq!(
-            to_bytes(resp3.into_body(), 64).await?.as_ref(),
-            b"198.51.100.99"
-        );
-        Ok(())
-    }
 
     #[tokio::test]
     async fn json_responder_and_idempotent_extractor_work_end_to_end()

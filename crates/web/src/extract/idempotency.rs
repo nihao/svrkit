@@ -1,17 +1,15 @@
 //! Policy-driven `Idempotency-Key` Axum extractors reusing [`svrkit_core::IdempotencyPolicy`]
 //! via request extensions (zero `tokio::task_local!`).
 
-use std::task::{Context, Poll};
-
+use crate::layer::{ExtensionLayer, ExtensionService};
 use crate::protocol::IdempotencyMismatchPolicy;
+use crate::protocol::headers::{SingleHeaderError, single_header_value};
 use crate::protocol::idempotency::HEADER_IDEMPOTENCY_KEY;
 use axum::extract::FromRequestParts;
 use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use svrkit_core::{ApplicationError, IdempotencyKey, IdempotencyKeyError, IdempotencyPolicy};
-use tower::{Layer, Service};
 
-use crate::extract::headers::{SingleHeaderError, single_header};
 use crate::response::ApiError;
 
 fn missing_idempotency_key_error() -> ApiError {
@@ -31,7 +29,7 @@ pub fn extract_idempotency_key(
     headers: &HeaderMap,
     policy: IdempotencyPolicy,
 ) -> Result<Option<IdempotencyKey>, ApiError> {
-    let raw = match single_header(headers, HEADER_IDEMPOTENCY_KEY) {
+    let raw = match single_header_value(headers, HEADER_IDEMPOTENCY_KEY) {
         Ok(val) => val,
         Err(SingleHeaderError::Duplicate) => {
             return Err(ApiError::new(
@@ -142,104 +140,16 @@ impl<S: Send + Sync> FromRequestParts<S> for ExtractedIdempotencyMismatchPolicy 
     }
 }
 
-/// Tower [`Layer`] injecting an [`IdempotencyPolicy`] into request extensions for downstream
+/// Tower [`tower::Layer`] injecting an [`IdempotencyPolicy`] into request extensions for downstream
 /// [`OptionalIdempotencyKey`] and [`RequiredIdempotencyKey`].
-#[derive(Debug, Clone, Copy)]
-pub struct IdempotencyPolicyLayer {
-    policy: IdempotencyPolicy,
-}
-
-impl IdempotencyPolicyLayer {
-    /// Creates an [`IdempotencyPolicyLayer`] with `policy`.
-    #[must_use]
-    pub const fn new(policy: IdempotencyPolicy) -> Self {
-        Self { policy }
-    }
-}
-
-impl<S> Layer<S> for IdempotencyPolicyLayer {
-    type Service = IdempotencyPolicyService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        IdempotencyPolicyService {
-            inner,
-            policy: self.policy,
-        }
-    }
-}
+pub type IdempotencyPolicyLayer = ExtensionLayer<IdempotencyPolicy>;
 
 /// Service produced by [`IdempotencyPolicyLayer`].
-#[derive(Debug, Clone)]
-pub struct IdempotencyPolicyService<S> {
-    inner: S,
-    policy: IdempotencyPolicy,
-}
+pub type IdempotencyPolicyService<S> = ExtensionService<S, IdempotencyPolicy>;
 
-impl<S, ReqBody> Service<axum::http::Request<ReqBody>> for IdempotencyPolicyService<S>
-where
-    S: Service<axum::http::Request<ReqBody>>,
-{
-    type Response = S::Response;
-    type Error = S::Error;
-    type Future = S::Future;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, mut req: axum::http::Request<ReqBody>) -> Self::Future {
-        req.extensions_mut().insert(self.policy);
-        self.inner.call(req)
-    }
-}
-
-/// Zero-allocation Tower [`Layer`] attaching an [`IdempotencyMismatchPolicy`] to request
+/// Zero-allocation Tower [`tower::Layer`] attaching an [`IdempotencyMismatchPolicy`] to request
 /// extensions (extracted via [`ExtractedIdempotencyMismatchPolicy`]).
-#[derive(Debug, Clone, Copy)]
-pub struct IdempotencyMismatchPolicyLayer {
-    policy: IdempotencyMismatchPolicy,
-}
-
-impl IdempotencyMismatchPolicyLayer {
-    /// Creates an [`IdempotencyMismatchPolicyLayer`] with `policy`.
-    #[must_use]
-    pub const fn new(policy: IdempotencyMismatchPolicy) -> Self {
-        Self { policy }
-    }
-}
-
-impl<S> Layer<S> for IdempotencyMismatchPolicyLayer {
-    type Service = IdempotencyMismatchPolicyService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        IdempotencyMismatchPolicyService {
-            inner,
-            policy: self.policy,
-        }
-    }
-}
+pub type IdempotencyMismatchPolicyLayer = ExtensionLayer<IdempotencyMismatchPolicy>;
 
 /// Zero-allocation service produced by [`IdempotencyMismatchPolicyLayer`].
-#[derive(Debug, Clone)]
-pub struct IdempotencyMismatchPolicyService<S> {
-    inner: S,
-    policy: IdempotencyMismatchPolicy,
-}
-
-impl<S, ReqBody> Service<axum::http::Request<ReqBody>> for IdempotencyMismatchPolicyService<S>
-where
-    S: Service<axum::http::Request<ReqBody>>,
-{
-    type Response = S::Response;
-    type Error = S::Error;
-    type Future = S::Future;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, mut req: axum::http::Request<ReqBody>) -> Self::Future {
-        req.extensions_mut().insert(self.policy);
-        self.inner.call(req)
-    }
-}
+pub type IdempotencyMismatchPolicyService<S> = ExtensionService<S, IdempotencyMismatchPolicy>;

@@ -20,7 +20,9 @@ use svrkit_core::runtime::EpochClock;
 use svrkit_core::{ApplicationError, BoxFuture, Clock as _, EpochMs, EpochSecs, PrincipalKind};
 use svrkit_web::extract::{AuthClaims, Authenticator};
 use svrkit_web::protocol::ProblemPolicy;
-use svrkit_web::protocol::auth_header::parse_bearer_authorization;
+use svrkit_web::protocol::headers::{
+    extract_cookie_value, extract_optional_bearer_token, has_cookie_named,
+};
 use svrkit_web::response::ApiError;
 
 use crate::credential::{ExpiringClaims, SignedTokenCodec, SignedTokenError, hash_opaque_token};
@@ -190,32 +192,6 @@ fn apply_problem_policy(mut err: ApiError, policy: Option<&ProblemPolicy>) -> Ap
     err.with_no_store()
 }
 
-fn split_cookie_pair(raw_pair: &[u8]) -> Option<(&[u8], &[u8])> {
-    let pair = raw_pair.trim_ascii();
-    let eq_idx = pair.iter().position(|&b| b == b'=')?;
-    let name = pair.get(..eq_idx)?.trim_ascii();
-    let val = pair.get(eq_idx + 1..)?.trim_ascii();
-    Some((name, val))
-}
-
-fn has_cookie_named(headers: &HeaderMap, cookie_name: &str) -> bool {
-    let target = cookie_name.trim();
-    if target.is_empty() {
-        return false;
-    }
-    let target_bytes = target.as_bytes();
-    for value in headers.get_all(http::header::COOKIE) {
-        for raw_pair in value.as_bytes().split(|&b| b == b';') {
-            if let Some((name, _)) = split_cookie_pair(raw_pair)
-                && name == target_bytes
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn has_credentials_for_strategy(headers: &HeaderMap, strategy: &TokenExtractionStrategy) -> bool {
     match strategy {
         TokenExtractionStrategy::BearerOnly => headers.contains_key(http::header::AUTHORIZATION),
@@ -239,57 +215,22 @@ fn missing_expected_binding_error(pp: Option<&ProblemPolicy>) -> ApiError {
     )
 }
 
-fn extract_cookie_token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
-    let target = cookie_name.trim();
-    if target.is_empty() {
-        return None;
-    }
-    let target_bytes = target.as_bytes();
-    let mut found: Option<&'a str> = None;
-    for value in headers.get_all(http::header::COOKIE) {
-        for raw_pair in value.as_bytes().split(|&b| b == b';') {
-            let Some((name, val)) = split_cookie_pair(raw_pair) else {
-                continue;
-            };
-            if name == target_bytes {
-                if found.is_some() {
-                    return None;
-                }
-                let token = std::str::from_utf8(val).ok()?;
-                if token.is_empty() {
-                    return None;
-                }
-                found = Some(token);
-            }
-        }
-    }
-    found
-}
-
-fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
-    let mut values = headers.get_all(http::header::AUTHORIZATION).iter();
-    let first = values.next()?;
-    if values.next().is_some() {
-        return None;
-    }
-    let raw = first.to_str().ok()?;
-    parse_bearer_authorization(raw).ok()
-}
-
 fn extract_token<'a>(
     headers: &'a HeaderMap,
     strategy: &TokenExtractionStrategy,
 ) -> Option<&'a str> {
     match strategy {
-        TokenExtractionStrategy::BearerOnly => extract_bearer_token(headers),
+        TokenExtractionStrategy::BearerOnly => {
+            extract_optional_bearer_token(headers).ok().flatten()
+        }
         TokenExtractionStrategy::CookieOnly { cookie_name } => {
-            extract_cookie_token(headers, cookie_name)
+            extract_cookie_value(headers, cookie_name).ok().flatten()
         }
         TokenExtractionStrategy::BearerOrCookie { cookie_name } => {
             if headers.contains_key(http::header::AUTHORIZATION) {
-                extract_bearer_token(headers)
+                extract_optional_bearer_token(headers).ok().flatten()
             } else {
-                extract_cookie_token(headers, cookie_name)
+                extract_cookie_value(headers, cookie_name).ok().flatten()
             }
         }
     }
