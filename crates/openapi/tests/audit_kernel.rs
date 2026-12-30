@@ -9,12 +9,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
-use svrkit_core::{to_canonical_json, to_canonical_json_pretty};
+use svrkit_core::{canonical_json_sha256, to_canonical_json, to_canonical_json_pretty};
 use svrkit_openapi::{
     AnonymousAccessReason, OpenApiAuditIssue, OpenApiAuditPolicy, OpenApiHttpMethod,
     PublicOpenApiPath, PublicPathError, SecurityAuditIssue, SecurityScope, audit_openapi_31,
-    audit_openapi_31_with_policy, audit_security_closure, canonical_openapi_sha256,
-    decode_json_pointer_token, encode_json_pointer_token,
+    audit_openapi_31_with_policy, audit_security_closure, decode_json_pointer_token,
+    encode_json_pointer_token,
 };
 #[cfg(feature = "fs")]
 use svrkit_openapi::{
@@ -895,8 +895,8 @@ fn canonical_json_is_insertion_order_independent_at_all_nesting_levels() {
     let pretty_b = to_canonical_json_pretty(&vb).expect("pretty b");
     assert_eq!(pretty_a, pretty_b);
     assert_eq!(
-        canonical_openapi_sha256(&va).expect("sha a"),
-        canonical_openapi_sha256(&vb).expect("sha b")
+        canonical_json_sha256(&va).expect("sha a"),
+        canonical_json_sha256(&vb).expect("sha b")
     );
 }
 
@@ -1165,7 +1165,8 @@ fn openapi_audit_policy_getters_reflect_builder_configuration() {
         .with_kebab_case_exempt_path("/.well-known/jwks.json")
         .with_orphan_schema_check(false)
         .with_allow_external_refs(true)
-        .with_forbid_untyped_object_schemas(true);
+        .with_forbid_untyped_object_schemas(true)
+        .with_allow_openapi_32(true);
     assert!(policy.require_kebab_case_paths());
     assert!(
         policy
@@ -1175,4 +1176,237 @@ fn openapi_audit_policy_getters_reflect_builder_configuration() {
     assert!(!policy.check_orphan_schemas());
     assert!(policy.allow_external_refs());
     assert!(policy.forbid_untyped_object_schemas());
+    assert!(policy.allow_openapi_32());
+}
+
+#[test]
+fn audit_openapi_31_resolves_path_item_refs_and_audits_additional_operations() {
+    // 1. Valid OAS 3.2 document with PathItem $ref + sibling override + additionalOperations passes
+    //    when allow_openapi_32 is enabled.
+    let valid_32 = json!({
+        "openapi": "3.2.0",
+        "info": { "title": "OAS 3.2 Unified Audit API", "version": "1.0.0" },
+        "components": {
+            "pathItems": {
+                "SharedResource": {
+                    "parameters": [
+                        { "name": "res_id", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "get": {
+                        "operationId": "getResource",
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "$ref": "#/components/schemas/Resource" }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "additionalOperations": {
+                        "PROPFIND": {
+                            "operationId": "propfindResource",
+                            "responses": { "207": { "description": "multi-status" } }
+                        }
+                    }
+                },
+                "ResourceAlias": {
+                    "$ref": "#/components/pathItems/SharedResource"
+                }
+            },
+            "schemas": {
+                "Resource": {
+                    "type": "object",
+                    "properties": { "id": { "type": "string" } }
+                }
+            }
+        },
+        "paths": {
+            "/resources/{res_id}": {
+                "$ref": "#/components/pathItems/ResourceAlias"
+            }
+        }
+    });
+
+    // Default policy rejects 3.2.0; policy with allow_openapi_32(true) accepts it cleanly.
+    assert!(audit_openapi_31(&valid_32).is_err());
+    let policy_32 = OpenApiAuditPolicy::default()
+        .with_allow_openapi_32(true)
+        .with_forbid_untyped_object_schemas(true);
+    audit_openapi_31_with_policy(&valid_32, &policy_32)
+        .expect("valid OAS 3.2 document with PathItem $ref and additionalOperations must pass");
+
+    // 2. Violations hidden inside `#/components/pathItems/...` $ref and `additionalOperations`
+    //    must ALL be caught: duplicate operationId, missing path param, dangling $ref,
+    //    and untyped object schema.
+    let broken_ref_doc = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Broken PathItem Ref API", "version": "1.0.0" },
+        "components": {
+            "pathItems": {
+                "SharedBroken": {
+                    "get": {
+                        "operationId": "collidingId",
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "type": "object" }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "additionalOperations": {
+                        "PROPFIND": {
+                            "operationId": "collidingId",
+                            "requestBody": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "type": "object" }
+                                    }
+                                }
+                            },
+                            "responses": {
+                                "207": {
+                                    "description": "multi-status",
+                                    "content": {
+                                        "application/json": {
+                                            "schema": { "$ref": "#/components/schemas/MissingInAdditional" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "paths": {
+            "/dav/{node_id}": {
+                "$ref": "#/components/pathItems/SharedBroken"
+            }
+        }
+    });
+
+    let strict_untyped = OpenApiAuditPolicy::default().with_forbid_untyped_object_schemas(true);
+    let err = audit_openapi_31_with_policy(&broken_ref_doc, &strict_untyped)
+        .expect_err("violations behind PathItem $ref and additionalOperations must fail");
+
+    assert!(
+        err.issues()
+            .contains(&OpenApiAuditIssue::DuplicateAdditionalOperationId {
+                operation_id: "collidingId".to_owned(),
+                first_path: "/dav/{node_id}".to_owned(),
+                first_method: "GET".to_owned(),
+                duplicate_path: "/dav/{node_id}".to_owned(),
+                duplicate_method: "PROPFIND".to_owned(),
+            }),
+        "expected DuplicateAdditionalOperationId, got {err}"
+    );
+    assert!(
+        err.issues()
+            .contains(&OpenApiAuditIssue::MissingPathParameter {
+                path: "/dav/{node_id}".to_owned(),
+                method: OpenApiHttpMethod::Get,
+                parameter: "node_id".to_owned(),
+            }),
+        "expected MissingPathParameter on GET behind PathItem $ref, got {err}"
+    );
+    assert!(
+        err.issues()
+            .contains(&OpenApiAuditIssue::MissingAdditionalPathParameter {
+                path: "/dav/{node_id}".to_owned(),
+                method: "PROPFIND".to_owned(),
+                parameter: "node_id".to_owned(),
+            }),
+        "expected MissingAdditionalPathParameter on PROPFIND behind PathItem $ref, got {err}"
+    );
+    assert!(
+        err.issues().iter().any(|i| matches!(
+            i,
+            OpenApiAuditIssue::DanglingRef { reference, .. }
+                if reference == "#/components/schemas/MissingInAdditional"
+        )),
+        "expected DanglingRef inside additionalOperations, got {err}"
+    );
+    assert!(
+        err.issues()
+            .contains(&OpenApiAuditIssue::UntypedObjectSchema {
+                location: "GET /dav/{node_id} response[200][application/json]".to_owned(),
+            }),
+        "expected UntypedObjectSchema on GET behind PathItem $ref, got {err}"
+    );
+    assert!(
+        err.issues()
+            .contains(&OpenApiAuditIssue::UntypedObjectSchema {
+                location: "PROPFIND /dav/{node_id} requestBody[application/json]".to_owned(),
+            }),
+        "expected UntypedObjectSchema on PROPFIND requestBody behind PathItem $ref, got {err}"
+    );
+
+    // 3. Cyclic PathItem $ref fails closed in audit_openapi_31 just like security_closure.
+    let cyclic = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Cyclic Audit", "version": "1.0.0" },
+        "components": {
+            "pathItems": {
+                "A": { "$ref": "#/components/pathItems/B" },
+                "B": { "$ref": "#/components/pathItems/A" }
+            }
+        },
+        "paths": {
+            "/loop": { "$ref": "#/components/pathItems/A" }
+        }
+    });
+    let cyclic_err =
+        audit_openapi_31(&cyclic).expect_err("cyclic pathItem $ref must fail closed in audit");
+    assert!(cyclic_err.issues().iter().any(|i| matches!(
+        i,
+        OpenApiAuditIssue::InvalidPathItemRef { path, reason }
+            if path == "/loop" && reason.contains("cyclic")
+    )));
+}
+
+#[cfg(feature = "fs")]
+#[test]
+fn atomic_export_creates_overwrites_and_leaves_no_temp_files() {
+    let dir = temp_test_dir("atomic-export");
+    let parent = dir.join("snapshots");
+    let snapshot = parent.join("openapi.json");
+
+    let doc_v1 = minimal_valid_doc();
+    let outcome1 = verify_or_export_openapi(&doc_v1, &snapshot, OpenApiExportMode::Export)
+        .expect("initial atomic export must succeed");
+    assert_eq!(outcome1, OpenApiSnapshotOutcome::Written);
+
+    // Overwrite existing snapshot with updated document.
+    let mut doc_v2 = doc_v1;
+    doc_v2["info"]["version"] = json!("2.0.0");
+    let outcome2 = verify_or_export_openapi(&doc_v2, &snapshot, OpenApiExportMode::Export)
+        .expect("atomic overwrite must succeed");
+    assert_eq!(outcome2, OpenApiSnapshotOutcome::Written);
+
+    // Verify reads back the exact v2 canonical content.
+    let verified = verify_or_export_openapi(&doc_v2, &snapshot, OpenApiExportMode::Verify)
+        .expect("verify after overwrite must pass");
+    assert_eq!(verified, OpenApiSnapshotOutcome::UpToDate);
+
+    // Ensure no `.openapi.json.tmp-*` leftover files exist in parent directory.
+    let entries: Vec<String> = fs::read_dir(&parent)
+        .expect("read snapshot dir")
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(entries, vec!["openapi.json".to_owned()]);
+
+    let _ = fs::remove_dir_all(&dir);
 }

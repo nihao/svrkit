@@ -1,31 +1,52 @@
-//! Pure OpenAPI 3.1 structural audit kernel (`$ref` resolution, orphan schema reachability,
-//! path parameter consistency, and `operationId` uniqueness) (`SK-AR-02`).
+//! Pure OpenAPI 3.1 / 3.2 structural audit kernel (`$ref` resolution, Path Item `$ref` &
+//! `additionalOperations` traversal, orphan schema reachability, path parameter consistency,
+//! and `operationId` uniqueness) (`SK-AR-02`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde_json::{Map, Value};
 
+use crate::json_pointer::{
+    PathItemOperationEntry, PathItemResolveError, collect_path_item_operations,
+    encode_json_pointer_token, parse_local_json_pointer, resolve_json_pointer_tokens,
+    resolve_local_ref_chain, resolve_path_item_object, sorted_object_entries,
+};
 use crate::model::{
     OpenApiAuditError, OpenApiAuditIssue, OpenApiAuditPolicy, OpenApiHttpMethod,
     extract_path_template_params, validate_path_syntax,
 };
 
-use crate::canonical_json::{
-    encode_json_pointer_token, parse_local_json_pointer, resolve_json_pointer_tokens,
-    resolve_local_ref_chain, sorted_object_entries,
-};
-
 const VALID_PARAMETER_LOCATIONS: [&str; 4] = ["path", "query", "header", "cookie"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AuditedMethod {
+    Standard(OpenApiHttpMethod),
+    Additional(String),
+}
+
+impl AuditedMethod {
+    fn as_display_string(&self) -> String {
+        match self {
+            Self::Standard(m) => m.as_upper_str().to_owned(),
+            Self::Additional(s) => s.clone(),
+        }
+    }
+}
 
 /// Performs a full OpenAPI 3.1.x structural audit using the default [`OpenApiAuditPolicy`].
 pub fn audit_openapi_31(doc: &Value) -> Result<(), OpenApiAuditError> {
     audit_openapi_31_with_policy(doc, &OpenApiAuditPolicy::default())
 }
 
-/// Performs a full OpenAPI 3.1.x structural audit governed by `policy`.
+/// Performs a full OpenAPI 3.1.x / 3.2.x structural audit governed by `policy`.
 ///
 /// Validates:
-/// - OpenAPI `3.1.<patch>` version and required `info`/`paths` objects
+/// - OpenAPI `3.1.<patch>` (and `3.2.<patch>` when enabled via [`OpenApiAuditPolicy::with_allow_openapi_32`])
+///   version and required `info`/`paths` objects
+/// - Path Item `$ref` chains against `#/components/pathItems/...` (with cycle detection and
+///   sibling merging) across both `paths` and `webhooks`
+/// - All fixed OpenAPI 3.1 / 3.2 HTTP methods (including `"query"`) as well as OpenAPI 3.2
+///   `"additionalOperations"` maps
 /// - Local `$ref` resolution (including nested refs, recursive cycles, and RFC 6901 escapes)
 /// - Unreachable orphan schemas under `components.schemas` (when enabled by `policy`)
 /// - Path syntax, optional `kebab-case` static segment enforcement, and path-level/operation-level
@@ -42,11 +63,11 @@ pub fn audit_openapi_31_with_policy(
         return Err(OpenApiAuditError::new(issues));
     };
 
-    check_version(root, &mut issues);
+    check_version(root, policy, &mut issues);
     check_info(root, &mut issues);
     check_components_structure(root, &mut issues);
 
-    let mut operation_ids: BTreeMap<String, (String, OpenApiHttpMethod)> = BTreeMap::new();
+    let mut operation_ids: BTreeMap<String, (String, AuditedMethod)> = BTreeMap::new();
 
     match root.get("paths") {
         Some(Value::Object(paths)) => {
@@ -63,7 +84,7 @@ pub fn audit_openapi_31_with_policy(
     if let Some(webhooks_val) = root.get("webhooks") {
         match webhooks_val {
             Value::Object(webhooks) => {
-                audit_webhooks(webhooks, &mut operation_ids, &mut issues);
+                audit_webhooks(doc, webhooks, &mut operation_ids, &mut issues);
             }
             _ => issues.push(OpenApiAuditIssue::InvalidWebhooks {
                 detail: "`webhooks` must be a JSON object".to_owned(),
@@ -80,17 +101,30 @@ pub fn audit_openapi_31_with_policy(
     }
 }
 
-fn is_valid_oas_31_version(version: &str) -> bool {
-    let Some(rest) = version.strip_prefix("3.1.") else {
-        return false;
-    };
+fn is_valid_patch_suffix(rest: &str) -> bool {
     let patch_part = rest.split(['-', '+']).next().unwrap_or("");
     !patch_part.is_empty() && patch_part.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn check_version(root: &Map<String, Value>, issues: &mut Vec<OpenApiAuditIssue>) {
+fn is_allowed_oas_version(version: &str, policy: &OpenApiAuditPolicy) -> bool {
+    if let Some(rest) = version.strip_prefix("3.1.") {
+        return is_valid_patch_suffix(rest);
+    }
+    if policy.allow_openapi_32()
+        && let Some(rest) = version.strip_prefix("3.2.")
+    {
+        return is_valid_patch_suffix(rest);
+    }
+    false
+}
+
+fn check_version(
+    root: &Map<String, Value>,
+    policy: &OpenApiAuditPolicy,
+    issues: &mut Vec<OpenApiAuditIssue>,
+) {
     match root.get("openapi") {
-        Some(Value::String(version)) if is_valid_oas_31_version(version) => {}
+        Some(Value::String(version)) if is_allowed_oas_version(version, policy) => {}
         Some(Value::String(version)) => {
             issues.push(OpenApiAuditIssue::MissingOrInvalidVersion {
                 found: Some(version.clone()),
@@ -156,6 +190,7 @@ fn check_components_structure(root: &Map<String, Value>, issues: &mut Vec<OpenAp
         "links",
         "callbacks",
         "pathItems",
+        "mediaTypes",
     ] {
         if let Some(val) = components.get(section)
             && !val.is_object()
@@ -191,7 +226,7 @@ fn audit_paths(
     doc: &Value,
     paths: &Map<String, Value>,
     policy: &OpenApiAuditPolicy,
-    operation_ids: &mut BTreeMap<String, (String, OpenApiHttpMethod)>,
+    operation_ids: &mut BTreeMap<String, (String, AuditedMethod)>,
     issues: &mut Vec<OpenApiAuditIssue>,
 ) {
     for (path, path_item_val) in sorted_object_entries(paths) {
@@ -223,11 +258,21 @@ fn audit_paths(
             }
         }
 
-        let Some(path_item) = path_item_val.as_object() else {
-            issues.push(OpenApiAuditIssue::PathItemNotObject {
-                path: path.to_owned(),
-            });
-            continue;
+        let path_item = match resolve_path_item_object(doc, path_item_val) {
+            Ok(map) => map,
+            Err(PathItemResolveError::NotObject) => {
+                issues.push(OpenApiAuditIssue::PathItemNotObject {
+                    path: path.to_owned(),
+                });
+                continue;
+            }
+            Err(PathItemResolveError::InvalidRef(reason)) => {
+                issues.push(OpenApiAuditIssue::InvalidPathItemRef {
+                    path: path.to_owned(),
+                    reason: reason.to_owned(),
+                });
+                continue;
+            }
         };
 
         let template_set: BTreeSet<&str> = template_params.iter().map(String::as_str).collect();
@@ -240,44 +285,120 @@ fn audit_paths(
             issues,
         );
 
-        for method in OpenApiHttpMethod::ALL {
-            let Some(op_val) = path_item.get(method.as_oas_key()) else {
-                continue;
-            };
-            let Some(op_obj) = op_val.as_object() else {
-                issues.push(OpenApiAuditIssue::OperationNotObject {
-                    path: path.to_owned(),
-                    method,
-                });
-                continue;
-            };
+        for entry in collect_path_item_operations(&path_item) {
+            match entry {
+                PathItemOperationEntry::Standard { method, value } => {
+                    let Some(op_obj) = value.as_object() else {
+                        issues.push(OpenApiAuditIssue::OperationNotObject {
+                            path: path.to_owned(),
+                            method,
+                        });
+                        continue;
+                    };
+                    let audited_method = AuditedMethod::Standard(method);
+                    audit_path_operation(
+                        doc,
+                        op_obj,
+                        path,
+                        &audited_method,
+                        &template_params,
+                        &template_set,
+                        &path_level_params,
+                        policy,
+                        operation_ids,
+                        issues,
+                    );
+                }
+                PathItemOperationEntry::InvalidAdditionalOperations { reason } => {
+                    issues.push(OpenApiAuditIssue::InvalidAdditionalOperations {
+                        path: path.to_owned(),
+                        reason,
+                    });
+                }
+                PathItemOperationEntry::Additional { method, value } => {
+                    let Some(op_obj) = value.as_object() else {
+                        issues.push(OpenApiAuditIssue::AdditionalOperationNotObject {
+                            path: path.to_owned(),
+                            method: method.to_owned(),
+                        });
+                        continue;
+                    };
+                    let audited_method = AuditedMethod::Additional(method.to_owned());
+                    audit_path_operation(
+                        doc,
+                        op_obj,
+                        path,
+                        &audited_method,
+                        &template_params,
+                        &template_set,
+                        &path_level_params,
+                        policy,
+                        operation_ids,
+                        issues,
+                    );
+                }
+            }
+        }
+    }
+}
 
-            check_operation_id(op_obj, path, method, operation_ids, issues);
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal single-call helper sharing immutable path audit context"
+)]
+fn audit_path_operation(
+    doc: &Value,
+    op_obj: &Map<String, Value>,
+    path: &str,
+    method: &AuditedMethod,
+    template_params: &[String],
+    template_set: &BTreeSet<&str>,
+    path_level_params: &BTreeSet<(String, String)>,
+    policy: &OpenApiAuditPolicy,
+    operation_ids: &mut BTreeMap<String, (String, AuditedMethod)>,
+    issues: &mut Vec<OpenApiAuditIssue>,
+) {
+    check_operation_id(op_obj, path, method, operation_ids, issues);
 
-            let op_params = parse_parameter_list(
-                doc,
-                op_obj.get("parameters"),
-                path,
-                Some(method),
-                &template_set,
-                issues,
-            );
+    let op_params = parse_parameter_list(
+        doc,
+        op_obj.get("parameters"),
+        path,
+        Some(method),
+        template_set,
+        issues,
+    );
 
-            for template_param in &template_params {
-                let path_key = (template_param.clone(), "path".to_owned());
-                if !path_level_params.contains(&path_key) && !op_params.contains(&path_key) {
+    for template_param in template_params {
+        let path_key = (template_param.clone(), "path".to_owned());
+        if !path_level_params.contains(&path_key) && !op_params.contains(&path_key) {
+            match method {
+                AuditedMethod::Standard(std_method) => {
                     issues.push(OpenApiAuditIssue::MissingPathParameter {
                         path: path.to_owned(),
-                        method,
+                        method: *std_method,
+                        parameter: template_param.clone(),
+                    });
+                }
+                AuditedMethod::Additional(custom_method) => {
+                    issues.push(OpenApiAuditIssue::MissingAdditionalPathParameter {
+                        path: path.to_owned(),
+                        method: custom_method.clone(),
                         parameter: template_param.clone(),
                     });
                 }
             }
-
-            if policy.forbid_untyped_object_schemas() {
-                check_operation_untyped_object_schemas(op_obj, path, method, issues);
-            }
         }
+    }
+
+    if policy.forbid_untyped_object_schemas() {
+        check_operation_untyped_object_schemas(
+            doc,
+            op_obj,
+            path,
+            &method.as_display_string(),
+            issues,
+        );
     }
 }
 
@@ -298,36 +419,40 @@ fn is_bare_untyped_object_schema(val: &Value) -> bool {
 }
 
 fn check_operation_untyped_object_schemas(
+    doc: &Value,
     op_obj: &Map<String, Value>,
     path: &str,
-    method: OpenApiHttpMethod,
+    method_label: &str,
     issues: &mut Vec<OpenApiAuditIssue>,
 ) {
-    if let Some(content) = op_obj
-        .get("requestBody")
-        .and_then(|rb| rb.get("content"))
-        .and_then(Value::as_object)
+    if let Some(rb_val) = op_obj.get("requestBody")
+        && let Ok(resolved_rb) = resolve_local_ref_chain(doc, rb_val)
+        && let Some(content) = resolved_rb.get("content").and_then(Value::as_object)
     {
         for (media_type, media_obj) in sorted_object_entries(content) {
             if let Some(schema) = media_obj.get("schema")
                 && is_bare_untyped_object_schema(schema)
             {
                 issues.push(OpenApiAuditIssue::UntypedObjectSchema {
-                    location: format!("{method} {path} requestBody[{media_type}]"),
+                    location: format!("{method_label} {path} requestBody[{media_type}]"),
                 });
             }
         }
     }
 
     if let Some(responses) = op_obj.get("responses").and_then(Value::as_object) {
-        for (status, resp_obj) in sorted_object_entries(responses) {
-            if let Some(content) = resp_obj.get("content").and_then(Value::as_object) {
+        for (status, resp_val) in sorted_object_entries(responses) {
+            if let Ok(resolved_resp) = resolve_local_ref_chain(doc, resp_val)
+                && let Some(content) = resolved_resp.get("content").and_then(Value::as_object)
+            {
                 for (media_type, media_obj) in sorted_object_entries(content) {
                     if let Some(schema) = media_obj.get("schema")
                         && is_bare_untyped_object_schema(schema)
                     {
                         issues.push(OpenApiAuditIssue::UntypedObjectSchema {
-                            location: format!("{method} {path} response[{status}][{media_type}]"),
+                            location: format!(
+                                "{method_label} {path} response[{status}][{media_type}]"
+                            ),
                         });
                     }
                 }
@@ -337,35 +462,69 @@ fn check_operation_untyped_object_schemas(
 }
 
 fn audit_webhooks(
+    doc: &Value,
     webhooks: &Map<String, Value>,
-    operation_ids: &mut BTreeMap<String, (String, OpenApiHttpMethod)>,
+    operation_ids: &mut BTreeMap<String, (String, AuditedMethod)>,
     issues: &mut Vec<OpenApiAuditIssue>,
 ) {
     for (name, item_val) in sorted_object_entries(webhooks) {
-        let Some(item_obj) = item_val.as_object() else {
-            issues.push(OpenApiAuditIssue::PathItemNotObject {
-                path: format!("webhooks.{name}"),
-            });
-            continue;
-        };
-        for method in OpenApiHttpMethod::ALL {
-            let Some(op_val) = item_obj.get(method.as_oas_key()) else {
+        let webhook_path = format!("webhooks.{name}");
+        let item_obj = match resolve_path_item_object(doc, item_val) {
+            Ok(map) => map,
+            Err(PathItemResolveError::NotObject) => {
+                issues.push(OpenApiAuditIssue::PathItemNotObject { path: webhook_path });
                 continue;
-            };
-            let Some(op_obj) = op_val.as_object() else {
-                issues.push(OpenApiAuditIssue::OperationNotObject {
-                    path: format!("webhooks.{name}"),
-                    method,
+            }
+            Err(PathItemResolveError::InvalidRef(reason)) => {
+                issues.push(OpenApiAuditIssue::InvalidPathItemRef {
+                    path: webhook_path,
+                    reason: reason.to_owned(),
                 });
                 continue;
-            };
-            check_operation_id(
-                op_obj,
-                &format!("webhooks.{name}"),
-                method,
-                operation_ids,
-                issues,
-            );
+            }
+        };
+
+        for entry in collect_path_item_operations(&item_obj) {
+            match entry {
+                PathItemOperationEntry::Standard { method, value } => {
+                    let Some(op_obj) = value.as_object() else {
+                        issues.push(OpenApiAuditIssue::OperationNotObject {
+                            path: webhook_path.clone(),
+                            method,
+                        });
+                        continue;
+                    };
+                    check_operation_id(
+                        op_obj,
+                        &webhook_path,
+                        &AuditedMethod::Standard(method),
+                        operation_ids,
+                        issues,
+                    );
+                }
+                PathItemOperationEntry::InvalidAdditionalOperations { reason } => {
+                    issues.push(OpenApiAuditIssue::InvalidAdditionalOperations {
+                        path: webhook_path.clone(),
+                        reason,
+                    });
+                }
+                PathItemOperationEntry::Additional { method, value } => {
+                    let Some(op_obj) = value.as_object() else {
+                        issues.push(OpenApiAuditIssue::AdditionalOperationNotObject {
+                            path: webhook_path.clone(),
+                            method: method.to_owned(),
+                        });
+                        continue;
+                    };
+                    check_operation_id(
+                        op_obj,
+                        &webhook_path,
+                        &AuditedMethod::Additional(method.to_owned()),
+                        operation_ids,
+                        issues,
+                    );
+                }
+            }
         }
     }
 }
@@ -373,28 +532,183 @@ fn audit_webhooks(
 fn check_operation_id(
     op_obj: &Map<String, Value>,
     path: &str,
-    method: OpenApiHttpMethod,
-    operation_ids: &mut BTreeMap<String, (String, OpenApiHttpMethod)>,
+    method: &AuditedMethod,
+    operation_ids: &mut BTreeMap<String, (String, AuditedMethod)>,
     issues: &mut Vec<OpenApiAuditIssue>,
 ) {
     match op_obj.get("operationId").and_then(Value::as_str) {
         Some(op_id) if !op_id.trim().is_empty() => {
             if let Some((first_path, first_method)) = operation_ids.get(op_id) {
-                issues.push(OpenApiAuditIssue::DuplicateOperationId {
-                    operation_id: op_id.to_owned(),
-                    first_path: first_path.clone(),
-                    first_method: *first_method,
-                    duplicate_path: path.to_owned(),
-                    duplicate_method: method,
-                });
+                match (first_method, method) {
+                    (AuditedMethod::Standard(first_m), AuditedMethod::Standard(dup_m)) => {
+                        issues.push(OpenApiAuditIssue::DuplicateOperationId {
+                            operation_id: op_id.to_owned(),
+                            first_path: first_path.clone(),
+                            first_method: *first_m,
+                            duplicate_path: path.to_owned(),
+                            duplicate_method: *dup_m,
+                        });
+                    }
+                    _ => {
+                        issues.push(OpenApiAuditIssue::DuplicateAdditionalOperationId {
+                            operation_id: op_id.to_owned(),
+                            first_path: first_path.clone(),
+                            first_method: first_method.as_display_string(),
+                            duplicate_path: path.to_owned(),
+                            duplicate_method: method.as_display_string(),
+                        });
+                    }
+                }
             } else {
-                operation_ids.insert(op_id.to_owned(), (path.to_owned(), method));
+                operation_ids.insert(op_id.to_owned(), (path.to_owned(), method.clone()));
             }
         }
-        _ => issues.push(OpenApiAuditIssue::MissingOrEmptyOperationId {
-            path: path.to_owned(),
-            method,
-        }),
+        _ => match method {
+            AuditedMethod::Standard(std_method) => {
+                issues.push(OpenApiAuditIssue::MissingOrEmptyOperationId {
+                    path: path.to_owned(),
+                    method: *std_method,
+                });
+            }
+            AuditedMethod::Additional(custom_method) => {
+                issues.push(OpenApiAuditIssue::MissingOrEmptyAdditionalOperationId {
+                    path: path.to_owned(),
+                    method: custom_method.clone(),
+                });
+            }
+        },
+    }
+}
+
+fn push_invalid_parameters_issue(
+    issues: &mut Vec<OpenApiAuditIssue>,
+    path: &str,
+    method: Option<&AuditedMethod>,
+    reason: String,
+) {
+    match method {
+        Some(AuditedMethod::Additional(custom)) => {
+            issues.push(OpenApiAuditIssue::InvalidAdditionalParametersField {
+                path: path.to_owned(),
+                method: custom.clone(),
+                reason,
+            });
+        }
+        Some(AuditedMethod::Standard(std_m)) => {
+            issues.push(OpenApiAuditIssue::InvalidParametersField {
+                path: path.to_owned(),
+                method: Some(*std_m),
+                reason,
+            });
+        }
+        None => {
+            issues.push(OpenApiAuditIssue::InvalidParametersField {
+                path: path.to_owned(),
+                method: None,
+                reason,
+            });
+        }
+    }
+}
+
+fn push_duplicate_parameter_issue(
+    issues: &mut Vec<OpenApiAuditIssue>,
+    path: &str,
+    method: Option<&AuditedMethod>,
+    name: String,
+    location: String,
+) {
+    match method {
+        Some(AuditedMethod::Additional(custom)) => {
+            issues.push(OpenApiAuditIssue::DuplicateAdditionalParameter {
+                path: path.to_owned(),
+                method: custom.clone(),
+                name,
+                location,
+            });
+        }
+        Some(AuditedMethod::Standard(std_m)) => {
+            issues.push(OpenApiAuditIssue::DuplicateParameter {
+                path: path.to_owned(),
+                method: Some(*std_m),
+                name,
+                location,
+            });
+        }
+        None => {
+            issues.push(OpenApiAuditIssue::DuplicateParameter {
+                path: path.to_owned(),
+                method: None,
+                name,
+                location,
+            });
+        }
+    }
+}
+
+fn push_invalid_path_param_issue(
+    issues: &mut Vec<OpenApiAuditIssue>,
+    path: &str,
+    method: Option<&AuditedMethod>,
+    name: String,
+    reason: String,
+) {
+    match method {
+        Some(AuditedMethod::Additional(custom)) => {
+            issues.push(OpenApiAuditIssue::InvalidAdditionalPathParameter {
+                path: path.to_owned(),
+                method: custom.clone(),
+                name,
+                reason,
+            });
+        }
+        Some(AuditedMethod::Standard(std_m)) => {
+            issues.push(OpenApiAuditIssue::InvalidPathParameter {
+                path: path.to_owned(),
+                method: Some(*std_m),
+                name,
+                reason,
+            });
+        }
+        None => {
+            issues.push(OpenApiAuditIssue::InvalidPathParameter {
+                path: path.to_owned(),
+                method: None,
+                name,
+                reason,
+            });
+        }
+    }
+}
+
+fn push_extra_path_param_issue(
+    issues: &mut Vec<OpenApiAuditIssue>,
+    path: &str,
+    method: Option<&AuditedMethod>,
+    parameter: String,
+) {
+    match method {
+        Some(AuditedMethod::Additional(custom)) => {
+            issues.push(OpenApiAuditIssue::ExtraAdditionalPathParameter {
+                path: path.to_owned(),
+                method: custom.clone(),
+                parameter,
+            });
+        }
+        Some(AuditedMethod::Standard(std_m)) => {
+            issues.push(OpenApiAuditIssue::ExtraPathParameter {
+                path: path.to_owned(),
+                method: Some(*std_m),
+                parameter,
+            });
+        }
+        None => {
+            issues.push(OpenApiAuditIssue::ExtraPathParameter {
+                path: path.to_owned(),
+                method: None,
+                parameter,
+            });
+        }
     }
 }
 
@@ -402,7 +716,7 @@ fn parse_parameter_list(
     doc: &Value,
     raw_params: Option<&Value>,
     path: &str,
-    method: Option<OpenApiHttpMethod>,
+    method: Option<&AuditedMethod>,
     template_params: &BTreeSet<&str>,
     issues: &mut Vec<OpenApiAuditIssue>,
 ) -> BTreeSet<(String, String)> {
@@ -411,11 +725,12 @@ fn parse_parameter_list(
         return parsed;
     };
     let Some(items) = params_val.as_array() else {
-        issues.push(OpenApiAuditIssue::InvalidParametersField {
-            path: path.to_owned(),
+        push_invalid_parameters_issue(
+            issues,
+            path,
             method,
-            reason: "`parameters` must be a JSON array".to_owned(),
-        });
+            "`parameters` must be a JSON array".to_owned(),
+        );
         return parsed;
     };
 
@@ -423,21 +738,23 @@ fn parse_parameter_list(
         let resolved = match resolve_local_ref_chain(doc, item) {
             Ok(v) => v,
             Err(reason) => {
-                issues.push(OpenApiAuditIssue::InvalidParametersField {
-                    path: path.to_owned(),
+                push_invalid_parameters_issue(
+                    issues,
+                    path,
                     method,
-                    reason: format!("parameter[{idx}]: {reason}"),
-                });
+                    format!("parameter[{idx}]: {reason}"),
+                );
                 continue;
             }
         };
 
         let Some(obj) = resolved.as_object() else {
-            issues.push(OpenApiAuditIssue::InvalidParametersField {
-                path: path.to_owned(),
+            push_invalid_parameters_issue(
+                issues,
+                path,
                 method,
-                reason: format!("parameter[{idx}] must be a JSON object"),
-            });
+                format!("parameter[{idx}] must be a JSON object"),
+            );
             continue;
         };
 
@@ -446,54 +763,59 @@ fn parse_parameter_list(
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
         else {
-            issues.push(OpenApiAuditIssue::InvalidParametersField {
-                path: path.to_owned(),
+            push_invalid_parameters_issue(
+                issues,
+                path,
                 method,
-                reason: format!("parameter[{idx}] requires a non-empty string `name`"),
-            });
+                format!("parameter[{idx}] requires a non-empty string `name`"),
+            );
             continue;
         };
 
         let Some(location) = obj.get("in").and_then(Value::as_str) else {
-            issues.push(OpenApiAuditIssue::InvalidParametersField {
-                path: path.to_owned(),
+            push_invalid_parameters_issue(
+                issues,
+                path,
                 method,
-                reason: format!("parameter `{name}` requires a string `in` field"),
-            });
+                format!("parameter `{name}` requires a string `in` field"),
+            );
             continue;
         };
 
         if !VALID_PARAMETER_LOCATIONS.contains(&location) {
-            issues.push(OpenApiAuditIssue::InvalidParametersField {
-                path: path.to_owned(),
+            push_invalid_parameters_issue(
+                issues,
+                path,
                 method,
-                reason: format!(
+                format!(
                     "parameter `{name}` has unsupported `in` value `{location}` (expected path|query|header|cookie)"
                 ),
-            });
+            );
             continue;
         }
 
         let key = (name.to_owned(), location.to_owned());
         if parsed.contains(&key) {
-            issues.push(OpenApiAuditIssue::DuplicateParameter {
-                path: path.to_owned(),
+            push_duplicate_parameter_issue(
+                issues,
+                path,
                 method,
-                name: name.to_owned(),
-                location: location.to_owned(),
-            });
+                name.to_owned(),
+                location.to_owned(),
+            );
             continue;
         }
 
         let required = match obj.get("required") {
             Some(Value::Bool(b)) => *b,
             Some(_) => {
-                issues.push(OpenApiAuditIssue::InvalidPathParameter {
-                    path: path.to_owned(),
+                push_invalid_path_param_issue(
+                    issues,
+                    path,
                     method,
-                    name: name.to_owned(),
-                    reason: "`required` must be a boolean".to_owned(),
-                });
+                    name.to_owned(),
+                    "`required` must be a boolean".to_owned(),
+                );
                 false
             }
             None => false,
@@ -501,19 +823,16 @@ fn parse_parameter_list(
 
         if location == "path" {
             if !required {
-                issues.push(OpenApiAuditIssue::InvalidPathParameter {
-                    path: path.to_owned(),
+                push_invalid_path_param_issue(
+                    issues,
+                    path,
                     method,
-                    name: name.to_owned(),
-                    reason: "path parameter must explicitly set `required: true`".to_owned(),
-                });
+                    name.to_owned(),
+                    "path parameter must explicitly set `required: true`".to_owned(),
+                );
             }
             if !template_params.contains(name) {
-                issues.push(OpenApiAuditIssue::ExtraPathParameter {
-                    path: path.to_owned(),
-                    method,
-                    parameter: name.to_owned(),
-                });
+                push_extra_path_param_issue(issues, path, method, name.to_owned());
             }
         }
 

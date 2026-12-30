@@ -1,4 +1,4 @@
-//! Optional Axum router for serving assembly-time audited OpenAPI 3.1 JSON documents.
+//! Optional Axum router for serving assembly-time audited OpenAPI 3.1 / 3.2 JSON documents.
 
 use axum::Router;
 use axum::body::Bytes;
@@ -10,20 +10,24 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::audit_kernel::audit_openapi_31_with_policy;
-use crate::model::{OpenApiAuditError, OpenApiAuditPolicy};
+use crate::model::{OpenApiAuditError, OpenApiAuditPolicy, PublicOpenApiPath, SecurityAuditError};
+use crate::security_closure::audit_security_closure;
 use svrkit_core::to_canonical_json;
 
 pub(crate) const HEADER_NOSNIFF: HeaderName = HeaderName::from_static("x-content-type-options");
 
-/// Errors produced while validating and mounting an OpenAPI 3.1 JSON document route.
+/// Errors produced while validating and mounting an OpenAPI 3.1 / 3.2 JSON document route.
 #[derive(Debug, Error)]
 pub enum OpenApiRouteError {
     /// Provided mount path is malformed or non-static.
     #[error("invalid OpenAPI route path `{path}`: {reason}")]
     InvalidPath { path: String, reason: &'static str },
-    /// Document failed OpenAPI 3.1 structural audit at assembly time.
+    /// Document failed OpenAPI structural audit at assembly time.
     #[error(transparent)]
     InvalidDocument(#[from] OpenApiAuditError),
+    /// Document failed OpenAPI security closure audit at assembly time.
+    #[error(transparent)]
+    SecurityAudit(#[from] SecurityAuditError),
     /// Failed to serialize the validated OpenAPI document into deterministic canonical JSON.
     #[error("failed to serialize canonical OpenAPI JSON: {0}")]
     Serialize(#[from] serde_json::Error),
@@ -46,8 +50,8 @@ where
     openapi_router_with_policy(path, doc, &OpenApiAuditPolicy::default())
 }
 
-/// Creates an Axum [`Router`] serving a `GET` OpenAPI 3.1 JSON document at `path`, audited once
-/// at assembly time against a custom [`OpenApiAuditPolicy`].
+/// Creates an Axum [`Router`] serving a `GET` OpenAPI 3.1 / 3.2 JSON document at `path`, audited
+/// once at assembly time against a custom [`OpenApiAuditPolicy`].
 ///
 /// Rejects malformed mount paths or documents violating `policy` before mounting.
 pub fn openapi_router_with_policy<S>(
@@ -58,11 +62,44 @@ pub fn openapi_router_with_policy<S>(
 where
     S: Clone + Send + Sync + 'static,
 {
+    build_openapi_router(path, doc, policy, None)
+}
+
+/// Creates an Axum [`Router`] serving a `GET` OpenAPI 3.1 / 3.2 JSON document at `path`,
+/// running BOTH structural auditing ([`audit_openapi_31_with_policy`]) and security closure
+/// verification ([`audit_security_closure`]) against `public_paths` at assembly time.
+///
+/// Rejects malformed mount paths, structurally invalid documents, or documents with undeclared
+/// anonymous operations / redundant `public_paths` entries before the route can be mounted.
+pub fn openapi_audited_router<S>(
+    path: &str,
+    doc: &Value,
+    policy: &OpenApiAuditPolicy,
+    public_paths: &[PublicOpenApiPath],
+) -> Result<Router<S>, OpenApiRouteError>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    build_openapi_router(path, doc, policy, Some(public_paths))
+}
+
+fn build_openapi_router<S>(
+    path: &str,
+    doc: &Value,
+    policy: &OpenApiAuditPolicy,
+    public_paths: Option<&[PublicOpenApiPath]>,
+) -> Result<Router<S>, OpenApiRouteError>
+where
+    S: Clone + Send + Sync + 'static,
+{
     validate_static_route_path(path).map_err(|reason| OpenApiRouteError::InvalidPath {
         path: path.to_owned(),
         reason,
     })?;
     audit_openapi_31_with_policy(doc, policy)?;
+    if let Some(allowlist) = public_paths {
+        audit_security_closure(doc, allowlist)?;
+    }
     let spec_json = Bytes::from(to_canonical_json(doc)?);
 
     Ok(Router::new().route(

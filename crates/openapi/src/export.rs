@@ -1,12 +1,14 @@
-//! Thin filesystem shell for OpenAPI canonical snapshot drift verification and export.
+//! Thin filesystem shell for OpenAPI canonical snapshot drift verification and atomic export.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::canonical_json::{evaluate_openapi_snapshot_drift, first_differing_line};
+use crate::json_pointer::{evaluate_openapi_snapshot_drift, first_differing_line};
 use svrkit_core::to_canonical_json_pretty;
 
 /// Mode for [`verify_or_export_openapi`].
@@ -14,7 +16,7 @@ use svrkit_core::to_canonical_json_pretty;
 pub enum OpenApiExportMode {
     /// Fail if the snapshot file does not exist or differs from the canonical JSON output.
     Verify,
-    /// Write the canonical JSON snapshot to disk when missing or changed.
+    /// Atomically write the canonical JSON snapshot to disk when missing or changed.
     Export,
 }
 
@@ -63,7 +65,8 @@ pub enum OpenApiExportError {
 ///   [`OpenApiExportError::MissingSnapshot`] or [`OpenApiExportError::SnapshotDrift`] if the file
 ///   is absent or differs from the canonical serialization.
 /// - In [`OpenApiExportMode::Export`] mode, creates parent directories if needed and writes the
-///   canonical snapshot only when absent or changed.
+///   canonical snapshot atomically via a unique sibling temporary file + `sync_all` + `rename`
+///   only when absent or changed.
 pub fn verify_or_export_openapi(
     doc: &Value,
     path: impl AsRef<Path>,
@@ -111,11 +114,82 @@ pub fn verify_or_export_openapi(
                     source,
                 })?;
             }
-            fs::write(target, expected.as_bytes()).map_err(|source| OpenApiExportError::Io {
-                path: target.to_path_buf(),
-                source,
-            })?;
+            atomic_write_file(target, expected.as_bytes())?;
             Ok(OpenApiSnapshotOutcome::Written)
         }
     }
+}
+
+/// RAII guard that removes a sibling temporary file unless disarmed after a successful rename.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), OpenApiExportError> {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = match target.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("openapi.json");
+    let pid = std::process::id();
+
+    let (temp_path, mut file) = loop {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.tmp-{pid}-{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => {
+                return Err(OpenApiExportError::Io {
+                    path: candidate,
+                    source,
+                });
+            }
+        }
+    };
+
+    let mut guard = TempFileGuard::new(temp_path.clone());
+
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|source| OpenApiExportError::Io {
+            path: temp_path.clone(),
+            source,
+        })?;
+    drop(file);
+
+    fs::rename(&temp_path, target).map_err(|source| OpenApiExportError::Io {
+        path: target.to_path_buf(),
+        source,
+    })?;
+    guard.disarm();
+
+    Ok(())
 }

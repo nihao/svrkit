@@ -11,9 +11,10 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::axum_route::{
-    HEADER_NOSNIFF, OpenApiRouteError, openapi_router_with_policy, validate_static_route_path,
+    HEADER_NOSNIFF, OpenApiRouteError, openapi_audited_router, openapi_router_with_policy,
+    validate_static_route_path,
 };
-use crate::model::{OpenApiAuditError, OpenApiAuditPolicy};
+use crate::model::{OpenApiAuditError, OpenApiAuditPolicy, PublicOpenApiPath, SecurityAuditError};
 use svrkit_core::to_canonical_json;
 
 /// Default self-hosted root-relative path for the Scalar browser bundle (offline, CSP `script-src 'self'`).
@@ -35,15 +36,38 @@ pub enum ScalarConfigError {
     /// `docs_path` and `spec_path` collide on the same route.
     #[error("Scalar docs path `{path}` must not equal OpenAPI spec path")]
     CollidingRoutePaths { path: String },
+    /// Local relative `config.spec_url` does not match the mounted `spec_path`.
+    #[error(
+        "Scalar `config.spec_url` (`{spec_url}`) does not match mounted `spec_path` (`{spec_path}`)"
+    )]
+    MismatchedSpecUrl { spec_url: String, spec_path: String },
     /// Custom configuration must be a JSON object.
     #[error("Scalar custom configuration must be a JSON object")]
     CustomConfigNotObject,
     /// OpenAPI document failed structural audit at assembly time.
     #[error(transparent)]
     InvalidDocument(#[from] OpenApiAuditError),
+    /// OpenAPI document failed security closure audit at assembly time.
+    #[error(transparent)]
+    SecurityAudit(#[from] SecurityAuditError),
     /// Failed to serialize JSON configuration or canonical OpenAPI document.
     #[error("failed to serialize Scalar JSON payload: {0}")]
     Serialize(#[from] serde_json::Error),
+}
+
+impl From<OpenApiRouteError> for ScalarConfigError {
+    fn from(err: OpenApiRouteError) -> Self {
+        match err {
+            OpenApiRouteError::InvalidPath { path, reason } => Self::InvalidSetting {
+                field: "spec_path",
+                value: path,
+                reason,
+            },
+            OpenApiRouteError::InvalidDocument(audit) => Self::InvalidDocument(audit),
+            OpenApiRouteError::SecurityAudit(sec) => Self::SecurityAudit(sec),
+            OpenApiRouteError::Serialize(ser) => Self::Serialize(ser),
+        }
+    }
 }
 
 /// Flat dual-class configuration for mounting a CSP-safe Scalar API Reference UI endpoint.
@@ -189,6 +213,8 @@ where
 /// - `GET {spec_path}` returning deterministic canonical OpenAPI JSON (`application/json`),
 ///   audited once at assembly time with [`crate::audit_openapi_31`]
 /// - `GET {docs_path}` returning the CSP-compliant Scalar UI HTML page (`text/html`)
+///
+/// Fails closed if `config.spec_url` is a root-relative path that differs from `spec_path`.
 pub fn scalar_docs_router<S>(
     docs_path: &str,
     spec_path: &str,
@@ -208,12 +234,56 @@ where
 }
 
 /// Creates an Axum [`Router`] serving both the Scalar UI HTML page at `docs_path` and an
-/// assembly-time audited OpenAPI 3.1 JSON endpoint at `spec_path` governed by `policy`.
+/// assembly-time audited OpenAPI 3.1 / 3.2 JSON endpoint at `spec_path` governed by `policy`.
+///
+/// Fails closed if `config.spec_url` is a root-relative path that differs from `spec_path`.
 pub fn scalar_docs_router_with_policy<S>(
     docs_path: &str,
     spec_path: &str,
     doc: &Value,
     policy: &OpenApiAuditPolicy,
+    config: ScalarConfig,
+) -> Result<Router<S>, ScalarConfigError>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    build_scalar_docs_router(docs_path, spec_path, doc, policy, None, config)
+}
+
+/// Creates an Axum [`Router`] serving both the Scalar UI HTML page at `docs_path` and an
+/// assembly-time audited OpenAPI 3.1 / 3.2 JSON endpoint at `spec_path`, running BOTH structural
+/// auditing ([`crate::audit_openapi_31_with_policy`]) and security closure verification
+/// ([`crate::audit_security_closure`]) against `public_paths`.
+///
+/// Fails closed if `config.spec_url` is a root-relative path that differs from `spec_path`, or if
+/// either structural or security closure auditing fails.
+pub fn scalar_audited_docs_router<S>(
+    docs_path: &str,
+    spec_path: &str,
+    doc: &Value,
+    policy: &OpenApiAuditPolicy,
+    public_paths: &[PublicOpenApiPath],
+    config: ScalarConfig,
+) -> Result<Router<S>, ScalarConfigError>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    build_scalar_docs_router(
+        docs_path,
+        spec_path,
+        doc,
+        policy,
+        Some(public_paths),
+        config,
+    )
+}
+
+fn build_scalar_docs_router<S>(
+    docs_path: &str,
+    spec_path: &str,
+    doc: &Value,
+    policy: &OpenApiAuditPolicy,
+    public_paths: Option<&[PublicOpenApiPath]>,
     config: ScalarConfig,
 ) -> Result<Router<S>, ScalarConfigError>
 where
@@ -226,20 +296,35 @@ where
             path: docs_path.to_owned(),
         });
     }
+    config.validate()?;
+    validate_spec_url_matches_route(&config.spec_url, spec_path)?;
 
     let ui_router = scalar_ui_router::<S>(docs_path, config)?;
-    let spec_router =
-        openapi_router_with_policy::<S>(spec_path, doc, policy).map_err(|err| match err {
-            OpenApiRouteError::InvalidPath { path, reason } => ScalarConfigError::InvalidSetting {
-                field: "spec_path",
-                value: path,
-                reason,
-            },
-            OpenApiRouteError::InvalidDocument(audit) => ScalarConfigError::InvalidDocument(audit),
-            OpenApiRouteError::Serialize(ser) => ScalarConfigError::Serialize(ser),
-        })?;
+    let spec_router = match public_paths {
+        Some(allowlist) => openapi_audited_router::<S>(spec_path, doc, policy, allowlist)?,
+        None => openapi_router_with_policy::<S>(spec_path, doc, policy)?,
+    };
 
     Ok(ui_router.merge(spec_router))
+}
+
+/// Ensures local root-relative `spec_url` matches the mounted `spec_path` so Scalar UI cannot
+/// silently 404 due to route/config drift. Explicit `https://` URLs (e.g. behind a reverse proxy
+/// prefix) are permitted as-is.
+fn validate_spec_url_matches_route(
+    spec_url: &str,
+    spec_path: &str,
+) -> Result<(), ScalarConfigError> {
+    if spec_url.starts_with('/') {
+        let path_part = spec_url.split(['?', '#']).next().unwrap_or(spec_url);
+        if path_part != spec_path {
+            return Err(ScalarConfigError::MismatchedSpecUrl {
+                spec_url: spec_url.to_owned(),
+                spec_path: spec_path.to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn build_csp_header(config: &ScalarConfig) -> HeaderValue {

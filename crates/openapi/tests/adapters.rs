@@ -435,7 +435,8 @@ mod axum_tests {
     use serde_json::{Map, Value, json};
     use svrkit_core::to_canonical_json;
     use svrkit_openapi::{
-        OpenApiAuditIssue, OpenApiAuditPolicy, OpenApiHttpMethod, OpenApiRouteError,
+        AnonymousAccessReason, OpenApiAuditIssue, OpenApiAuditPolicy, OpenApiHttpMethod,
+        OpenApiRouteError, PublicOpenApiPath, SecurityAuditIssue, openapi_audited_router,
         openapi_router, openapi_router_with_policy,
     };
     use tower::ServiceExt as _;
@@ -742,6 +743,67 @@ mod axum_tests {
             .expect("oneshot");
         assert_eq!(resp.status(), StatusCode::OK);
     }
+
+    #[tokio::test]
+    async fn openapi_audited_router_rejects_undeclared_anonymous_ops_and_mounts_when_closed() {
+        let doc = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Audited Route API", "version": "1.0.0" },
+            "security": [{ "bearerAuth": [] }],
+            "components": {
+                "securitySchemes": {
+                    "bearerAuth": { "type": "http", "scheme": "bearer" }
+                }
+            },
+            "paths": {
+                "/health": {
+                    "get": {
+                        "operationId": "healthCheck",
+                        "security": [],
+                        "responses": { "200": { "description": "ok" } }
+                    }
+                },
+                "/orders": {
+                    "get": {
+                        "operationId": "listOrders",
+                        "responses": { "200": { "description": "ok" } }
+                    }
+                }
+            }
+        });
+
+        let policy = OpenApiAuditPolicy::strict();
+
+        // Missing `/health` from public_paths fails closed at assembly time with SecurityAudit.
+        let err = openapi_audited_router::<()>("/openapi.json", &doc, &policy, &[])
+            .expect_err("undeclared anonymous op must be rejected at assembly time");
+        let OpenApiRouteError::SecurityAudit(sec_err) = err else {
+            panic!("expected SecurityAudit error, got {err:?}");
+        };
+        assert_eq!(
+            sec_err.issues(),
+            &[SecurityAuditIssue::UnprotectedOperation {
+                path: "/health".to_owned(),
+                method: OpenApiHttpMethod::Get,
+                reason: AnonymousAccessReason::ExplicitEmptySecurity,
+            }]
+        );
+
+        // Providing exact public_paths allowlist succeeds and serves canonical JSON.
+        let allowlist = [PublicOpenApiPath::try_new("GET", "/health").expect("valid")];
+        let app: Router = openapi_audited_router("/openapi.json", &doc, &policy, &allowlist)
+            .expect("audited router mounts when both structural and security audits pass");
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/openapi.json")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
 }
 
 #[cfg(feature = "scalar")]
@@ -752,8 +814,10 @@ mod scalar_tests {
     use http_body_util::BodyExt as _;
     use serde_json::json;
     use svrkit_openapi::{
-        OpenApiAuditIssue, OpenApiAuditPolicy, ScalarConfig, ScalarConfigError, render_scalar_html,
-        scalar_docs_router, scalar_docs_router_with_policy, scalar_ui_router,
+        AnonymousAccessReason, OpenApiAuditIssue, OpenApiAuditPolicy, OpenApiHttpMethod,
+        PublicOpenApiPath, ScalarConfig, ScalarConfigError, SecurityAuditIssue, render_scalar_html,
+        scalar_audited_docs_router, scalar_docs_router, scalar_docs_router_with_policy,
+        scalar_ui_router,
     };
     use tower::ServiceExt as _;
 
@@ -1038,5 +1102,104 @@ mod scalar_tests {
             .await
             .expect("oneshot");
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn scalar_docs_router_rejects_mismatched_local_spec_url_and_audits_security_closure() {
+        let doc = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Audited Scalar API", "version": "1.0.0" },
+            "security": [{ "bearerAuth": [] }],
+            "components": {
+                "securitySchemes": {
+                    "bearerAuth": { "type": "http", "scheme": "bearer" }
+                }
+            },
+            "paths": {
+                "/health": {
+                    "get": {
+                        "operationId": "getHealth",
+                        "security": [],
+                        "responses": { "200": { "description": "ok" } }
+                    }
+                }
+            }
+        });
+
+        // 1. Local relative `config.spec_url` mismatching `spec_path` is rejected to prevent UI 404.
+        let mismatched_cfg = ScalarConfig::try_new("/v1/openapi.json").expect("valid");
+        let mismatch_err =
+            scalar_docs_router::<()>("/docs", "/openapi.json", &doc, mismatched_cfg.clone())
+                .expect_err("mismatched local spec_url must be rejected");
+        assert!(matches!(
+            mismatch_err,
+            ScalarConfigError::MismatchedSpecUrl {
+                ref spec_url,
+                ref spec_path,
+            } if spec_url == "/v1/openapi.json" && spec_path == "/openapi.json"
+        ));
+
+        // Explicit `https://` spec_url (e.g. behind reverse proxy prefix) is allowed.
+        let https_cfg =
+            ScalarConfig::try_new("https://api.example.com/prefix/openapi.json").expect("valid");
+        assert!(scalar_docs_router::<()>("/docs", "/openapi.json", &doc, https_cfg).is_ok());
+
+        // 2. `scalar_audited_docs_router` rejects undeclared anonymous operation at assembly time.
+        let matching_cfg = ScalarConfig::try_new("/openapi.json").expect("valid");
+        let sec_err = scalar_audited_docs_router::<()>(
+            "/docs",
+            "/openapi.json",
+            &doc,
+            &OpenApiAuditPolicy::strict(),
+            &[],
+            matching_cfg.clone(),
+        )
+        .expect_err("undeclared anonymous operation must be rejected");
+        let ScalarConfigError::SecurityAudit(sec_audit) = sec_err else {
+            panic!("expected SecurityAudit error, got {sec_err:?}");
+        };
+        assert_eq!(
+            sec_audit.issues(),
+            &[SecurityAuditIssue::UnprotectedOperation {
+                path: "/health".to_owned(),
+                method: OpenApiHttpMethod::Get,
+                reason: AnonymousAccessReason::ExplicitEmptySecurity,
+            }]
+        );
+
+        // 3. Passing matching allowlist mounts both `/docs` and `/openapi.json`.
+        let allowlist = [PublicOpenApiPath::try_new("GET", "/health").expect("valid")];
+        let app: Router = scalar_audited_docs_router(
+            "/docs",
+            "/openapi.json",
+            &doc,
+            &OpenApiAuditPolicy::strict(),
+            &allowlist,
+            matching_cfg,
+        )
+        .expect("audited scalar docs router must mount when compliant");
+
+        let docs_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/docs")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(docs_resp.status(), StatusCode::OK);
+
+        let spec_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/openapi.json")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(spec_resp.status(), StatusCode::OK);
     }
 }

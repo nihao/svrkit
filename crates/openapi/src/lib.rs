@@ -70,7 +70,7 @@
 //! ```
 
 mod audit_kernel;
-mod canonical_json;
+mod json_pointer;
 mod model;
 mod security_closure;
 
@@ -86,9 +86,9 @@ mod schemars_adapter;
 mod utoipa_adapter;
 
 pub use audit_kernel::{audit_openapi_31, audit_openapi_31_with_policy};
-pub use canonical_json::{
-    JsonPointerError, canonical_openapi_sha256, decode_json_pointer_token,
-    encode_json_pointer_token, evaluate_openapi_snapshot_drift,
+pub use json_pointer::{
+    JsonPointerError, decode_json_pointer_token, encode_json_pointer_token,
+    evaluate_openapi_snapshot_drift,
 };
 pub use model::{
     AnonymousAccessReason, OpenApiAuditError, OpenApiAuditIssue, OpenApiAuditPolicy,
@@ -98,7 +98,9 @@ pub use model::{
 pub use security_closure::audit_security_closure;
 
 #[cfg(feature = "axum")]
-pub use axum_route::{OpenApiRouteError, openapi_router, openapi_router_with_policy};
+pub use axum_route::{
+    OpenApiRouteError, openapi_audited_router, openapi_router, openapi_router_with_policy,
+};
 #[cfg(feature = "fs")]
 pub use export::{
     OpenApiExportError, OpenApiExportMode, OpenApiSnapshotOutcome, verify_or_export_openapi,
@@ -106,7 +108,8 @@ pub use export::{
 #[cfg(feature = "scalar")]
 pub use scalar::{
     DEFAULT_SCALAR_SCRIPT_URL, DEFAULT_SCALAR_TITLE, ScalarConfig, ScalarConfigError,
-    render_scalar_html, scalar_docs_router, scalar_docs_router_with_policy, scalar_ui_router,
+    render_scalar_html, scalar_audited_docs_router, scalar_docs_router,
+    scalar_docs_router_with_policy, scalar_ui_router,
 };
 #[cfg(feature = "schemars")]
 pub use schemars_adapter::{

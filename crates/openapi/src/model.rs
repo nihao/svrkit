@@ -294,7 +294,7 @@ pub(crate) fn extract_path_template_params(path: &str) -> Result<Vec<String>, &'
     Ok(params)
 }
 
-/// Encapsulated policy controlling structural OpenAPI 3.1 contract audits.
+/// Encapsulated policy controlling structural OpenAPI 3.1 / 3.2 contract audits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenApiAuditPolicy {
     require_kebab_case_paths: bool,
@@ -302,6 +302,7 @@ pub struct OpenApiAuditPolicy {
     check_orphan_schemas: bool,
     allow_external_refs: bool,
     forbid_untyped_object_schemas: bool,
+    allow_openapi_32: bool,
 }
 
 impl Default for OpenApiAuditPolicy {
@@ -312,6 +313,7 @@ impl Default for OpenApiAuditPolicy {
             check_orphan_schemas: true,
             allow_external_refs: false,
             forbid_untyped_object_schemas: false,
+            allow_openapi_32: false,
         }
     }
 }
@@ -362,6 +364,13 @@ impl OpenApiAuditPolicy {
         self
     }
 
+    /// Enables or disables accepting OpenAPI `3.2.<patch>` alongside `3.1.<patch>`.
+    #[must_use]
+    pub fn with_allow_openapi_32(mut self, allowed: bool) -> Self {
+        self.allow_openapi_32 = allowed;
+        self
+    }
+
     /// Returns whether static path segments must use lowercase ASCII `kebab-case`.
     #[must_use]
     pub const fn require_kebab_case_paths(&self) -> bool {
@@ -391,14 +400,20 @@ impl OpenApiAuditPolicy {
     pub const fn forbid_untyped_object_schemas(&self) -> bool {
         self.forbid_untyped_object_schemas
     }
+
+    /// Returns whether OpenAPI `3.2.<patch>` documents are accepted alongside `3.1.<patch>`.
+    #[must_use]
+    pub const fn allow_openapi_32(&self) -> bool {
+        self.allow_openapi_32
+    }
 }
 
-/// Structured violation produced by OpenAPI 3.1 structural auditing.
+/// Structured violation produced by OpenAPI 3.1 / 3.2 structural auditing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenApiAuditIssue {
     /// Root JSON value is not an object.
     RootNotObject,
-    /// Top-level `openapi` field is missing, non-string, or not `3.1.<patch>`.
+    /// Top-level `openapi` field is missing, non-string, or outside the allowed version range.
     MissingOrInvalidVersion { found: Option<String> },
     /// Top-level `info` object or required `info.title`/`info.version` field is missing or invalid.
     MissingOrInvalidInfo { detail: String },
@@ -414,15 +429,27 @@ pub enum OpenApiAuditIssue {
     NonKebabCasePathSegment { path: String, segment: String },
     /// Path Item value is not a JSON object.
     PathItemNotObject { path: String },
+    /// Path Item `$ref` failed local resolution (dangling, cyclic, external, or non-object).
+    InvalidPathItemRef { path: String, reason: String },
+    /// Path Item `additionalOperations` map is malformed or contains an invalid HTTP method key.
+    InvalidAdditionalOperations { path: String, reason: String },
     /// Operation value under a Path Item is not a JSON object.
     OperationNotObject {
         path: String,
         method: OpenApiHttpMethod,
     },
+    /// Additional operation value under `additionalOperations` is not a JSON object.
+    AdditionalOperationNotObject { path: String, method: String },
     /// `parameters` field is not an array or contains a malformed/cyclic entry.
     InvalidParametersField {
         path: String,
         method: Option<OpenApiHttpMethod>,
+        reason: String,
+    },
+    /// `parameters` field on an `additionalOperations` entry is malformed or contains a cyclic entry.
+    InvalidAdditionalParametersField {
+        path: String,
+        method: String,
         reason: String,
     },
     /// Duplicate `(name, in)` parameter within the same parameter list.
@@ -432,10 +459,24 @@ pub enum OpenApiAuditIssue {
         name: String,
         location: String,
     },
-    /// Path parameter violates OpenAPI 3.1 invariants (e.g. `required` is missing or not `true`).
+    /// Duplicate `(name, in)` parameter on an `additionalOperations` entry.
+    DuplicateAdditionalParameter {
+        path: String,
+        method: String,
+        name: String,
+        location: String,
+    },
+    /// Path parameter violates OpenAPI 3.1/3.2 invariants (e.g. `required` is missing or not `true`).
     InvalidPathParameter {
         path: String,
         method: Option<OpenApiHttpMethod>,
+        name: String,
+        reason: String,
+    },
+    /// Path parameter on an `additionalOperations` entry violates OpenAPI invariants.
+    InvalidAdditionalPathParameter {
+        path: String,
+        method: String,
         name: String,
         reason: String,
     },
@@ -445,10 +486,23 @@ pub enum OpenApiAuditIssue {
         method: OpenApiHttpMethod,
         parameter: String,
     },
+    /// Path template placeholder `{parameter}` has no effective `in: "path"` declaration on an
+    /// `additionalOperations` entry.
+    MissingAdditionalPathParameter {
+        path: String,
+        method: String,
+        parameter: String,
+    },
     /// Declared `in: "path"` parameter does not correspond to any `{parameter}` in the path template.
     ExtraPathParameter {
         path: String,
         method: Option<OpenApiHttpMethod>,
+        parameter: String,
+    },
+    /// Declared `in: "path"` parameter on an `additionalOperations` entry is absent from the path template.
+    ExtraAdditionalPathParameter {
+        path: String,
+        method: String,
         parameter: String,
     },
     /// Operation is missing a non-empty `operationId`.
@@ -456,13 +510,23 @@ pub enum OpenApiAuditIssue {
         path: String,
         method: OpenApiHttpMethod,
     },
-    /// Two operations share the same `operationId`.
+    /// Custom `additionalOperations` entry is missing a non-empty `operationId`.
+    MissingOrEmptyAdditionalOperationId { path: String, method: String },
+    /// Two standard operations share the same `operationId`.
     DuplicateOperationId {
         operation_id: String,
         first_path: String,
         first_method: OpenApiHttpMethod,
         duplicate_path: String,
         duplicate_method: OpenApiHttpMethod,
+    },
+    /// Two operations (at least one in `additionalOperations`) share the same `operationId`.
+    DuplicateAdditionalOperationId {
+        operation_id: String,
+        first_path: String,
+        first_method: String,
+        duplicate_path: String,
+        duplicate_method: String,
     },
     /// `$ref` is non-string, malformed JSON Pointer, invalid RFC 6901 escape, or disallowed external ref.
     InvalidRef {
@@ -483,7 +547,10 @@ impl fmt::Display for OpenApiAuditIssue {
         match self {
             Self::RootNotObject => f.write_str("OpenAPI document root must be a JSON object"),
             Self::MissingOrInvalidVersion { found } => match found {
-                Some(v) => write!(f, "OpenAPI version must match `3.1.<patch>`, found `{v}`"),
+                Some(v) => write!(
+                    f,
+                    "OpenAPI version is not allowed by policy (expected `3.1.<patch>` or configured `3.2.<patch>`), found `{v}`"
+                ),
                 None => f.write_str("missing required string field `openapi`"),
             },
             Self::MissingOrInvalidInfo { detail } => write!(f, "invalid `info`: {detail}"),
@@ -500,8 +567,20 @@ impl fmt::Display for OpenApiAuditIssue {
             Self::PathItemNotObject { path } => {
                 write!(f, "path item `{path}` must be a JSON object")
             }
+            Self::InvalidPathItemRef { path, reason } => {
+                write!(f, "invalid path item `$ref` on `{path}`: {reason}")
+            }
+            Self::InvalidAdditionalOperations { path, reason } => {
+                write!(f, "invalid `additionalOperations` on `{path}`: {reason}")
+            }
             Self::OperationNotObject { path, method } => {
                 write!(f, "operation `{method} {path}` must be a JSON object")
+            }
+            Self::AdditionalOperationNotObject { path, method } => {
+                write!(
+                    f,
+                    "additional operation `{method} {path}` must be a JSON object"
+                )
             }
             Self::InvalidParametersField {
                 path,
@@ -511,6 +590,14 @@ impl fmt::Display for OpenApiAuditIssue {
                 Some(m) => write!(f, "invalid `parameters` on `{m} {path}`: {reason}"),
                 None => write!(f, "invalid path-level `parameters` on `{path}`: {reason}"),
             },
+            Self::InvalidAdditionalParametersField {
+                path,
+                method,
+                reason,
+            } => write!(
+                f,
+                "invalid `parameters` on additional operation `{method} {path}`: {reason}"
+            ),
             Self::DuplicateParameter {
                 path,
                 method,
@@ -526,6 +613,15 @@ impl fmt::Display for OpenApiAuditIssue {
                     "duplicate path-level parameter (`{name}`, in `{location}`) on `{path}`"
                 ),
             },
+            Self::DuplicateAdditionalParameter {
+                path,
+                method,
+                name,
+                location,
+            } => write!(
+                f,
+                "duplicate parameter (`{name}`, in `{location}`) on additional operation `{method} {path}`"
+            ),
             Self::InvalidPathParameter {
                 path,
                 method,
@@ -541,6 +637,15 @@ impl fmt::Display for OpenApiAuditIssue {
                     "invalid path-level parameter `{name}` on `{path}`: {reason}"
                 ),
             },
+            Self::InvalidAdditionalPathParameter {
+                path,
+                method,
+                name,
+                reason,
+            } => write!(
+                f,
+                "invalid path parameter `{name}` on additional operation `{method} {path}`: {reason}"
+            ),
             Self::MissingPathParameter {
                 path,
                 method,
@@ -548,6 +653,14 @@ impl fmt::Display for OpenApiAuditIssue {
             } => write!(
                 f,
                 "operation `{method} {path}` is missing declared path parameter `{{{parameter}}}`"
+            ),
+            Self::MissingAdditionalPathParameter {
+                path,
+                method,
+                parameter,
+            } => write!(
+                f,
+                "additional operation `{method} {path}` is missing declared path parameter `{{{parameter}}}`"
             ),
             Self::ExtraPathParameter {
                 path,
@@ -563,13 +676,37 @@ impl fmt::Display for OpenApiAuditIssue {
                     "path `{path}` declares path-level parameter `{parameter}` absent from path template"
                 ),
             },
+            Self::ExtraAdditionalPathParameter {
+                path,
+                method,
+                parameter,
+            } => write!(
+                f,
+                "additional operation `{method} {path}` declares path parameter `{parameter}` absent from path template"
+            ),
             Self::MissingOrEmptyOperationId { path, method } => {
                 write!(
                     f,
                     "operation `{method} {path}` requires a non-empty `operationId`"
                 )
             }
+            Self::MissingOrEmptyAdditionalOperationId { path, method } => {
+                write!(
+                    f,
+                    "additional operation `{method} {path}` requires a non-empty `operationId`"
+                )
+            }
             Self::DuplicateOperationId {
+                operation_id,
+                first_path,
+                first_method,
+                duplicate_path,
+                duplicate_method,
+            } => write!(
+                f,
+                "duplicate `operationId` `{operation_id}` on `{duplicate_method} {duplicate_path}` (first declared on `{first_method} {first_path}`)"
+            ),
+            Self::DuplicateAdditionalOperationId {
                 operation_id,
                 first_path,
                 first_method,

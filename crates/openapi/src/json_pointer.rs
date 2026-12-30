@@ -1,14 +1,11 @@
-//! Pure deterministic canonical JSON serialization, SHA-256 hashing, snapshot drift evaluation,
-//! and RFC 6901 JSON Pointer helpers (`SK-AR-02`).
+//! Pure RFC 6901 JSON Pointer helpers, local `$ref` resolution, Path Item traversal, and
+//! deterministic snapshot drift evaluation (`SK-AR-02`).
 
 use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
 
-/// Computes the deterministic lowercase SHA-256 hex digest of `value`'s compact canonical JSON.
-pub fn canonical_openapi_sha256(value: &Value) -> Result<String, serde_json::Error> {
-    svrkit_core::canonical_json_sha256(value)
-}
+use crate::model::OpenApiHttpMethod;
 
 /// Returns `true` when `existing` is absent or differs byte-for-byte from `expected_canonical`.
 #[must_use]
@@ -127,16 +124,147 @@ pub(crate) fn resolve_local_ref_chain<'a>(
     let mut visited = BTreeSet::new();
     while let Some(ref_val) = current.as_object().and_then(|obj| obj.get("$ref")) {
         let Some(ref_str) = ref_val.as_str() else {
-            return Err("parameter `$ref` must be a string");
+            return Err("`$ref` must be a JSON string");
         };
         if !visited.insert(ref_str.to_owned()) {
-            return Err("cyclic `$ref` chain while resolving parameter");
+            return Err("cyclic `$ref` chain");
         }
         let tokens = parse_local_json_pointer(ref_str)?;
-        current = resolve_json_pointer_tokens(doc, &tokens)
-            .ok_or("dangling `$ref` while resolving parameter")?;
+        current = resolve_json_pointer_tokens(doc, &tokens).ok_or("dangling `$ref`")?;
     }
     Ok(current)
+}
+
+// ---------- Shared Path Item & Operation Traversal ----------
+
+pub(crate) enum PathItemResolveError {
+    NotObject,
+    InvalidRef(&'static str),
+}
+
+pub(crate) enum PathItemOperationEntry<'a> {
+    Standard {
+        method: OpenApiHttpMethod,
+        value: &'a Value,
+    },
+    InvalidAdditionalOperations {
+        reason: String,
+    },
+    Additional {
+        method: &'a str,
+        value: &'a Value,
+    },
+}
+
+/// Resolves a Path Item's local `$ref` chain (e.g. `#/components/pathItems/...`) with cycle
+/// detection, merging OAS 3.1/3.2 sibling overrides cleanly from innermost to outermost.
+pub(crate) fn resolve_path_item_object(
+    doc: &Value,
+    path_item_val: &Value,
+) -> Result<Map<String, Value>, PathItemResolveError> {
+    let Some(first_obj) = path_item_val.as_object() else {
+        return Err(PathItemResolveError::NotObject);
+    };
+    if !first_obj.contains_key("$ref") {
+        return Ok(first_obj.clone());
+    }
+
+    let mut chain: Vec<&Map<String, Value>> = Vec::new();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut current_obj = first_obj;
+
+    loop {
+        chain.push(current_obj);
+        let Some(ref_val) = current_obj.get("$ref") else {
+            break;
+        };
+        let Some(ref_str) = ref_val.as_str() else {
+            return Err(PathItemResolveError::InvalidRef(
+                "path item `$ref` must be a JSON string",
+            ));
+        };
+        if !ref_str.starts_with('#') {
+            return Err(PathItemResolveError::InvalidRef(
+                "external path item `$ref` is disallowed (expected local `#/...` pointer)",
+            ));
+        }
+        if !visited.insert(ref_str.to_owned()) {
+            return Err(PathItemResolveError::InvalidRef(
+                "cyclic `$ref` chain while resolving path item",
+            ));
+        }
+        let tokens = parse_local_json_pointer(ref_str).map_err(PathItemResolveError::InvalidRef)?;
+        let target = resolve_json_pointer_tokens(doc, &tokens).ok_or(
+            PathItemResolveError::InvalidRef("dangling `$ref` while resolving path item"),
+        )?;
+        current_obj = target.as_object().ok_or(PathItemResolveError::InvalidRef(
+            "path item `$ref` target must be a JSON object",
+        ))?;
+    }
+
+    // Merge from innermost target to outermost referrer so sibling fields override target fields.
+    let mut merged = Map::new();
+    for layer in chain.into_iter().rev() {
+        for (k, v) in layer {
+            if k == "$ref" {
+                continue;
+            }
+            if k == "additionalOperations"
+                && let (Some(Value::Object(existing)), Value::Object(incoming)) =
+                    (merged.get_mut("additionalOperations"), v)
+            {
+                for (method, op) in incoming {
+                    existing.insert(method.clone(), op.clone());
+                }
+                continue;
+            }
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+
+    Ok(merged)
+}
+
+/// Collects all operations declared on a resolved Path Item in deterministic order:
+/// first fixed OpenAPI 3.1 / 3.2 HTTP methods (`OpenApiHttpMethod::ALL`), followed by
+/// OpenAPI 3.2 `additionalOperations` entries sorted by method token.
+pub(crate) fn collect_path_item_operations(
+    path_item: &Map<String, Value>,
+) -> Vec<PathItemOperationEntry<'_>> {
+    let mut entries = Vec::new();
+
+    for method in OpenApiHttpMethod::ALL {
+        if let Some(value) = path_item.get(method.as_oas_key()) {
+            entries.push(PathItemOperationEntry::Standard { method, value });
+        }
+    }
+
+    if let Some(additional_val) = path_item.get("additionalOperations") {
+        let Some(additional_map) = additional_val.as_object() else {
+            entries.push(PathItemOperationEntry::InvalidAdditionalOperations {
+                reason: "`additionalOperations` must be a JSON object".to_owned(),
+            });
+            return entries;
+        };
+
+        for (custom_method, value) in sorted_object_entries(additional_map) {
+            if custom_method.is_empty() || !custom_method.bytes().all(svrkit_core::is_rfc9110_tchar)
+            {
+                entries.push(PathItemOperationEntry::InvalidAdditionalOperations {
+                    reason: format!(
+                        "invalid HTTP method token `{custom_method}` in `additionalOperations`"
+                    ),
+                });
+                continue;
+            }
+            entries.push(PathItemOperationEntry::Additional {
+                method: custom_method,
+                value,
+            });
+        }
+    }
+
+    entries
 }
 
 pub(crate) fn sorted_object_entries(map: &Map<String, Value>) -> Vec<(&str, &Value)> {
