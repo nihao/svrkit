@@ -14,14 +14,8 @@ const MAX_UNIX_SECS: EpochSecs = EpochSecs::from_secs(253_402_300_799);
 #[test]
 fn safe_path_segment_rejects_traversal_and_special_chars() {
     assert!(validate_safe_path_segment("session_id", "sess-100_ok").is_ok());
-    assert!(matches!(
-        validate_safe_path_segment("session_id", ""),
-        Err(PresignError::BadRequest(_))
-    ));
-    assert!(matches!(
-        validate_safe_path_segment("session_id", "../secret"),
-        Err(PresignError::BadRequest(_))
-    ));
+    assert!(validate_safe_path_segment("session_id", "").is_err());
+    assert!(validate_safe_path_segment("session_id", "../secret").is_err());
     assert!(validate_safe_path_segment("highlight_id", "a/b").is_err());
     assert!(validate_safe_path_segment("highlight_id", "a\\b").is_err());
     assert!(validate_safe_path_segment("highlight_id", "has space").is_err());
@@ -895,6 +889,138 @@ fn storage_error_into_application_error_preserves_phase_retry_snapshot() {
     );
     assert_eq!(
         status_504.retry_class(CommitPhase::DuringCommit),
+        RetryClass::UnknownOutcome
+    );
+}
+
+#[test]
+fn object_key_error_converts_to_invalid_object_key_application_error() {
+    use svrkit_core::{ApplicationError, ErrorKind};
+
+    let err = ObjectKey::parse("../bad").expect_err("traversal must fail");
+    let app_err: ApplicationError = err.into();
+    assert_eq!(app_err.kind(), ErrorKind::BadRequest);
+    assert_eq!(app_err.code(), "INVALID_OBJECT_KEY");
+
+    let prefix_err = ObjectPrefix::parse("/leading").expect_err("leading slash must fail");
+    let prefix_app: ApplicationError = prefix_err.into();
+    assert_eq!(prefix_app.kind(), ErrorKind::BadRequest);
+    assert_eq!(prefix_app.code(), "INVALID_OBJECT_KEY");
+}
+
+#[cfg(feature = "local-fs")]
+#[test]
+fn local_fs_io_error_preserves_two_phase_retry_classification() {
+    use std::io;
+    use svrkit_core::{ApplicationError, CommitPhase, RetryClass, SafeDiagnosticError as _};
+
+    let denied_io = io::Error::new(io::ErrorKind::PermissionDenied, "eacces");
+    let denied_storage = StorageError::io("open object", &denied_io);
+    assert_eq!(
+        denied_storage.retry_class(CommitPhase::BeforeCommit),
+        RetryClass::Permanent
+    );
+    assert_eq!(
+        denied_storage.retry_class(CommitPhase::DuringCommit),
+        RetryClass::Permanent
+    );
+    let denied_app: ApplicationError = denied_storage.into();
+    assert_eq!(
+        denied_app.retry_class(CommitPhase::BeforeCommit),
+        RetryClass::Permanent
+    );
+    assert_eq!(
+        denied_app.retry_class(CommitPhase::DuringCommit),
+        RetryClass::Permanent
+    );
+
+    let reset_io = io::Error::new(io::ErrorKind::ConnectionReset, "reset");
+    let reset_storage = StorageError::io("read object", &reset_io);
+    assert_eq!(
+        reset_storage.retry_class(CommitPhase::BeforeCommit),
+        RetryClass::Transient
+    );
+    assert_eq!(
+        reset_storage.retry_class(CommitPhase::DuringCommit),
+        RetryClass::UnknownOutcome
+    );
+    let reset_app: ApplicationError = reset_storage.into();
+    assert_eq!(
+        reset_app.retry_class(CommitPhase::BeforeCommit),
+        RetryClass::Transient
+    );
+    assert_eq!(
+        reset_app.retry_class(CommitPhase::DuringCommit),
+        RetryClass::UnknownOutcome
+    );
+
+    // LocalFsStorage::new rejects empty root_dir via unified ValidateConfig.
+    let empty_cfg = LocalFsConfig::new("");
+    assert!(matches!(
+        LocalFsStorage::new(empty_cfg),
+        Err(StorageError::InvalidConfig(_))
+    ));
+}
+
+#[cfg(feature = "s3")]
+#[test]
+fn s3_transport_error_preserves_two_phase_retry_classification() {
+    use crate::providers::s3::config::map_transport_error;
+    use svrkit_core::{ApplicationError, CommitPhase, RetryClass, SafeDiagnosticError as _};
+    use svrkit_http_client::{TransportError, TransportFailureKind};
+
+    for perm in [
+        TransportError::OutboundPolicyDenied {
+            reason: "host not allowed",
+        },
+        TransportError::Transport {
+            kind: TransportFailureKind::Redirect,
+        },
+        TransportError::Transport {
+            kind: TransportFailureKind::Decode,
+        },
+        TransportError::Transport {
+            kind: TransportFailureKind::Request,
+        },
+    ] {
+        let storage_err = map_transport_error(perm);
+        assert_eq!(
+            storage_err.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
+        assert_eq!(
+            storage_err.retry_class(CommitPhase::DuringCommit),
+            RetryClass::Permanent
+        );
+        let app_err: ApplicationError = storage_err.into();
+        assert_eq!(
+            app_err.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
+        assert_eq!(
+            app_err.retry_class(CommitPhase::DuringCommit),
+            RetryClass::Permanent
+        );
+    }
+
+    let body_err = map_transport_error(TransportError::Transport {
+        kind: TransportFailureKind::Body,
+    });
+    assert_eq!(
+        body_err.retry_class(CommitPhase::BeforeCommit),
+        RetryClass::Transient
+    );
+    assert_eq!(
+        body_err.retry_class(CommitPhase::DuringCommit),
+        RetryClass::UnknownOutcome
+    );
+    let body_app: ApplicationError = body_err.into();
+    assert_eq!(
+        body_app.retry_class(CommitPhase::BeforeCommit),
+        RetryClass::Transient
+    );
+    assert_eq!(
+        body_app.retry_class(CommitPhase::DuringCommit),
         RetryClass::UnknownOutcome
     );
 }

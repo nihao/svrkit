@@ -8,11 +8,15 @@ use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures_core::Stream;
 use svrkit_core::Clock as _;
+use svrkit_core::config::{ConfigIssues, ValidateConfig as _};
 use svrkit_core::runtime::blocking::{BlockingContext, BlockingError, BlockingExecutor};
 use svrkit_core::runtime::clock::EpochClock;
 use tokio::sync::{mpsc, oneshot};
@@ -127,14 +131,43 @@ impl fmt::Debug for LocalFsStorage {
     }
 }
 
-impl LocalFsStorage {
-    /// Initializes a [`LocalFsStorage`] rooted at `config.root_dir()`.
-    pub fn new(config: LocalFsConfig) -> Result<Self, StorageError> {
-        if config.max_object_bytes == 0 || config.max_range_bytes == 0 {
-            return Err(StorageError::InvalidConfig(
-                "max_object_bytes and max_range_bytes must be greater than zero".into(),
-            ));
+struct AbortHandleOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortHandleOnDrop {
+    const fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+}
+
+impl Drop for AbortHandleOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
         }
+    }
+}
+
+struct LocalFsByteStream {
+    rx: mpsc::Receiver<Result<Bytes, StorageError>>,
+    _driver: AbortHandleOnDrop,
+}
+
+impl Stream for LocalFsByteStream {
+    type Item = Result<Bytes, StorageError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+impl LocalFsStorage {
+    /// Initializes a [`LocalFsStorage`] rooted at `config.root_dir`.
+    pub fn new(config: LocalFsConfig) -> Result<Self, StorageError> {
+        let mut issues = ConfigIssues::new();
+        config.validate(&mut issues);
+        issues
+            .into_result()
+            .map_err(|err| StorageError::InvalidConfig(err.to_string()))?;
 
         match fs::symlink_metadata(&config.root_dir) {
             Ok(meta) => {
@@ -152,7 +185,7 @@ impl LocalFsStorage {
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 if config.create_root_if_missing {
                     fs::create_dir_all(&config.root_dir)
-                        .map_err(|e| StorageError::Io(format!("create root dir: {}", e.kind())))?;
+                        .map_err(|e| StorageError::io("create root dir", &e))?;
                 } else {
                     return Err(StorageError::InvalidConfig(
                         "storage root directory does not exist".into(),
@@ -160,12 +193,12 @@ impl LocalFsStorage {
                 }
             }
             Err(err) => {
-                return Err(StorageError::Io(format!("stat root dir: {}", err.kind())));
+                return Err(StorageError::io("stat root dir", &err));
             }
         }
 
         let canonical_root = fs::canonicalize(&config.root_dir)
-            .map_err(|e| StorageError::Io(format!("canonicalize root dir: {}", e.kind())))?;
+            .map_err(|e| StorageError::io("canonicalize root dir", &e))?;
         let concurrency = config.concurrency.clamped();
 
         Ok(Self {
@@ -225,8 +258,8 @@ fn map_blocking_error(err: BlockingError) -> StorageError {
         BlockingError::AcquireTimeout { timeout } => StorageError::Timeout { timeout },
         BlockingError::DeadlineExceeded { deadline } => StorageError::Timeout { timeout: deadline },
         BlockingError::Cancelled | BlockingError::Closed => StorageError::Cancelled,
-        BlockingError::PoolBusy => StorageError::Io("blocking executor saturated".into()),
-        BlockingError::Panicked => StorageError::Io("blocking task panicked".into()),
+        BlockingError::PoolBusy => StorageError::io_transient("blocking executor saturated"),
+        BlockingError::Panicked => StorageError::io_permanent("blocking task panicked"),
     }
 }
 
@@ -386,7 +419,13 @@ impl ObjectStorage for LocalFsStorage {
         });
 
         match meta_rx.await {
-            Ok(Ok(meta)) => Ok(ObjectByteStream::from_channel(meta, chunk_rx, driver)),
+            Ok(Ok(meta)) => Ok(ObjectByteStream::from_stream(
+                meta,
+                LocalFsByteStream {
+                    rx: chunk_rx,
+                    _driver: AbortHandleOnDrop::new(driver),
+                },
+            )),
             Ok(Err(err)) => {
                 driver.abort();
                 Err(err)

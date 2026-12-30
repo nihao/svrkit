@@ -682,3 +682,249 @@ fn transport_error_into_application_error_preserves_phase_retry_snapshot() {
         RetryClass::UnknownOutcome
     );
 }
+
+#[test]
+fn http_client_new_and_try_from_exchange_reject_zero_timeouts_and_zero_max_bytes() {
+    use svrkit_core::config::{ConfigIssues, ValidateConfig as _};
+
+    let bad_configs = [
+        HttpClientConfig {
+            connect_timeout: Duration::ZERO,
+            ..HttpClientConfig::default()
+        },
+        HttpClientConfig {
+            first_byte_timeout: Duration::ZERO,
+            ..HttpClientConfig::default()
+        },
+        HttpClientConfig {
+            chunk_idle_timeout: Duration::ZERO,
+            ..HttpClientConfig::default()
+        },
+        HttpClientConfig {
+            total_wall_timeout: Duration::ZERO,
+            ..HttpClientConfig::default()
+        },
+        HttpClientConfig {
+            max_response_bytes: 0,
+            ..HttpClientConfig::default()
+        },
+    ];
+
+    for bad in bad_configs {
+        let mut issues = ConfigIssues::new();
+        bad.validate(&mut issues);
+        assert!(!issues.is_empty(), "ValidateConfig must flag {bad:?}");
+
+        let new_err = HttpClient::new(bad.clone()).expect_err("HttpClient::new must reject");
+        assert!(matches!(new_err, TransportError::InvalidConfig { .. }));
+
+        let ex_err = HttpClient::try_from_exchange(
+            bad.clone(),
+            FnExchange(
+                |_req: Request<Bytes>| -> BoxFuture<'static, Result<ExchangeResponse, TransportError>> {
+                    Box::pin(async {
+                        Ok(ExchangeResponse::from_http(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Bytes::new())
+                                .expect("resp"),
+                        ))
+                    })
+                },
+            ),
+        )
+        .expect_err("try_from_exchange must reject");
+        assert!(matches!(ex_err, TransportError::InvalidConfig { .. }));
+
+        let resolver_err =
+            HttpClient::with_dns_resolver(bad, StaticDnsResolver(Vec::new())).expect_err("reject");
+        assert!(matches!(resolver_err, TransportError::InvalidConfig { .. }));
+    }
+}
+
+#[tokio::test]
+async fn send_stream_raw_streams_incrementally_preserves_non_2xx_and_drops_early() {
+    let chunk2_gate = Arc::new(Notify::new());
+    let gate_clone = Arc::clone(&chunk2_gate);
+    let dropped_tx_closed = Arc::new(Notify::new());
+    let dropped_clone = Arc::clone(&dropped_tx_closed);
+
+    let exchange = FnExchange(
+        move |req: Request<Bytes>| -> BoxFuture<'static, Result<ExchangeResponse, TransportError>> {
+            let gate = Arc::clone(&gate_clone);
+            let dropped = Arc::clone(&dropped_clone);
+            Box::pin(async move {
+                match (req.method().clone(), req.uri().path()) {
+                    (Method::GET, "/chunks") => {
+                        let (tx, rx) = mpsc::channel(1);
+                        tokio::spawn(async move {
+                            let _ = tx.send(Ok(Bytes::from_static(b"part-1:"))).await;
+                            gate.notified().await;
+                            let _ = tx.send(Ok(Bytes::from_static(b"part-2"))).await;
+                        });
+                        let mut headers = HeaderMap::new();
+                        headers.insert(header::ETAG, "\"etag-1\"".parse().expect("hdr"));
+                        Ok(ExchangeResponse::streaming(
+                            StatusCode::OK,
+                            headers,
+                            Some(13),
+                            MpscBodyStream(rx),
+                        ))
+                    }
+                    (Method::GET, "/drop-early") => {
+                        let (tx, rx) = mpsc::channel(1);
+                        tokio::spawn(async move {
+                            let _ = tx.send(Ok(Bytes::from_static(b"first"))).await;
+                            tx.closed().await;
+                            dropped.notify_one();
+                        });
+                        Ok(ExchangeResponse::streaming(
+                            StatusCode::OK,
+                            HeaderMap::new(),
+                            None,
+                            MpscBodyStream(rx),
+                        ))
+                    }
+                    _ => {
+                        let resp = Response::builder()
+                            .status(StatusCode::FORBIDDEN)
+                            .header("x-err", "denied")
+                            .body(Bytes::from_static(
+                                b"<Error><Code>AccessDenied</Code></Error>",
+                            ))
+                            .expect("resp");
+                        Ok(ExchangeResponse::from_http(resp))
+                    }
+                }
+            })
+        },
+    );
+
+    let client = HttpClient::try_from_exchange(HttpClientConfig::default(), exchange)
+        .expect("valid exchange client");
+
+    // 1. Incremental GET streaming: first chunk arrives before chunk2_gate is notified.
+    let url = HttpBaseUrl::parse("https://api.example.com/chunks").expect("url");
+    let mut stream = client
+        .send_stream_raw(Method::GET, &url, None, &RequestOptions::new())
+        .await
+        .expect("stream");
+    assert_eq!(stream.status(), 200);
+    assert!(stream.is_success());
+    assert_eq!(stream.header("etag"), Some("\"etag-1\""));
+    assert_eq!(
+        stream.next_chunk().await.expect("c1").as_deref(),
+        Some(&b"part-1:"[..])
+    );
+    chunk2_gate.notify_one();
+    assert_eq!(
+        stream.next_chunk().await.expect("c2").as_deref(),
+        Some(&b"part-2"[..])
+    );
+    assert_eq!(stream.next_chunk().await.expect("eof"), None);
+
+    // 2. Dropping StreamResponse mid-stream closes underlying receiver promptly.
+    let drop_url = HttpBaseUrl::parse("https://api.example.com/drop-early").expect("url");
+    let mut early = client
+        .send_stream_raw(Method::GET, &drop_url, None, &RequestOptions::new())
+        .await
+        .expect("early stream");
+    assert_eq!(
+        early.next_chunk().await.expect("first").as_deref(),
+        Some(&b"first"[..])
+    );
+    drop(early);
+    tokio::time::timeout(Duration::from_secs(1), dropped_tx_closed.notified())
+        .await
+        .expect("dropping StreamResponse must close upstream channel");
+
+    // 3. Non-2xx response is returned without erroring so caller can inspect status/body.
+    let err_url = HttpBaseUrl::parse("https://api.example.com/forbidden").expect("url");
+    let err_stream = client
+        .send_stream_raw(Method::GET, &err_url, None, &RequestOptions::new())
+        .await
+        .expect("non-2xx stream");
+    assert_eq!(err_stream.status(), 403);
+    assert!(!err_stream.is_success());
+    assert_eq!(err_stream.header("x-err"), Some("denied"));
+    let (status, _headers, body) = err_stream.into_raw_parts().await.expect("raw parts");
+    assert_eq!(status, 403);
+    assert!(body.starts_with(b"<Error><Code>AccessDenied</Code>"));
+}
+
+#[tokio::test]
+async fn same_origin_redirect_client_preserves_custom_dns_resolver() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let resolver_calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&resolver_calls);
+
+    #[derive(Clone)]
+    struct CountingDnsResolver {
+        addrs: Vec<SocketAddr>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Resolve for CountingDnsResolver {
+        fn resolve(&self, _name: Name) -> Resolving {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let addrs = self.addrs.clone();
+            Box::pin(async move {
+                let iter: Addrs = Box::new(addrs.into_iter());
+                Ok(iter)
+            })
+        }
+    }
+
+    let server = tokio::spawn(async move {
+        for idx in 0..2 {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0_u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let resp = if idx == 0 {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://custom.dns.test:{}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    addr.port()
+                )
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_owned()
+            };
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let policy = OutboundUrlPolicy::new()
+        .with_require_https(false)
+        .with_deny_private_and_loopback(false)
+        .allow_host("custom.dns.test");
+    let cfg = HttpClientConfig {
+        max_redirects: 2,
+        outbound_policy: Some(policy),
+        ..HttpClientConfig::default()
+    };
+    let client = HttpClient::with_dns_resolver(
+        cfg,
+        CountingDnsResolver {
+            addrs: vec![addr],
+            calls: calls_ref,
+        },
+    )
+    .expect("client");
+
+    // Custom credential header forces the lazily constructed `same_origin_client` path.
+    // Because `custom.dns.test` does not exist in real DNS, succeeding proves the custom
+    // DNS resolver was preserved on the same-origin redirect client!
+    let url =
+        HttpBaseUrl::parse(&format!("http://custom.dns.test:{}/start", addr.port())).expect("url");
+    let body = client
+        .get_text(
+            &url,
+            &RequestOptions::new().with_secret_header("x-api-key", SecretString::new("k-secret")),
+        )
+        .await
+        .expect("same-origin redirect must use preserved custom DNS resolver");
+    assert_eq!(body, "ok");
+    assert!(resolver_calls.load(Ordering::SeqCst) >= 1);
+    server.await.expect("server");
+}

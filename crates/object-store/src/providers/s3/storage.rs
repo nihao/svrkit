@@ -7,193 +7,34 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
 
 use bytes::Bytes;
 use http::StatusCode;
+use svrkit_core::config::ConfigIssues;
 use svrkit_core::crypto::Sha256Hasher;
 use svrkit_core::runtime::clock::EpochClock;
 use svrkit_core::{Clock as _, SecretString};
 use svrkit_http_client::{
-    HttpBaseUrl, HttpClient, HttpClientConfig, OutboundUrlPolicy, RawHttpResponse, RequestOptions,
-    TransportError,
+    HttpBaseUrl, HttpClient, HttpClientConfig, RawHttpResponse, RequestOptions, StreamResponse,
 };
 use tokio::sync::Semaphore;
 
-use crate::sigv4::redact_endpoint_for_debug;
 use crate::storage::{
-    BoxByteStream, DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, ObjectByteStream, ObjectData,
-    ObjectMeta, ObjectStorage, PutOptions, RangeRead, StorageConcurrency, StorageError,
-    compute_sha256_offloaded, validate_content_type,
+    BoxByteStream, ObjectByteStream, ObjectData, ObjectMeta, ObjectStorage, PutOptions, RangeRead,
+    StorageError, compute_sha256_offloaded, validate_content_type,
 };
 use crate::{
     ByteRange, ContentRange, DEFAULT_MAX_LIST_RESPONSE_BYTES, ListObjectsOptions, ListObjectsPage,
-    ObjectKey, PresignError, PresignRequestUnixParams, PresignedUrl, S3AddressingStyle,
-    Sha256Digest, SigV4Method, SigV4Payload, SigV4Target, SignHeadersUnixParams,
-    extract_s3_xml_error_code, parse_content_range, parse_s3_list_objects_v2_xml, presign_url_unix,
-    sign_headers_unix,
+    ObjectKey, PresignError, PresignRequestUnixParams, PresignedUrl, Sha256Digest, SigV4Method,
+    SigV4Payload, SigV4Target, SignHeadersUnixParams, parse_content_range,
+    parse_s3_list_objects_v2_xml, presign_url_unix, sign_headers_unix,
 };
 
-/// Default TCP/TLS connect timeout for S3 requests (`5s`).
-pub const DEFAULT_S3_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Default end-to-end request timeout for S3 requests (`30s`).
-pub const DEFAULT_S3_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
-const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
-
-/// Flat dual-class configuration for [`S3Storage`].
-///
-/// Defaults to `no_proxy = true` and `addressing_style = S3AddressingStyle::Auto`.
-/// [`fmt::Debug`] redacts `access_key_id`, `secret_access_key`, and `session_token`.
-#[non_exhaustive]
-#[derive(Clone)]
-pub struct S3StorageConfig {
-    pub endpoint_base_url: String,
-    pub bucket: String,
-    pub region: String,
-    pub access_key_id: SecretString,
-    pub secret_access_key: SecretString,
-    pub session_token: Option<SecretString>,
-    pub addressing_style: S3AddressingStyle,
-    pub connect_timeout: Duration,
-    pub request_timeout: Duration,
-    pub max_object_bytes: usize,
-    pub max_range_bytes: usize,
-    pub concurrency: StorageConcurrency,
-    pub no_proxy: bool,
-    pub outbound_policy: Option<OutboundUrlPolicy>,
-    pub clock: EpochClock,
-}
-
-impl Default for S3StorageConfig {
-    fn default() -> Self {
-        Self::new(
-            String::new(),
-            String::new(),
-            String::new(),
-            SecretString::new(""),
-            SecretString::new(""),
-        )
-    }
-}
-
-impl fmt::Debug for S3StorageConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let safe_endpoint = redact_endpoint_for_debug(&self.endpoint_base_url);
-        f.debug_struct("S3StorageConfig")
-            .field("endpoint_base_url", &safe_endpoint)
-            .field("bucket", &self.bucket)
-            .field("region", &self.region)
-            .field("access_key_id", &"[REDACTED]")
-            .field("secret_access_key", &"[REDACTED]")
-            .field(
-                "session_token",
-                &self.session_token.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("addressing_style", &self.addressing_style)
-            .field("connect_timeout", &self.connect_timeout)
-            .field("request_timeout", &self.request_timeout)
-            .field("max_object_bytes", &self.max_object_bytes)
-            .field("max_range_bytes", &self.max_range_bytes)
-            .field("concurrency", &self.concurrency)
-            .field("no_proxy", &self.no_proxy)
-            .field("has_outbound_policy", &self.outbound_policy.is_some())
-            .finish()
-    }
-}
-
-impl S3StorageConfig {
-    /// Creates an [`S3StorageConfig`] with hardened defaults (`no_proxy = true`, redirects
-    /// disabled).
-    #[must_use]
-    pub fn new(
-        endpoint_base_url: impl Into<String>,
-        bucket: impl Into<String>,
-        region: impl Into<String>,
-        access_key_id: impl Into<SecretString>,
-        secret_access_key: impl Into<SecretString>,
-    ) -> Self {
-        Self {
-            endpoint_base_url: endpoint_base_url.into(),
-            bucket: bucket.into(),
-            region: region.into(),
-            access_key_id: access_key_id.into(),
-            secret_access_key: secret_access_key.into(),
-            session_token: None,
-            addressing_style: S3AddressingStyle::Auto,
-            connect_timeout: DEFAULT_S3_CONNECT_TIMEOUT,
-            request_timeout: DEFAULT_S3_REQUEST_TIMEOUT,
-            max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
-            max_range_bytes: DEFAULT_MAX_RANGE_BYTES,
-            concurrency: StorageConcurrency::default(),
-            no_proxy: true,
-            outbound_policy: None,
-            clock: EpochClock::system(),
-        }
-    }
-}
-
-impl svrkit_core::config::ValidateConfig for S3StorageConfig {
-    fn validate(&self, issues: &mut svrkit_core::config::ConfigIssues) {
-        let _ = issues.record(
-            "s3.endpoint_base_url",
-            svrkit_core::config::require_http_url_normalized(
-                "s3",
-                "endpoint_base_url",
-                &self.endpoint_base_url,
-            ),
-        );
-        let _ = issues.record(
-            "s3.bucket",
-            svrkit_core::config::require_non_empty("s3", "bucket", &self.bucket),
-        );
-        let _ = issues.record(
-            "s3.region",
-            svrkit_core::config::require_non_empty("s3", "region", &self.region),
-        );
-        let _ = issues.record(
-            "s3.access_key_id",
-            svrkit_core::config::require_non_empty(
-                "s3",
-                "access_key_id",
-                self.access_key_id.expose_secret(),
-            ),
-        );
-        let _ = issues.record(
-            "s3.secret_access_key",
-            svrkit_core::config::require_non_empty(
-                "s3",
-                "secret_access_key",
-                self.secret_access_key.expose_secret(),
-            ),
-        );
-        if self.connect_timeout.is_zero() {
-            issues.push(
-                "s3.connect_timeout",
-                "connect_timeout must be greater than zero",
-            );
-        }
-        if self.request_timeout.is_zero() {
-            issues.push(
-                "s3.request_timeout",
-                "request_timeout must be greater than zero",
-            );
-        }
-        if self.max_object_bytes == 0 {
-            issues.push(
-                "s3.max_object_bytes",
-                "max_object_bytes must be greater than zero",
-            );
-        }
-        if self.max_range_bytes == 0 {
-            issues.push(
-                "s3.max_range_bytes",
-                "max_range_bytes must be greater than zero",
-            );
-        }
-    }
-}
+use super::config::{
+    MAX_ERROR_BODY_BYTES, S3_CONFIG_KEYS, S3ByteStream, S3StorageConfig, extract_header_str,
+    extract_stream_header_str, is_redirect_status, map_error_status, map_error_status_bytes,
+    map_transport_error, read_bounded_stream_error_body, validate_s3_common_fields,
+};
 
 /// Async S3-compatible [`crate::ObjectStorage`] backend routed exclusively through
 /// [`svrkit_http_client::HttpClient`].
@@ -218,11 +59,31 @@ impl fmt::Debug for S3Storage {
 impl S3Storage {
     /// Builds a hardened [`S3Storage`] backed by [`svrkit_http_client::HttpClient`] with local
     /// `rustls` (`ring` + `webpki-roots`), redirects disabled, `no_proxy` honored, and optional
-    /// [`OutboundUrlPolicy`] enforcement.
+    /// [`svrkit_http_client::OutboundUrlPolicy`] enforcement.
     pub fn new(config: S3StorageConfig) -> Result<Self, StorageError> {
+        let mut issues = ConfigIssues::new();
+        validate_s3_common_fields(
+            &mut issues,
+            &S3_CONFIG_KEYS,
+            &config.endpoint_base_url,
+            &config.bucket,
+            &config.region,
+            &config.access_key_id,
+            &config.secret_access_key,
+            config.connect_timeout,
+            config.request_timeout,
+            config.max_object_bytes,
+            config.max_range_bytes,
+            None,
+        );
+        issues
+            .into_result()
+            .map_err(|err| StorageError::InvalidConfig(err.to_string()))?;
+
         let mut http_cfg = HttpClientConfig::new();
         http_cfg.no_proxy = config.no_proxy;
         http_cfg.max_redirects = 0;
+        http_cfg.connect_timeout = config.connect_timeout;
         http_cfg.first_byte_timeout = config.request_timeout;
         http_cfg.chunk_idle_timeout = config.request_timeout;
         http_cfg.total_wall_timeout = config.request_timeout;
@@ -243,16 +104,24 @@ impl S3Storage {
         mut config: S3StorageConfig,
         client: HttpClient,
     ) -> Result<Self, StorageError> {
-        if config.max_object_bytes == 0 || config.max_range_bytes == 0 {
-            return Err(StorageError::InvalidConfig(
-                "max_object_bytes and max_range_bytes must be greater than zero".into(),
-            ));
-        }
-        if config.connect_timeout.is_zero() || config.request_timeout.is_zero() {
-            return Err(StorageError::InvalidConfig(
-                "connect_timeout and request_timeout must be greater than zero".into(),
-            ));
-        }
+        let mut issues = ConfigIssues::new();
+        validate_s3_common_fields(
+            &mut issues,
+            &S3_CONFIG_KEYS,
+            &config.endpoint_base_url,
+            &config.bucket,
+            &config.region,
+            &config.access_key_id,
+            &config.secret_access_key,
+            config.connect_timeout,
+            config.request_timeout,
+            config.max_object_bytes,
+            config.max_range_bytes,
+            None,
+        );
+        issues
+            .into_result()
+            .map_err(|err| StorageError::InvalidConfig(err.to_string()))?;
 
         let _ = sign_headers_unix(&SignHeadersUnixParams {
             method: SigV4Method::Head,
@@ -352,20 +221,15 @@ impl S3Storage {
         })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper bundling SigV4 signing parameters, payload, and response budget"
-    )]
-    async fn send_signed(
+    fn build_signed_request(
         &self,
         method: SigV4Method,
         target: SigV4Target<'_>,
         query_params: &[(&str, &str)],
         extra_headers: &[(&str, &str)],
         payload: SigV4Payload<'_>,
-        body: Option<Bytes>,
         max_response_bytes: usize,
-    ) -> Result<RawHttpResponse, StorageError> {
+    ) -> Result<(HttpBaseUrl, RequestOptions), StorageError> {
         let mut sorted_query: Vec<(&str, &str)> = query_params.to_vec();
         sorted_query.sort_unstable();
 
@@ -412,7 +276,59 @@ impl S3Storage {
                 req_opts = req_opts.with_header(name.clone(), value.clone());
             }
         }
+        Ok((url, req_opts))
+    }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper bundling SigV4 signing parameters, payload, and response budget"
+    )]
+    async fn send_signed_stream(
+        &self,
+        method: SigV4Method,
+        target: SigV4Target<'_>,
+        query_params: &[(&str, &str)],
+        extra_headers: &[(&str, &str)],
+        payload: SigV4Payload<'_>,
+        body: Option<Bytes>,
+        max_response_bytes: usize,
+    ) -> Result<StreamResponse, StorageError> {
+        let (url, req_opts) = self.build_signed_request(
+            method,
+            target,
+            query_params,
+            extra_headers,
+            payload,
+            max_response_bytes,
+        )?;
+        self.client
+            .send_stream_raw(method.to_http_method(), &url, body, &req_opts)
+            .await
+            .map_err(map_transport_error)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper bundling SigV4 signing parameters, payload, and response budget"
+    )]
+    async fn send_signed(
+        &self,
+        method: SigV4Method,
+        target: SigV4Target<'_>,
+        query_params: &[(&str, &str)],
+        extra_headers: &[(&str, &str)],
+        payload: SigV4Payload<'_>,
+        body: Option<Bytes>,
+        max_response_bytes: usize,
+    ) -> Result<RawHttpResponse, StorageError> {
+        let (url, req_opts) = self.build_signed_request(
+            method,
+            target,
+            query_params,
+            extra_headers,
+            payload,
+            max_response_bytes,
+        )?;
         self.client
             .send_raw(method.to_http_method(), &url, body, &req_opts)
             .await
@@ -619,8 +535,8 @@ impl ObjectStorage for S3Storage {
             .await
             .map_err(|_| StorageError::Cancelled)?;
 
-        let resp = self
-            .send_signed(
+        let stream = self
+            .send_signed_stream(
                 SigV4Method::Get,
                 SigV4Target::Object(key.as_str()),
                 &[],
@@ -631,7 +547,7 @@ impl ObjectStorage for S3Storage {
             )
             .await?;
 
-        let status = resp.status();
+        let status = stream.status();
         if status == StatusCode::NOT_FOUND.as_u16() {
             return Err(StorageError::NotFound);
         }
@@ -639,25 +555,38 @@ impl ObjectStorage for S3Storage {
             return Err(StorageError::UnexpectedRedirect { status });
         }
         if status != StatusCode::OK.as_u16() {
-            return Err(map_error_status(&resp, &self.config));
+            let err_body = read_bounded_stream_error_body(stream).await;
+            return Err(map_error_status_bytes(status, &err_body, &self.config));
         }
 
-        let content_type = extract_header_str(&resp, "content-type");
-        let etag = extract_header_str(&resp, "etag");
-        let body = resp.into_body();
-        if body.len() > self.config.max_object_bytes {
-            return Err(StorageError::ObjectTooLarge {
-                max_bytes: self.config.max_object_bytes,
-            });
-        }
-        let size = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        let declared_size = match stream.header("content-length").map(str::trim) {
+            Some(raw) if !raw.is_empty() => {
+                let parsed = raw.parse::<u64>().map_err(|_| {
+                    StorageError::InvalidServerResponse(
+                        "invalid Content-Length header on GET response",
+                    )
+                })?;
+                if parsed > u64::try_from(self.config.max_object_bytes).unwrap_or(u64::MAX) {
+                    return Err(StorageError::ObjectTooLarge {
+                        max_bytes: self.config.max_object_bytes,
+                    });
+                }
+                Some(parsed)
+            }
+            _ => None,
+        };
+        let content_type = extract_stream_header_str(&stream, "content-type");
+        let etag = extract_stream_header_str(&stream, "etag");
         let meta = ObjectMeta {
-            size,
+            size: declared_size.unwrap_or(0),
             sha256: None,
             content_type,
             etag,
         };
-        Ok(ObjectByteStream::from_chunked_bytes(meta, body, permit))
+        Ok(ObjectByteStream::from_stream(
+            meta,
+            S3ByteStream::new(stream, permit, self.config.max_object_bytes, declared_size),
+        ))
     }
 
     async fn get_range(
@@ -932,71 +861,4 @@ impl ObjectStorage for S3Storage {
         }
         Err(map_error_status(&resp, &self.config))
     }
-}
-
-const fn is_redirect_status(status: u16) -> bool {
-    matches!(status, 300..=399)
-}
-
-fn extract_header_str(resp: &RawHttpResponse, name: &str) -> Option<String> {
-    resp.header(name)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-}
-
-fn redact_secrets(mut text: String, config: &S3StorageConfig) -> String {
-    for secret in [
-        config.secret_access_key.expose_secret(),
-        config.access_key_id.expose_secret(),
-        config
-            .session_token
-            .as_ref()
-            .map_or("", SecretString::expose_secret),
-    ] {
-        if !secret.is_empty() {
-            text = text.replace(secret, "[REDACTED]");
-        }
-    }
-    text
-}
-
-fn map_transport_error(err: TransportError) -> StorageError {
-    match err {
-        TransportError::FirstByteTimeout { timeout }
-        | TransportError::ChunkIdleTimeout { timeout }
-        | TransportError::TotalWallTimeout { timeout } => StorageError::Timeout { timeout },
-        TransportError::Cancelled => StorageError::Cancelled,
-        TransportError::ResponseTooLarge { max_bytes } => {
-            StorageError::ObjectTooLarge { max_bytes }
-        }
-        TransportError::OutboundPolicyDenied { reason } => {
-            StorageError::Transport(format!("outbound URL policy denied: {reason}"))
-        }
-        TransportError::InvalidUrl(e) => {
-            StorageError::InvalidConfig(format!("invalid endpoint URL: {e}"))
-        }
-        TransportError::InvalidRequest { reason } => {
-            StorageError::InvalidConfig(format!("invalid S3 request: {reason}"))
-        }
-        TransportError::TlsConfig => {
-            StorageError::InvalidConfig("TLS client configuration failed".into())
-        }
-        TransportError::Transport { kind } => StorageError::Transport(kind.to_string()),
-        TransportError::HttpStatus { status } => StorageError::HttpStatus { status, code: None },
-        TransportError::RequestSerialization
-        | TransportError::InvalidUtf8
-        | TransportError::ResponseDeserialization => {
-            StorageError::InvalidServerResponse("unexpected HTTP transport serialization failure")
-        }
-    }
-}
-
-fn map_error_status(resp: &RawHttpResponse, config: &S3StorageConfig) -> StorageError {
-    let status = resp.status();
-    let snippet = resp
-        .body()
-        .get(..resp.body().len().min(MAX_ERROR_BODY_BYTES))
-        .unwrap_or(resp.body().as_ref());
-    let code = extract_s3_xml_error_code(snippet).map(|c| redact_secrets(c, config));
-    StorageError::HttpStatus { status, code }
 }

@@ -717,7 +717,7 @@ async fn local_fs_streaming_put_and_get_enforce_bounds_sha256_and_cancel_safety(
             &err_key,
             byte_stream_from_chunks([
                 Ok(Bytes::from_static(b"partial")),
-                Err(StorageError::Transport("upstream dropped".into())),
+                Err(StorageError::transport_transient("upstream dropped")),
             ]),
             PutOptions::new(),
         )

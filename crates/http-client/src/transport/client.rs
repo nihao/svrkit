@@ -13,6 +13,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use crate::outbound::{OutboundUrlError, OutboundUrlPolicy};
+#[cfg(feature = "oidc")]
 use bytes::Bytes;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use rustls::pki_types::CertificateDer;
@@ -21,6 +22,7 @@ use rustls::pki_types::pem::PemObject as _;
 use super::config::{TransportError, TransportFailureKind};
 
 /// Cap on upfront `Vec` preallocation from an untrusted `Content-Length` header (`64 KiB`).
+#[cfg(feature = "oidc")]
 const MAX_INITIAL_RESPONSE_PREALLOC: usize = 64 * 1024;
 
 /// Internal configuration for constructing a local-TLS `reqwest::Client`.
@@ -33,6 +35,7 @@ pub(crate) struct HardenedClientConfig {
     /// Optional TCP/TLS connect timeout on the underlying `reqwest::Client`.
     pub(crate) connect_timeout: Option<Duration>,
     /// Optional end-to-end request timeout (headers + body) on the underlying `reqwest::Client`.
+    #[cfg(feature = "oidc")]
     pub(crate) request_timeout: Option<Duration>,
     /// Maximum number of HTTP redirects to follow (default: `0`, disabled).
     pub(crate) max_redirects: usize,
@@ -46,11 +49,12 @@ pub(crate) struct HardenedClientConfig {
 
 impl fmt::Debug for HardenedClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HardenedClientConfig")
-            .field("no_proxy", &self.no_proxy)
-            .field("connect_timeout", &self.connect_timeout)
-            .field("request_timeout", &self.request_timeout)
-            .field("max_redirects", &self.max_redirects)
+        let mut dbg = f.debug_struct("HardenedClientConfig");
+        dbg.field("no_proxy", &self.no_proxy)
+            .field("connect_timeout", &self.connect_timeout);
+        #[cfg(feature = "oidc")]
+        dbg.field("request_timeout", &self.request_timeout);
+        dbg.field("max_redirects", &self.max_redirects)
             .field(
                 "same_origin_redirects_only",
                 &self.same_origin_redirects_only,
@@ -75,6 +79,7 @@ impl HardenedClientConfig {
         Self {
             no_proxy: true,
             connect_timeout: None,
+            #[cfg(feature = "oidc")]
             request_timeout: None,
             max_redirects: 0,
             same_origin_redirects_only: false,
@@ -264,8 +269,9 @@ fn build_redirect_policy(
 /// Error returned by [`read_bounded_response_bytes`].
 ///
 /// `Display` intentionally omits raw upstream error strings, URLs, and credentials.
+#[cfg(feature = "oidc")]
 #[derive(Debug, thiserror::Error)]
-pub enum BoundedReadError {
+pub(crate) enum BoundedReadError {
     #[error("response exceeded maximum size of {max_bytes} bytes")]
     TooLarge { max_bytes: usize },
     #[error("failed to read response body chunk")]
@@ -322,19 +328,17 @@ fn build_rustls_client_config(
 ///   are configured.
 /// - Disables automatic retries (`reqwest::retry::never()`).
 /// - Honors `no_proxy` (default `true`), `connect_timeout`, and `request_timeout`.
+#[cfg(feature = "oidc")]
 pub(crate) fn build_hardened_reqwest_client(
     config: &HardenedClientConfig,
 ) -> Result<reqwest::Client, TransportError> {
-    build_hardened_reqwest_client_with_resolver(config, SystemDnsResolver)
+    build_hardened_reqwest_client_with_resolver(config, Arc::new(SystemDnsResolver))
 }
 
-pub(crate) fn build_hardened_reqwest_client_with_resolver<R>(
+pub(crate) fn build_hardened_reqwest_client_with_resolver(
     config: &HardenedClientConfig,
-    inner_resolver: R,
-) -> Result<reqwest::Client, TransportError>
-where
-    R: Resolve + 'static,
-{
+    inner_resolver: Arc<dyn Resolve>,
+) -> Result<reqwest::Client, TransportError> {
     let tls_config = if config.root_ca_pems.is_empty() {
         HARDENED_TLS_CONFIG
             .as_ref()
@@ -357,7 +361,7 @@ where
 
     if let Some(policy) = &config.outbound_policy {
         builder = builder.dns_resolver(Arc::new(PolicyDnsResolver::with_resolver(
-            inner_resolver,
+            ArcDnsResolver(inner_resolver),
             policy.clone(),
         )));
     }
@@ -365,6 +369,7 @@ where
     if let Some(timeout) = config.connect_timeout {
         builder = builder.connect_timeout(timeout);
     }
+    #[cfg(feature = "oidc")]
     if let Some(timeout) = config.request_timeout {
         builder = builder.timeout(timeout);
     }
@@ -375,10 +380,19 @@ where
     builder.build().map_err(|_| TransportError::TlsConfig)
 }
 
+#[derive(Clone)]
+struct ArcDnsResolver(Arc<dyn Resolve>);
+
+impl Resolve for ArcDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        self.0.resolve(name)
+    }
+}
+
 /// Classifies a `reqwest::Error` into a sanitized [`TransportFailureKind`] without exposing raw
 /// URLs, headers, credentials, or upstream payloads.
 #[must_use]
-pub fn classify_reqwest_failure_kind(err: &reqwest::Error) -> TransportFailureKind {
+pub(crate) fn classify_reqwest_failure_kind(err: &reqwest::Error) -> TransportFailureKind {
     if err.is_timeout() {
         TransportFailureKind::Timeout
     } else if err.is_redirect() {
@@ -404,7 +418,8 @@ pub(crate) fn classify_reqwest_error(err: reqwest::Error) -> TransportError {
 
 /// Incrementally reads a `reqwest::Response` body up to `max_bytes`, failing early on both an
 /// oversized `Content-Length` header and oversized streamed chunks.
-pub async fn read_bounded_response_bytes(
+#[cfg(feature = "oidc")]
+pub(crate) async fn read_bounded_response_bytes(
     mut response: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Bytes, BoundedReadError> {

@@ -59,16 +59,14 @@ mod tests;
 
 // Object keys, prefixes, SHA-256 digests, pagination options, and HTTP byte-range primitives.
 pub use key::{
-    MAX_OBJECT_KEY_LEN, MAX_OBJECT_KEY_SEGMENT_LEN, MAX_SAFE_SEGMENT_LEN, ObjectKey, ObjectPrefix,
-    Sha256Digest, content_addressed_key, content_addressed_key_for_digest,
-    validate_safe_path_segment,
+    MAX_OBJECT_KEY_LEN, MAX_OBJECT_KEY_SEGMENT_LEN, MAX_SAFE_SEGMENT_LEN, ObjectKey,
+    ObjectKeyError, ObjectPrefix, Sha256Digest, content_addressed_key,
+    content_addressed_key_for_digest, validate_safe_path_segment,
 };
 pub use list::{
     DEFAULT_LIST_MAX_KEYS, DEFAULT_MAX_LIST_RESPONSE_BYTES, ListCursorError, ListObjectsOptions,
     ListObjectsPage, ListedObject, MAX_CONTINUATION_TOKEN_LEN, MAX_LIST_KEYS_PER_PAGE,
 };
-#[cfg(feature = "s3")]
-pub use list::{S3ListXmlError, extract_s3_xml_error_code, parse_s3_list_objects_v2_xml};
 pub use range::{ByteRange, ContentRange, RangeError, parse_content_range};
 
 // Zero-Tokio AWS SigV4 (S3 / R2) presigning and header signing primitives.
@@ -84,7 +82,7 @@ pub use sigv4::{
 pub use storage::{
     BoxByteStream, DEFAULT_MAX_CONCURRENT_READS, DEFAULT_MAX_CONCURRENT_WRITES,
     DEFAULT_MAX_OBJECT_BYTES, DEFAULT_MAX_RANGE_BYTES, ObjectByteStream, ObjectData, ObjectMeta,
-    ObjectStorage, PutOptions, RangeRead, StorageConcurrency, StorageError,
+    ObjectStorage, PutOptions, RangeRead, StorageConcurrency, StorageError, StorageFailure,
     byte_stream_from_chunks, get_content_addressed, put_content_addressed,
 };
 
@@ -99,5 +97,6 @@ pub use providers::local_fs::{CleanupReport, LocalFsConfig, LocalFsStorage};
 // S3-compatible HTTP/HTTPS backend (`s3` feature).
 #[cfg(feature = "s3")]
 pub use providers::s3::{
-    DEFAULT_S3_CONNECT_TIMEOUT, DEFAULT_S3_REQUEST_TIMEOUT, S3Storage, S3StorageConfig,
+    DEFAULT_S3_CONNECT_TIMEOUT, DEFAULT_S3_REQUEST_TIMEOUT, S3ListXmlError, S3Storage,
+    S3StorageConfig, extract_s3_xml_error_code, parse_s3_list_objects_v2_xml,
 };

@@ -178,10 +178,14 @@ fn auto_addressing_style_preserves_bucket_for_minio_loopback_and_custom_endpoint
     );
 
     // Serde round-trip for S3AddressingStyle.
-    let parsed: S3AddressingStyle = serde_json::from_str("\"path_style\"").expect("deserialize");
-    assert_eq!(parsed, S3AddressingStyle::PathStyle);
-    assert_eq!(
-        serde_json::to_string(&S3AddressingStyle::VirtualHosted).expect("serialize"),
-        "\"virtual_hosted\""
-    );
+    #[cfg(feature = "local-fs")]
+    {
+        let parsed: S3AddressingStyle =
+            serde_json::from_str("\"path_style\"").expect("deserialize");
+        assert_eq!(parsed, S3AddressingStyle::PathStyle);
+        assert_eq!(
+            serde_json::to_string(&S3AddressingStyle::VirtualHosted).expect("serialize"),
+            "\"virtual_hosted\""
+        );
+    }
 }

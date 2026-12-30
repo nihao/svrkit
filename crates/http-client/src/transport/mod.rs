@@ -11,14 +11,11 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
-pub use client::{
-    BoundedReadError, PolicyDnsResolver, SystemDnsResolver, classify_reqwest_failure_kind,
-    read_bounded_response_bytes,
-};
+pub use client::{PolicyDnsResolver, SystemDnsResolver};
 pub use config::{
-    DEFAULT_CHUNK_IDLE_TIMEOUT, DEFAULT_FIRST_BYTE_TIMEOUT, DEFAULT_MAX_REDIRECTS,
-    DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TOTAL_WALL_TIMEOUT, HttpClientConfig, RequestOptions,
-    TransportError, TransportFailureKind,
+    DEFAULT_CHUNK_IDLE_TIMEOUT, DEFAULT_CONNECT_TIMEOUT, DEFAULT_FIRST_BYTE_TIMEOUT,
+    DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TOTAL_WALL_TIMEOUT,
+    HttpClientConfig, RequestOptions, TransportError, TransportFailureKind,
 };
 pub use dispatch::{HttpClient, RawHttpResponse};
 pub use stream::{ExchangeResponse, OutboundBodyStream, OutboundExchange, StreamResponse};

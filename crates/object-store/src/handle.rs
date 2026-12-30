@@ -13,8 +13,6 @@ use serde::Deserialize;
 #[cfg(feature = "s3")]
 use svrkit_core::SecretString;
 use svrkit_core::config::{ConfigIssues, ValidateConfig, require_positive_u64};
-#[cfg(feature = "s3")]
-use svrkit_core::config::{require_http_url_normalized, require_non_empty};
 use svrkit_core::{Clock as _, EpochMs};
 
 use crate::key::{ObjectKey, Sha256Digest};
@@ -23,7 +21,8 @@ use crate::list::{ListObjectsOptions, ListObjectsPage};
 use crate::providers::local_fs::{LocalFsConfig, LocalFsStorage};
 #[cfg(feature = "s3")]
 use crate::providers::s3::{
-    DEFAULT_S3_CONNECT_TIMEOUT, DEFAULT_S3_REQUEST_TIMEOUT, S3Storage, S3StorageConfig,
+    DEFAULT_S3_CONNECT_TIMEOUT, DEFAULT_S3_REQUEST_TIMEOUT, OBJECT_STORE_S3_KEYS, S3Storage,
+    S3StorageConfig, validate_s3_common_fields,
 };
 use crate::range::ByteRange;
 #[cfg(feature = "s3")]
@@ -344,74 +343,27 @@ impl ObjectStoreConfig {
                 allow_private_and_loopback,
                 ..
             } => {
-                let normalized_url = issues.record(
-                    "object_store.endpoint_base_url",
-                    require_http_url_normalized(
-                        "object_store",
-                        "endpoint_base_url",
-                        endpoint_base_url,
-                    ),
+                let policy = build_s3_outbound_policy(
+                    endpoint_base_url,
+                    bucket,
+                    *addressing_style,
+                    allowed_hosts,
+                    *allow_http,
+                    *allow_private_and_loopback,
                 );
-                if let Some(url) = normalized_url {
-                    let policy = build_s3_outbound_policy(
-                        &url,
-                        bucket,
-                        *addressing_style,
-                        allowed_hosts,
-                        *allow_http,
-                        *allow_private_and_loopback,
-                    );
-                    if let Err(err) = policy.check_url(&url) {
-                        issues.push("object_store.endpoint_base_url", err.to_string());
-                    }
-                }
-                let _ = issues.record(
-                    "object_store.bucket",
-                    require_non_empty("object_store", "bucket", bucket),
-                );
-                let _ = issues.record(
-                    "object_store.region",
-                    require_non_empty("object_store", "region", region),
-                );
-                let _ = issues.record(
-                    "object_store.access_key_id",
-                    require_non_empty(
-                        "object_store",
-                        "access_key_id",
-                        access_key_id.expose_secret(),
-                    ),
-                );
-                let _ = issues.record(
-                    "object_store.secret_access_key",
-                    require_non_empty(
-                        "object_store",
-                        "secret_access_key",
-                        secret_access_key.expose_secret(),
-                    ),
-                );
-                let _ = issues.record(
-                    "object_store.connect_timeout_ms",
-                    require_positive_u64("object_store", "connect_timeout_ms", *connect_timeout_ms),
-                );
-                let _ = issues.record(
-                    "object_store.request_timeout_ms",
-                    require_positive_u64("object_store", "request_timeout_ms", *request_timeout_ms),
-                );
-                let _ = issues.record(
-                    "object_store.max_object_bytes",
-                    require_positive_u64(
-                        "object_store",
-                        "max_object_bytes",
-                        *max_object_bytes as u64,
-                    ),
-                );
-                let _ = issues.record(
-                    "object_store.max_range_bytes",
-                    require_positive_u64(
-                        "object_store",
-                        "max_range_bytes",
-                        *max_range_bytes as u64,
-                    ),
+                validate_s3_common_fields(
+                    issues,
+                    &OBJECT_STORE_S3_KEYS,
+                    endpoint_base_url,
+                    bucket,
+                    region,
+                    access_key_id,
+                    secret_access_key,
+                    Duration::from_millis(*connect_timeout_ms),
+                    Duration::from_millis(*request_timeout_ms),
+                    *max_object_bytes,
+                    *max_range_bytes,
+                    Some(&policy),
                 );
                 let _ = issues.record(
                     "object_store.max_concurrent_reads",
@@ -719,7 +671,6 @@ mod tests {
 
     use crate::{PresignError, RangeError};
 
-    #[cfg(feature = "local-fs")]
     use super::*;
 
     #[cfg(feature = "local-fs")]

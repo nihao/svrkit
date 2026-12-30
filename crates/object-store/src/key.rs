@@ -5,8 +5,6 @@ use std::fmt;
 
 use svrkit_core::crypto::{constant_time_eq, hex_lower, sha256};
 
-use crate::sigv4::PresignError;
-
 /// Maximum length of a validated object-key path segment (`validate_safe_path_segment`).
 pub const MAX_SAFE_SEGMENT_LEN: usize = 64;
 
@@ -15,6 +13,29 @@ pub const MAX_OBJECT_KEY_LEN: usize = 1024;
 
 /// Maximum byte length of a single [`ObjectKey`] path segment (POSIX filename ceiling).
 pub const MAX_OBJECT_KEY_SEGMENT_LEN: usize = 255;
+
+/// Validation error returned when parsing or constructing an [`ObjectKey`], [`ObjectPrefix`],
+/// [`Sha256Digest`], or safe path segment.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct ObjectKeyError(String);
+
+impl ObjectKeyError {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<ObjectKeyError> for svrkit_core::ApplicationError {
+    fn from(err: ObjectKeyError) -> Self {
+        Self::bad_request("INVALID_OBJECT_KEY", "Invalid object key").with_detail(err.0)
+    }
+}
 
 /// Validated 32-byte SHA-256 digest with constant-time equality comparison.
 #[derive(Clone, Copy, Eq)]
@@ -52,11 +73,11 @@ impl Sha256Digest {
     }
 
     /// Parses a strict 64-character lowercase hexadecimal SHA-256 digest.
-    pub fn from_hex(hex: &str) -> Result<Self, PresignError> {
+    pub fn from_hex(hex: &str) -> Result<Self, ObjectKeyError> {
         let raw = hex.as_bytes();
         if raw.len() != 64 {
-            return Err(PresignError::BadRequest(
-                "sha256 digest must be exactly 64 lowercase hex characters".into(),
+            return Err(ObjectKeyError::new(
+                "sha256 digest must be exactly 64 lowercase hex characters",
             ));
         }
         let mut out = [0_u8; 32];
@@ -82,12 +103,12 @@ impl Sha256Digest {
     }
 }
 
-fn decode_lower_hex_nibble(byte: u8) -> Result<u8, PresignError> {
+fn decode_lower_hex_nibble(byte: u8) -> Result<u8, ObjectKeyError> {
     match byte {
         b'0'..=b'9' => Ok(byte - b'0'),
         b'a'..=b'f' => Ok(byte - b'a' + 10),
-        _ => Err(PresignError::BadRequest(
-            "sha256 digest must contain only lowercase hexadecimal characters [0-9a-f]".into(),
+        _ => Err(ObjectKeyError::new(
+            "sha256 digest must contain only lowercase hexadecimal characters [0-9a-f]",
         )),
     }
 }
@@ -105,43 +126,41 @@ pub struct ObjectKey(String);
 
 impl ObjectKey {
     /// Parses and validates a relative storage object key.
-    pub fn parse(raw: &str) -> Result<Self, PresignError> {
+    pub fn parse(raw: &str) -> Result<Self, ObjectKeyError> {
         if raw.is_empty() || raw.len() > MAX_OBJECT_KEY_LEN {
-            return Err(PresignError::BadRequest(format!(
+            return Err(ObjectKeyError::new(format!(
                 "object key must be 1..={MAX_OBJECT_KEY_LEN} ASCII bytes"
             )));
         }
         if raw.starts_with('/') || raw.ends_with('/') {
-            return Err(PresignError::BadRequest(
-                "object key must not start or end with '/'".into(),
+            return Err(ObjectKeyError::new(
+                "object key must not start or end with '/'",
             ));
         }
 
         for segment in raw.split('/') {
             if segment.is_empty() || segment.len() > MAX_OBJECT_KEY_SEGMENT_LEN {
-                return Err(PresignError::BadRequest(format!(
+                return Err(ObjectKeyError::new(format!(
                     "object key segment must be 1..={MAX_OBJECT_KEY_SEGMENT_LEN} ASCII bytes"
                 )));
             }
             let bytes = segment.as_bytes();
             let Some(&first) = bytes.first() else {
-                return Err(PresignError::BadRequest(format!(
+                return Err(ObjectKeyError::new(format!(
                     "object key segment must be 1..={MAX_OBJECT_KEY_SEGMENT_LEN} ASCII bytes"
                 )));
             };
             if !(first.is_ascii_alphanumeric() || first == b'_' || first == b'-') {
-                return Err(PresignError::BadRequest(
-                    "object key segment must start with [A-Za-z0-9_-] (no leading '.' or special chars)"
-                        .into(),
+                return Err(ObjectKeyError::new(
+                    "object key segment must start with [A-Za-z0-9_-] (no leading '.' or special chars)",
                 ));
             }
             if !bytes
                 .iter()
                 .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
             {
-                return Err(PresignError::BadRequest(
-                    "object key segment contains forbidden characters; only [A-Za-z0-9._-] allowed"
-                        .into(),
+                return Err(ObjectKeyError::new(
+                    "object key segment contains forbidden characters; only [A-Za-z0-9._-] allowed",
                 ));
             }
         }
@@ -162,18 +181,17 @@ impl ObjectKey {
 
     /// Attempts to extract a trailing content-addressed [`Sha256Digest`] from this key's final
     /// segment (validating sharded `{d[0..2]}/{d[2..4]}/{d}` layout when at least 3 segments exist).
-    pub fn content_addressed_digest(&self) -> Result<Sha256Digest, PresignError> {
+    pub fn content_addressed_digest(&self) -> Result<Sha256Digest, ObjectKeyError> {
         let parts: Vec<&str> = self.0.split('/').collect();
         let [.., h0, h1, hex] = parts.as_slice() else {
-            return Err(PresignError::BadRequest(
-                "content-addressed key must have at least 3 sharded segments (<h0>/<h1>/<sha256>)"
-                    .into(),
+            return Err(ObjectKeyError::new(
+                "content-addressed key must have at least 3 sharded segments (<h0>/<h1>/<sha256>)",
             ));
         };
         let digest = Sha256Digest::from_hex(hex)?;
         if *h0 != &hex[0..2] || *h1 != &hex[2..4] {
-            return Err(PresignError::BadRequest(
-                "content-addressed key shard directories do not match SHA-256 digest prefix".into(),
+            return Err(ObjectKeyError::new(
+                "content-addressed key shard directories do not match SHA-256 digest prefix",
             ));
         }
         Ok(digest)
@@ -212,25 +230,21 @@ impl ObjectPrefix {
     }
 
     /// Parses and validates a relative object listing prefix.
-    pub fn parse(raw: &str) -> Result<Self, PresignError> {
+    pub fn parse(raw: &str) -> Result<Self, ObjectKeyError> {
         if raw.is_empty() {
             return Ok(Self::root());
         }
         if raw.len() > MAX_OBJECT_KEY_LEN {
-            return Err(PresignError::BadRequest(format!(
+            return Err(ObjectKeyError::new(format!(
                 "object prefix must be at most {MAX_OBJECT_KEY_LEN} ASCII bytes"
             )));
         }
         if raw.starts_with('/') {
-            return Err(PresignError::BadRequest(
-                "object prefix must not start with '/'".into(),
-            ));
+            return Err(ObjectKeyError::new("object prefix must not start with '/'"));
         }
         let body = raw.strip_suffix('/').unwrap_or(raw);
         if body.is_empty() {
-            return Err(PresignError::BadRequest(
-                "object prefix must not be '/'".into(),
-            ));
+            return Err(ObjectKeyError::new("object prefix must not be '/'"));
         }
         // Validate every non-empty segment using the same strict rules as ObjectKey.
         let _ = ObjectKey::parse(body)?;
@@ -264,9 +278,9 @@ impl AsRef<str> for ObjectPrefix {
 
 /// Validates an object-key path segment against `[A-Za-z0-9_-]{1,64}` to prevent path traversal
 /// (`..`, `/`, `\`, whitespace, or control characters).
-pub fn validate_safe_path_segment(field: &str, value: &str) -> Result<(), PresignError> {
+pub fn validate_safe_path_segment(field: &str, value: &str) -> Result<(), ObjectKeyError> {
     if value.is_empty() || value.len() > MAX_SAFE_SEGMENT_LEN {
-        return Err(PresignError::BadRequest(format!(
+        return Err(ObjectKeyError::new(format!(
             "{field} must be 1..={MAX_SAFE_SEGMENT_LEN} ASCII characters matching [A-Za-z0-9_-]"
         )));
     }
@@ -274,7 +288,7 @@ pub fn validate_safe_path_segment(field: &str, value: &str) -> Result<(), Presig
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        return Err(PresignError::BadRequest(format!(
+        return Err(ObjectKeyError::new(format!(
             "{field} contains forbidden characters; only [A-Za-z0-9_-] allowed"
         )));
     }
@@ -285,7 +299,7 @@ pub fn validate_safe_path_segment(field: &str, value: &str) -> Result<(), Presig
 /// and a strict 64-character lowercase SHA-256 hex digest:
 /// - empty `prefix` -> `{h[0..2]}/{h[2..4]}/{h}`
 /// - non-empty `prefix` -> `{prefix}/{h[0..2]}/{h[2..4]}/{h}`
-pub fn content_addressed_key(prefix: &str, sha256_hex: &str) -> Result<ObjectKey, PresignError> {
+pub fn content_addressed_key(prefix: &str, sha256_hex: &str) -> Result<ObjectKey, ObjectKeyError> {
     let digest = Sha256Digest::from_hex(sha256_hex)?;
     content_addressed_key_for_digest(prefix, &digest)
 }
@@ -295,7 +309,7 @@ pub fn content_addressed_key(prefix: &str, sha256_hex: &str) -> Result<ObjectKey
 pub fn content_addressed_key_for_digest(
     prefix: &str,
     digest: &Sha256Digest,
-) -> Result<ObjectKey, PresignError> {
+) -> Result<ObjectKey, ObjectKeyError> {
     let hex = digest.to_hex();
     let shard1 = &hex[0..2];
     let shard2 = &hex[2..4];
@@ -305,8 +319,8 @@ pub fn content_addressed_key_for_digest(
     }
 
     if prefix.starts_with('/') || prefix.ends_with('/') {
-        return Err(PresignError::BadRequest(
-            "content-addressed prefix must not start or end with '/'".into(),
+        return Err(ObjectKeyError::new(
+            "content-addressed prefix must not start or end with '/'",
         ));
     }
     for segment in prefix.split('/') {

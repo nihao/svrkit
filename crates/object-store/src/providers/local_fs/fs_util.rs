@@ -136,7 +136,7 @@ pub(super) fn open_readonly_nofollow(path: &Path) -> Result<File, StorageError> 
         if e.kind() == ErrorKind::NotFound {
             StorageError::NotFound
         } else {
-            StorageError::Io(format!("open object: {}", e.kind()))
+            StorageError::io("open object", &e)
         }
     })
 }
@@ -231,35 +231,33 @@ pub(super) fn persist_or_clear_sidecar(
     let payload = serde_json::to_vec(&ObjectMetaSidecar {
         content_type: Some(ct.to_owned()),
     })
-    .map_err(|_| StorageError::Io("serialize metadata sidecar".into()))?;
+    .map_err(|_| StorageError::io_permanent("serialize metadata sidecar"))?;
 
     let (mut file, mut guard) = create_unique_temp_file(parent_dir, now_secs)?;
     file.write_all(&payload)
-        .map_err(|e| StorageError::Io(format!("write sidecar: {}", e.kind())))?;
+        .map_err(|e| StorageError::io("write sidecar", &e))?;
     file.sync_all()
-        .map_err(|e| StorageError::Io(format!("sync sidecar: {}", e.kind())))?;
+        .map_err(|e| StorageError::io("sync sidecar", &e))?;
     drop(file);
 
     let temp_path = guard
         .path()
-        .ok_or_else(|| StorageError::Io("missing sidecar temp path".into()))?
+        .ok_or_else(|| StorageError::io_permanent("missing sidecar temp path"))?
         .to_path_buf();
-    fs::rename(&temp_path, &sidecar_path)
-        .map_err(|e| StorageError::Io(format!("rename sidecar: {}", e.kind())))?;
+    fs::rename(&temp_path, &sidecar_path).map_err(|e| StorageError::io("rename sidecar", &e))?;
     guard.disarm();
     Ok(())
 }
 
 pub(super) fn verify_root_intact(root: &Path) -> Result<(), StorageError> {
-    let meta = fs::symlink_metadata(root)
-        .map_err(|e| StorageError::Io(format!("stat root dir: {}", e.kind())))?;
+    let meta = fs::symlink_metadata(root).map_err(|e| StorageError::io("stat root dir", &e))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(StorageError::PathSecurity(
             "storage root is missing, not a directory, or replaced by a symlink",
         ));
     }
-    let canon = fs::canonicalize(root)
-        .map_err(|e| StorageError::Io(format!("canonicalize root dir: {}", e.kind())))?;
+    let canon =
+        fs::canonicalize(root).map_err(|e| StorageError::io("canonicalize root dir", &e))?;
     if canon != root {
         return Err(StorageError::PathSecurity(
             "storage root canonical path changed unexpectedly",
@@ -304,7 +302,7 @@ pub(super) fn resolve_parent_dir(
                     Ok(()) => {}
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                         let meta = fs::symlink_metadata(&cur)
-                            .map_err(|se| StorageError::Io(format!("stat dir: {}", se.kind())))?;
+                            .map_err(|se| StorageError::io("stat dir", &se))?;
                         if meta.file_type().is_symlink() {
                             return Err(StorageError::PathSecurity(
                                 "symlink raced into object directory path",
@@ -317,18 +315,18 @@ pub(super) fn resolve_parent_dir(
                         }
                     }
                     Err(e) => {
-                        return Err(StorageError::Io(format!("create dir: {}", e.kind())));
+                        return Err(StorageError::io("create dir", &e));
                     }
                 }
             }
             Err(err) => {
-                return Err(StorageError::Io(format!("stat dir: {}", err.kind())));
+                return Err(StorageError::io("stat dir", &err));
             }
         }
     }
 
-    let canon_parent = fs::canonicalize(&cur)
-        .map_err(|e| StorageError::Io(format!("canonicalize parent: {}", e.kind())))?;
+    let canon_parent =
+        fs::canonicalize(&cur).map_err(|e| StorageError::io("canonicalize parent", &e))?;
     if !canon_parent.starts_with(root) {
         return Err(StorageError::PathSecurity(
             "resolved parent directory escapes storage root",
@@ -350,7 +348,7 @@ pub(super) fn resolve_existing_file(
     let meta = match fs::symlink_metadata(&target) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Err(StorageError::NotFound),
-        Err(e) => return Err(StorageError::Io(format!("stat object: {}", e.kind()))),
+        Err(e) => return Err(StorageError::io("stat object", &e)),
     };
     if meta.file_type().is_symlink() {
         return Err(StorageError::PathSecurity(
@@ -362,8 +360,8 @@ pub(super) fn resolve_existing_file(
             "object target path is not a regular file",
         ));
     }
-    let canon_target = fs::canonicalize(&target)
-        .map_err(|e| StorageError::Io(format!("canonicalize target: {}", e.kind())))?;
+    let canon_target =
+        fs::canonicalize(&target).map_err(|e| StorageError::io("canonicalize target", &e))?;
     if !canon_target.starts_with(root) {
         return Err(StorageError::PathSecurity(
             "resolved object target escapes storage root",
@@ -395,11 +393,11 @@ pub(super) fn create_unique_temp_file(
         match opts.open(&path) {
             Ok(file) => return Ok((file, TempFileGuard::new(path))),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(StorageError::Io(format!("create temp file: {}", e.kind()))),
+            Err(e) => return Err(StorageError::io("create temp file", &e)),
         }
     }
-    Err(StorageError::Io(
-        "failed to allocate unique temporary file".into(),
+    Err(StorageError::io_transient(
+        "failed to allocate unique temporary file",
     ))
 }
 
@@ -453,10 +451,9 @@ pub(super) fn commit_temp_file(
 
     let temp_path = temp_guard
         .path()
-        .ok_or_else(|| StorageError::Io("missing temp path before rename".into()))?
+        .ok_or_else(|| StorageError::io_permanent("missing temp path before rename"))?
         .to_path_buf();
-    fs::rename(&temp_path, target)
-        .map_err(|e| StorageError::Io(format!("atomic rename: {}", e.kind())))?;
+    fs::rename(&temp_path, target).map_err(|e| StorageError::io("atomic rename", &e))?;
     temp_guard.disarm();
 
     if let Ok(dir_file) = File::open(parent_dir) {

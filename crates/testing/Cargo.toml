@@ -36,6 +36,7 @@ sqlx = { workspace = true, features = ["postgres", "sqlite", "uuid", "json"] }
 svrkit-authn = { workspace = true, features = ["web"] }
 svrkit-core = { workspace = true, features = ["rt", "telemetry"] }
 svrkit-db = { workspace = true, features = ["postgres", "sqlite"] }
+svrkit-object-store = { workspace = true, features = ["s3"] }
 
 [lints]
 workspace = true

@@ -13,6 +13,8 @@ use svrkit_core::{
 
 use crate::url::HttpBaseUrlError;
 
+/// Default TCP/TLS connect timeout (`5s`).
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default timeout waiting for the response status line and headers (`12s`).
 pub const DEFAULT_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(12);
 /// Default idle timeout between consecutive response body chunks (`30s`).
@@ -31,6 +33,7 @@ pub const DEFAULT_MAX_REDIRECTS: usize = 0;
 #[non_exhaustive]
 #[derive(Clone, PartialEq, Eq)]
 pub struct HttpClientConfig {
+    pub connect_timeout: Duration,
     pub first_byte_timeout: Duration,
     pub chunk_idle_timeout: Duration,
     pub total_wall_timeout: Duration,
@@ -44,6 +47,7 @@ pub struct HttpClientConfig {
 impl fmt::Debug for HttpClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpClientConfig")
+            .field("connect_timeout", &self.connect_timeout)
             .field("first_byte_timeout", &self.first_byte_timeout)
             .field("chunk_idle_timeout", &self.chunk_idle_timeout)
             .field("total_wall_timeout", &self.total_wall_timeout)
@@ -59,6 +63,7 @@ impl fmt::Debug for HttpClientConfig {
 impl Default for HttpClientConfig {
     fn default() -> Self {
         Self {
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             first_byte_timeout: DEFAULT_FIRST_BYTE_TIMEOUT,
             chunk_idle_timeout: DEFAULT_CHUNK_IDLE_TIMEOUT,
             total_wall_timeout: DEFAULT_TOTAL_WALL_TIMEOUT,
@@ -78,10 +83,33 @@ impl HttpClientConfig {
     pub fn new() -> Self {
         Self::default()
     }
+
+    pub(crate) fn validate_strict(&self) -> Result<(), TransportError> {
+        let reason = if self.connect_timeout.is_zero() {
+            "connect_timeout must be greater than zero"
+        } else if self.first_byte_timeout.is_zero() {
+            "first_byte_timeout must be greater than zero"
+        } else if self.chunk_idle_timeout.is_zero() {
+            "chunk_idle_timeout must be greater than zero"
+        } else if self.total_wall_timeout.is_zero() {
+            "total_wall_timeout must be greater than zero"
+        } else if self.max_response_bytes == 0 {
+            "max_response_bytes must be greater than zero"
+        } else {
+            return Ok(());
+        };
+        Err(TransportError::InvalidConfig { reason })
+    }
 }
 
 impl ValidateConfig for HttpClientConfig {
     fn validate(&self, issues: &mut ConfigIssues) {
+        if self.connect_timeout.is_zero() {
+            issues.push(
+                "http_client.connect_timeout",
+                "connect_timeout must be greater than zero",
+            );
+        }
         if self.first_byte_timeout.is_zero() {
             issues.push(
                 "http_client.first_byte_timeout",
@@ -146,6 +174,8 @@ impl fmt::Display for TransportFailureKind {
 /// sensitive query parameters, or raw upstream response bodies.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TransportError {
+    #[error("invalid HTTP client configuration: {reason}")]
+    InvalidConfig { reason: &'static str },
     #[error("invalid endpoint URL: {0}")]
     InvalidUrl(#[from] HttpBaseUrlError),
     #[error("outbound request denied by URL policy: {reason}")]
@@ -220,7 +250,8 @@ impl SafeDiagnosticError for TransportError {
                 }
                 (_, class) => class,
             },
-            Self::InvalidUrl(_)
+            Self::InvalidConfig { .. }
+            | Self::InvalidUrl(_)
             | Self::OutboundPolicyDenied { .. }
             | Self::TlsConfig
             | Self::InvalidRequest { .. }
@@ -278,7 +309,8 @@ impl From<TransportError> for ApplicationError {
                 "Upstream service request failed",
             )
             .with_diagnostic_source(err),
-            TransportError::InvalidUrl(_)
+            TransportError::InvalidConfig { .. }
+            | TransportError::InvalidUrl(_)
             | TransportError::OutboundPolicyDenied { .. }
             | TransportError::TlsConfig
             | TransportError::InvalidRequest { .. }

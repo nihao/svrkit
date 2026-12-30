@@ -84,7 +84,7 @@ pub(super) fn put_blocking(input: PutBlockingInput<'_>) -> Result<ObjectMeta, St
             h.update(chunk);
         }
         file.write_all(chunk)
-            .map_err(|e| StorageError::Io(format!("write temp file: {}", e.kind())))?;
+            .map_err(|e| StorageError::io("write temp file", &e))?;
     }
 
     let actual_sha256 = match use_precomputed {
@@ -107,7 +107,7 @@ pub(super) fn put_blocking(input: PutBlockingInput<'_>) -> Result<ObjectMeta, St
 
     check_cancel(cancel)?;
     file.sync_all()
-        .map_err(|e| StorageError::Io(format!("sync temp file: {}", e.kind())))?;
+        .map_err(|e| StorageError::io("sync temp file", &e))?;
     drop(file);
 
     commit_temp_file(
@@ -175,7 +175,7 @@ pub(super) fn put_stream_blocking(
                 total_bytes = next_total.unwrap_or(max_bytes);
                 hasher.update(&chunk);
                 file.write_all(&chunk)
-                    .map_err(|e| StorageError::Io(format!("write temp file: {}", e.kind())))?;
+                    .map_err(|e| StorageError::io("write temp file", &e))?;
             }
             PutStreamCmd::Finish => {
                 saw_finish = true;
@@ -202,7 +202,7 @@ pub(super) fn put_stream_blocking(
 
     check_cancel(cancel)?;
     file.sync_all()
-        .map_err(|e| StorageError::Io(format!("sync temp file: {}", e.kind())))?;
+        .map_err(|e| StorageError::io("sync temp file", &e))?;
     drop(file);
 
     commit_temp_file(
@@ -240,7 +240,7 @@ pub(super) fn get_blocking(
     let mut file = open_readonly_nofollow(&target)?;
     let opened_meta = file
         .metadata()
-        .map_err(|e| StorageError::Io(format!("fstat object: {}", e.kind())))?;
+        .map_err(|e| StorageError::io("fstat object", &e))?;
     if !opened_meta.is_file() {
         return Err(StorageError::PathSecurity(
             "opened object is not a regular file",
@@ -258,7 +258,7 @@ pub(super) fn get_blocking(
         check_cancel(cancel)?;
         let n = file
             .read(&mut chunk)
-            .map_err(|e| StorageError::Io(format!("read object: {}", e.kind())))?;
+            .map_err(|e| StorageError::io("read object", &e))?;
         if n == 0 {
             break;
         }
@@ -314,7 +314,7 @@ pub(super) fn get_stream_blocking(
         let file = open_readonly_nofollow(&target)?;
         let opened_meta = file
             .metadata()
-            .map_err(|e| StorageError::Io(format!("fstat object: {}", e.kind())))?;
+            .map_err(|e| StorageError::io("fstat object", &e))?;
         if !opened_meta.is_file() {
             return Err(StorageError::PathSecurity(
                 "opened object is not a regular file",
@@ -374,10 +374,7 @@ pub(super) fn get_stream_blocking(
                 }
             }
             Err(e) => {
-                let _ = chunk_tx.blocking_send(Err(StorageError::Io(format!(
-                    "read object stream: {}",
-                    e.kind()
-                ))));
+                let _ = chunk_tx.blocking_send(Err(StorageError::io("read object stream", &e)));
                 return;
             }
         }
@@ -396,7 +393,7 @@ pub(super) fn get_range_blocking(
     let mut file = open_readonly_nofollow(&target)?;
     let opened_meta = file
         .metadata()
-        .map_err(|e| StorageError::Io(format!("fstat object: {}", e.kind())))?;
+        .map_err(|e| StorageError::io("fstat object", &e))?;
     if !opened_meta.is_file() {
         return Err(StorageError::PathSecurity(
             "opened object is not a regular file",
@@ -413,9 +410,9 @@ pub(super) fn get_range_blocking(
     }
 
     let expected_len = usize::try_from(range.len())
-        .map_err(|_| StorageError::Io("range length exceeds platform usize".into()))?;
+        .map_err(|_| StorageError::io_permanent("range length exceeds platform usize"))?;
     file.seek(SeekFrom::Start(range.start()))
-        .map_err(|e| StorageError::Io(format!("seek object: {}", e.kind())))?;
+        .map_err(|e| StorageError::io("seek object", &e))?;
 
     let mut buf = Vec::with_capacity(expected_len);
     let mut remaining = expected_len;
@@ -429,7 +426,7 @@ pub(super) fn get_range_blocking(
         };
         let n = file
             .read(read_buf)
-            .map_err(|e| StorageError::Io(format!("read range: {}", e.kind())))?;
+            .map_err(|e| StorageError::io("read range", &e))?;
         if n == 0 {
             return Err(StorageError::RangeOutOfBounds {
                 start: range.start(),
@@ -481,7 +478,7 @@ pub(super) fn delete_blocking(
             match fs::remove_file(&target) {
                 Ok(()) => {}
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(StorageError::Io(format!("delete object: {}", e.kind()))),
+                Err(e) => return Err(StorageError::io("delete object", &e)),
             }
             let sidecar = meta_sidecar_path(&parent_dir, &leaf);
             if let Ok(meta) = fs::symlink_metadata(&sidecar)
@@ -587,7 +584,7 @@ pub(super) fn list_prefix_blocking(
                 let entries = match fs::read_dir(&dir) {
                     Ok(rd) => rd,
                     Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                    Err(e) => return Err(StorageError::Io(format!("read dir: {}", e.kind()))),
+                    Err(e) => return Err(StorageError::io("read dir", &e)),
                 };
 
                 // Sort entries by their full-key lexicographic comparison string:
@@ -596,14 +593,13 @@ pub(super) fn list_prefix_blocking(
                 let mut children: Vec<(String, WalkNode)> = Vec::new();
                 for entry_res in entries {
                     check_cancel(cancel)?;
-                    let entry = entry_res
-                        .map_err(|e| StorageError::Io(format!("dir entry: {}", e.kind())))?;
+                    let entry = entry_res.map_err(|e| StorageError::io("dir entry", &e))?;
                     let entry_path = entry.path();
                     let meta = match fs::symlink_metadata(&entry_path) {
                         Ok(m) => m,
                         Err(e) if e.kind() == ErrorKind::NotFound => continue,
                         Err(e) => {
-                            return Err(StorageError::Io(format!("stat entry: {}", e.kind())));
+                            return Err(StorageError::io("stat entry", &e));
                         }
                     };
                     if meta.file_type().is_symlink() {
@@ -695,20 +691,18 @@ pub(super) fn check_readiness_blocking(
 ) -> Result<(), StorageError> {
     check_cancel(cancel)?;
     verify_root_intact(root)?;
-    let meta =
-        fs::metadata(root).map_err(|e| StorageError::Io(format!("stat root dir: {}", e.kind())))?;
+    let meta = fs::metadata(root).map_err(|e| StorageError::io("stat root dir", &e))?;
     if !meta.is_dir() {
         return Err(StorageError::PathSecurity(
             "storage root is not a directory",
         ));
     }
     if meta.permissions().readonly() {
-        return Err(StorageError::Io(
-            "storage root directory is read-only".into(),
+        return Err(StorageError::io_permanent(
+            "storage root directory is read-only",
         ));
     }
-    let _ =
-        fs::read_dir(root).map_err(|e| StorageError::Io(format!("read root dir: {}", e.kind())))?;
+    let _ = fs::read_dir(root).map_err(|e| StorageError::io("read root dir", &e))?;
     Ok(())
 }
 
@@ -736,17 +730,16 @@ pub(super) fn cleanup_stale_temp_files_blocking(
         let entries = match fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => return Err(StorageError::Io(format!("read dir: {}", e.kind()))),
+            Err(e) => return Err(StorageError::io("read dir", &e)),
         };
         for entry_res in entries {
             check_cancel(cancel)?;
-            let entry =
-                entry_res.map_err(|e| StorageError::Io(format!("dir entry: {}", e.kind())))?;
+            let entry = entry_res.map_err(|e| StorageError::io("dir entry", &e))?;
             let path = entry.path();
             let meta = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Err(e) => return Err(StorageError::Io(format!("stat entry: {}", e.kind()))),
+                Err(e) => return Err(StorageError::io("stat entry", &e)),
             };
             if meta.file_type().is_symlink() {
                 continue;
@@ -779,7 +772,7 @@ pub(super) fn cleanup_stale_temp_files_blocking(
                     Ok(()) => report.removed_files += 1,
                     Err(e) if e.kind() == ErrorKind::NotFound => {}
                     Err(e) => {
-                        return Err(StorageError::Io(format!("remove stale temp: {}", e.kind())));
+                        return Err(StorageError::io("remove stale temp", &e));
                     }
                 }
             } else {

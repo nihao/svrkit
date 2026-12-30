@@ -2328,6 +2328,7 @@ dependencies = [
  "svrkit-core",
  "svrkit-db",
  "svrkit-http-client",
+ "svrkit-object-store",
  "svrkit-web",
  "thiserror 2.0.24",
  "tokio",

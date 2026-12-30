@@ -48,11 +48,10 @@ pub use outbound::{OutboundUrlError, OutboundUrlPolicy};
 pub use retry::{classify_http_status, classify_http_status_code, is_transient_http_status};
 pub use token_cache::{FetchedToken, SingleflightTokenCache};
 pub use transport::{
-    BoundedReadError, DEFAULT_CHUNK_IDLE_TIMEOUT, DEFAULT_FIRST_BYTE_TIMEOUT,
+    DEFAULT_CHUNK_IDLE_TIMEOUT, DEFAULT_CONNECT_TIMEOUT, DEFAULT_FIRST_BYTE_TIMEOUT,
     DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TOTAL_WALL_TIMEOUT,
     ExchangeResponse, HttpClient, HttpClientConfig, OutboundBodyStream, OutboundExchange,
     PolicyDnsResolver, RawHttpResponse, RequestOptions, StreamResponse, SystemDnsResolver,
-    TransportError, TransportFailureKind, classify_reqwest_failure_kind,
-    read_bounded_response_bytes,
+    TransportError, TransportFailureKind,
 };
 pub use url::{HttpBaseUrl, HttpBaseUrlError};

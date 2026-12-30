@@ -1890,3 +1890,212 @@ async fn open_in_memory_db_uses_svrkit_sqlite_and_shares_context_clock()
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn s3_get_stream_via_http_client_from_router_is_truly_incremental_and_releases_permit_on_drop()
+ {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use bytes::Bytes;
+    use svrkit_http_client::HttpClientConfig;
+    use svrkit_object_store::{
+        ObjectKey, ObjectStorage as _, S3AddressingStyle, S3Storage, S3StorageConfig,
+        StorageConcurrency,
+    };
+    use tokio::sync::{Notify, mpsc};
+
+    struct RxStream(mpsc::Receiver<Result<Bytes, std::io::Error>>);
+    impl futures_core::Stream for RxStream {
+        type Item = Result<Bytes, std::io::Error>;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx)
+        }
+    }
+
+    let chunk2_gate = Arc::new(Notify::new());
+    let gate_for_route = Arc::clone(&chunk2_gate);
+
+    let app = Router::new().route(
+        "/demo-bucket/blobs/streamed.bin",
+        get(move || {
+            let gate = Arc::clone(&gate_for_route);
+            async move {
+                let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+                tokio::spawn(async move {
+                    if tx
+                        .send(Ok(Bytes::from_static(b"first-chunk:")))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    tokio::select! {
+                        () = gate.notified() => {
+                            let _ = tx.send(Ok(Bytes::from_static(b"second-chunk"))).await;
+                        }
+                        () = tx.closed() => {}
+                    }
+                });
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_LENGTH, "24"),
+                        (header::CONTENT_TYPE, "application/octet-stream"),
+                        (header::ETAG, "\"etag-stream\""),
+                    ],
+                    Body::from_stream(RxStream(rx)),
+                )
+            }
+        }),
+    );
+
+    let http_client = http_client_from_router(HttpClientConfig::default(), app);
+    let mut s3_cfg = S3StorageConfig::new(
+        "https://s3.test.internal",
+        "demo-bucket",
+        "us-east-1",
+        "AKIA_TEST",
+        "SECRET_TEST",
+    );
+    s3_cfg.addressing_style = S3AddressingStyle::PathStyle;
+    s3_cfg.concurrency = StorageConcurrency::new(1, 1);
+    s3_cfg.clock = EpochClock::fixed(EpochMs::from_secs(1_760_000_000));
+    let storage = S3Storage::with_http_client(s3_cfg, http_client).expect("s3 storage");
+    let key = ObjectKey::parse("blobs/streamed.bin").expect("key");
+
+    // 1. Metadata & chunk 1 arrive BEFORE chunk 2 is released on the server channel.
+    assert_eq!(storage.available_read_permits(), 1);
+    let mut stream = storage.get_stream(&key).await.expect("open s3 stream");
+    assert_eq!(storage.available_read_permits(), 0);
+    assert_eq!(stream.meta().size, 24);
+    assert_eq!(stream.meta().etag.as_deref(), Some("\"etag-stream\""));
+    let first = tokio::time::timeout(Duration::from_secs(1), stream.next_chunk())
+        .await
+        .expect("chunk 1 must arrive immediately")
+        .expect("chunk 1 ok")
+        .expect("chunk 1 bytes");
+    assert_eq!(first.as_ref(), b"first-chunk:");
+
+    // Dropping stream mid-flight immediately returns the read bulkhead permit.
+    drop(stream);
+    assert_eq!(storage.available_read_permits(), 1);
+
+    // 2. Full drain receives both chunks in order and returns the permit on EOF.
+    let mut full = storage.get_stream(&key).await.expect("open second stream");
+    assert_eq!(storage.available_read_permits(), 0);
+    let c1 = full.next_chunk().await.expect("c1").expect("c1 bytes");
+    assert_eq!(c1.as_ref(), b"first-chunk:");
+    chunk2_gate.notify_one();
+    let c2 = full.next_chunk().await.expect("c2").expect("c2 bytes");
+    assert_eq!(c2.as_ref(), b"second-chunk");
+    assert_eq!(full.next_chunk().await.expect("eof"), None);
+    assert_eq!(storage.available_read_permits(), 1);
+}
+
+#[test]
+fn run_cancel_matrix_verifies_s3_get_stream_cancellation_safety()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use bytes::Bytes;
+    use svrkit_http_client::HttpClientConfig;
+    use svrkit_object_store::{
+        ObjectKey, ObjectStorage as _, S3AddressingStyle, S3Storage, S3StorageConfig,
+        StorageConcurrency,
+    };
+
+    struct YieldingChunksStream {
+        step: u8,
+        yielded: bool,
+    }
+
+    impl futures_core::Stream for YieldingChunksStream {
+        type Item = Result<Bytes, std::io::Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if !self.yielded {
+                self.yielded = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.yielded = false;
+            match self.step {
+                0 => {
+                    self.step = 1;
+                    Poll::Ready(Some(Ok(Bytes::from_static(b"chunk-a:"))))
+                }
+                1 => {
+                    self.step = 2;
+                    Poll::Ready(Some(Ok(Bytes::from_static(b"chunk-b"))))
+                }
+                _ => Poll::Ready(None),
+            }
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let _rt_guard = rt.enter();
+
+    let app = Router::new().route(
+        "/cancel-bucket/items/blob.bin",
+        get(|| async move {
+            YieldOnce::new().await;
+            (
+                StatusCode::OK,
+                [(header::CONTENT_LENGTH, "15")],
+                Body::from_stream(YieldingChunksStream {
+                    step: 0,
+                    yielded: false,
+                }),
+            )
+        }),
+    );
+
+    let http_client = http_client_from_router(HttpClientConfig::default(), app);
+    let mut s3_cfg = S3StorageConfig::new(
+        "https://s3.cancel.internal",
+        "cancel-bucket",
+        "us-east-1",
+        "AKIA_CANCEL",
+        "SECRET_CANCEL",
+    );
+    s3_cfg.addressing_style = S3AddressingStyle::PathStyle;
+    s3_cfg.concurrency = StorageConcurrency::new(1, 1);
+    s3_cfg.clock = EpochClock::fixed(EpochMs::from_secs(1_760_000_000));
+    let storage = S3Storage::with_http_client(s3_cfg, http_client)?;
+    let key = ObjectKey::parse("items/blob.bin")?;
+
+    let report = run_cancel_matrix(
+        32,
+        || {
+            let storage = storage.clone();
+            let key = key.clone();
+            async move {
+                let mut stream = storage.get_stream(&key).await?;
+                let mut out = Vec::new();
+                while let Some(chunk) = stream.next_chunk().await? {
+                    out.extend_from_slice(&chunk);
+                }
+                Ok::<Vec<u8>, svrkit_object_store::StorageError>(out)
+            }
+        },
+        |drop_step| -> Result<(), Box<dyn std::error::Error>> {
+            assert_eq!(
+                storage.available_read_permits(),
+                1,
+                "S3 read permit leaked at drop_step {drop_step}"
+            );
+            Ok(())
+        },
+    )?;
+
+    assert!(report.total_pending_steps >= 3);
+    assert_eq!(report.dropped_steps_tested, report.total_pending_steps + 1);
+    assert_eq!(report.final_output?, b"chunk-a:chunk-b");
+    assert_eq!(storage.available_read_permits(), 1);
+    Ok(())
+}

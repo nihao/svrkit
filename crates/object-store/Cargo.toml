@@ -8,7 +8,7 @@ description = "Pure synchronous SigV4 presigning and orthogonal local-fs / s3 ob
 [package.metadata.svrkit]
 role = "capability"
 pure_default = true
-io_modules = ["handle", "providers", "storage"]
+io_modules = ["handle", "providers/local_fs", "providers/s3/config", "providers/s3/storage", "storage"]
 
 [features]
 default = []

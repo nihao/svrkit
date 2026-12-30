@@ -12,7 +12,7 @@ use svrkit_core::crypto::{hex_lower, hmac_sha256, sha256_hex};
 const MAX_SIGV4_OBJECT_KEY_LEN: usize = 1024;
 
 /// Maximum supported UNIX timestamp for 4-digit UTC year (`9999-12-31T23:59:59Z`).
-pub const MAX_SIGV4_UNIX_SECS: i64 = 253_402_300_799;
+pub(crate) const MAX_SIGV4_UNIX_SECS: i64 = 253_402_300_799;
 
 /// Errors returned during path/key validation or AWS SigV4 signing.
 ///
@@ -23,6 +23,12 @@ pub enum PresignError {
     BadRequest(String),
     #[error("{0}")]
     InvalidConfig(String),
+}
+
+impl From<crate::key::ObjectKeyError> for PresignError {
+    fn from(err: crate::key::ObjectKeyError) -> Self {
+        Self::BadRequest(err.to_string())
+    }
 }
 
 impl From<PresignError> for svrkit_core::ApplicationError {
@@ -435,7 +441,7 @@ pub fn presign_url_unix(
 
 /// Service-parameterized AWS Signature Version 4 (`AWS4-HMAC-SHA256`) query-string presigned
 /// URL generator (for example `"s3"`, `"sts"`, `"bedrock"`).
-pub fn presign_url_unix_for_service(
+pub(crate) fn presign_url_unix_for_service(
     service: &str,
     params: &PresignRequestUnixParams<'_>,
 ) -> Result<PresignedUrl, PresignError> {
@@ -523,7 +529,7 @@ pub fn sign_headers_unix(
 
 /// Service-parameterized AWS Signature Version 4 (`AWS4-HMAC-SHA256`) `Authorization` header
 /// signer (for example `"s3"`, `"sts"`, `"bedrock"`).
-pub fn sign_headers_unix_for_service(
+pub(crate) fn sign_headers_unix_for_service(
     service: &str,
     params: &SignHeadersUnixParams<'_>,
 ) -> Result<SignedRequest, PresignError> {
@@ -855,14 +861,14 @@ fn build_canonical_query_string(params: &[(&str, &str)]) -> String {
 }
 
 /// Parsed HTTP(S) endpoint components validated for SigV4 signing.
-pub struct ParsedEndpoint {
+pub(crate) struct ParsedEndpoint {
     scheme: String,
     host: String,
     base_path: String,
 }
 
 /// Parses and validates an HTTP(S) endpoint URL for SigV4 signing.
-pub fn parse_endpoint_url(url: &str) -> Result<ParsedEndpoint, PresignError> {
+pub(crate) fn parse_endpoint_url(url: &str) -> Result<ParsedEndpoint, PresignError> {
     let trimmed = url.trim();
     let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         ("https", r)
@@ -996,7 +1002,7 @@ fn redact_query_url(url: &str) -> String {
 
 /// Redacts query/invalid components of an endpoint URL for diagnostic logs.
 #[must_use]
-pub fn redact_endpoint_for_debug(url: &str) -> String {
+pub(crate) fn redact_endpoint_for_debug(url: &str) -> String {
     match parse_endpoint_url(url) {
         Ok(parsed) => {
             if parsed.base_path.is_empty() {

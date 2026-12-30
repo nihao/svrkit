@@ -12,9 +12,10 @@ use svrkit_core::runtime::cancel::CancellationToken;
 
 use crate::url::HttpBaseUrl;
 
-#[cfg(test)]
-use super::client::build_hardened_reqwest_client_with_resolver;
-use super::client::{HardenedClientConfig, build_hardened_reqwest_client, classify_reqwest_error};
+use super::client::{
+    HardenedClientConfig, SystemDnsResolver, build_hardened_reqwest_client_with_resolver,
+    classify_reqwest_error,
+};
 use super::config::{
     HttpClientConfig, RequestOptions, TransportError, has_header, is_sensitive_header_name,
 };
@@ -88,6 +89,9 @@ impl RawHttpResponse {
 enum TransportBackend {
     Reqwest {
         client: reqwest::Client,
+        /// Preserved DNS resolver (either [`SystemDnsResolver`] or a custom resolver) so the
+        /// lazily constructed `same_origin_client` enforces the exact same DNS policy/resolver.
+        inner_resolver: Arc<dyn reqwest::dns::Resolve>,
         /// Lazily initialized same-origin-only redirect client used only when `max_redirects > 0`
         /// AND a request carries custom non-standard credential headers (e.g. `x-api-key`) that
         /// `reqwest` does not automatically strip on cross-origin redirects.
@@ -124,6 +128,7 @@ fn hardened_config_from_http_config(
 ) -> HardenedClientConfig {
     let mut cfg = HardenedClientConfig::new();
     cfg.no_proxy = config.no_proxy;
+    cfg.connect_timeout = Some(config.connect_timeout);
     cfg.max_redirects = config.max_redirects;
     cfg.same_origin_redirects_only = same_origin_only;
     cfg.outbound_policy.clone_from(&config.outbound_policy);
@@ -136,15 +141,7 @@ impl HttpClient {
     /// `CryptoProvider`, Mozilla `webpki-roots` trust anchors (+ optional custom root CA PEMs),
     /// post-DNS IP verification against `outbound_policy`, and bounded redirect guards.
     pub fn new(config: HttpClientConfig) -> Result<Self, TransportError> {
-        let client_cfg = hardened_config_from_http_config(&config, false);
-        let client = build_hardened_reqwest_client(&client_cfg)?;
-        Ok(Self {
-            backend: TransportBackend::Reqwest {
-                client,
-                same_origin_client: Arc::new(OnceLock::new()),
-            },
-            config,
-        })
+        Self::with_dns_resolver_arc(config, Arc::new(SystemDnsResolver))
     }
 
     /// Builds a hardened [`HttpClient`] with [`HttpClientConfig::default`] (`no_proxy = true`,
@@ -154,7 +151,28 @@ impl HttpClient {
     }
 
     /// Builds an [`HttpClient`] backed by a custom [`OutboundExchange`] implementation
+    /// (such as `svrkit_testing::http_client_from_router` for zero-port in-memory testing),
+    /// validating `config` before constructing the client.
+    pub fn try_from_exchange<E>(
+        config: HttpClientConfig,
+        exchange: E,
+    ) -> Result<Self, TransportError>
+    where
+        E: OutboundExchange + 'static,
+    {
+        config.validate_strict()?;
+        Ok(Self {
+            backend: TransportBackend::Exchange(Arc::new(exchange)),
+            config,
+        })
+    }
+
+    /// Builds an [`HttpClient`] backed by a custom [`OutboundExchange`] implementation
     /// (such as `svrkit_testing::http_client_from_router` for zero-port in-memory testing).
+    ///
+    /// Invalid configuration values (zero timeouts or zero `max_response_bytes`) are still
+    /// rejected fail-closed at request dispatch time; prefer [`Self::try_from_exchange`] when
+    /// construction-time validation errors can be propagated.
     #[must_use]
     pub fn from_exchange<E>(config: HttpClientConfig, exchange: E) -> Self
     where
@@ -166,6 +184,24 @@ impl HttpClient {
         }
     }
 
+    fn with_dns_resolver_arc(
+        config: HttpClientConfig,
+        inner_resolver: Arc<dyn reqwest::dns::Resolve>,
+    ) -> Result<Self, TransportError> {
+        config.validate_strict()?;
+        let client_cfg = hardened_config_from_http_config(&config, false);
+        let client =
+            build_hardened_reqwest_client_with_resolver(&client_cfg, Arc::clone(&inner_resolver))?;
+        Ok(Self {
+            backend: TransportBackend::Reqwest {
+                client,
+                inner_resolver,
+                same_origin_client: Arc::new(OnceLock::new()),
+            },
+            config,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn with_dns_resolver<R>(
         config: HttpClientConfig,
@@ -174,15 +210,7 @@ impl HttpClient {
     where
         R: reqwest::dns::Resolve + 'static,
     {
-        let client_cfg = hardened_config_from_http_config(&config, false);
-        let client = build_hardened_reqwest_client_with_resolver(&client_cfg, inner_resolver)?;
-        Ok(Self {
-            backend: TransportBackend::Reqwest {
-                client,
-                same_origin_client: Arc::new(OnceLock::new()),
-            },
-            config,
-        })
+        Self::with_dns_resolver_arc(config, Arc::new(inner_resolver))
     }
 
     /// Returns the client's default configuration.
@@ -333,6 +361,20 @@ impl HttpClient {
         .await
     }
 
+    /// Sends an arbitrary HTTP request with optional raw body bytes and returns a truly
+    /// incremental bounded [`StreamResponse`] for any received HTTP status code (including
+    /// non-2xx), allowing callers to inspect status and headers before streaming body chunks or
+    /// reading a bounded error payload.
+    pub async fn send_stream_raw(
+        &self,
+        method: Method,
+        url: &HttpBaseUrl,
+        body: Option<Bytes>,
+        options: &RequestOptions,
+    ) -> Result<StreamResponse, TransportError> {
+        self.dispatch(method, url, body, options, false).await
+    }
+
     /// Sends an arbitrary HTTP request with optional raw body bytes and collects a bounded
     /// [`RawHttpResponse`] (`{ status, headers, body }`) for any received HTTP status code.
     ///
@@ -345,7 +387,7 @@ impl HttpClient {
         body: Option<Bytes>,
         options: &RequestOptions,
     ) -> Result<RawHttpResponse, TransportError> {
-        let stream = self.dispatch(method, url, body, options, false).await?;
+        let stream = self.send_stream_raw(method, url, body, options).await?;
         let (status, headers, body) = stream.into_raw_parts().await?;
         Ok(RawHttpResponse {
             status,
@@ -362,6 +404,7 @@ impl HttpClient {
         options: &RequestOptions,
         fail_on_non_2xx: bool,
     ) -> Result<StreamResponse, TransportError> {
+        self.config.validate_strict()?;
         let cancel = options.cancel.clone();
         if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
             return Err(TransportError::Cancelled);
@@ -470,6 +513,7 @@ impl HttpClient {
         match &self.backend {
             TransportBackend::Reqwest {
                 client,
+                inner_resolver,
                 same_origin_client,
             } => {
                 let effective_client =
@@ -478,7 +522,10 @@ impl HttpClient {
                             existing
                         } else {
                             let cfg = hardened_config_from_http_config(&self.config, true);
-                            let built = build_hardened_reqwest_client(&cfg)?;
+                            let built = build_hardened_reqwest_client_with_resolver(
+                                &cfg,
+                                Arc::clone(inner_resolver),
+                            )?;
                             let _ = same_origin_client.set(built);
                             same_origin_client.get().unwrap_or(client)
                         }

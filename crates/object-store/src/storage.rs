@@ -9,14 +9,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_core::Stream;
-use svrkit_core::crypto::Sha256Hasher;
-#[cfg(feature = "s3")]
-use tokio::sync::OwnedSemaphorePermit;
-use tokio::sync::Semaphore;
 #[cfg(feature = "local-fs")]
-use tokio::sync::mpsc;
+use svrkit_core::classify_io_error_in_phase;
+use svrkit_core::crypto::Sha256Hasher;
+use svrkit_core::{CommitPhase, RetryClass};
+use tokio::sync::Semaphore;
 
-use crate::key::{ObjectKey, Sha256Digest, content_addressed_key_for_digest};
+use crate::key::{ObjectKey, ObjectKeyError, Sha256Digest, content_addressed_key_for_digest};
 use crate::list::{ListCursorError, ListObjectsOptions, ListObjectsPage};
 use crate::range::{ByteRange, RangeError};
 use crate::sigv4::PresignError;
@@ -32,6 +31,7 @@ pub const DEFAULT_MAX_CONCURRENT_READS: usize = 32;
 pub const DEFAULT_MAX_CONCURRENT_WRITES: usize = 16;
 
 /// Default streaming chunk size (`64 KiB`).
+#[cfg(feature = "local-fs")]
 pub(crate) const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Concurrency bulkhead limits for storage providers.
@@ -183,45 +183,12 @@ where
     Box::pin(IterStream(chunks.into_iter()))
 }
 
-#[cfg(feature = "local-fs")]
-pub(crate) struct AbortHandleOnDrop(Option<tokio::task::JoinHandle<()>>);
-
-#[cfg(feature = "local-fs")]
-impl AbortHandleOnDrop {
-    pub(crate) const fn new(handle: tokio::task::JoinHandle<()>) -> Self {
-        Self(Some(handle))
-    }
-}
-
-#[cfg(feature = "local-fs")]
-impl Drop for AbortHandleOnDrop {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
-}
-
-enum ObjectByteStreamInner {
-    #[cfg(feature = "local-fs")]
-    Channel {
-        rx: mpsc::Receiver<Result<Bytes, StorageError>>,
-        _driver: AbortHandleOnDrop,
-    },
-    #[cfg(feature = "s3")]
-    Chunked {
-        data: Bytes,
-        offset: usize,
-        _permit: Option<OwnedSemaphorePermit>,
-    },
-}
-
 /// Bounded, cancel-safe asynchronous object byte stream returned by [`ObjectStorage::get_stream`].
 ///
-/// Holds the underlying backend concurrency permit (RAII) until EOF or drop.
+/// Holds the underlying backend concurrency permit / driver guard (RAII) until EOF or drop.
 pub struct ObjectByteStream {
     meta: ObjectMeta,
-    inner: ObjectByteStreamInner,
+    inner: Option<BoxByteStream<'static>>,
     finished: bool,
 }
 
@@ -235,35 +202,13 @@ impl fmt::Debug for ObjectByteStream {
 }
 
 impl ObjectByteStream {
-    #[cfg(feature = "local-fs")]
-    pub(crate) fn from_channel(
-        meta: ObjectMeta,
-        rx: mpsc::Receiver<Result<Bytes, StorageError>>,
-        driver: tokio::task::JoinHandle<()>,
-    ) -> Self {
+    pub(crate) fn from_stream<S>(meta: ObjectMeta, stream: S) -> Self
+    where
+        S: Stream<Item = Result<Bytes, StorageError>> + Send + 'static,
+    {
         Self {
             meta,
-            inner: ObjectByteStreamInner::Channel {
-                rx,
-                _driver: AbortHandleOnDrop::new(driver),
-            },
-            finished: false,
-        }
-    }
-
-    #[cfg(feature = "s3")]
-    pub(crate) fn from_chunked_bytes(
-        meta: ObjectMeta,
-        data: Bytes,
-        permit: OwnedSemaphorePermit,
-    ) -> Self {
-        Self {
-            meta,
-            inner: ObjectByteStreamInner::Chunked {
-                data,
-                offset: 0,
-                _permit: Some(permit),
-            },
+            inner: Some(Box::pin(stream)),
             finished: false,
         }
     }
@@ -279,40 +224,9 @@ impl ObjectByteStream {
         if self.finished {
             return Ok(None);
         }
-        match &mut self.inner {
-            #[cfg(feature = "local-fs")]
-            ObjectByteStreamInner::Channel { rx, .. } => match rx.recv().await {
-                Some(Ok(chunk)) => Ok(Some(chunk)),
-                Some(Err(err)) => {
-                    self.finished = true;
-                    Err(err)
-                }
-                None => {
-                    self.finished = true;
-                    Ok(None)
-                }
-            },
-            #[cfg(feature = "s3")]
-            ObjectByteStreamInner::Chunked {
-                data,
-                offset,
-                _permit,
-            } => {
-                if *offset >= data.len() {
-                    self.finished = true;
-                    *_permit = None;
-                    return Ok(None);
-                }
-                let end = (*offset).saturating_add(STREAM_CHUNK_BYTES).min(data.len());
-                let slice = data.slice(*offset..end);
-                *offset = end;
-                if *offset >= data.len() {
-                    self.finished = true;
-                    *_permit = None;
-                }
-                Ok(Some(slice))
-            }
-        }
+        std::future::poll_fn(|cx| Pin::new(&mut *self).poll_next(cx))
+            .await
+            .transpose()
     }
 
     /// Drains the stream into [`ObjectData`], computing SHA-256 in a single incremental pass and
@@ -363,42 +277,82 @@ impl Stream for ObjectByteStream {
         if this.finished {
             return Poll::Ready(None);
         }
-        let _ = cx;
-        match &mut this.inner {
-            #[cfg(feature = "local-fs")]
-            ObjectByteStreamInner::Channel { rx, .. } => match rx.poll_recv(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(chunk))),
-                Poll::Ready(Some(Err(err))) => {
-                    this.finished = true;
-                    Poll::Ready(Some(Err(err)))
-                }
-                Poll::Ready(None) => {
-                    this.finished = true;
-                    Poll::Ready(None)
-                }
-            },
-            #[cfg(feature = "s3")]
-            ObjectByteStreamInner::Chunked {
-                data,
-                offset,
-                _permit,
-            } => {
-                if *offset >= data.len() {
-                    this.finished = true;
-                    *_permit = None;
-                    return Poll::Ready(None);
-                }
-                let end = (*offset).saturating_add(STREAM_CHUNK_BYTES).min(data.len());
-                let slice = data.slice(*offset..end);
-                *offset = end;
-                if *offset >= data.len() {
-                    this.finished = true;
-                    *_permit = None;
-                }
-                Poll::Ready(Some(Ok(slice)))
+        let Some(stream) = this.inner.as_mut() else {
+            this.finished = true;
+            return Poll::Ready(None);
+        };
+        match stream.as_mut().poll_next(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(chunk))),
+            Poll::Ready(Some(Err(err))) => {
+                this.finished = true;
+                this.inner = None;
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                this.finished = true;
+                this.inner = None;
+                Poll::Ready(None)
             }
         }
+    }
+}
+
+/// Sanitized transport/I/O error payload carrying exact two-phase [`RetryClass`] classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageFailure {
+    message: String,
+    retry: [RetryClass; 2],
+}
+
+impl StorageFailure {
+    pub(crate) fn new(
+        message: impl Into<String>,
+        before_commit: RetryClass,
+        during_commit: RetryClass,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            retry: [before_commit, during_commit],
+        }
+    }
+
+    #[cfg(feature = "local-fs")]
+    pub(crate) fn transient(message: impl Into<String>) -> Self {
+        Self::new(message, RetryClass::Transient, RetryClass::UnknownOutcome)
+    }
+
+    #[cfg(feature = "local-fs")]
+    pub(crate) fn permanent(message: impl Into<String>) -> Self {
+        Self::new(message, RetryClass::Permanent, RetryClass::Permanent)
+    }
+
+    #[cfg(feature = "local-fs")]
+    pub(crate) fn from_io(context: &str, err: &std::io::Error) -> Self {
+        Self::new(
+            format!("{context}: {}", err.kind()),
+            classify_io_error_in_phase(err, CommitPhase::BeforeCommit),
+            classify_io_error_in_phase(err, CommitPhase::DuringCommit),
+        )
+    }
+
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    #[must_use]
+    pub const fn retry_class(&self, phase: CommitPhase) -> RetryClass {
+        match phase {
+            CommitPhase::BeforeCommit => self.retry[0],
+            CommitPhase::DuringCommit => self.retry[1],
+        }
+    }
+}
+
+impl fmt::Display for StorageFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
     }
 }
 
@@ -410,6 +364,8 @@ impl Stream for ObjectByteStream {
 pub enum StorageError {
     #[error("invalid storage configuration: {0}")]
     InvalidConfig(String),
+    #[error("invalid object key: {0}")]
+    InvalidKey(#[from] ObjectKeyError),
     #[error("invalid object key or signing parameter: {0}")]
     InvalidInput(#[from] PresignError),
     #[error("unsupported storage operation: {0}")]
@@ -446,14 +402,44 @@ pub enum StorageError {
     #[error("storage backend returned HTTP {status}{}", code.as_deref().map_or_else(String::new, |c| format!(" ({c})")))]
     HttpStatus { status: u16, code: Option<String> },
     #[error("storage transport error: {0}")]
-    Transport(String),
+    Transport(StorageFailure),
     #[error("storage I/O error: {0}")]
-    Io(String),
+    Io(StorageFailure),
+}
+
+impl StorageError {
+    #[cfg(feature = "local-fs")]
+    pub(crate) fn io(context: &str, err: &std::io::Error) -> Self {
+        Self::Io(StorageFailure::from_io(context, err))
+    }
+
+    #[cfg(feature = "local-fs")]
+    pub(crate) fn io_permanent(message: impl Into<String>) -> Self {
+        Self::Io(StorageFailure::permanent(message))
+    }
+
+    #[cfg(feature = "local-fs")]
+    pub(crate) fn io_transient(message: impl Into<String>) -> Self {
+        Self::Io(StorageFailure::transient(message))
+    }
+
+    #[cfg(feature = "s3")]
+    pub(crate) fn transport_with_retry(
+        message: impl Into<String>,
+        before_commit: RetryClass,
+        during_commit: RetryClass,
+    ) -> Self {
+        Self::Transport(StorageFailure::new(message, before_commit, during_commit))
+    }
+
+    #[cfg(all(test, feature = "local-fs"))]
+    pub(crate) fn transport_transient(message: impl Into<String>) -> Self {
+        Self::Transport(StorageFailure::transient(message))
+    }
 }
 
 impl svrkit_core::SafeDiagnosticError for StorageError {
-    fn retry_class(&self, phase: svrkit_core::CommitPhase) -> svrkit_core::RetryClass {
-        use svrkit_core::{CommitPhase, RetryClass};
+    fn retry_class(&self, phase: CommitPhase) -> RetryClass {
         match self {
             Self::Timeout { .. } => match phase {
                 CommitPhase::BeforeCommit => RetryClass::Transient,
@@ -464,11 +450,9 @@ impl svrkit_core::SafeDiagnosticError for StorageError {
                 (_, 408 | 429 | 500 | 502 | 503 | 504) => RetryClass::Transient,
                 _ => RetryClass::Permanent,
             },
-            Self::Transport(_) | Self::Io(_) => match phase {
-                CommitPhase::BeforeCommit => RetryClass::Transient,
-                CommitPhase::DuringCommit => RetryClass::UnknownOutcome,
-            },
+            Self::Transport(failure) | Self::Io(failure) => failure.retry_class(phase),
             Self::InvalidConfig(_)
+            | Self::InvalidKey(_)
             | Self::InvalidInput(_)
             | Self::UnsupportedOperation(_)
             | Self::InvalidRange(_)
@@ -496,6 +480,10 @@ impl From<StorageError> for svrkit_core::ApplicationError {
                 "Storage operation is not supported by this backend",
             )
             .with_detail(*detail),
+            StorageError::InvalidKey(_) => {
+                Self::bad_request("INVALID_OBJECT_KEY", "Invalid object key")
+                    .with_diagnostic_source(err)
+            }
             StorageError::InvalidInput(_)
             | StorageError::InvalidRange(_)
             | StorageError::RangeOutOfBounds { .. }

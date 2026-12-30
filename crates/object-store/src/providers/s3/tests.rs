@@ -873,3 +873,138 @@ async fn s3_auto_addressing_outbound_policy_streaming_and_tolerant_listing() {
     assert!(matches!(err, StorageError::Transport(_)));
     assert_eq!(server.state.requests_seen.load(Ordering::Relaxed), before);
 }
+
+#[tokio::test]
+async fn s3_get_stream_is_truly_incremental_and_early_drop_releases_read_permit() {
+    use http::{HeaderMap, Request, StatusCode, header};
+    use svrkit_core::BoxFuture;
+    use svrkit_http_client::{
+        ExchangeResponse, HttpClient, HttpClientConfig, OutboundBodyStream, OutboundExchange,
+        TransportError,
+    };
+    use tokio::sync::{Notify, mpsc};
+
+    struct ChannelStream(mpsc::Receiver<Result<Bytes, TransportError>>);
+    impl OutboundBodyStream for ChannelStream {
+        fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, TransportError>> {
+            Box::pin(async move {
+                match self.0.recv().await {
+                    Some(Ok(bytes)) => Ok(Some(bytes)),
+                    Some(Err(err)) => Err(err),
+                    None => Ok(None),
+                }
+            })
+        }
+    }
+
+    struct MockStreamExchange {
+        gate: Arc<Notify>,
+        closed: Arc<Notify>,
+    }
+
+    impl OutboundExchange for MockStreamExchange {
+        fn exchange(
+            &self,
+            _request: Request<Bytes>,
+        ) -> BoxFuture<'_, Result<ExchangeResponse, TransportError>> {
+            let gate = Arc::clone(&self.gate);
+            let closed = Arc::clone(&self.closed);
+            Box::pin(async move {
+                let (tx, rx) = mpsc::channel(1);
+                tokio::spawn(async move {
+                    if tx
+                        .send(Ok(Bytes::from_static(b"chunk-one:")))
+                        .await
+                        .is_err()
+                    {
+                        closed.notify_one();
+                        return;
+                    }
+                    tokio::select! {
+                        () = gate.notified() => {
+                            let _ = tx.send(Ok(Bytes::from_static(b"chunk-two"))).await;
+                        }
+                        () = tx.closed() => {
+                            closed.notify_one();
+                        }
+                    }
+                });
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_LENGTH, "19".parse().expect("cl"));
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    "application/octet-stream".parse().expect("ct"),
+                );
+                headers.insert(header::ETAG, "\"stream-etag\"".parse().expect("etag"));
+                Ok(ExchangeResponse::streaming(
+                    StatusCode::OK,
+                    headers,
+                    Some(19),
+                    ChannelStream(rx),
+                ))
+            })
+        }
+    }
+
+    let gate = Arc::new(Notify::new());
+    let closed = Arc::new(Notify::new());
+    let http_client = HttpClient::try_from_exchange(
+        HttpClientConfig::default(),
+        MockStreamExchange {
+            gate: Arc::clone(&gate),
+            closed: Arc::clone(&closed),
+        },
+    )
+    .expect("exchange client");
+
+    let mut cfg = S3StorageConfig::new(
+        "https://s3.example.com",
+        MOCK_BUCKET,
+        MOCK_REGION,
+        MOCK_AK,
+        MOCK_SK,
+    );
+    cfg.concurrency = StorageConcurrency::new(1, 1);
+    cfg.clock = EpochClock::fixed(EpochMs::from_secs(1_700_000_000));
+    let storage = S3Storage::with_http_client(cfg, http_client).expect("s3 storage");
+    let key = ObjectKey::parse("blobs/stream.bin").expect("key");
+
+    // 1. First chunk and metadata arrive immediately BEFORE chunk 2 is released.
+    assert_eq!(storage.available_read_permits(), 1);
+    let mut stream = storage.get_stream(&key).await.expect("open stream");
+    assert_eq!(storage.available_read_permits(), 0);
+    assert_eq!(stream.meta().size, 19);
+    assert_eq!(stream.meta().etag.as_deref(), Some("\"stream-etag\""));
+    assert_eq!(
+        stream.meta().content_type.as_deref(),
+        Some("application/octet-stream")
+    );
+    let c1 = tokio::time::timeout(Duration::from_secs(1), stream.next_chunk())
+        .await
+        .expect("chunk 1 must arrive without waiting for chunk 2")
+        .expect("c1 ok")
+        .expect("c1 some");
+    assert_eq!(c1.as_ref(), b"chunk-one:");
+
+    // Now release chunk 2 and drain to EOF; permit must be returned automatically at EOF.
+    gate.notify_one();
+    let c2 = stream.next_chunk().await.expect("c2 ok").expect("c2 some");
+    assert_eq!(c2.as_ref(), b"chunk-two");
+    assert_eq!(stream.next_chunk().await.expect("eof"), None);
+    assert_eq!(storage.available_read_permits(), 1);
+
+    // 2. Dropping ObjectByteStream mid-stream immediately releases read permit & cancels producer.
+    let mut early = storage.get_stream(&key).await.expect("open early stream");
+    assert_eq!(storage.available_read_permits(), 0);
+    let first = early
+        .next_chunk()
+        .await
+        .expect("first ok")
+        .expect("first some");
+    assert_eq!(first.as_ref(), b"chunk-one:");
+    drop(early);
+    assert_eq!(storage.available_read_permits(), 1);
+    tokio::time::timeout(Duration::from_secs(1), closed.notified())
+        .await
+        .expect("dropping ObjectByteStream must close upstream channel");
+}

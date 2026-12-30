@@ -173,6 +173,12 @@ impl StreamResponse {
         self.status
     }
 
+    /// Returns `true` when the HTTP status code is in `200..=299`.
+    #[must_use]
+    pub const fn is_success(&self) -> bool {
+        matches!(self.status, 200..=299)
+    }
+
     /// Returns all response headers as `(name, value)` pairs.
     #[must_use]
     pub fn headers(&self) -> &[(String, String)] {
@@ -287,7 +293,7 @@ impl StreamResponse {
     }
 
     /// Incrementally collects the status, response headers, and bounded raw body bytes.
-    pub(crate) async fn into_raw_parts(
+    pub async fn into_raw_parts(
         mut self,
     ) -> Result<(u16, Vec<(String, String)>, Bytes), TransportError> {
         let status = self.status;
