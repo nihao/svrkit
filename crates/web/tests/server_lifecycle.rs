@@ -1250,6 +1250,83 @@ async fn graceful_two_phase_shutdown_runs_before_drain_drains_inflight_then_lifo
     );
 }
 
+#[tokio::test]
+async fn real_tcp_server_injects_peer_ip_for_client_ip_rate_limiting() {
+    use std::num::NonZeroU32;
+    use svrkit_web::layer::{
+        RateLimitKeyExtractor, RateLimitPolicy, ShardedGcraRateLimiter, TrustedProxyPolicy,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let policy = RateLimitPolicy::try_new(
+        NonZeroU32::new(1).expect("1 rps"),
+        NonZeroU32::new(2).expect("burst 2"),
+    )
+    .expect("rate limit policy");
+    let limiter = ShardedGcraRateLimiter::new(
+        policy,
+        RateLimitKeyExtractor::client_ip(TrustedProxyPolicy::direct()),
+    );
+    let limiter_for_check = limiter.clone();
+
+    let server = Server::new(addr).with_drain_timeout(Duration::from_secs(2));
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_with_shutdown(
+                listener,
+                async move {
+                    let _ = stop_rx.await;
+                },
+                move |ctx| async move {
+                    let mut http_policy = HttpPolicyConfig::default();
+                    http_policy.rate_limiter = Some(limiter);
+                    let router = Router::new()
+                        .route(
+                            "/peer-limited",
+                            get(|peer: svrkit_web::extract::ClientIp| async move {
+                                peer.ip().to_string()
+                            }),
+                        )
+                        .with_http_policy(http_policy);
+                    Ok::<_, String>(ServerParts::from_router(router, ctx.lifecycle))
+                },
+            )
+            .await
+    });
+
+    let (s1, _, b1) = send_raw_http_get(addr, "/peer-limited").await;
+    assert_eq!(s1, 200);
+    assert_eq!(b1, "127.0.0.1");
+
+    let (s2, _, b2) = send_raw_http_get(addr, "/peer-limited").await;
+    assert_eq!(s2, 200);
+    assert_eq!(b2, "127.0.0.1");
+
+    // Third immediate request from the same PeerIp (127.0.0.1) exceeds burst=2 -> 429.
+    let (s3, _, _) = send_raw_http_get(addr, "/peer-limited").await;
+    assert_eq!(s3, 429);
+
+    // Confirm bucket was keyed by actual PeerIp ("127.0.0.1"), not collapsed into "unknown".
+    assert_eq!(limiter_for_check.tracked_keys(), 1);
+    let unknown_req = axum::http::Request::builder()
+        .uri("/peer-limited")
+        .body(())
+        .expect("req");
+    let (unknown_parts, ()) = unknown_req.into_parts();
+    assert!(matches!(
+        limiter_for_check.check_parts(&unknown_parts),
+        svrkit_web::layer::RateLimitDecision::Allowed { .. }
+    ));
+
+    let _ = stop_tx.send(());
+    server_task.await.expect("join").expect("clean shutdown");
+}
+
 #[test]
 fn server_config_serde_and_getters_enforce_safe_bounds() {
     let cfg: ServerConfig = serde_json::from_str(

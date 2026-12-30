@@ -409,6 +409,7 @@ where
                 route = %route,
                 request_id = %ctx.request_id(),
                 correlation_id = %ctx.correlation_id(),
+                enduser.id = tracing::field::Empty,
             )
         });
 

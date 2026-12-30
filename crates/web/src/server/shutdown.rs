@@ -18,6 +18,7 @@ use svrkit_core::runtime::Lifecycle;
 use tokio::task::JoinSet;
 use tower::ServiceExt as _;
 
+use crate::layer::PeerIp;
 use crate::server::config::{
     DEFAULT_HTTP1_HEADER_READ_TIMEOUT, DEFAULT_HTTP1_MAX_BUF_SIZE,
     DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE, DEFAULT_HTTP2_INITIAL_STREAM_WINDOW_SIZE,
@@ -173,6 +174,7 @@ where
                         let io = TokioIo::new(stream);
                         let tower_service = app.clone().map_request(move |mut req: Request<Incoming>| {
                             req.extensions_mut().insert(ConnectInfo(remote_addr));
+                            req.extensions_mut().insert(PeerIp(remote_addr.ip()));
                             req.map(Body::new)
                         });
                         let hyper_service = TowerToHyperService::new(tower_service);

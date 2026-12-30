@@ -301,6 +301,7 @@ fn parse_and_validate_request_uri(
 pub struct OidcHttpClient {
     client: reqwest::Client,
     config: OidcHttpConfig,
+    effective_policy: OutboundUrlPolicy,
 }
 
 impl fmt::Debug for OidcHttpClient {
@@ -324,10 +325,14 @@ impl OidcHttpClient {
         client_cfg.no_proxy = true;
         client_cfg.connect_timeout = Some(config.connect_timeout);
         client_cfg.request_timeout = Some(config.total_timeout);
-        client_cfg.outbound_policy = Some(effective_policy);
+        client_cfg.outbound_policy = Some(effective_policy.clone());
         let client =
             build_hardened_reqwest_client(&client_cfg).map_err(|_| OidcHttpError::TlsConfig)?;
-        Ok(Self { client, config })
+        Ok(Self {
+            client,
+            config,
+            effective_policy,
+        })
     }
 
     /// Builds a bounded OIDC HTTP client with [`OidcHttpConfig::default`].
@@ -342,9 +347,8 @@ impl OidcHttpClient {
 
     /// Executes a bounded raw HTTP request and returns raw status, headers, and bounded body.
     pub async fn send(&self, request: HttpRequest) -> Result<HttpResponse, OidcHttpError> {
-        let url =
-            parse_and_validate_request_uri(request.uri(), self.config.outbound_policy.as_ref())
-                .map_err(|violation| OidcHttpError::Boundary { violation })?;
+        let url = parse_and_validate_request_uri(request.uri(), Some(&self.effective_policy))
+            .map_err(|violation| OidcHttpError::Boundary { violation })?;
 
         let (parts, body) = request.into_parts();
         let response = self
@@ -515,6 +519,25 @@ mod tests {
     async fn enforces_url_boundaries_and_outbound_policy_before_io() {
         let strict = OidcHttpClient::with_defaults().expect("strict");
         let loopback = test_client(OidcHttpConfig::default());
+
+        for ssrf_uri in [
+            "https://127.0.0.1:8443/token",
+            "https://169.254.169.254/latest",
+            "https://[::1]/token",
+        ] {
+            let err = strict
+                .send(req(Method::POST, ssrf_uri, vec![]))
+                .await
+                .expect_err(ssrf_uri);
+            assert_eq!(
+                err,
+                OidcHttpError::Boundary {
+                    violation: V::OutboundPolicyDenied
+                },
+                "default policy must reject private/loopback IP literal `{ssrf_uri}`"
+            );
+            assert_redacted(&err, &["127.0.0.1", "169.254.169.254", "::1"]);
+        }
 
         for (raw, exp) in [
             ("https://idp.example/t#frag", Err(V::FragmentForbidden)),

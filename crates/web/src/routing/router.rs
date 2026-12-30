@@ -253,8 +253,9 @@ where
     #[must_use]
     fn with_auth<A: Authenticator>(self, authenticator: A) -> Self;
 
-    /// Attaches an optional [`Authenticator`] allowing anonymous requests when no `Authorization`
-    /// header is present while still rejecting invalid credentials fail-closed with `401`.
+    /// Attaches an optional [`Authenticator`] allowing anonymous requests when
+    /// [`Authenticator::has_credentials`] returns `false`, while still rejecting invalid
+    /// credentials fail-closed with `401`.
     #[must_use]
     fn with_optional_auth<A: Authenticator>(self, authenticator: A) -> Self;
 }

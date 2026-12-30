@@ -45,6 +45,13 @@ pub trait Authenticator: Send + Sync + 'static {
     /// fail-closed [`ApiError`] (automatically tagged with `Cache-Control: no-store`).
     fn authenticate(&self, parts: &Parts) -> Self::Future;
 
+    /// Returns `true` when `parts` carries credentials matching this authenticator's extraction
+    /// strategy (used by [`AuthLayer::optional`] to distinguish anonymous requests from presented
+    /// credentials that must be verified fail-closed).
+    fn has_credentials(&self, parts: &Parts) -> bool {
+        parts.headers.contains_key(AUTHORIZATION)
+    }
+
     /// Optional subject identifier logged onto the active `http.request` tracing span.
     fn subject_id(_claims: &Self::Claims) -> Option<&str> {
         None
@@ -266,9 +273,9 @@ impl<A: Authenticator> AuthLayer<A> {
         }
     }
 
-    /// Creates an optional authentication layer that allows requests **without** an
-    /// `Authorization` header to pass through as anonymous while still rejecting invalid
-    /// credentials fail-closed with `401` + `Cache-Control: no-store`.
+    /// Creates an optional authentication layer that allows requests for which
+    /// [`Authenticator::has_credentials`] returns `false` to pass through as anonymous while still
+    /// rejecting invalid credentials fail-closed with `401` + `Cache-Control: no-store`.
     #[must_use]
     pub fn optional(authenticator: A) -> Self {
         Self {
@@ -425,13 +432,13 @@ where
         let ready_clone = self.inner.clone();
         let mut ready_inner = std::mem::replace(&mut self.inner, ready_clone);
 
-        if self.optional && !req.headers().contains_key(AUTHORIZATION) {
+        let (parts, body) = req.into_parts();
+        if self.optional && !self.authenticator.has_credentials(&parts) {
             return AuthFuture::Calling {
-                inner_fut: ready_inner.call(req),
+                inner_fut: ready_inner.call(Request::from_parts(parts, body)),
             };
         }
 
-        let (parts, body) = req.into_parts();
         let auth_fut = self.authenticator.authenticate(&parts);
         AuthFuture::Authenticating {
             auth_fut,

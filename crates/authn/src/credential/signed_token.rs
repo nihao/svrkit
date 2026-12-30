@@ -132,7 +132,12 @@ pub enum SignedTokenError {
 
 impl From<SignedTokenError> for svrkit_core::ApplicationError {
     fn from(err: SignedTokenError) -> Self {
-        Self::unauthenticated("UNAUTHENTICATED", "Authentication required").with_source(err)
+        match err {
+            SignedTokenError::Serialize => Self::internal_with_source(err),
+            _ => {
+                Self::unauthenticated("UNAUTHENTICATED", "Authentication required").with_source(err)
+            }
+        }
     }
 }
 
@@ -745,6 +750,22 @@ mod tests {
         assert!(debug.contains("TOK1"));
         assert!(debug.contains("<redacted>"));
         assert!(!debug.contains("synthetic-secret-alpha"));
+
+        // Verify ApplicationError mapping: Serialize -> Internal (500), decode/client errors -> Unauthenticated (401).
+        let ser_err: svrkit_core::ApplicationError = SignedTokenError::Serialize.into();
+        assert_eq!(ser_err.kind(), svrkit_core::ErrorKind::Internal);
+        assert!(ser_err.is_internal());
+
+        for client_err in [
+            SignedTokenError::Expired,
+            SignedTokenError::NotBefore,
+            SignedTokenError::UnknownKeyId,
+            SignedTokenError::InvalidSignature,
+            SignedTokenError::PayloadTooLarge { max_bytes: 160 },
+        ] {
+            let app_err: svrkit_core::ApplicationError = client_err.into();
+            assert_eq!(app_err.kind(), svrkit_core::ErrorKind::Unauthenticated);
+        }
         Ok(())
     }
 }

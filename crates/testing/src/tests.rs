@@ -1375,6 +1375,223 @@ fn run_cancel_matrix_verifies_raii_permits_and_hooks_across_all_suspension_point
     Ok(())
 }
 
+#[test]
+fn run_cancel_matrix_verifies_auth_service_required_and_optional_paths()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Mutex;
+    use svrkit_web::extract::{AuthClaims, Authenticator, OptionalAuthClaims};
+    use svrkit_web::layer::{
+        ConcurrencyBudget, RequestCompletion, RequestContextConfig, RequestContextHook,
+        RequestOutcome,
+    };
+    use tower::ServiceExt as _;
+
+    #[derive(Default)]
+    struct OutcomeHook(Mutex<Vec<RequestOutcome>>);
+    impl RequestContextHook for OutcomeHook {
+        fn on_finish(&self, completion: &RequestCompletion<'_>) {
+            if let Ok(mut guard) = self.0.lock() {
+                guard.push(completion.outcome);
+            }
+        }
+    }
+
+    struct ActiveGuard(Arc<AtomicUsize>);
+    impl ActiveGuard {
+        fn enter(counter: &Arc<AtomicUsize>) -> Self {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Self(Arc::clone(counter))
+        }
+    }
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Clone)]
+    struct CookieYieldAuth {
+        active_auth: Arc<AtomicUsize>,
+    }
+
+    impl Authenticator for CookieYieldAuth {
+        type Claims = String;
+        type Future = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<String, ApiError>> + Send + 'static>,
+        >;
+
+        fn authenticate(&self, parts: &axum::http::request::Parts) -> Self::Future {
+            let cookie = parts
+                .headers
+                .get(axum::http::header::COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let active_auth = Arc::clone(&self.active_auth);
+            Box::pin(async move {
+                let _guard = ActiveGuard::enter(&active_auth);
+                YieldOnce::new().await;
+                if cookie.as_deref() == Some("sid=ok") {
+                    Ok("alice".to_owned())
+                } else {
+                    Err(ApiError::unauthenticated("UNAUTHENTICATED", "Denied"))
+                }
+            })
+        }
+
+        fn has_credentials(&self, parts: &axum::http::request::Parts) -> bool {
+            parts
+                .headers
+                .get(axum::http::header::COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|raw| raw.contains("sid="))
+        }
+    }
+
+    let budget = ConcurrencyBudget::new(1);
+    let hook = Arc::new(OutcomeHook::default());
+    let active_auth = Arc::new(AtomicUsize::new(0));
+    let active_handler = Arc::new(AtomicUsize::new(0));
+
+    let make_optional_app = || {
+        let handler_counter = Arc::clone(&active_handler);
+        Router::new()
+            .route(
+                "/opt",
+                get(move |OptionalAuthClaims(sub): OptionalAuthClaims<String>| {
+                    let handler_counter = Arc::clone(&handler_counter);
+                    async move {
+                        let _guard = ActiveGuard::enter(&handler_counter);
+                        YieldOnce::new().await;
+                        sub.unwrap_or_else(|| "anon".to_owned())
+                    }
+                }),
+            )
+            .with_optional_auth(CookieYieldAuth {
+                active_auth: Arc::clone(&active_auth),
+            })
+            .with_concurrency_budget(budget.clone(), None)
+            .with_request_context({
+                let mut ctx = RequestContextConfig::new();
+                ctx.http_trace = false;
+                ctx.hook = Some(Arc::clone(&hook) as Arc<dyn RequestContextHook>);
+                ctx
+            })
+    };
+
+    // 1. Optional auth with cookie present yields during authenticate() AND handler().
+    let report_authed = run_cancel_matrix(
+        16,
+        || {
+            if let Ok(mut g) = hook.0.lock() {
+                g.clear();
+            }
+            let req = Request::builder()
+                .uri("/opt")
+                .header(axum::http::header::COOKIE, "sid=ok")
+                .body(Body::empty());
+            async move {
+                let req = req.map_err(|e| e.to_string())?;
+                let resp = make_optional_app()
+                    .oneshot(req)
+                    .await
+                    .unwrap_or_else(|e| match e {});
+                Ok::<_, String>(resp.status())
+            }
+        },
+        |drop_step| -> Result<(), Box<dyn std::error::Error>> {
+            assert_eq!(
+                budget.available_permits(),
+                1,
+                "permit leaked at {drop_step}"
+            );
+            assert_eq!(active_auth.load(Ordering::SeqCst), 0);
+            assert_eq!(active_handler.load(Ordering::SeqCst), 0);
+            Ok(())
+        },
+    )?;
+    assert!(report_authed.total_pending_steps >= 2);
+    assert_eq!(report_authed.final_output, Ok(StatusCode::OK));
+
+    // 2. Optional auth without credentials bypasses authenticate() cleanly and stays cancel-safe.
+    let report_anon = run_cancel_matrix(
+        16,
+        || {
+            let req = Request::builder().uri("/opt").body(Body::empty());
+            async move {
+                let req = req.map_err(|e| e.to_string())?;
+                let resp = make_optional_app()
+                    .oneshot(req)
+                    .await
+                    .unwrap_or_else(|e| match e {});
+                Ok::<_, String>(resp.status())
+            }
+        },
+        |drop_step| -> Result<(), Box<dyn std::error::Error>> {
+            assert_eq!(
+                budget.available_permits(),
+                1,
+                "permit leaked at {drop_step}"
+            );
+            assert_eq!(active_auth.load(Ordering::SeqCst), 0);
+            assert_eq!(active_handler.load(Ordering::SeqCst), 0);
+            Ok(())
+        },
+    )?;
+    assert!(report_anon.total_pending_steps >= 1);
+    assert_eq!(report_anon.final_output, Ok(StatusCode::OK));
+
+    // 3. Required auth path cancel-safety across authenticate() and handler().
+    let make_req_app = || {
+        let handler_counter = Arc::clone(&active_handler);
+        Router::new()
+            .route(
+                "/req",
+                get(move |AuthClaims(sub): AuthClaims<String>| {
+                    let handler_counter = Arc::clone(&handler_counter);
+                    async move {
+                        let _guard = ActiveGuard::enter(&handler_counter);
+                        YieldOnce::new().await;
+                        sub
+                    }
+                }),
+            )
+            .with_auth(CookieYieldAuth {
+                active_auth: Arc::clone(&active_auth),
+            })
+            .with_concurrency_budget(budget.clone(), None)
+    };
+    let report_req = run_cancel_matrix(
+        16,
+        || {
+            let req = Request::builder()
+                .uri("/req")
+                .header(axum::http::header::COOKIE, "sid=ok")
+                .body(Body::empty());
+            async move {
+                let req = req.map_err(|e| e.to_string())?;
+                let resp = make_req_app()
+                    .oneshot(req)
+                    .await
+                    .unwrap_or_else(|e| match e {});
+                Ok::<_, String>(resp.status())
+            }
+        },
+        |drop_step| -> Result<(), Box<dyn std::error::Error>> {
+            assert_eq!(
+                budget.available_permits(),
+                1,
+                "permit leaked at {drop_step}"
+            );
+            assert_eq!(active_auth.load(Ordering::SeqCst), 0);
+            assert_eq!(active_handler.load(Ordering::SeqCst), 0);
+            Ok(())
+        },
+    )?;
+    assert!(report_req.total_pending_steps >= 2);
+    assert_eq!(report_req.final_output, Ok(StatusCode::OK));
+    Ok(())
+}
+
 #[tokio::test]
 #[should_panic(expected = "expected ProblemDetails code")]
 async fn assert_problem_panics_with_helpful_message_on_code_mismatch() {

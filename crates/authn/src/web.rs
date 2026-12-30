@@ -15,7 +15,7 @@ use std::sync::Arc;
 use axum::extract::FromRequestParts;
 use http::HeaderMap;
 use http::request::Parts;
-use svrkit_core::config::{ConfigIssues, ValidateConfig};
+use svrkit_core::config::{ConfigIssues, ConfigValidationError, ValidateConfig};
 use svrkit_core::runtime::EpochClock;
 use svrkit_core::{ApplicationError, BoxFuture, Clock as _, EpochMs, EpochSecs, PrincipalKind};
 use svrkit_web::extract::{AuthClaims, Authenticator};
@@ -188,6 +188,50 @@ fn apply_problem_policy(mut err: ApiError, policy: Option<&ProblemPolicy>) -> Ap
         err = err.with_policy(pp.clone());
     }
     err.with_no_store()
+}
+
+fn has_cookie_named(headers: &HeaderMap, cookie_name: &str) -> bool {
+    if cookie_name.trim().is_empty() {
+        return false;
+    }
+    for value in headers.get_all(http::header::COOKIE) {
+        let Ok(raw) = value.to_str() else {
+            return true;
+        };
+        for pair in raw.split(';') {
+            let trimmed = pair.trim();
+            let Some((name, _)) = trimmed.split_once('=') else {
+                continue;
+            };
+            if name.trim() == cookie_name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_credentials_for_strategy(headers: &HeaderMap, strategy: &TokenExtractionStrategy) -> bool {
+    match strategy {
+        TokenExtractionStrategy::BearerOnly => headers.contains_key(http::header::AUTHORIZATION),
+        TokenExtractionStrategy::CookieOnly { cookie_name } => {
+            has_cookie_named(headers, cookie_name)
+        }
+        TokenExtractionStrategy::BearerOrCookie { cookie_name } => {
+            headers.contains_key(http::header::AUTHORIZATION)
+                || has_cookie_named(headers, cookie_name)
+        }
+    }
+}
+
+fn missing_expected_binding_error(pp: Option<&ProblemPolicy>) -> ApiError {
+    apply_problem_policy(
+        ApiError::from(
+            ApplicationError::internal("AUTH_CONFIG_ERROR", "Internal Server Error")
+                .with_detail("authn.expected_binding (issuer, audience) must be configured"),
+        ),
+        pp,
+    )
 }
 
 fn extract_cookie_token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
@@ -425,20 +469,24 @@ impl SignedTokenAuthenticator {
         Self { codec, config }
     }
 
+    /// Validates `config` via [`ValidateConfig::validate_all`] and creates a
+    /// [`SignedTokenAuthenticator`].
+    pub fn try_new(
+        codec: SignedTokenCodec,
+        config: AuthnConfig,
+    ) -> Result<Self, ConfigValidationError> {
+        config.validate_all()?;
+        Ok(Self { codec, config })
+    }
+
     fn verify_sync(&self, headers: &HeaderMap) -> Result<VerifiedIdentity, ApiError> {
         let pp = self.config.problem_policy.as_ref();
+        let Some(expected_binding) = self.config.expected_binding.as_ref() else {
+            return Err(missing_expected_binding_error(pp));
+        };
         let Some(raw_token) = extract_token(headers, &self.config.strategy) else {
             return Err(apply_problem_policy(
                 ApiError::unauthenticated("UNAUTHENTICATED", "Authentication required"),
-                pp,
-            ));
-        };
-        let Some(expected_binding) = self.config.expected_binding.as_ref() else {
-            return Err(apply_problem_policy(
-                identity_reject_to_api_error(
-                    IdentityRejectReason::InvalidBinding,
-                    self.config.error_policy,
-                ),
                 pp,
             ));
         };
@@ -453,6 +501,17 @@ impl SignedTokenAuthenticator {
                     ),
                     pp,
                 ));
+            }
+            Err(SignedTokenError::NotBefore) => {
+                let err = if self.config.error_policy.conceals_auth_details() {
+                    ApiError::unauthenticated("UNAUTHENTICATED", "Authentication required")
+                } else {
+                    ApiError::unauthenticated(
+                        "TOKEN_NOT_YET_VALID",
+                        "signed token is not yet valid",
+                    )
+                };
+                return Err(apply_problem_policy(err, pp));
             }
             Err(_) => {
                 return Err(apply_problem_policy(
@@ -507,6 +566,10 @@ impl Authenticator for SignedTokenAuthenticator {
         ready(self.verify_sync(&parts.headers))
     }
 
+    fn has_credentials(&self, parts: &Parts) -> bool {
+        has_credentials_for_strategy(&parts.headers, &self.config.strategy)
+    }
+
     fn subject_id(claims: &Self::Claims) -> Option<&str> {
         Some(claims.principal().id().as_str())
     }
@@ -536,6 +599,13 @@ impl<L: OpaqueSessionLoader> OpaqueSessionAuthenticator<L> {
             config,
         }
     }
+
+    /// Validates `config` via [`ValidateConfig::validate_all`] and creates an
+    /// [`OpaqueSessionAuthenticator`].
+    pub fn try_new(loader: L, config: AuthnConfig) -> Result<Self, ConfigValidationError> {
+        config.validate_all()?;
+        Ok(Self::new(loader, config))
+    }
 }
 
 impl<L: OpaqueSessionLoader> Authenticator for OpaqueSessionAuthenticator<L> {
@@ -543,10 +613,14 @@ impl<L: OpaqueSessionLoader> Authenticator for OpaqueSessionAuthenticator<L> {
     type Future = BoxFuture<'static, Result<VerifiedIdentity, ApiError>>;
 
     fn authenticate(&self, parts: &Parts) -> Self::Future {
+        let pp = self.config.problem_policy.as_ref();
+        if self.config.expected_binding.is_none() {
+            return Box::pin(ready(Err(missing_expected_binding_error(pp))));
+        }
         let Some(raw_token) = extract_token(&parts.headers, &self.config.strategy) else {
             let err = apply_problem_policy(
                 ApiError::unauthenticated("UNAUTHENTICATED", "Authentication required"),
-                self.config.problem_policy.as_ref(),
+                pp,
             );
             return Box::pin(ready(Err(err)));
         };
@@ -557,13 +631,7 @@ impl<L: OpaqueSessionLoader> Authenticator for OpaqueSessionAuthenticator<L> {
         Box::pin(async move {
             let pp = config.problem_policy.as_ref();
             let Some(expected_binding) = config.expected_binding.as_ref() else {
-                return Err(apply_problem_policy(
-                    identity_reject_to_api_error(
-                        IdentityRejectReason::InvalidBinding,
-                        config.error_policy,
-                    ),
-                    pp,
-                ));
+                return Err(missing_expected_binding_error(pp));
             };
             let now = config.clock.now_ms();
             match loader.load_access_session(digest).await {
@@ -596,6 +664,10 @@ impl<L: OpaqueSessionLoader> Authenticator for OpaqueSessionAuthenticator<L> {
                 )),
             }
         })
+    }
+
+    fn has_credentials(&self, parts: &Parts) -> bool {
+        has_credentials_for_strategy(&parts.headers, &self.config.strategy)
     }
 
     fn subject_id(claims: &Self::Claims) -> Option<&str> {
@@ -652,14 +724,41 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use axum::Router;
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode, header};
+    use axum::body::{Body, to_bytes};
+    use axum::http::{HeaderValue, Request, StatusCode, header};
     use axum::routing::get;
+    use serde_json::Value;
+    use svrkit_web::extract::OptionalAuthClaims;
     use svrkit_web::{HttpPolicyConfig, RouterPolicyExt as _};
     use tower::ServiceExt as _;
 
     use super::*;
+
+    fn test_http_policy() -> HttpPolicyConfig {
+        let mut hp = HttpPolicyConfig::default();
+        if let Some(ctx) = hp.request_context.as_mut() {
+            ctx.http_trace = false;
+        }
+        hp
+    }
+
+    #[derive(Clone)]
+    struct MapSessionLoader {
+        sessions: Arc<HashMap<String, OwnedIdentityFact>>,
+    }
+
+    impl OpaqueSessionLoader for MapSessionLoader {
+        fn load_access_session(
+            &self,
+            access_token_hash: String,
+        ) -> BoxFuture<'static, Result<Option<OwnedIdentityFact>, AuthLookupError>> {
+            let hit = self.sessions.get(&access_token_hash).cloned();
+            Box::pin(ready(Ok(hit)))
+        }
+    }
 
     #[tokio::test]
     async fn signed_token_authenticator_integrates_directly_with_router_with_auth()
@@ -672,7 +771,7 @@ mod tests {
         )?);
         cfg.clock = EpochClock::fixed(now);
 
-        let auth = SignedTokenAuthenticator::new(codec.clone(), cfg);
+        let auth = SignedTokenAuthenticator::try_new(codec.clone(), cfg)?;
         let app = Router::new()
             .route(
                 "/whoami",
@@ -683,13 +782,7 @@ mod tests {
                 ),
             )
             .with_auth(auth)
-            .with_http_policy({
-                let mut hp = HttpPolicyConfig::default();
-                if let Some(ctx) = hp.request_context.as_mut() {
-                    ctx.http_trace = false;
-                }
-                hp
-            });
+            .with_http_policy(test_http_policy());
 
         let unauth = app
             .clone()
@@ -715,6 +808,329 @@ mod tests {
             )
             .await?;
         assert_eq!(ok.status(), StatusCode::OK);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn optional_auth_supports_cookie_only_and_bearer_or_cookie_for_signed_and_opaque()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = EpochMs::from_millis(1_760_000_000_000);
+        let binding = OwnedIdentityBinding::try_new("https://idp.test", "https://api.test")?;
+        let codec = SignedTokenCodec::try_new("K1", b"authn-cookie-signing-key-32byte!".to_vec())?;
+        let valid_signed = codec.encode(&SignedTokenClaims::new(
+            "cookie-user",
+            "sess-cookie-1",
+            PrincipalKind::User,
+            "https://idp.test",
+            "https://api.test",
+            now,
+            EpochSecs::from_secs(now.to_secs().as_secs() + 600),
+        ))?;
+        let expired_signed = codec.encode(&SignedTokenClaims::new(
+            "cookie-user",
+            "sess-cookie-2",
+            PrincipalKind::User,
+            "https://idp.test",
+            "https://api.test",
+            EpochMs::from_millis(now.as_millis() - 120_000),
+            EpochSecs::from_secs(now.to_secs().as_secs() - 60),
+        ))?;
+
+        for strategy in [
+            TokenExtractionStrategy::cookie_only("sid"),
+            TokenExtractionStrategy::bearer_or_cookie("sid"),
+        ] {
+            let mut cfg = AuthnConfig::new(binding.clone());
+            cfg.clock = EpochClock::fixed(now);
+            cfg.strategy = strategy.clone();
+            let auth = SignedTokenAuthenticator::try_new(codec.clone(), cfg)?;
+
+            let app = Router::new()
+                .route(
+                    "/feed",
+                    get(
+                        |OptionalAuthClaims(id): OptionalAuthClaims<VerifiedIdentity>| async move {
+                            id.map_or_else(
+                                || "anon".to_owned(),
+                                |v| v.principal().id().as_str().to_owned(),
+                            )
+                        },
+                    ),
+                )
+                .with_optional_auth(auth)
+                .with_http_policy(test_http_policy());
+
+            // 1. No credentials (and unrelated cookie) -> 200 anonymous.
+            let anon = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/feed")
+                        .header(header::COOKIE, "theme=dark")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(anon.status(), StatusCode::OK);
+            assert_eq!(&to_bytes(anon.into_body(), 1024).await?[..], b"anon");
+
+            // 2. Valid target cookie -> 200 authenticated identity.
+            let authed = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/feed")
+                        .header(header::COOKIE, format!("theme=dark; sid={valid_signed}"))
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(authed.status(), StatusCode::OK);
+            assert_eq!(
+                &to_bytes(authed.into_body(), 1024).await?[..],
+                b"cookie-user"
+            );
+
+            // 3. Invalid, empty, or expired target cookie -> 401 + Cache-Control: no-store.
+            for bad_cookie in [
+                "sid=tampered-garbage".to_owned(),
+                "sid=".to_owned(),
+                format!("sid={expired_signed}"),
+            ] {
+                let bad = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/feed")
+                            .header(header::COOKIE, bad_cookie)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(
+                    bad.headers().get(header::CACHE_CONTROL),
+                    Some(&HeaderValue::from_static("no-store"))
+                );
+            }
+
+            // 4. For BearerOrCookie, valid Bearer also authenticates and invalid Bearer fails closed.
+            if matches!(strategy, TokenExtractionStrategy::BearerOrCookie { .. }) {
+                let bearer_ok = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/feed")
+                            .header(header::AUTHORIZATION, format!("Bearer {valid_signed}"))
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(bearer_ok.status(), StatusCode::OK);
+                assert_eq!(
+                    &to_bytes(bearer_ok.into_body(), 1024).await?[..],
+                    b"cookie-user"
+                );
+
+                let bearer_bad = app
+                    .oneshot(
+                        Request::builder()
+                            .uri("/feed")
+                            .header(header::AUTHORIZATION, "Bearer invalid")
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(bearer_bad.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(
+                    bearer_bad.headers().get(header::CACHE_CONTROL),
+                    Some(&HeaderValue::from_static("no-store"))
+                );
+            }
+        }
+
+        // Verify OpaqueSessionAuthenticator with CookieOnly under optional auth.
+        let raw_opaque = "opaque-session-secret-token-123";
+        let session = AccessSessionRecord::try_new(
+            "osess-1",
+            "opaque-user",
+            now,
+            EpochMs::from_millis(now.as_millis() + 60_000),
+        )?;
+        let fact = OwnedIdentityFact::new(
+            Some(session),
+            binding.clone(),
+            PrincipalKind::User,
+            PrincipalSource::OpaqueSession,
+        );
+        let mut map = HashMap::new();
+        map.insert(hash_opaque_token(raw_opaque), fact);
+        let loader = MapSessionLoader {
+            sessions: Arc::new(map),
+        };
+        let mut opaque_cfg = AuthnConfig::new(binding);
+        opaque_cfg.clock = EpochClock::fixed(now);
+        opaque_cfg.strategy = TokenExtractionStrategy::cookie_only("osid");
+        let opaque_auth = OpaqueSessionAuthenticator::try_new(loader, opaque_cfg)?;
+
+        let opaque_app = Router::new()
+            .route(
+                "/feed",
+                get(
+                    |OptionalAuthClaims(id): OptionalAuthClaims<VerifiedIdentity>| async move {
+                        id.map_or_else(
+                            || "anon".to_owned(),
+                            |v| v.principal().id().as_str().to_owned(),
+                        )
+                    },
+                ),
+            )
+            .with_optional_auth(opaque_auth)
+            .with_http_policy(test_http_policy());
+
+        let anon = opaque_app
+            .clone()
+            .oneshot(Request::builder().uri("/feed").body(Body::empty())?)
+            .await?;
+        assert_eq!(anon.status(), StatusCode::OK);
+        assert_eq!(&to_bytes(anon.into_body(), 1024).await?[..], b"anon");
+
+        let ok = opaque_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/feed")
+                    .header(header::COOKIE, format!("osid={raw_opaque}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(&to_bytes(ok.into_body(), 1024).await?[..], b"opaque-user");
+
+        let bad = opaque_app
+            .oneshot(
+                Request::builder()
+                    .uri("/feed")
+                    .header(header::COOKIE, "osid=unknown-token")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            bad.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn not_before_detailed_policy_try_new_validation_and_missing_binding_500()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = EpochMs::from_millis(1_760_000_000_000);
+        let binding = OwnedIdentityBinding::try_new("https://idp.test", "https://api.test")?;
+        let codec = SignedTokenCodec::try_new("K1", b"authn-nbf-signing-key-32-bytes!!".to_vec())?;
+
+        // 1. try_new rejects missing expected_binding and blank cookie_name.
+        let missing_binding_cfg = AuthnConfig::default();
+        assert!(SignedTokenAuthenticator::try_new(codec.clone(), missing_binding_cfg).is_err());
+
+        let mut blank_cookie_cfg = AuthnConfig::new(binding.clone());
+        blank_cookie_cfg.strategy = TokenExtractionStrategy::cookie_only("   ");
+        assert!(
+            SignedTokenAuthenticator::try_new(codec.clone(), blank_cookie_cfg.clone()).is_err()
+        );
+
+        let empty_loader = MapSessionLoader {
+            sessions: Arc::new(HashMap::new()),
+        };
+        assert!(
+            OpaqueSessionAuthenticator::try_new(empty_loader.clone(), blank_cookie_cfg).is_err()
+        );
+        assert!(
+            OpaqueSessionAuthenticator::try_new(empty_loader.clone(), AuthnConfig::default())
+                .is_err()
+        );
+
+        // 2. SignedTokenError::NotBefore returns detailed TOKEN_NOT_YET_VALID under detailed policy,
+        //    and generic UNAUTHENTICATED under concealed policy.
+        let future_token = codec.encode(
+            &SignedTokenClaims::new(
+                "user-nbf",
+                "sess-nbf",
+                PrincipalKind::User,
+                "https://idp.test",
+                "https://api.test",
+                now,
+                EpochSecs::from_secs(now.to_secs().as_secs() + 600),
+            )
+            .with_not_before(EpochSecs::from_secs(now.to_secs().as_secs() + 120)),
+        )?;
+
+        for (policy, expected_code) in [
+            (AuthnErrorPolicy::detailed(), "TOKEN_NOT_YET_VALID"),
+            (AuthnErrorPolicy::concealed(), "UNAUTHENTICATED"),
+        ] {
+            let mut cfg = AuthnConfig::new(binding.clone());
+            cfg.clock = EpochClock::fixed(now);
+            cfg.error_policy = policy;
+            let auth = SignedTokenAuthenticator::try_new(codec.clone(), cfg)?;
+            let app = Router::new()
+                .route("/me", get(|| async { "ok" }))
+                .with_auth(auth)
+                .with_http_policy(test_http_policy());
+
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/me")
+                        .header(header::AUTHORIZATION, format!("Bearer {future_token}"))
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                resp.headers().get(header::CACHE_CONTROL),
+                Some(&HeaderValue::from_static("no-store"))
+            );
+            let bytes = to_bytes(resp.into_body(), 4096).await?;
+            let json: Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(
+                json.get("code").and_then(Value::as_str),
+                Some(expected_code)
+            );
+        }
+
+        // 3. Unconfigured expected_binding (constructed via legacy `new`) fails closed with 500,
+        //    never masquerading as a client 401 InvalidBinding.
+        let signed_misconfigured = Router::new()
+            .route("/me", get(|| async { "ok" }))
+            .with_auth(SignedTokenAuthenticator::new(
+                codec.clone(),
+                AuthnConfig::default(),
+            ))
+            .with_http_policy(test_http_policy());
+        let signed_500 = signed_misconfigured
+            .oneshot(
+                Request::builder()
+                    .uri("/me")
+                    .header(header::AUTHORIZATION, format!("Bearer {future_token}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(signed_500.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let opaque_misconfigured = Router::new()
+            .route("/me", get(|| async { "ok" }))
+            .with_auth(OpaqueSessionAuthenticator::new(
+                empty_loader,
+                AuthnConfig::default(),
+            ))
+            .with_http_policy(test_http_policy());
+        let opaque_500 = opaque_misconfigured
+            .oneshot(
+                Request::builder()
+                    .uri("/me")
+                    .header(header::AUTHORIZATION, "Bearer any-token")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(opaque_500.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
         Ok(())
     }
 }
