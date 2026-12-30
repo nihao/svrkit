@@ -61,11 +61,7 @@ impl<E: PgTxEnv + ?Sized> PgLedgerRepo<'_, E> {
     pub async fn record(&mut self, amount_cents: i64) -> Result<String, ApplicationError> {
         let now = self.env.clock().now_ms();
         let id = self.env.id_generator().next_uuid_v7(now).to_string();
-        let table = self
-            .env
-            .default_schema()
-            .qualify_table("ledger_entries")
-            .map_err(PgError::from)?;
+        let table = self.env.default_schema().qualify_table("ledger_entries")?;
         let sql = format!(
             "INSERT INTO {table} (entry_id, amount_cents, created_at_ms) VALUES ($1, $2, $3)"
         );
@@ -88,11 +84,12 @@ impl<E: PgTxEnv + ?Sized> PgLedgerRepo<'_, E> {
 ```rust,ignore
 let exec = svrkit_db::pg::idempotent_write_tx(&pool, &tx_req, async move |tx| {
     let entry_id = tx.ledger().record(10_000).await?;
-    tx.outbox().enqueue(&outbox_spec).await?;
+    tx.outbox().enqueue_typed(&ledger_event).await?;
     tx.audit().append(&audit_draft).await?;
     Ok::<_, ApplicationError>(IdempotencyReceipt::with_code(201, entry_id))
 })
 .await?;
+Reply::from_idempotent_receipt(exec, mismatch_policy)
 ```
 
 若发生 PostgreSQL `40001` 序列化冲突或 `40P01` 死锁，`PgError` 转换为 `ApplicationError` 时会通过重试快照保留 `RetryClass::Transient`，`idempotent_write_tx` 自动回滚并安全重试；若故障发生在 `COMMIT` 阶段，则保留 `RetryClass::UnknownOutcome`，阻断盲目重试以防止双写。
@@ -172,11 +169,17 @@ impl Authenticator for ApiKeyAuth {
         })
     }
 
+    fn has_credentials(&self, parts: &Parts) -> bool {
+        parts.headers.contains_key("x-api-key")
+    }
+
     fn subject_id(claims: &Self::Claims) -> Option<&str> {
         Some(&claims.client_id)
     }
 }
 ```
+
+重写 `has_credentials` 可让 `RouterPolicyExt::with_optional_auth` 精准识别非 `Authorization` 凭据头（如自定义 `x-api-key` 或 `Cookie`），在无凭据时放行匿名流量、在携带无效凭据时故障关闭返回 `401`。
 
 ---
 
@@ -190,6 +193,7 @@ use svrkit_http_client::{HttpClient, HttpClientConfig, OutboundUrlPolicy};
 
 pub fn build_partner_http_client() -> Result<HttpClient, svrkit_http_client::TransportError> {
     let mut cfg = HttpClientConfig::default();
+    cfg.connect_timeout = Duration::from_secs(3);
     cfg.first_byte_timeout = Duration::from_secs(5);
     cfg.total_wall_timeout = Duration::from_secs(15);
     cfg.outbound_policy = Some(OutboundUrlPolicy::new().allow_host("api.partner.example"));
@@ -197,4 +201,4 @@ pub fn build_partner_http_client() -> Result<HttpClient, svrkit_http_client::Tra
 }
 ```
 
-对需要 `access_token` 续期的外部厂商，组合 `svrkit_http_client::SingleflightTokenCache` 实现毫秒级防惊群单飞刷新。
+对大对象或增量流式响应（包括保留非 `2xx` 响应体交由协议层解析），调用 `HttpClient::send_stream_raw`；对需要 `access_token` 续期的外部厂商，组合 `svrkit_http_client::SingleflightTokenCache` 实现毫秒级防惊群单飞刷新。

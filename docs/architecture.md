@@ -15,7 +15,7 @@
 | **`core`** | 只能依赖 `core`；默认空特性零 Tokio、零网络 I/O、零 `getrandom`、零 HTTP/SQL 协议符号 | `svrkit-core`（`crates/core`） |
 | **`capability`** | 可依赖 `core` 及其他 `capability`（无环）；严禁依赖 `testing`/`example`/`tooling`；`svrkit-db` 严禁依赖任何 HTTP/Axum/Web 包 | 核心：`svrkit-web`、`svrkit-db`、`svrkit-authn`、`svrkit-http-client`；边缘：`svrkit-openapi`、`svrkit-object-store` |
 | **`testing`** | `publish = false`；严禁依赖 `example`/`tooling` | `svrkit-testing`（`crates/testing`） |
-| **`example`** | `publish = false`；标准服务只引入 `<= 5` 个 `svrkit-*` 依赖（当前基准均为 4 个） | `pg-service`、`sqlite-service` |
+| **`example`** | `publish = false`；标准服务只引入 `<= 5` 个 `svrkit-*` 依赖（当前两个基准示例均为 5 个，含 `svrkit-openapi`） | `pg-service`、`sqlite-service` |
 | **`tooling`** | `publish = false`；无工作区库依赖 | `xtask` |
 
 ### 1.1 `0.9.0` 直接依赖 DAG
@@ -23,14 +23,14 @@
 约定：**`A → B`** 表示 crate `A` 在 `[dependencies]`（normal 生产依赖）中直接依赖工作区 crate `B`；`(opt: <feature>)` 表示按 Feature 按需启用。
 
 ```text
-svrkit-core         (crates/core)         无工作区依赖；默认零 Tokio 纯核（crypto/ID/Clock/Principal/Secret/ApplicationError+重试快照/CanonicalJson/幂等与迁移纯契约/只读配置校验）；opt: dotenv, toml, rt, telemetry, utoipa, schemars
-svrkit-web          (crates/web)          → svrkit-core[rt,telemetry]；包内严格单向 DAG：protocol -> layer -> extract/response/routing -> server；零 task_local!、零 Box::pin；opt: utoipa, schemars
-svrkit-db           (crates/db)           → svrkit-core[rt]；单包多后端（无运行时抹平）：shared/{idempotency,outbox} + pg/(opt: postgres) + sqlite/(opt: sqlite)；每后端单一领域错误
-svrkit-authn        (crates/authn)        → svrkit-core, svrkit-web(opt: web)；默认零 Tokio（SignedTokenCodec/Principal 纯核）；opt: identity (RFC 7519/8707 + RFC 9700 Session), password (Argon2id), runtime (PasswordService), web (SignedTokenAuthenticator / OpaqueSessionAuthenticator)
-svrkit-http-client  (crates/http-client)  → svrkit-core[rt]；防 DNS-Rebinding + 逐跳重定向守卫 HttpClient、HttpBaseUrl、OutboundUrlPolicy、status retry、SingleflightTokenCache；opt: oidc
-svrkit-testing      (crates/testing)      → svrkit-core[rt], svrkit-web, svrkit-http-client, svrkit-db(opt: sqlite)；零端口内存 TestContext/TestClient、http_client_from_router、run_cancel_matrix
-svrkit-openapi      (crates/openapi)      → svrkit-core；边缘包：OpenAPI 3.1 AST 审计、安全闭合校验、Canonical JSON、离线 Scalar；opt: fs, axum, scalar, utoipa, schemars
-svrkit-object-store (crates/object-store) → svrkit-core, svrkit-http-client(opt: s3)；边缘包：默认零 Tokio SigV4/ByteRange，正交 local-fs / s3
+svrkit-core         (crates/core)         无工作区依赖；默认零 Tokio 纯核（crypto+Sha256Hasher/ID/Clock+civil_date/Principal/Secret/ApplicationError+重试快照/CanonicalJson/幂等与迁移纯契约/只读配置校验）；opt: dotenv, toml, rt (含 BlockingError SafeDiagnosticError / OsIdGenerator::try_new), telemetry, utoipa, schemars
+svrkit-web          (crates/web)          → svrkit-core[rt,telemetry]；包内严格单向 DAG：protocol -> layer -> response -> extract -> routing -> server（零 middleware::from_fn、零 task_local!、零 Box::pin）；opt: utoipa, schemars
+svrkit-db           (crates/db)           → svrkit-core[rt]；单包多后端（无运行时抹平）：shared/{idempotency,migration,outbox}(含 lease_generation fencing) + pg/(opt: postgres，含纯离线 audit_chain) + sqlite/(opt: sqlite，含双池 ping)；每后端单一领域错误
+svrkit-authn        (crates/authn)        → svrkit-core, svrkit-web(opt: web)；默认零 Tokio（SignedTokenCodec/Principal 纯核）；opt: identity (RFC 7519/8707 + RFC 9700 Session), password (Argon2id), runtime (PasswordService), web (SignedTokenAuthenticator::try_new / OpaqueSessionAuthenticator::try_new，支持 CookieOnly/BearerOrCookie 可选鉴权)
+svrkit-http-client  (crates/http-client)  → svrkit-core[rt]；防 DNS-Rebinding + 逐跳重定向守卫 HttpClient（含 send_stream_raw 与 connect_timeout 四级超时）、HttpBaseUrl、OutboundUrlPolicy、status retry、SingleflightTokenCache；opt: oidc
+svrkit-testing      (crates/testing)      → svrkit-core[rt], svrkit-web, svrkit-http-client, svrkit-db(opt: sqlite)；零端口内存 TestContext(runtime_scope/shutdown_and_close)/TestClient(peer_ip/connect_info)、http_client_from_router、run_cancel_matrix
+svrkit-openapi      (crates/openapi)      → svrkit-core；边缘包：OpenAPI 3.1/3.2 AST 审计、安全闭合校验（openapi_audited_router / scalar_audited_docs_router）、Canonical JSON、离线 Scalar；opt: fs, axum, scalar, utoipa, schemars
+svrkit-object-store (crates/object-store) → svrkit-core, svrkit-http-client(opt: s3)；边缘包：默认零 Tokio SigV4/ByteRange/ObjectKey，正交 local-fs / s3（真流式 get_stream）
 ```
 
 ---
@@ -42,32 +42,38 @@ svrkit-object-store (crates/object-store) → svrkit-core, svrkit-http-client(op
 ### 2.1 `svrkit-web` 单向模块 DAG
 
 ```text
-protocol (纯零 I/O)
+protocol (纯零 I/O：RFC 9457 / headers / auth_header / origin / csrf / etag / sse / webhook)
    ▲
-layer (Tower 0.5 中间件：RequestContextLayer / 双池并发 / 64 分片 GCRA / CSRF / CORS / Metrics；零 axum 耦合)
+layer (Tower 0.5 中间件：RequestContextLayer / 双池并发 / 64 分片 GCRA / CSRF / CORS / security_headers / proxy / extension / Metrics；零 axum 耦合)
    ▲
-extract / response / routing (Axum 0.8：零 Box::pin AuthLayer / Json / RequiredIdempotencyKey / ApiError / SequencedSseHub / RouterPolicyExt)
+response (Axum 0.8：ApiError / Reply::from_idempotent_receipt / SequencedSseHub)
    ▲
-server (hyper-util H1 Slowloris + H2 Rapid Reset + ServerConfig + RuntimeScope 四阶段 LIFO 优雅停机)
+extract (Axum 0.8：零 Box::pin AuthLayer / serde(Json/ParsedJson/Query/Path) / client_ip / request_context / RequiredIdempotencyKey / VerifiedWebhook)
+   ▲
+routing (Axum 0.8：RouterPolicyExt / HttpPolicyConfig{origin_guard, csrf_guard} / HealthRoutes / Problem 回退与限流装配)
+   ▲
+server (hyper-util H1 Slowloris + H2 Rapid Reset + Server::with_clock + ServerConfig + RuntimeScope 四阶段 LIFO 优雅停机)
 ```
 
-- `protocol` 严禁引用 `layer`/`extract`/`response`/`routing`/`server` 或 `tokio`/`axum`/`tower`/`hyper`；
-- `layer` 严禁引用 `extract`/`response`/`routing`/`server` 或 `axum`；
+- `protocol` 严禁引用 `layer`/`response`/`extract`/`routing`/`server` 或 `tokio`/`axum`/`tower`/`hyper`；
+- `layer` 严禁引用 `response`/`extract`/`routing`/`server` 或 `axum`；
+- `response` 严禁引用 `extract`/`routing`/`server`；`extract` 严禁引用 `routing`/`server`；`routing` 严禁引用 `server`；
+- `svrkit-web` 全包生产代码严禁 `axum::middleware::from_fn` / `from_fn_with_state`（`No-Middleware-FromFn` 门禁，统一零 `Box::pin` Tower `Layer`/`Service`）；
 - 内部管道胶水（如 `DiagnosticErrorExtension`、`RequestTimedOut`）收紧为 `pub(crate)`；
 - **单一导入路径门禁**：同一公开类型不得通过多条重复 `pub use` 暴露；禁止保留旧版本别名。
 
 ### 2.2 `svrkit-db` 双后端隔离与零抹平门禁
 
 ```text
-shared/ (幂等纯驱动、Outbox 并发 Worker/Model/Typed；零 sqlx 后端类型)
-   ▲                        ▲
-pg/ (feature = "postgres")  sqlite/ (feature = "sqlite")
+shared/ (幂等纯驱动、迁移公共契约、Outbox 并发租约 fencing Worker/Model/Typed；零 sqlx 后端类型)
+   ▲                                          ▲
+pg/ (feature = "postgres"，含纯离线 audit_chain)  sqlite/ (feature = "sqlite"，含双池 ping)
 ```
 
 - **DB-No-Erasure 门禁**：`crates/db/src/shared/` 严禁引用 `crate::pg`、`crate::sqlite`、`sqlx::Postgres`、`sqlx::Sqlite`，且严禁引入跨后端运行时动态抹平包装（如 `DbQuery`/`DbTx`/`DbRow`）；
-- `crates/db/src/pg/` 与 `crates/db/src/sqlite/` 严禁互相引用；
+- `crates/db/src/pg/` 与 `crates/db/src/sqlite/` 严禁互相引用；`pg/audit_chain.rs` 保持无数据库 I/O 纯审计哈希链核（受 `pure_modules` 门禁保护），`PgAuditRepo::load_chain_segment` 负责有界分页加载；
 - `svrkit-db` 全包严禁出现任何 HTTP/Axum/Web 符号，且仅拥有基础设施表（`_schema_migrations`、`idempotency_receipts`、`outbox_jobs`、`audit_log_entries`）；
-- PostgreSQL 侧保持 `CatalogOnly`（`SET search_path = pg_catalog`）与全限定 `"{schema}".<table>` AST 卫生检查；SQLite 侧保持 1 `IMMEDIATE` 写池 + N `query_only` 读池 WAL 架构。
+- PostgreSQL 侧保持 `CatalogOnly`（`SET search_path = pg_catalog`）与全限定 `"{schema}".<table>` AST 卫生检查；SQLite 侧保持 1 `IMMEDIATE` 写池 + N `query_only` 读池 WAL 架构及 `SqlitePoolHandle::ping` 双池探活。
 
 ---
 
@@ -92,7 +98,7 @@ pg/ (feature = "postgres")  sqlite/ (feature = "sqlite")
 | 资源托管 | `rt.manage(name, timeout, res, probe, close)` |
 | 事务 | `&mut PgTx` / `&mut SqliteTx`（实现 `PgTxEnv` / `SqliteTxEnv`） |
 | 鉴权 | `svrkit_web::Authenticator` + `Router::with_auth` + `AuthClaims<T>` |
-| 幂等 | `RequiredIdempotencyKey` + `Json<Cmd>` + `idempotent_write_tx` + `Reply::from_idempotent` |
+| 幂等 | `RequiredIdempotencyKey` + `Json<Cmd>` + `idempotent_write_tx` + `Reply::from_idempotent_receipt` |
 
 ### 4.2 双分类 `*Config` / `*Policy` 门禁
 
@@ -110,6 +116,6 @@ pg/ (feature = "postgres")  sqlite/ (feature = "sqlite")
    - `SK-AR-02` 纯核边界（零 Tokio/I/O/隐式时钟）、`svrkit-db` 零 HTTP 耦合、全仓零 `tokio::task_local!`、零 `*_for_tests` 后门、零公开 `Result<_, String>`；
    - PostgreSQL `<schema>.` 全限定表名卫生检查与基础设施 DDL 白名单；
    - **G2 薄 `mod.rs`**（仅允许 `//!`、`mod`、`pub use`/`use`）与 **G7 单一模块布局**（禁 `<topic>.rs` + `<topic>/` 并存）；
-   - **双分类 `*Config` / `*Policy` 与 `Config-Validate` 门禁**（全部 `*Config` 必实现 `ValidateConfig`）、**`L1-Domain-Error` 门禁**（L1 领域错误必实现 `SafeDiagnosticError` + `From<_> for ApplicationError`）、**包内模块方向门禁**（`svrkit-web` / `svrkit-db`）、**`DB-No-Erasure` 门禁**、**跨模块/跨包 `Single-Import-Path` 与重复 `pub const` 门禁**、生产代码 `<= 1,100` SLOC 与非测试文件 `<= 1,200` 物理行上限；
-3. **`cargo tree` 隔离校验**：验证 `svrkit-core --no-default-features`（零 Tokio/I/O/`getrandom`/`dotenvy`）、`svrkit-authn --no-default-features` 零 Tokio，以及 `svrkit-db --all-features` 零 HTTP/Web 依赖；
-4. **`cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、全量单测/集成测试与 Doctest（含 `README.md` 与 `docs/extending.md` 代码块编译真值校验）**。
+   - **双分类 `*Config` / `*Policy` 与 `Config-Validate` 门禁**（全部 `*Config` 必实现 `ValidateConfig`）、**`L1-Domain-Error` 门禁**（L1 领域错误必实现 `SafeDiagnosticError` + `From<_> for ApplicationError`）、**包内模块方向门禁**（`svrkit-web` 六层严格单向 DAG + `No-Middleware-FromFn` / `svrkit-db` 后端隔离）、**`DB-No-Erasure` 门禁**、**跨模块/跨包 `Single-Import-Path` 与重复 `pub const` 门禁**、生产代码 `<= 1,100` SLOC 与非测试文件 `<= 1,200` 物理行上限；
+3. **`cargo tree` 隔离校验**：验证 `svrkit-core --no-default-features`（零 Tokio/I/O/`getrandom`/`dotenvy`）、`svrkit-core --no-default-features --features toml,dotenv`（零网络/Tokio/`getrandom`）、`svrkit-authn --no-default-features`（零 Tokio）、边缘包 `svrkit-object-store --no-default-features` 与 `svrkit-openapi --no-default-features`（零 Tokio/`reqwest`/`hyper`/`axum`），以及 `svrkit-db --all-features`（零 `axum`/`svrkit-web` 依赖）；
+4. **`cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、全量单测/集成测试与 Doctest（含 `README.md` 与 `docs/extending.md` 代码块编译真值校验）**，并在环境可用时自动执行 `cargo hack` / `cargo deny`；当注入 `SVRKIT_TEST_PG_URL` 时，`PG_GATE_TARGETS` 依次在 `CatalogOnly` 模式下运行 `svrkit-db`（`pg_core`、`pg_outbox`）与基准示例 `pg-service` 端到端集成契约测试。

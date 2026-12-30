@@ -12,14 +12,14 @@
 
 | 包名（目录） | 角色 | 核心职责与可选 Feature |
 | :--- | :--- | :--- |
-| `svrkit-core`（`crates/core`） | `core` | 默认零 Tokio 纯核：`crypto`、`Id<Tag>`/`SymbolId`/`IdGenerator`、`EpochMs`/`Clock`、`PrincipalId`、`Secret`/`SecretString`、指针大小 `ApplicationError`（含重试快照）、`CanonicalJson`、幂等/迁移纯契约、只读零 `setenv` 配置校验；可选 `dotenv`、`toml`、`rt`（`Lifecycle`/`ReadinessRegistry`/`TaskSupervisor`/`BlockingExecutor`/`OsIdGenerator`）、`telemetry`、`utoipa`、`schemars` |
-| `svrkit-web`（`crates/web`） | `capability` | 一站式硬化 Web 服务端引擎，包内严格单向 DAG `protocol` → `layer` → `extract`/`response`/`routing` → `server`：RFC 9457 `ApiError`、零 `task_local!`/零 `Box::pin` `RequestContextLayer`、双池并发预算、64 分片纯整数 GCRA 限流、CSRF/Origin、静态泛型 `Authenticator`、`RouterPolicyExt`、零拷贝 `SequencedSseHub`、`hyper-util` H1 Slowloris + H2 Rapid Reset 宿主与四阶段 LIFO `RuntimeScope` |
-| `svrkit-db`（`crates/db`） | `capability` | 单包多后端硬化存储（零运行时抹平）：`shared/{idempotency,outbox}` + `#[cfg(feature = "postgres")] pg/`（`CatalogOnly` `search_path = pg_catalog`、`<schema>.` 全限定、`PgTxEnv`、审计哈希链、Outbox）+ `#[cfg(feature = "sqlite")] sqlite/`（1W+NR WAL、`SqliteTxEnv`、Outbox）；每后端单一领域错误（`PgError` / `SqliteError`） |
-| `svrkit-authn`（`crates/authn`） | `capability` | 通用认证原语：默认零 Tokio 多密钥 `kid` `SignedTokenCodec` 与 `Principal`；可选 `identity`（RFC 7519/8707 `(iss, aud)` 绑定与 RFC 9700 刷新轮换纯核）、`password`（Argon2id）、`runtime`（`PasswordService`）与 `web`（`svrkit_web::Authenticator` 一等实现） |
-| `svrkit-http-client`（`crates/http-client`） | `capability` | 防 DNS-Rebinding（解析后 IP 复核）与逐跳重定向守卫的出站 `HttpClient`、三级超时、默认 `no_proxy = true`、`HttpBaseUrl`、`OutboundUrlPolicy`、`SingleflightTokenCache`；可选 `oidc` |
-| `svrkit-testing`（`crates/testing`） | `testing` | `publish = false`：零端口内存 `TestContext`/`TestClient`、`http_client_from_router`、`run_cancel_matrix` 取消安全矩阵；可选 `sqlite` |
-| `svrkit-openapi`（`crates/openapi`） | `capability`（边缘） | OpenAPI 3.1 JSON-AST 审计、安全闭合校验、Canonical JSON 导出；可选 `fs`/`axum`/`scalar`/`utoipa`/`schemars` |
-| `svrkit-object-store`（`crates/object-store`） | `capability`（边缘） | 默认零 Tokio SigV4 / `ByteRange` / 键校验；可选正交 `local-fs` 与 `s3` 后端 |
+| `svrkit-core`（`crates/core`） | `core` | 默认零 Tokio 纯核：`crypto`（含流式 `Sha256Hasher`）、`Id<Tag>`/`SymbolId`/`IdGenerator`、`EpochMs`/`Clock`（含 `days_from_civil`/`civil_from_days`）、`PrincipalId`、`Secret`/`SecretString`、指针大小 `ApplicationError`（含重试快照）、`CanonicalJson`、幂等/迁移纯契约、只读零 `setenv` 配置校验；可选 `dotenv`、`toml`、`rt`（`Lifecycle`/`ReadinessRegistry`/`TaskSupervisor`/`BlockingExecutor`/`OsIdGenerator::try_new`）、`telemetry`、`utoipa`、`schemars` |
+| `svrkit-web`（`crates/web`） | `capability` | 一站式硬化 Web 服务端引擎，包内严格单向 DAG `protocol` → `layer` → `response` → `extract` → `routing` → `server`（零 `middleware::from_fn`）：RFC 9457 `ApiError`、零 `task_local!`/零 `Box::pin` `RequestContextLayer` 与原生 `RequestContext` 提取器、双池并发预算、64 分片纯整数 GCRA 限流、CSRF/Origin（`HttpPolicyConfig::{origin_guard, csrf_guard}`）、静态泛型 `Authenticator`、`RouterPolicyExt`、零拷贝 `SequencedSseHub`、`hyper-util` H1 Slowloris + H2 Rapid Reset 宿主（`Server::with_clock`）与四阶段 LIFO `RuntimeScope` |
+| `svrkit-db`（`crates/db`） | `capability` | 单包多后端硬化存储（零运行时抹平）：`shared/{idempotency,migration,outbox}`（含 `lease_generation` fencing 与 `enqueue_typed`）+ `#[cfg(feature = "postgres")] pg/`（`CatalogOnly` `search_path = pg_catalog`、`<schema>.` 全限定、`PgTxEnv`、纯离线 `audit_chain` 与分段加载 `load_chain_segment`、Outbox）+ `#[cfg(feature = "sqlite")] sqlite/`（1W+NR WAL 双池 `ping`、`SqliteTxEnv`、Outbox）；每后端单一领域错误（`PgError` / `SqliteError`） |
+| `svrkit-authn`（`crates/authn`） | `capability` | 通用认证原语：默认零 Tokio 多密钥 `kid` `SignedTokenCodec` 与 `Principal`；可选 `identity`（RFC 7519/8707 `(iss, aud)` 绑定与 RFC 9700 刷新轮换纯核）、`password`（Argon2id）、`runtime`（`PasswordService`）与 `web`（`SignedTokenAuthenticator::try_new` / `OpaqueSessionAuthenticator::try_new`，支持 `CookieOnly`/`BearerOrCookie` 可选鉴权） |
+| `svrkit-http-client`（`crates/http-client`） | `capability` | 防 DNS-Rebinding（解析后 IP 复核）与逐跳重定向守卫的出站 `HttpClient`（含增量流式 `send_stream_raw`）、独立四级超时（`connect_timeout` / `first_byte_timeout` / `chunk_idle_timeout` / `total_wall_timeout`）、默认 `no_proxy = true`、`HttpBaseUrl`、`OutboundUrlPolicy`、`SingleflightTokenCache`；可选 `oidc` |
+| `svrkit-testing`（`crates/testing`） | `testing` | `publish = false`：零端口内存 `TestContext`（共享 `runtime_scope` 与 `shutdown_and_close`）/`TestClient`（含 `peer_ip`/`connect_info` 注入）、`http_client_from_router`、`run_cancel_matrix` 取消安全矩阵；可选 `sqlite` |
+| `svrkit-openapi`（`crates/openapi`） | `capability`（边缘） | OpenAPI 3.1/3.2 JSON-AST 审计（`with_allow_openapi_32`）、安全闭合校验（`openapi_audited_router` / `scalar_audited_docs_router`）、Canonical JSON 导出；可选 `fs`/`axum`/`scalar`/`utoipa`/`schemars` |
+| `svrkit-object-store`（`crates/object-store`） | `capability`（边缘） | 默认零 Tokio SigV4 / `ByteRange` / `ObjectKey`（`ObjectKeyError`）校验；可选正交 `local-fs` 与 `s3`（真流式 `S3Storage::get_stream`）后端 |
 
 完整架构图与模块方向门禁见 [docs/architecture.md](docs/architecture.md)。
 
@@ -33,16 +33,16 @@
 | 资源托管 | `rt.manage("postgres", timeout, pool, \|p\| async move { p.ping().await }, \|p\| async move { p.close().await })` |
 | 事务环境 | 直接使用 `&mut PgTx` / `&mut SqliteTx`（实现 `PgTxEnv` / `SqliteTxEnv`） |
 | 错误传播 | 事务闭包与 Handler 统一 `ApplicationError`（`?` 穿透重试分类）→ `ApiError` |
-| HTTP 鉴权 | `Router::with_auth(SignedTokenAuthenticator::new(codec, cfg))` + `AuthenticatedPrincipal` / `AuthClaims<T>` |
-| 幂等写入 | `RequiredIdempotencyKey` + `Json<Cmd>` + `idempotent_write_tx`（Canonical JSON，默认 422）+ `Reply::from_idempotent` |
+| HTTP 鉴权 | `Router::with_auth(SignedTokenAuthenticator::try_new(codec, cfg)?)` + `AuthenticatedPrincipal` / `AuthClaims<T>` |
+| 幂等写入 | `RequiredIdempotencyKey` + `Json<Cmd>` + `idempotent_write_tx`（Canonical JSON，默认 422）+ `Reply::from_idempotent_receipt` |
 
 ---
 
 ## 快速上手
 
-### 1. PostgreSQL 服务（仅 4 个 `svrkit-*` 依赖）
+### 1. PostgreSQL 服务（核心仅 4 个 `svrkit-*` 依赖；含 `svrkit-openapi` 共 5 个）
 
-完整可运行基准见 [examples/pg-service/src/main.rs](examples/pg-service/src/main.rs)。
+完整可运行基准（5 个 `svrkit-*` 依赖，含 `openapi_audited_router`）见 [examples/pg-service/src/main.rs](examples/pg-service/src/main.rs)。
 
 ```toml
 [dependencies]
@@ -61,9 +61,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::routing::post;
-use axum::{Json, Router};
+use axum::Router;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use svrkit_authn::SignedTokenCodec;
@@ -74,14 +73,14 @@ use svrkit_core::{
     IdempotentTxConfig,
 };
 use svrkit_db::pg::{
-    AuditEntryDraft, IdempotentTxRequest, PgAuditTxExt as _, PgError, PgOutboxTxExt as _,
+    AuditEntryDraft, IdempotentTxRequest, PgAuditTxExt as _, PgOutboxTxExt as _,
     PgPoolConfig, PgPoolHandle, PgSchema, PgTxEnv as _, apply_migrations, audit_migration,
     idempotency_migration, idempotent_write_tx, pg_outbox_migration,
 };
 use svrkit_db::{OutboxJobSpec, OutboxTopic};
 use svrkit_web::{
-    ApiError, BoxError, HttpPolicyConfig, IdempotencyMismatchPolicy, Reply, RequiredIdempotencyKey,
-    RouterPolicyExt as _, Server, ServerConfig, ServerParts,
+    ApiError, BoxError, HttpPolicyConfig, IdempotencyMismatchPolicy, Json, Reply,
+    RequiredIdempotencyKey, RouterPolicyExt as _, Server, ServerConfig, ServerParts,
 };
 
 #[derive(Clone)]
@@ -118,7 +117,7 @@ async fn create_order(
     let exec = idempotent_write_tx(&state.pool, &tx_req, async move |tx| {
         let now = tx.clock().now_ms();
         let order_id = tx.id_generator().next_uuid_v7(now).to_string();
-        let topic = OutboxTopic::parse("orders.created").map_err(PgError::from)?;
+        let topic = OutboxTopic::parse("orders.created")?;
         let spec = OutboxJobSpec::new(topic, json!({ "order_id": &order_id, "sku": &sku }), now);
         tx.outbox().enqueue(&spec).await?;
         let draft =
@@ -130,9 +129,7 @@ async fn create_order(
         ))
     })
     .await?;
-    Reply::from_idempotent(exec, IdempotencyMismatchPolicy::Rejected422, |r| {
-        Reply::new(StatusCode::from_u16(r.code).unwrap_or(StatusCode::CREATED), r.payload)
-    })
+    Reply::from_idempotent_receipt(exec, IdempotencyMismatchPolicy::Rejected422)
 }
 
 #[tokio::main]
@@ -170,7 +167,7 @@ async fn main() -> Result<(), BoxError> {
             http_policy.idempotency_policy = Some(IdempotencyPolicy::REQUIRED_160_SAFE);
             let router = Router::new()
                 .route("/v1/orders", post(create_order))
-                .with_auth(SignedTokenAuthenticator::new(codec, auth))
+                .with_auth(SignedTokenAuthenticator::try_new(codec, auth)?)
                 .with_state(AppState { pool })
                 .with_health_routes("pg-service", "0.9.0", &rt.readiness)
                 .with_http_policy(http_policy);
@@ -193,7 +190,7 @@ use svrkit_core::{
     IdempotencyReceipt, IdempotentExecution, IdempotentTxConfig,
 };
 use svrkit_db::sqlite::{
-    IdempotentTxRequest, SqliteError, SqliteOutboxTxExt as _, SqlitePoolConfig, SqlitePoolHandle,
+    IdempotentTxRequest, SqliteOutboxTxExt as _, SqlitePoolConfig, SqlitePoolHandle,
     SqliteTxEnv as _, apply_migrations, idempotency_migration, idempotent_write_tx,
     sqlite_outbox_migration,
 };
@@ -218,7 +215,7 @@ let req = IdempotentTxRequest::new(
 .with_config(IdempotentTxConfig::default());
 
 let exec = idempotent_write_tx(&pool, &req, async move |tx| {
-    let topic = OutboxTopic::parse("tasks.created").map_err(SqliteError::from)?;
+    let topic = OutboxTopic::parse("tasks.created")?;
     let spec = OutboxJobSpec::new(topic, serde_json::json!({ "ok": true }), tx.clock().now_ms());
     let (job_id, _) = tx.outbox().enqueue(&spec).await?;
     Ok::<_, ApplicationError>(IdempotencyReceipt::with_code(201, job_id))
