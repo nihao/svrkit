@@ -190,20 +190,25 @@ fn apply_problem_policy(mut err: ApiError, policy: Option<&ProblemPolicy>) -> Ap
     err.with_no_store()
 }
 
+fn split_cookie_pair(raw_pair: &[u8]) -> Option<(&[u8], &[u8])> {
+    let pair = raw_pair.trim_ascii();
+    let eq_idx = pair.iter().position(|&b| b == b'=')?;
+    let name = pair.get(..eq_idx)?.trim_ascii();
+    let val = pair.get(eq_idx + 1..)?.trim_ascii();
+    Some((name, val))
+}
+
 fn has_cookie_named(headers: &HeaderMap, cookie_name: &str) -> bool {
-    if cookie_name.trim().is_empty() {
+    let target = cookie_name.trim();
+    if target.is_empty() {
         return false;
     }
+    let target_bytes = target.as_bytes();
     for value in headers.get_all(http::header::COOKIE) {
-        let Ok(raw) = value.to_str() else {
-            return true;
-        };
-        for pair in raw.split(';') {
-            let trimmed = pair.trim();
-            let Some((name, _)) = trimmed.split_once('=') else {
-                continue;
-            };
-            if name.trim() == cookie_name {
+        for raw_pair in value.as_bytes().split(|&b| b == b';') {
+            if let Some((name, _)) = split_cookie_pair(raw_pair)
+                && name == target_bytes
+            {
                 return true;
             }
         }
@@ -235,21 +240,22 @@ fn missing_expected_binding_error(pp: Option<&ProblemPolicy>) -> ApiError {
 }
 
 fn extract_cookie_token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
+    let target = cookie_name.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let target_bytes = target.as_bytes();
     let mut found: Option<&'a str> = None;
     for value in headers.get_all(http::header::COOKIE) {
-        let Ok(raw) = value.to_str() else {
-            return None;
-        };
-        for pair in raw.split(';') {
-            let trimmed = pair.trim();
-            let Some((name, val)) = trimmed.split_once('=') else {
+        for raw_pair in value.as_bytes().split(|&b| b == b';') {
+            let Some((name, val)) = split_cookie_pair(raw_pair) else {
                 continue;
             };
-            if name.trim() == cookie_name {
+            if name == target_bytes {
                 if found.is_some() {
                     return None;
                 }
-                let token = val.trim();
+                let token = std::str::from_utf8(val).ok()?;
                 if token.is_empty() {
                     return None;
                 }
@@ -614,9 +620,9 @@ impl<L: OpaqueSessionLoader> Authenticator for OpaqueSessionAuthenticator<L> {
 
     fn authenticate(&self, parts: &Parts) -> Self::Future {
         let pp = self.config.problem_policy.as_ref();
-        if self.config.expected_binding.is_none() {
+        let Some(expected_binding) = self.config.expected_binding.clone() else {
             return Box::pin(ready(Err(missing_expected_binding_error(pp))));
-        }
+        };
         let Some(raw_token) = extract_token(&parts.headers, &self.config.strategy) else {
             let err = apply_problem_policy(
                 ApiError::unauthenticated("UNAUTHENTICATED", "Authentication required"),
@@ -630,9 +636,6 @@ impl<L: OpaqueSessionLoader> Authenticator for OpaqueSessionAuthenticator<L> {
 
         Box::pin(async move {
             let pp = config.problem_policy.as_ref();
-            let Some(expected_binding) = config.expected_binding.as_ref() else {
-                return Err(missing_expected_binding_error(pp));
-            };
             let now = config.clock.now_ms();
             match loader.load_access_session(digest).await {
                 Ok(Some(fact)) => {
@@ -860,7 +863,8 @@ mod tests {
                 .with_optional_auth(auth)
                 .with_http_policy(test_http_policy());
 
-            // 1. No credentials (and unrelated cookie) -> 200 anonymous.
+            // 1. No credentials (and unrelated cookie, including non-UTF-8 bytes across multiple
+            //    Cookie headers) -> 200 anonymous.
             let anon = app
                 .clone()
                 .oneshot(
@@ -873,12 +877,36 @@ mod tests {
             assert_eq!(anon.status(), StatusCode::OK);
             assert_eq!(&to_bytes(anon.into_body(), 1024).await?[..], b"anon");
 
-            // 2. Valid target cookie -> 200 authenticated identity.
+            let anon_non_utf8 = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/feed")
+                        .header(
+                            header::COOKIE,
+                            HeaderValue::from_bytes(b"thirdparty=\xff\xfe")?,
+                        )
+                        .header(header::COOKIE, "theme=dark")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(anon_non_utf8.status(), StatusCode::OK);
+            assert_eq!(
+                &to_bytes(anon_non_utf8.into_body(), 1024).await?[..],
+                b"anon"
+            );
+
+            // 2. Valid target cookie (including alongside a non-UTF-8 unrelated Cookie header) ->
+            //    200 authenticated identity.
             let authed = app
                 .clone()
                 .oneshot(
                     Request::builder()
                         .uri("/feed")
+                        .header(
+                            header::COOKIE,
+                            HeaderValue::from_bytes(b"thirdparty=\xff\xfe")?,
+                        )
                         .header(header::COOKIE, format!("theme=dark; sid={valid_signed}"))
                         .body(Body::empty())?,
                 )
@@ -889,11 +917,12 @@ mod tests {
                 b"cookie-user"
             );
 
-            // 3. Invalid, empty, or expired target cookie -> 401 + Cache-Control: no-store.
+            // 3. Invalid, empty, non-UTF-8, or expired target cookie -> 401 + Cache-Control: no-store.
             for bad_cookie in [
-                "sid=tampered-garbage".to_owned(),
-                "sid=".to_owned(),
-                format!("sid={expired_signed}"),
+                HeaderValue::from_static("sid=tampered-garbage"),
+                HeaderValue::from_static("sid="),
+                HeaderValue::from_bytes(b"theme=dark; sid=\xff\xfe")?,
+                HeaderValue::from_str(&format!("sid={expired_signed}"))?,
             ] {
                 let bad = app
                     .clone()

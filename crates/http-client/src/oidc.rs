@@ -234,7 +234,7 @@ pub fn validate_oidc_url(url: &Url) -> Result<(), OidcBoundaryViolation> {
 
 fn parse_and_validate_request_uri(
     uri: &oauth2::http::Uri,
-    policy: Option<&OutboundUrlPolicy>,
+    policy: &OutboundUrlPolicy,
 ) -> Result<Url, OidcBoundaryViolation> {
     let scheme = uri.scheme_str().ok_or(OidcBoundaryViolation::InvalidUrl)?;
     let authority = uri.authority().ok_or(OidcBoundaryViolation::InvalidHost)?;
@@ -278,20 +278,12 @@ fn parse_and_validate_request_uri(
         return Err(OidcBoundaryViolation::InvalidPort);
     }
 
-    if let Some(custom_policy) = policy {
-        custom_policy
-            .check_url(url.as_str())
-            .map_err(|err| match err {
-                OutboundUrlError::HttpsRequired => OidcBoundaryViolation::SchemeNotAllowed,
-                OutboundUrlError::PrivateOrLoopbackHost { .. }
-                | OutboundUrlError::HostNotAllowed { .. } => {
-                    OidcBoundaryViolation::OutboundPolicyDenied
-                }
-                OutboundUrlError::InvalidSyntax(_) => OidcBoundaryViolation::InvalidUrl,
-            })?;
-    } else {
-        validate_oidc_url(&url)?;
-    }
+    policy.check_url(url.as_str()).map_err(|err| match err {
+        OutboundUrlError::HttpsRequired => OidcBoundaryViolation::SchemeNotAllowed,
+        OutboundUrlError::PrivateOrLoopbackHost { .. }
+        | OutboundUrlError::HostNotAllowed { .. } => OidcBoundaryViolation::OutboundPolicyDenied,
+        OutboundUrlError::InvalidSyntax(_) => OidcBoundaryViolation::InvalidUrl,
+    })?;
 
     Ok(url)
 }
@@ -347,7 +339,7 @@ impl OidcHttpClient {
 
     /// Executes a bounded raw HTTP request and returns raw status, headers, and bounded body.
     pub async fn send(&self, request: HttpRequest) -> Result<HttpResponse, OidcHttpError> {
-        let url = parse_and_validate_request_uri(request.uri(), Some(&self.effective_policy))
+        let url = parse_and_validate_request_uri(request.uri(), &self.effective_policy)
             .map_err(|violation| OidcHttpError::Boundary { violation })?;
 
         let (parts, body) = request.into_parts();
