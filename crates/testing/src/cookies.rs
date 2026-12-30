@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::{HeaderMap, header};
 use svrkit_core::EpochSecs;
+use svrkit_web::protocol::HOST_COOKIE_PREFIX;
 
 /// A single cookie stored inside a [`CookieJar`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,8 +260,10 @@ impl CookieJar {
             {
                 continue;
             }
-            // RFC 6265bis: `__Host-` cookies must not carry a Domain attribute and must use Path=/.
-            if parsed.name.starts_with("__Host-") && (parsed.domain.is_some() || parsed.path != "/")
+            // RFC 6265bis: `__Host-` cookies must set `Secure`, must not carry `Domain`, and must
+            // use `Path=/`.
+            if parsed.name.starts_with(HOST_COOKIE_PREFIX)
+                && (!parsed.secure || parsed.domain.is_some() || parsed.path != "/")
             {
                 continue;
             }

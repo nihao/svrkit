@@ -1,19 +1,21 @@
 //! In-process [`TestClient`], fluent [`TestRequestBuilder`], and bounded request dispatch helpers.
 
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::{Body, to_bytes};
+use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header};
 use bytes::Bytes;
 use serde::Serialize;
 use serde_json::Value;
+use svrkit_core::runtime::ManualMonotonicClock;
 use svrkit_core::runtime::clock::EpochClock;
 use svrkit_core::{Clock as _, EpochMs};
-use svrkit_web::layer::DEFAULT_CSRF_HEADER;
-use svrkit_web::layer::{HttpMetricsCollector, HttpMetricsSnapshot};
+use svrkit_web::layer::{DEFAULT_CSRF_HEADER, HttpMetricsCollector, HttpMetricsSnapshot, PeerIp};
 use svrkit_web::protocol::{CsrfError, CsrfPolicy, derive_csrf_token};
 use svrkit_web::protocol::{HEADER_CORRELATION_ID, HEADER_IDEMPOTENCY_KEY, HEADER_REQUEST_ID};
 use tower::ServiceExt as _;
@@ -33,6 +35,7 @@ const HEADER_LAST_EVENT_ID: &str = "last-event-id";
 pub struct TestClient {
     router: Router,
     clock: EpochClock,
+    monotonic_clock: Option<ManualMonotonicClock>,
     metrics: Option<Arc<HttpMetricsCollector>>,
     max_response_bytes: usize,
     csrf: Option<TestCsrfConfig>,
@@ -46,6 +49,7 @@ impl TestClient {
         Self {
             router,
             clock: EpochClock::system(),
+            monotonic_clock: None,
             metrics: None,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             csrf: None,
@@ -60,6 +64,7 @@ impl TestClient {
         Self {
             router,
             clock: EpochClock::fixed(initial),
+            monotonic_clock: None,
             metrics: None,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             csrf: None,
@@ -70,6 +75,7 @@ impl TestClient {
     pub(crate) const fn from_context_parts(
         router: Router,
         clock: EpochClock,
+        monotonic_clock: ManualMonotonicClock,
         metrics: Arc<HttpMetricsCollector>,
         max_response_bytes: usize,
         csrf: Option<TestCsrfConfig>,
@@ -78,6 +84,7 @@ impl TestClient {
         Self {
             router,
             clock,
+            monotonic_clock: Some(monotonic_clock),
             metrics: Some(metrics),
             max_response_bytes,
             csrf,
@@ -135,9 +142,13 @@ impl TestClient {
         &self.clock
     }
 
-    /// Advances this client's fixed [`EpochClock`] by `delta`.
+    /// Advances this client's fixed [`EpochClock`] by `delta`, and also advances the shared
+    /// [`ManualMonotonicClock`] when this client was created from a [`crate::TestContext`].
     pub fn advance_clock(&self, delta: Duration) {
         let _ = self.clock.advance(delta);
+        if let Some(mono) = &self.monotonic_clock {
+            mono.advance(delta);
+        }
     }
 
     /// Returns the shared [`HttpMetricsCollector`] when this client was created via
@@ -233,6 +244,8 @@ impl TestClient {
             headers: HeaderMap::new(),
             cookies: Vec::new(),
             body: Bytes::new(),
+            peer_ip: None,
+            connect_info: None,
             max_response_bytes: self.max_response_bytes,
             cookie_jar_override: CookieJarMode::UseClient,
             pending_error: None,
@@ -345,6 +358,8 @@ pub struct TestRequestBuilder<'a> {
     headers: HeaderMap,
     cookies: Vec<(String, String)>,
     body: Bytes,
+    peer_ip: Option<IpAddr>,
+    connect_info: Option<SocketAddr>,
     max_response_bytes: usize,
     cookie_jar_override: CookieJarMode<'a>,
     pending_error: Option<TestResponseError>,
@@ -624,10 +639,8 @@ impl<'a> TestRequestBuilder<'a> {
         cookie_name: &str,
         session_cookie: &str,
     ) -> Result<Self, CsrfError> {
-        let token = derive_csrf_token(policy, session_cookie)?;
-        Ok(self
-            .cookie(cookie_name, session_cookie)
-            .header(HeaderName::from_static(DEFAULT_CSRF_HEADER), token))
+        self.cookie(cookie_name, session_cookie)
+            .with_csrf_policy(policy, session_cookie)
     }
 
     /// Sets `Content-Type: application/json` and serializes `payload` as the request body.
@@ -654,6 +667,25 @@ impl<'a> TestRequestBuilder<'a> {
     #[must_use]
     pub fn body_bytes(mut self, bytes: impl Into<Bytes>) -> Self {
         self.body = bytes.into();
+        self
+    }
+
+    /// Attaches a synthetic peer IP address ([`PeerIp`]) and matching
+    /// [`axum::extract::ConnectInfo<SocketAddr>`] (`port = 0`) to the request extensions so
+    /// routes using `ClientIp` or `RateLimitKeyExtractor::ClientIp` can be tested in-process.
+    #[must_use]
+    pub const fn peer_ip(mut self, ip: IpAddr) -> Self {
+        self.peer_ip = Some(ip);
+        self.connect_info = Some(SocketAddr::new(ip, 0));
+        self
+    }
+
+    /// Attaches a synthetic peer socket address as both [`axum::extract::ConnectInfo<SocketAddr>`]
+    /// and [`PeerIp`] (`addr.ip()`) in the request extensions.
+    #[must_use]
+    pub const fn connect_info(mut self, addr: SocketAddr) -> Self {
+        self.peer_ip = Some(addr.ip());
+        self.connect_info = Some(addr);
         self
     }
 
@@ -763,9 +795,16 @@ impl<'a> TestRequestBuilder<'a> {
         if let Some(hdrs) = builder.headers_mut() {
             *hdrs = self.headers;
         }
-        builder
+        let mut req = builder
             .body(Body::from(self.body))
-            .map_err(|err| TestResponseError::InvalidRequest(err.to_string()))
+            .map_err(|err| TestResponseError::InvalidRequest(err.to_string()))?;
+        if let Some(ip) = self.peer_ip {
+            req.extensions_mut().insert(PeerIp(ip));
+        }
+        if let Some(addr) = self.connect_info {
+            req.extensions_mut().insert(ConnectInfo(addr));
+        }
+        Ok(req)
     }
 }
 
@@ -776,11 +815,14 @@ pub async fn send_request(
     router: Router,
     req: Request<Body>,
 ) -> Result<(StatusCode, HeaderMap, Bytes), axum::Error> {
-    let response = router.oneshot(req).await.unwrap_or_else(|err| match err {});
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body = to_bytes(response.into_body(), DEFAULT_MAX_RESPONSE_BYTES).await?;
-    Ok((status, headers, body))
+    let resp = TestClient::new(router)
+        .try_send(req)
+        .await
+        .map_err(|err| match err {
+            TestResponseError::BodyRead(inner) => inner,
+            other => axum::Error::new(other),
+        })?;
+    Ok((resp.status(), resp.headers().clone(), resp.bytes().clone()))
 }
 
 /// Dispatches a single in-process HTTP request against `router` and collects the response body up
@@ -790,11 +832,11 @@ pub async fn send_request_bounded(
     req: Request<Body>,
     max_bytes: usize,
 ) -> Result<(StatusCode, HeaderMap, Bytes), TestResponseError> {
-    let response = router.oneshot(req).await.unwrap_or_else(|err| match err {});
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body = collect_body_bounded(response.into_body(), max_bytes).await?;
-    Ok((status, headers, body))
+    let resp = TestClient::new(router)
+        .with_max_response_bytes(max_bytes)
+        .try_send(req)
+        .await?;
+    Ok((resp.status(), resp.headers().clone(), resp.bytes().clone()))
 }
 
 /// Dispatches a single in-process HTTP request against `router` and returns an incremental
@@ -804,8 +846,8 @@ pub async fn send_streaming_request(
     req: Request<Body>,
     max_bytes: usize,
 ) -> TestStreamResponse {
-    let response = router.oneshot(req).await.unwrap_or_else(|err| match err {});
-    let status = response.status();
-    let headers = response.headers().clone();
-    TestStreamResponse::new(status, headers, response.into_body(), max_bytes)
+    TestClient::new(router)
+        .with_max_response_bytes(max_bytes)
+        .send_stream(req)
+        .await
 }

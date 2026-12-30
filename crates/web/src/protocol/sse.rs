@@ -217,6 +217,11 @@ impl SseDecoder {
         self.max_event_bytes
     }
 
+    /// Updates the per-event maximum buffered byte bound in place.
+    pub const fn set_max_event_bytes(&mut self, max_event_bytes: usize) {
+        self.max_event_bytes = max_event_bytes;
+    }
+
     /// Feeds raw bytes from the next chunk and returns all newly completed [`SseItem`]s.
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<SseItem>, SseDecodeError> {
         let mut items = Vec::new();

@@ -5,6 +5,7 @@ use core::fmt;
 use core::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use svrkit_core::{ApplicationError, CommitPhase, RetryClass, SafeDiagnosticError};
 
 /// Maximum byte length of a PostgreSQL identifier (`NAMEDATALEN - 1`).
 pub const MAX_PG_IDENTIFIER_LEN: usize = 63;
@@ -20,6 +21,18 @@ pub enum PgIdentifierError {
     InvalidCharacters,
     #[error("qualified PostgreSQL table must have exact form `schema.table`")]
     InvalidQualifiedTable,
+}
+
+impl SafeDiagnosticError for PgIdentifierError {
+    fn retry_class(&self, _phase: CommitPhase) -> RetryClass {
+        RetryClass::Permanent
+    }
+}
+
+impl From<PgIdentifierError> for ApplicationError {
+    fn from(err: PgIdentifierError) -> Self {
+        Self::internal_with_diagnostic(err)
+    }
 }
 
 /// Validates a strict lowercase PostgreSQL identifier (`1..=63` bytes, `[a-z_][a-z0-9_]*`).
@@ -234,6 +247,15 @@ mod tests {
         assert_eq!(
             PgSearchPath::CatalogThenSchema(s).set_sql(),
             "SET search_path = pg_catalog, \"app_v1\""
+        );
+
+        let ident_err = PgSchema::parse("BadSchema").expect_err("invalid schema");
+        let app = ApplicationError::from(ident_err);
+        assert_eq!(app.kind(), svrkit_core::ErrorKind::Internal);
+        assert!(app.is_internal());
+        assert_eq!(
+            app.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Permanent
         );
         Ok(())
     }

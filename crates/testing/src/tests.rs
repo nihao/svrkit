@@ -2099,3 +2099,153 @@ fn run_cancel_matrix_verifies_s3_get_stream_cancellation_safety()
     assert_eq!(storage.available_read_permits(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn stream_with_max_bytes_updates_sse_decoder_limit_and_cookie_jar_requires_host_secure()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Construct TestStreamResponse with tiny max_bytes (16), raise via `.with_max_bytes(4096)`,
+    //    and verify a large SSE event (>16 bytes) decodes without tripping `EventTooLarge`.
+    let big_payload = "x".repeat(256);
+    let expected = big_payload.clone();
+    let client = TestContext::new(EpochMs::from_millis(1_760_000_000_000))
+        .with_max_response_bytes(16)
+        .build_stateless_app(move |_ctx, app| {
+            app.route(
+                "/big-sse",
+                get(move || {
+                    let payload = big_payload.clone();
+                    async move {
+                        spawn_sse_response(SseConfig::new(2), move |tx, _cancel| async move {
+                            let _ = tx.send(SseFrame::event("bulk", payload)).await;
+                        })
+                    }
+                }),
+            )
+        });
+
+    let mut stream = client
+        .get("/big-sse")
+        .send_stream()
+        .await
+        .with_max_bytes(4096);
+    stream.assert_status(StatusCode::OK);
+    let frame = stream
+        .next_sse_frame(Duration::from_secs(1))
+        .await?
+        .expect("large SSE frame decoded after with_max_bytes");
+    assert_eq!(frame, SseFrame::event("bulk", expected));
+
+    // 2. CookieJar enforces RFC 6265bis `__Host-` Secure attribute requirement.
+    let jar = CookieJar::new();
+    let mut headers = HeaderMap::new();
+    headers.append(
+        header::SET_COOKIE,
+        HeaderValue::from_static("__Host-insecure=bad; Path=/; HttpOnly"),
+    );
+    headers.append(
+        header::SET_COOKIE,
+        HeaderValue::from_static("__Host-secure=good; Path=/; Secure; HttpOnly"),
+    );
+    jar.store_from_headers(&headers);
+    assert_eq!(jar.get("__Host-insecure"), None);
+    assert_eq!(jar.get("__Host-secure").as_deref(), Some("good"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn request_builder_peer_ip_connect_info_and_test_context_runtime_scope_and_clock_sync()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::num::NonZeroU32;
+    use std::sync::Mutex;
+
+    use svrkit_core::runtime::MonotonicClock;
+    use svrkit_web::extract::ClientIp;
+    use svrkit_web::layer::{
+        RateLimitKeyExtractor, RateLimitPolicy, ShardedGcraRateLimitLayer, ShardedGcraRateLimiter,
+        TrustedProxyPolicy,
+    };
+
+    let ctx = TestContext::new(EpochMs::from_millis(1_760_000_000_000));
+    let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+    // Register a managed resource directly on `ctx.runtime_scope()`.
+    let e_probe = Arc::clone(&events);
+    let e_close = Arc::clone(&events);
+    let _managed = ctx.runtime_scope().manage(
+        "test-res",
+        Duration::from_secs(1),
+        Arc::new(7_u32),
+        move |_| {
+            let e = Arc::clone(&e_probe);
+            async move {
+                e.lock().expect("lock").push("probed");
+                Ok::<(), &'static str>(())
+            }
+        },
+        move |_| async move {
+            e_close.lock().expect("lock").push("closed");
+        },
+    )?;
+
+    let report = ctx.readiness().refresh_all().await;
+    assert!(report.public.ready);
+    assert_eq!(
+        ctx.runtime_scope().clock().now_ms(),
+        EpochMs::from_millis(1_760_000_000_000)
+    );
+
+    // Rate-limited route keyed by ClientIp backed by ctx's shared ManualMonotonicClock.
+    let one = NonZeroU32::new(1).expect("non-zero");
+    let mono_arc: Arc<dyn MonotonicClock> = Arc::new(ctx.monotonic_clock().clone());
+    let policy = RateLimitPolicy::try_new(one, one)?.with_clock(mono_arc);
+    let rate_limit_layer = ShardedGcraRateLimitLayer::new(ShardedGcraRateLimiter::new(
+        policy,
+        RateLimitKeyExtractor::ClientIp(TrustedProxyPolicy::direct()),
+    ));
+
+    let client = ctx.build_stateless_app(|_ctx, app| {
+        app.route(
+            "/who",
+            get(|ClientIp(ip): ClientIp| async move { ip.to_string() }),
+        )
+        .layer(rate_limit_layer)
+    });
+
+    // `.peer_ip` injects PeerIp + ConnectInfo so ClientIp & rate-limiter work in-process.
+    let ip_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+    let r1 = client.get("/who").peer_ip(ip_a).send().await;
+    r1.assert_status(StatusCode::OK);
+    assert_eq!(r1.text()?, "198.51.100.10");
+
+    // Second immediate request from same IP hits 429 rate limit.
+    client
+        .get("/who")
+        .peer_ip(ip_a)
+        .send()
+        .await
+        .assert_status(StatusCode::TOO_MANY_REQUESTS);
+
+    // Distinct peer via `.connect_info` gets its own bucket and sees exact IP.
+    let sock_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)), 44321);
+    let r_b = client.get("/who").connect_info(sock_b).send().await;
+    r_b.assert_status(StatusCode::OK);
+    assert_eq!(r_b.text()?, "198.51.100.20");
+
+    // Advancing clock via `client.advance_clock` synchronizes BOTH EpochClock and ManualMonotonicClock!
+    client.advance_clock(Duration::from_secs(2));
+    assert_eq!(ctx.now_ms(), EpochMs::from_millis(1_760_000_002_000));
+    client
+        .get("/who")
+        .peer_ip(ip_a)
+        .send()
+        .await
+        .assert_status(StatusCode::OK);
+
+    // `shutdown_and_close` triggers lifecycle shutdown and executes LIFO `on_close` hooks.
+    ctx.shutdown_and_close().await;
+    assert!(!ctx.readiness().is_ready());
+    let recorded = events.lock().expect("lock").clone();
+    assert_eq!(recorded, vec!["probed", "closed"]);
+    Ok(())
+}

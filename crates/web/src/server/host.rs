@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use svrkit_core::config::{ConfigIssues, ConfigValidationError, ValidateConfig as _};
 use svrkit_core::runtime::{
-    DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, ProbeCriticality, ReadinessCode,
-    ShutdownListener, TaskSupervisionError, TelemetryConfig, TracingInitError, try_init_tracing,
+    DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, EpochClock, ProbeCriticality,
+    ReadinessCode, ShutdownListener, TaskSupervisionError, TelemetryConfig, TracingInitError,
+    try_init_tracing,
 };
 
 use crate::server::config::{MIN_HTTP1_MAX_BUF_SIZE, ServerConfig};
@@ -67,6 +68,7 @@ pub struct Server {
     close_timeout: Option<Duration>,
     readiness_refresh_interval: Duration,
     readiness_max_age: Duration,
+    clock: EpochClock,
     telemetry: TelemetryConfig,
     protocol_limits: ProtocolLimits,
     before_drain: Vec<ShutdownHook>,
@@ -106,6 +108,7 @@ impl Server {
             close_timeout: None,
             readiness_refresh_interval: DEFAULT_READINESS_REFRESH_INTERVAL,
             readiness_max_age: DEFAULT_READINESS_MAX_AGE,
+            clock: EpochClock::system(),
             telemetry: TelemetryConfig::default(),
             protocol_limits: ProtocolLimits::default(),
             before_drain: Vec::new(),
@@ -137,6 +140,14 @@ impl Server {
         server.telemetry = config.resolved_telemetry();
         server.protocol_limits = config.protocol_limits();
         Ok(server)
+    }
+
+    /// Overrides the [`EpochClock`] injected into [`RuntimeScope`] and its
+    /// [`svrkit_core::runtime::ReadinessRegistry`] so the entire host shares a single clock source.
+    #[must_use]
+    pub fn with_clock(mut self, clock: EpochClock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Overrides the [`TelemetryConfig`] used by [`Server::init_tracing`].
@@ -347,7 +358,8 @@ impl Server {
         E: Send + 'static,
     {
         let local_addr = listener.local_addr()?;
-        let ctx = RuntimeScope::with_readiness_intervals(
+        let ctx = RuntimeScope::with_clock(
+            self.clock,
             self.readiness_refresh_interval,
             self.readiness_max_age,
         );

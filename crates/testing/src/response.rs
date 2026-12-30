@@ -429,10 +429,12 @@ impl TestStreamResponse {
         self.bytes_read
     }
 
-    /// Overrides the cumulative raw byte limit for this streaming response.
+    /// Overrides the cumulative raw byte limit and SSE per-event byte limit for this streaming
+    /// response.
     #[must_use]
     pub const fn with_max_bytes(mut self, max_bytes: usize) -> Self {
         self.max_bytes = max_bytes;
+        self.parser.set_max_event_bytes(max_bytes);
         self
     }
 

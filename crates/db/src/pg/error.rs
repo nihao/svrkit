@@ -209,10 +209,7 @@ impl From<PgError> for ApplicationError {
                 "Concurrent idempotency conflict; please retry",
             )
             .with_diagnostic_source(PgError::IdempotencyConflict),
-            PgError::OutboxValidation(err) => {
-                Self::bad_request("INVALID_OUTBOX_INPUT", "Invalid outbox job input")
-                    .with_detail(err.to_string())
-            }
+            PgError::OutboxValidation(err) => Self::from(err),
             PgError::InvalidOutboxJobId { raw, .. } => {
                 Self::bad_request("INVALID_OUTBOX_JOB_ID", "Invalid outbox job UUID")
                     .with_detail(format!("job_id `{raw}` is not a valid UUID"))

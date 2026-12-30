@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Reference single-node SQLite service built on the svrkit 0.9.0 four-crate foundation"
+description = "Reference single-node SQLite service built on the svrkit 0.9.0 foundation"
 
 [package.metadata.svrkit]
 role = "example"
@@ -18,6 +18,7 @@ sqlx = { workspace = true, features = ["sqlite", "uuid", "json"] }
 svrkit-authn = { workspace = true, features = ["web"] }
 svrkit-core = { workspace = true, features = ["rt", "telemetry"] }
 svrkit-db = { workspace = true, features = ["sqlite"] }
+svrkit-openapi = { workspace = true, features = ["axum"] }
 svrkit-web.workspace = true
 tokio.workspace = true
 tracing.workspace = true

@@ -17,9 +17,10 @@ pub use axum::routing::{delete, get, patch, post, put};
 
 pub use extract::{
     AuthClaims, AuthLayer, AuthService, Authenticator, BearerAuth, ClientIp, CursorQuery,
-    CursorRequest, Json, NumberedQuery, NumberedRequest, OptionalAuthClaims, OptionalClientIp,
-    OptionalIdempotencyKey, ParsedJson, Path, PreconditionHeaders, Query, RequiredIdempotencyKey,
-    TrustedProxyPolicyLayer, VerifiedWebhook, WebhookVerifyLayer, WebhookVerifyPolicy,
+    CursorRequest, ExtractedIdempotencyMismatchPolicy, Json, NumberedQuery, NumberedRequest,
+    OptionalAuthClaims, OptionalClientIp, OptionalIdempotencyKey, ParsedJson, Path,
+    PreconditionHeaders, Query, RequiredIdempotencyKey, TrustedProxyPolicyLayer, VerifiedWebhook,
+    WebhookVerifyLayer, WebhookVerifyPolicy,
 };
 pub use layer::{
     ConcurrencyLimitBodyLayer, CorsLayer, CorsPolicy, CsrfOriginGuardLayer, CsrfOriginGuardPolicy,

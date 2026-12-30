@@ -10,6 +10,7 @@ pub mod headers;
 pub mod idempotency;
 pub mod pagination;
 pub mod preconditions;
+pub mod request_context;
 pub mod serde;
 pub mod webhook;
 

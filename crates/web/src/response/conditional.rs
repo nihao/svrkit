@@ -10,7 +10,10 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
-use svrkit_core::{ApplicationError, IdempotentExecution};
+use svrkit_core::{
+    ApplicationError, DataIntegrityError, IdempotencyReceipt, IdempotentExecution,
+    is_valid_receipt_code,
+};
 
 use crate::response::ApiError;
 
@@ -122,6 +125,39 @@ impl<T> Reply<T> {
     ) -> Result<Self, ApiError> {
         let (receipt, replayed) = project_idempotent_execution(execution, mismatch_policy)?;
         Ok(build(receipt).with_idempotency_replayed(replayed))
+    }
+
+    /// Projects an [`IdempotentExecution`] carrying a standard [`IdempotencyReceipt<T>`] directly
+    /// into a [`Reply<T>`], converting `receipt.code` (`100..=599`) to [`StatusCode`] and
+    /// automatically attaching `Idempotency-Replayed: true` on replay.
+    ///
+    /// Fails closed with a `500 DATA_INTEGRITY_VIOLATION` [`ApiError`] if a persisted receipt
+    /// contains an invalid status code outside `100..=599`.
+    pub fn from_idempotent_receipt(
+        execution: IdempotentExecution<IdempotencyReceipt<T>>,
+        mismatch_policy: IdempotencyMismatchPolicy,
+    ) -> Result<Self, ApiError> {
+        let (receipt, replayed) = project_idempotent_execution(execution, mismatch_policy)?;
+        if !is_valid_receipt_code(receipt.code) {
+            return Err(ApiError::new(ApplicationError::corrupt_fact(
+                DataIntegrityError::new(
+                    "idempotency_receipts",
+                    "code",
+                    format!(
+                        "persisted idempotency receipt code `{}` outside 100..=599",
+                        receipt.code
+                    ),
+                ),
+            )));
+        }
+        let status = StatusCode::from_u16(receipt.code).map_err(|_| {
+            ApiError::new(ApplicationError::corrupt_fact(DataIntegrityError::new(
+                "idempotency_receipts",
+                "code",
+                format!("invalid HTTP status code `{}`", receipt.code),
+            )))
+        })?;
+        Ok(Self::new(status, receipt.payload).with_idempotency_replayed(replayed))
     }
 }
 
@@ -481,6 +517,58 @@ mod tests {
         let bytes = to_bytes(resp.into_body(), 1024).await.unwrap();
         let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(val["id"], "ord-1");
+    }
+
+    #[tokio::test]
+    async fn reply_from_idempotent_receipt_projects_executed_replayed_mismatch_and_corrupt_code() {
+        let executed = Reply::from_idempotent_receipt(
+            IdempotentExecution::Executed(IdempotencyReceipt::with_code(
+                201,
+                serde_json::json!({"id": "ord-1"}),
+            )),
+            IdempotencyMismatchPolicy::Rejected422,
+        )
+        .unwrap()
+        .into_response();
+        assert_eq!(executed.status(), StatusCode::CREATED);
+        assert!(
+            executed
+                .headers()
+                .get(HEADER_IDEMPOTENCY_REPLAYED)
+                .is_none()
+        );
+
+        let replayed = Reply::from_idempotent_receipt(
+            IdempotentExecution::Replayed(IdempotencyReceipt::with_code(
+                201,
+                serde_json::json!({"id": "ord-1"}),
+            )),
+            IdempotencyMismatchPolicy::Rejected422,
+        )
+        .unwrap()
+        .into_response();
+        assert_eq!(replayed.status(), StatusCode::CREATED);
+        assert_eq!(
+            replayed.headers().get(HEADER_IDEMPOTENCY_REPLAYED),
+            Some(&HeaderValue::from_static("true"))
+        );
+
+        let mismatch = Reply::<serde_json::Value>::from_idempotent_receipt(
+            IdempotentExecution::Mismatch,
+            IdempotencyMismatchPolicy::Rejected422,
+        )
+        .unwrap_err();
+        assert_eq!(mismatch.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let invalid = Reply::from_idempotent_receipt(
+            IdempotentExecution::Replayed(IdempotencyReceipt::with_code(
+                999,
+                serde_json::json!({"id": "ord-bad"}),
+            )),
+            IdempotencyMismatchPolicy::Rejected422,
+        )
+        .unwrap_err();
+        assert_eq!(invalid.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]

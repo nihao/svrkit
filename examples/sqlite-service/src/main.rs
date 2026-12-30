@@ -1,13 +1,12 @@
 #![forbid(unsafe_code)]
-//! Reference single-node SQLite service built on the `svrkit` 0.9.0 four-crate foundation
-//! (`svrkit-core` + `svrkit-web` + `svrkit-db` + `svrkit-authn`).
+//! Reference single-node SQLite service built on the `svrkit` 0.9.0 foundation
+//! (`svrkit-core` + `svrkit-web` + `svrkit-db` + `svrkit-authn` + `svrkit-openapi`).
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{Extension, State};
-use axum::http::StatusCode;
+use axum::extract::State;
 use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,12 +24,13 @@ use svrkit_db::sqlite::{
     idempotent_write_tx, sqlite_outbox_migration,
 };
 use svrkit_db::{
-    OutboxDispatchOutcome, OutboxJob, OutboxJobSpec, OutboxTopic, OutboxWakeup, OutboxWorker,
-    OutboxWorkerConfig,
+    OutboxDispatchOutcome, OutboxJob, OutboxWakeup, OutboxWorker, OutboxWorkerConfig,
+    TypedOutboxJob,
 };
+use svrkit_openapi::{OpenApiAuditPolicy, PublicOpenApiPath, openapi_audited_router};
 use svrkit_web::{
-    ApiError, BoxError, HttpPolicyConfig, IdempotencyMismatchPolicy, Json, ProblemPolicy, Reply,
-    RequestContext, RequestContextConfig, RequiredIdempotencyKey, RouterPolicyExt as _,
+    ApiError, BoxError, ExtractedIdempotencyMismatchPolicy, HttpPolicyConfig, Json, ProblemPolicy,
+    Reply, RequestContext, RequestContextConfig, RequiredIdempotencyKey, RouterPolicyExt as _,
     RuntimeScope, Server, ServerConfig, ServerParts,
 };
 
@@ -56,6 +56,92 @@ struct CreateTaskResponse {
     title: String,
     priority: i64,
     outbox_job_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct TaskCreatedEvent {
+    task_id: String,
+    owner_id: String,
+    priority: i64,
+}
+
+impl TypedOutboxJob for TaskCreatedEvent {
+    const TOPIC: &'static str = "tasks.created";
+
+    fn dedup_key(&self) -> Option<String> {
+        Some(format!("task:{}", self.task_id))
+    }
+}
+
+fn openapi_document() -> Value {
+    json!({
+        "openapi": "3.1.0",
+        "info": { "title": "sqlite-service Tasks API", "version": "0.9.0" },
+        "security": [{ "bearerAuth": [] }],
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": { "type": "http", "scheme": "bearer" }
+            },
+            "schemas": {
+                "CreateTaskRequest": {
+                    "type": "object",
+                    "required": ["title", "priority"],
+                    "properties": {
+                        "title": { "type": "string" },
+                        "priority": { "type": "integer", "format": "int64" }
+                    }
+                },
+                "CreateTaskResponse": {
+                    "type": "object",
+                    "required": ["task_id", "title", "priority", "outbox_job_id"],
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "title": { "type": "string" },
+                        "priority": { "type": "integer", "format": "int64" },
+                        "outbox_job_id": { "type": "string" }
+                    }
+                }
+            }
+        },
+        "paths": {
+            "/v1/tasks": {
+                "post": {
+                    "operationId": "createTask",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": "#/components/schemas/CreateTaskRequest" }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "201": {
+                            "description": "Task created",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": "#/components/schemas/CreateTaskResponse" }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/v1/tasks/stats": {
+                "get": {
+                    "operationId": "getTaskStats",
+                    "responses": { "200": { "description": "Task counts for caller" } }
+                }
+            },
+            "/health/live": {
+                "get": {
+                    "operationId": "healthLive",
+                    "security": [],
+                    "responses": { "200": { "description": "Service liveness probe" } }
+                }
+            }
+        }
+    })
 }
 
 fn tasks_migration() -> NamespacedMigration {
@@ -92,15 +178,12 @@ async fn insert_task_and_outbox(
     .await
     .map_err(SqliteError::Database)?;
 
-    let topic = OutboxTopic::parse("tasks.created").map_err(SqliteError::from)?;
-    let spec = OutboxJobSpec::new(
-        topic,
-        json!({ "task_id": &task_id, "owner_id": owner_id, "priority": cmd.priority }),
-        now,
-    )
-    .with_dedup_key(format!("task:{task_id}"))
-    .map_err(SqliteError::from)?;
-    let (outbox_job_id, _) = tx.outbox().enqueue(&spec).await?;
+    let event = TaskCreatedEvent {
+        task_id: task_id.clone(),
+        owner_id: owner_id.to_owned(),
+        priority: cmd.priority,
+    };
+    let (outbox_job_id, _) = tx.outbox().enqueue_typed(&event).await?;
     Ok(CreateTaskResponse {
         task_id,
         title: cmd.title.clone(),
@@ -113,7 +196,8 @@ async fn create_task(
     State(state): State<TaskState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     RequiredIdempotencyKey(idem_key): RequiredIdempotencyKey,
-    req_ctx: Option<Extension<RequestContext>>,
+    ExtractedIdempotencyMismatchPolicy(mismatch_policy): ExtractedIdempotencyMismatchPolicy,
+    req_ctx: Option<RequestContext>,
     Json(cmd): Json<CreateTaskRequest>,
 ) -> Result<Reply<CreateTaskResponse>, ApiError> {
     if cmd.title.trim().is_empty() || !(1..=5).contains(&cmd.priority) {
@@ -128,7 +212,7 @@ async fn create_task(
         &cmd,
     )
     .with_idempotency_key(Some(&idem_key))
-    .with_correlation_id(req_ctx.as_ref().map(|c| c.correlation_id()))
+    .with_correlation_id(req_ctx.as_ref().map(RequestContext::correlation_id))
     .with_config(IdempotentTxConfig::default());
     let (owner_id, cmd_owned) = (principal.id().as_str().to_owned(), cmd.clone());
     let exec = idempotent_write_tx(&state.pool, &tx_req, async move |tx| {
@@ -139,12 +223,7 @@ async fn create_task(
     if matches!(exec, IdempotentExecution::Executed(_)) {
         state.wakeup.notify();
     }
-    Reply::from_idempotent(exec, IdempotencyMismatchPolicy::Rejected422, |r| {
-        Reply::new(
-            StatusCode::from_u16(r.code).unwrap_or(StatusCode::CREATED),
-            r.payload,
-        )
-    })
+    Reply::from_idempotent_receipt(exec, mismatch_policy)
 }
 
 async fn task_stats(
@@ -172,7 +251,6 @@ fn build_router(
     let mut auth_cfg =
         AuthnConfig::new(OwnedIdentityBinding::try_new(TOKEN_ISSUER, TOKEN_AUDIENCE)?);
     auth_cfg.clock = clock.clone();
-    auth_cfg.problem_policy = Some(ProblemPolicy::new(PROBLEM_BASE_URI));
 
     let mut ctx_cfg = RequestContextConfig::new();
     ctx_cfg.clock = clock;
@@ -181,11 +259,20 @@ fn build_router(
     http_policy.idempotency_policy = Some(IdempotencyPolicy::REQUIRED_160_SAFE);
     http_policy.request_context = Some(ctx_cfg);
 
+    let public_paths = [PublicOpenApiPath::try_new("GET", "/health/live")?];
+    let openapi = openapi_audited_router(
+        "/openapi.json",
+        &openapi_document(),
+        &OpenApiAuditPolicy::strict(),
+        &public_paths,
+    )?;
+
     Ok(Router::<TaskState>::new()
         .route("/v1/tasks", post(create_task))
         .route("/v1/tasks/stats", get(task_stats))
         .with_auth(SignedTokenAuthenticator::new(codec, auth_cfg))
         .with_state(state)
+        .merge(openapi)
         .with_health_routes("sqlite-service", "0.9.0", readiness)
         .with_http_policy(http_policy))
 }
@@ -194,8 +281,8 @@ async fn assemble_service(
     rt: &RuntimeScope,
     db_uri: String,
     secret: Vec<u8>,
-    clock: EpochClock,
 ) -> Result<ServerParts<BoxError>, BoxError> {
+    let clock = rt.clock().clone();
     let mut pool_cfg = SqlitePoolConfig::new(db_uri);
     pool_cfg.clock = clock.clone();
     let pool = rt.manage(
@@ -249,9 +336,7 @@ async fn main() -> Result<(), BoxError> {
 
     Server::from_config(&ServerConfig::new(bind.to_string()))?
         .init_tracing()?
-        .run(move |rt| async move {
-            assemble_service(&rt, db_uri, secret.into_bytes(), EpochClock::system()).await
-        })
+        .run(move |rt| async move { assemble_service(&rt, db_uri, secret.into_bytes()).await })
         .await?;
     Ok(())
 }
@@ -265,7 +350,7 @@ mod tests {
     use svrkit_authn::web::SignedTokenClaims;
     use svrkit_core::{DeterministicIdGenerator, EpochMs, EpochSecs, PrincipalKind};
     use svrkit_db::OutboxStatus;
-    use svrkit_testing::TestClient;
+    use svrkit_testing::TestContext;
 
     use super::*;
 
@@ -283,14 +368,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn end_to_end_sqlite_service_auth_idempotency_replay_mismatch_outbox_and_health()
+    async fn end_to_end_sqlite_service_auth_idempotency_replay_mismatch_outbox_openapi_and_health()
     -> Result<(), BoxError> {
         let now = EpochMs::from_millis(1_760_000_000_000);
-        let clock = EpochClock::fixed(now);
+        let ctx = TestContext::new(now);
+        let rt = ctx.runtime_scope();
         let id_gen = Arc::new(DeterministicIdGenerator::new(123));
-        let rt = RuntimeScope::new();
         let mut pool_cfg = SqlitePoolConfig::in_memory();
-        pool_cfg.clock = clock.clone();
+        pool_cfg.clock = rt.clock().clone();
         let pool = rt.manage(
             "sqlite",
             Duration::from_secs(2),
@@ -319,13 +404,13 @@ mod tests {
                 wakeup: OutboxWakeup::new(),
             },
             codec.clone(),
-            clock.clone(),
+            rt.clock().clone(),
             &rt.readiness,
         )?;
         let ready_report = rt.readiness.refresh_all().await;
         assert!(ready_report.public.ready);
 
-        let client = TestClient::with_clock(router, now);
+        let client = ctx.client_for_router(router);
         let alice_token = sign_token(&codec, "alice", now)?;
         let bob_token = sign_token(&codec, "bob", now)?;
 
@@ -340,16 +425,31 @@ mod tests {
             .await
             .check_status(StatusCode::OK)?;
 
+        // Audited OpenAPI 3.1 endpoint is publicly served with deterministic canonical JSON.
+        let spec_resp = client.get("/openapi.json").send().await;
+        spec_resp.check_status(StatusCode::OK)?;
+        let spec_json: Value = spec_resp.json()?;
+        assert_eq!(
+            spec_json.get("openapi").and_then(Value::as_str),
+            Some("3.1.0")
+        );
+        assert!(
+            spec_json
+                .pointer("/paths/~1v1~1tasks/post")
+                .is_some_and(Value::is_object)
+        );
+
         let task_cmd = CreateTaskRequest {
             title: "Ship v0.9.0".to_owned(),
             priority: 1,
         };
-        client
+        let unauth = client
             .post_json("/v1/tasks", &task_cmd)?
             .idempotency_key("task-key-1")
             .send()
             .await
             .check_problem(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED")?;
+        assert!(unauth.problem_type.starts_with(PROBLEM_BASE_URI));
 
         // Malformed JSON must return sanitized RFC 9457 application/problem+json (via svrkit_web::Json).
         client
@@ -417,7 +517,7 @@ mod tests {
             .json()?;
         assert_eq!(stats.get("owned_tasks").and_then(Value::as_i64), Some(1));
 
-        let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let delivered = Arc::new(Mutex::new(Vec::<TaskCreatedEvent>::new()));
         let delivered_cl = Arc::clone(&delivered);
         let store = SqliteOutboxStore::new(pool.clone());
         let worker = OutboxWorker::new(
@@ -425,13 +525,20 @@ mod tests {
             move |job: OutboxJob| {
                 let delivered = Arc::clone(&delivered_cl);
                 async move {
-                    if let Ok(mut guard) = delivered.lock() {
-                        guard.push(job.id);
+                    match TaskCreatedEvent::from_outbox_job(&job) {
+                        Ok(ev) => {
+                            if let Ok(mut guard) = delivered.lock() {
+                                guard.push(ev);
+                            }
+                            OutboxDispatchOutcome::Ack
+                        }
+                        Err(err) => OutboxDispatchOutcome::DeadLetter {
+                            reason: err.to_string(),
+                        },
                     }
-                    OutboxDispatchOutcome::Ack
                 }
             },
-            clock,
+            ctx.clock().clone(),
             {
                 let mut worker_cfg = OutboxWorkerConfig::try_new("test-sqlite-worker")?;
                 worker_cfg.batch_size = 10;
@@ -441,6 +548,7 @@ mod tests {
         let summary = worker.run_once().await?;
         assert_eq!(summary.claimed, 2);
         assert_eq!(summary.acked, 2);
+        assert_eq!(delivered.lock().map_or(0, |g| g.len()), 2);
 
         let job1 = store
             .load_job(&created1.outbox_job_id)
@@ -453,14 +561,12 @@ mod tests {
             .ok_or("missing bob outbox job")?;
         assert_eq!(job2.status, OutboxStatus::Completed);
 
-        rt.lifecycle.begin_shutdown();
+        ctx.shutdown_and_close().await;
         client
             .get("/health/ready")
             .send()
             .await
             .check_problem(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_NOT_READY")?;
-
-        pool.close().await;
         Ok(())
     }
 
@@ -468,28 +574,28 @@ mod tests {
     async fn startup_assembly_registers_single_sqlite_probe_and_ready_check_passes()
     -> Result<(), BoxError> {
         let now = EpochMs::from_millis(1_760_000_000_000);
-        let clock = EpochClock::fixed(now);
-        let rt = RuntimeScope::new();
+        let ctx = TestContext::new(now);
+        let rt = ctx.runtime_scope();
 
         let mut parts = assemble_service(
-            &rt,
+            rt,
             ":memory:".to_owned(),
             b"sqlite-smoke-signing-secret-32b!".to_vec(),
-            clock,
         )
         .await?;
         let report = rt.readiness.refresh_all().await;
         assert!(report.public.ready);
 
-        let client = TestClient::with_clock(parts.router, now);
+        let client = ctx.client_for_router(parts.router);
         client
             .get("/health/ready")
             .send()
             .await
             .check_status(StatusCode::OK)?;
 
-        rt.lifecycle.begin_shutdown();
+        ctx.begin_shutdown();
         let _ = parts.supervisor.join_all().await;
+        ctx.shutdown_and_close().await;
         Ok(())
     }
 }

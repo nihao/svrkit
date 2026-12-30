@@ -6,7 +6,10 @@ use core::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use svrkit_core::crypto::sha256_slices;
-use svrkit_core::{EpochMs, MAX_ID_LEN, RetryClass, is_valid_visible_token};
+use svrkit_core::{
+    ApplicationError, CommitPhase, EpochMs, MAX_ID_LEN, RetryClass, SafeDiagnosticError,
+    is_valid_visible_token,
+};
 
 /// Maximum UTF-8 byte length for an [`OutboxTopic`].
 pub const MAX_OUTBOX_TOPIC_LEN: usize = 128;
@@ -33,6 +36,19 @@ pub enum OutboxValidationError {
     },
     #[error("{field} contains disallowed characters")]
     InvalidCharacters { field: &'static str },
+}
+
+impl SafeDiagnosticError for OutboxValidationError {
+    fn retry_class(&self, _phase: CommitPhase) -> RetryClass {
+        RetryClass::Permanent
+    }
+}
+
+impl From<OutboxValidationError> for ApplicationError {
+    fn from(err: OutboxValidationError) -> Self {
+        Self::bad_request("INVALID_OUTBOX_INPUT", "Invalid outbox job input")
+            .with_detail(err.to_string())
+    }
 }
 
 /// Validated outbox topic name (`1..=128` ASCII characters in `[A-Za-z0-9._:-]`).
@@ -527,5 +543,15 @@ mod tests {
             assert_eq!(back, status);
         }
         assert_eq!(OutboxStatus::parse("unknown"), None);
+
+        let err = OutboxTopic::parse("").expect_err("empty topic");
+        let app = ApplicationError::from(err);
+        assert_eq!(app.kind(), svrkit_core::ErrorKind::BadRequest);
+        assert_eq!(app.code(), "INVALID_OUTBOX_INPUT");
+        assert!(!app.is_internal());
+        assert_eq!(
+            app.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
     }
 }

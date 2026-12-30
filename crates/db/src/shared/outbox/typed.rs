@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use svrkit_core::EpochMs;
+use svrkit_core::{ApplicationError, CommitPhase, EpochMs, RetryClass, SafeDiagnosticError};
 
 use crate::shared::outbox::model::{
     OutboxJob, OutboxJobSpec, OutboxRetryPolicy, OutboxTopic, OutboxValidationError,
@@ -20,6 +20,23 @@ pub enum TypedOutboxError {
     },
     #[error("failed to serialize or deserialize outbox job payload: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+impl SafeDiagnosticError for TypedOutboxError {
+    fn retry_class(&self, _phase: CommitPhase) -> RetryClass {
+        RetryClass::Permanent
+    }
+}
+
+impl From<TypedOutboxError> for ApplicationError {
+    fn from(err: TypedOutboxError) -> Self {
+        match err {
+            TypedOutboxError::Validation(v) => Self::from(v),
+            other @ (TypedOutboxError::TopicMismatch { .. } | TypedOutboxError::Json(_)) => {
+                Self::internal_with_diagnostic(other)
+            }
+        }
+    }
 }
 
 /// Strongly-typed outbox job bound to a compile-time `TOPIC` constant and JSON payload schema.
@@ -121,6 +138,30 @@ mod tests {
         wrong.topic = OutboxTopic::parse("other.topic")?;
         let err = SendReceiptEmail::from_outbox_job(&wrong).expect_err("topic mismatch");
         assert!(matches!(err, TypedOutboxError::TopicMismatch { .. }));
+        let mismatch_app = ApplicationError::from(err);
+        assert_eq!(mismatch_app.kind(), svrkit_core::ErrorKind::Internal);
+        assert!(mismatch_app.is_internal());
+        assert_eq!(
+            mismatch_app.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
+
+        let val_app =
+            ApplicationError::from(TypedOutboxError::Validation(OutboxValidationError::Empty {
+                field: "dedup_key",
+            }));
+        assert_eq!(val_app.kind(), svrkit_core::ErrorKind::BadRequest);
+        assert_eq!(val_app.code(), "INVALID_OUTBOX_INPUT");
+        assert!(!val_app.is_internal());
+
+        let json_err = serde_json::from_str::<SendReceiptEmail>("{invalid").expect_err("bad json");
+        let json_app = ApplicationError::from(TypedOutboxError::Json(json_err));
+        assert_eq!(json_app.kind(), svrkit_core::ErrorKind::Internal);
+        assert!(json_app.is_internal());
+        assert_eq!(
+            json_app.retry_class(CommitPhase::DuringCommit),
+            RetryClass::Permanent
+        );
         Ok(())
     }
 }

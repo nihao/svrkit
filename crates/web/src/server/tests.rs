@@ -660,3 +660,58 @@ async fn runtime_scope_manage_and_spawn_worker_coordinate_probe_worker_and_lifo_
         "worker must finish before resource closes"
     );
 }
+
+#[tokio::test]
+async fn server_with_clock_injects_shared_clock_into_runtime_scope_and_readiness() {
+    use svrkit_core::runtime::EpochClock;
+    use svrkit_core::{Clock as _, EpochMs};
+
+    let clock = EpochClock::fixed(EpochMs::from_millis(1_760_000_000_000));
+    let clock_for_assert = clock.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let (ready_tx, ready_rx) = oneshot::channel::<ReadinessRegistry>();
+
+    let server = Server::new(addr)
+        .with_clock(clock.clone())
+        .with_readiness_intervals(Duration::from_secs(60), Duration::from_secs(10))
+        .with_drain_timeout(Duration::from_secs(2));
+
+    let task = tokio::spawn(async move {
+        server
+            .serve_with_shutdown(
+                listener,
+                async move {
+                    let _ = stop_rx.await;
+                },
+                move |rt: RuntimeScope| async move {
+                    assert_eq!(rt.clock().now_ms(), EpochMs::from_millis(1_760_000_000_000));
+                    rt.readiness
+                        .register_critical("db", Duration::from_secs(1), || async {
+                            Ok::<(), &'static str>(())
+                        })?;
+                    let _ = ready_tx.send(rt.readiness.clone());
+                    let router = Router::new().route("/ping", get(|| async { "pong" }));
+                    Ok::<_, BoxError>(ServerParts::from_router(router, Arc::clone(&rt.lifecycle)))
+                },
+            )
+            .await
+    });
+
+    let readiness = ready_rx.await.expect("readiness received");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(readiness.is_ready());
+
+    // Advancing the injected clock beyond `max_age` (10s) marks readiness stale, proving
+    // `Server::with_clock`, `RuntimeScope::clock`, and `RuntimeScope::readiness` share one clock.
+    let _ = clock_for_assert.advance(Duration::from_secs(15));
+    assert_eq!(readiness.snapshot().code, ReadinessCode::ProbeStale);
+    assert!(!readiness.is_ready());
+
+    let _ = stop_tx.send(());
+    task.await.expect("join").expect("serve ok");
+}

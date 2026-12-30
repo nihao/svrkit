@@ -169,10 +169,7 @@ impl From<SqliteError> for ApplicationError {
         match err {
             SqliteError::DataIntegrity(fact) => Self::corrupt_fact(fact),
             SqliteError::InvalidIdempotencyScope(err) => Self::from(err),
-            SqliteError::OutboxValidation(err) => {
-                Self::bad_request("INVALID_OUTBOX_INPUT", "Invalid outbox job input")
-                    .with_detail(err.to_string())
-            }
+            SqliteError::OutboxValidation(err) => Self::from(err),
             other => Self::internal_with_diagnostic(other),
         }
     }

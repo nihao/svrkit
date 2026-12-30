@@ -17,15 +17,16 @@ use svrkit_web::layer::{HttpMetricsCollector, HttpMetricsSnapshot};
 use svrkit_web::layer::{RequestContextConfig, RequestContextHook};
 use svrkit_web::response::SseClock;
 use svrkit_web::routing::{HttpPolicyConfig, RouterPolicyExt as _};
+use svrkit_web::server::RuntimeScope;
 
 use crate::client::TestClient;
 use crate::cookies::CookieJar;
 use crate::csrf::TestCsrfConfig;
 use crate::response::DEFAULT_MAX_RESPONSE_BYTES;
 
-/// Pre-application test context allocating a single shared [`EpochClock`], [`Lifecycle`],
-/// [`ShutdownSignal`], [`ReadinessRegistry`], and [`HttpMetricsCollector`] **before** `AppState`
-/// and [`RequestContextConfig`] are constructed.
+/// Pre-application test context allocating a single shared [`RuntimeScope`] (`clock`, `lifecycle`,
+/// `shutdown`, `readiness`), [`ManualMonotonicClock`], and [`HttpMetricsCollector`] **before**
+/// `AppState` and [`RequestContextConfig`] are constructed.
 ///
 /// Calling [`TestContext::advance_clock`] advances the exact same clock seen by business handlers,
 /// `RequestContextConfig` (`RequestContext::started_at`), [`ReadinessRegistry`] staleness checks,
@@ -34,11 +35,8 @@ use crate::response::DEFAULT_MAX_RESPONSE_BYTES;
 /// once to prevent double observation layers.
 #[derive(Debug)]
 pub struct TestContext {
-    clock: EpochClock,
+    runtime: RuntimeScope,
     monotonic_clock: ManualMonotonicClock,
-    lifecycle: Arc<Lifecycle>,
-    shutdown: ShutdownSignal,
-    readiness: ReadinessRegistry,
     metrics: Arc<HttpMetricsCollector>,
     max_response_bytes: usize,
     csrf: Option<TestCsrfConfig>,
@@ -61,23 +59,18 @@ impl TestContext {
 
     /// Creates a [`TestContext`] backed by an explicit [`EpochClock`].
     ///
-    /// The pre-allocated [`ReadinessRegistry`] uses the same `clock` and [`ShutdownSignal`].
+    /// The pre-allocated [`RuntimeScope`] and its [`ReadinessRegistry`] share the same `clock`
+    /// and [`ShutdownSignal`].
     #[must_use]
     pub fn with_clock(clock: EpochClock) -> Self {
-        let lifecycle = Arc::new(Lifecycle::default());
-        let shutdown = lifecycle.signal();
-        let readiness = ReadinessRegistry::with_clock(
-            shutdown.clone(),
-            clock.clone(),
+        let runtime = RuntimeScope::with_clock(
+            clock,
             DEFAULT_READINESS_REFRESH_INTERVAL,
             DEFAULT_READINESS_MAX_AGE,
         );
         Self {
-            clock,
+            runtime,
             monotonic_clock: ManualMonotonicClock::new(0),
-            lifecycle,
-            shutdown,
-            readiness,
             metrics: Arc::new(HttpMetricsCollector::new()),
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             csrf: None,
@@ -93,9 +86,9 @@ impl TestContext {
         refresh_interval: Duration,
         max_age: Duration,
     ) -> Self {
-        self.readiness = ReadinessRegistry::with_clock(
-            self.shutdown.clone(),
-            self.clock.clone(),
+        self.runtime.readiness = ReadinessRegistry::with_clock(
+            self.runtime.shutdown.clone(),
+            self.runtime.clock().clone(),
             refresh_interval,
             max_age,
         );
@@ -129,10 +122,17 @@ impl TestContext {
         self.with_cookie_jar(CookieJar::new())
     }
 
+    /// Returns a reference to the shared [`RuntimeScope`] (`clock`, `lifecycle`, `shutdown`,
+    /// `readiness`, `manage`, `spawn_worker`, and LIFO `on_close` hooks).
+    #[must_use]
+    pub const fn runtime_scope(&self) -> &RuntimeScope {
+        &self.runtime
+    }
+
     /// Returns a reference to the shared [`EpochClock`].
     #[must_use]
     pub const fn clock(&self) -> &EpochClock {
-        &self.clock
+        self.runtime.clock()
     }
 
     /// Returns a reference to the shared [`ManualMonotonicClock`] used by rate limiters and SSE
@@ -151,19 +151,19 @@ impl TestContext {
     /// Returns the current clock timestamp in milliseconds since UNIX epoch.
     #[must_use]
     pub fn now_ms(&self) -> EpochMs {
-        self.clock.now_ms()
+        self.runtime.clock().now_ms()
     }
 
     /// Returns the current clock timestamp in whole seconds since UNIX epoch.
     #[must_use]
     pub fn now_secs(&self) -> EpochSecs {
-        self.clock.now_secs()
+        self.runtime.clock().now_secs()
     }
 
     /// Advances both the shared fixed [`EpochClock`] and the shared [`ManualMonotonicClock`]
     /// (waking any SSE/rate-limit waiters) by `delta`.
     pub fn advance_clock(&self, delta: Duration) {
-        let _ = self.clock.advance(delta);
+        let _ = self.runtime.clock().advance(delta);
         self.monotonic_clock.advance(delta);
     }
 
@@ -171,31 +171,39 @@ impl TestContext {
     ///
     /// Returns `true` for fixed clocks, or `false` for non-fixed clocks.
     pub fn set_clock(&self, at: EpochMs) -> bool {
-        self.clock.set(at)
+        self.runtime.clock().set(at)
     }
 
     /// Returns the shared [`Lifecycle`] coordinator.
     #[must_use]
     pub const fn lifecycle(&self) -> &Arc<Lifecycle> {
-        &self.lifecycle
+        &self.runtime.lifecycle
     }
 
     /// Returns the shared [`ShutdownSignal`] linked to [`Self::lifecycle`].
     #[must_use]
     pub const fn shutdown(&self) -> &ShutdownSignal {
-        &self.shutdown
+        &self.runtime.shutdown
     }
 
     /// Transitions [`Self::lifecycle`] into shutdown, immediately marking [`Self::readiness`]
     /// unready and waking any tasks awaiting [`Self::shutdown`].
     pub fn begin_shutdown(&self) {
-        self.lifecycle.begin_shutdown();
+        self.runtime.lifecycle.begin_shutdown();
+    }
+
+    /// Transitions [`Self::lifecycle`] into shutdown and runs all Stage 4 `on_close` hooks
+    /// registered on [`Self::runtime_scope`] (via `rt.manage(...)` / `rt.on_close(...)`) in
+    /// deterministic LIFO order.
+    pub async fn shutdown_and_close(&self) {
+        self.begin_shutdown();
+        self.runtime.run_on_close_hooks().await;
     }
 
     /// Returns the shared [`ReadinessRegistry`] backed by [`Self::clock`] and [`Self::shutdown`].
     #[must_use]
     pub const fn readiness(&self) -> &ReadinessRegistry {
-        &self.readiness
+        &self.runtime.readiness
     }
 
     /// Returns a reference to the shared [`HttpMetricsCollector`].
@@ -221,7 +229,7 @@ impl TestContext {
     #[must_use]
     pub fn request_context_config(&self) -> RequestContextConfig {
         let mut cfg = RequestContextConfig::new();
-        cfg.clock = self.clock.clone();
+        cfg.clock = self.runtime.clock().clone();
         cfg.hook = Some(Arc::clone(&self.metrics) as Arc<dyn RequestContextHook>);
         cfg
     }
@@ -287,13 +295,14 @@ impl TestContext {
     }
 
     /// Wraps an already-built [`Router`] into a [`TestClient`] sharing this context's clock,
-    /// metrics collector, response byte limit, and optional CSRF/cookie configuration without
-    /// adding a duplicate observation layer.
+    /// monotonic clock, metrics collector, response byte limit, and optional CSRF/cookie
+    /// configuration without adding a duplicate observation layer.
     #[must_use]
     pub fn client_for_router(&self, router: Router) -> TestClient {
         TestClient::from_context_parts(
             router,
-            self.clock.clone(),
+            self.runtime.clock().clone(),
+            self.monotonic_clock.clone(),
             Arc::clone(&self.metrics),
             self.max_response_bytes,
             self.csrf.clone(),
@@ -308,7 +317,7 @@ impl TestContext {
         &self,
     ) -> Result<svrkit_db::sqlite::SqlitePoolHandle, svrkit_db::sqlite::SqliteError> {
         let mut cfg = svrkit_db::sqlite::SqlitePoolConfig::in_memory();
-        cfg.clock = self.clock.clone();
+        cfg.clock = self.runtime.clock().clone();
         svrkit_db::sqlite::SqlitePoolHandle::connect(cfg).await
     }
 }

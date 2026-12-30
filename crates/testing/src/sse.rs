@@ -1,27 +1,13 @@
-//! WHATWG Server-Sent Events (SSE) incremental parser helpers backed by [`svrkit_web::protocol::sse`].
+//! WHATWG Server-Sent Events (SSE) incremental parser helpers backed directly by
+//! [`svrkit_web::protocol::sse`].
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
 use svrkit_web::protocol::sse::{SseDecodeError, SseDecoder, SseFrame, SseItem};
 
-/// Error returned when parsing SSE frames from collected response bytes fails.
-#[derive(Debug, thiserror::Error)]
-pub enum SseParseError {
-    #[error("SSE response body is not valid UTF-8: {0}")]
-    InvalidUtf8(#[from] std::str::Utf8Error),
-    #[error("SSE event exceeded maximum size of {max_bytes} bytes")]
-    EventTooLarge { max_bytes: usize },
-}
-
-impl From<SseDecodeError> for SseParseError {
-    fn from(err: SseDecodeError) -> Self {
-        match err {
-            SseDecodeError::InvalidUtf8(utf8) => Self::InvalidUtf8(utf8),
-            SseDecodeError::EventTooLarge { max_bytes } => Self::EventTooLarge { max_bytes },
-        }
-    }
-}
+/// Type alias to [`svrkit_web::protocol::sse::SseDecodeError`] retained for test-suite ergonomics.
+pub type SseParseError = SseDecodeError;
 
 /// Bounds enforced when incrementally reading SSE frames or items from
 /// [`crate::TestStreamResponse`].
@@ -84,6 +70,10 @@ impl SseIncrementalParser {
         }
     }
 
+    pub(crate) const fn set_max_event_bytes(&mut self, max_bytes: usize) {
+        self.decoder.set_max_event_bytes(max_bytes);
+    }
+
     /// Feeds raw bytes into the parser, extracting all complete lines and dispatching completed
     /// frames into the internal queue.
     pub(crate) fn push_bytes(&mut self, chunk: &[u8]) -> Result<(), SseDecodeError> {
@@ -106,22 +96,19 @@ impl SseIncrementalParser {
     }
 }
 
-/// Parses all [`SseItem`]s (dispatched event frames and comment lines) from raw SSE response bytes.
+/// Parses all [`SseItem`]s (dispatched event frames and comment lines) from raw SSE response bytes
+/// using [`svrkit_web::protocol::sse::SseDecoder`].
 pub fn parse_sse_items(bytes: &[u8]) -> Result<Vec<SseItem>, SseParseError> {
-    let mut parser = SseIncrementalParser::with_max_event_bytes(
+    let mut decoder = SseDecoder::with_max_event_bytes(
         bytes.len().max(crate::response::DEFAULT_MAX_RESPONSE_BYTES),
     );
-    parser.push_bytes(bytes)?;
-    parser.finish()?;
-    let mut items = Vec::new();
-    while let Some(item) = parser.pop_item() {
-        items.push(item);
-    }
+    let mut items = decoder.push_bytes(bytes)?;
+    items.extend(decoder.finish()?);
     Ok(items)
 }
 
 /// Parses all dispatched [`SseFrame`]s (skipping comment-only heartbeat lines) from raw SSE
-/// response bytes.
+/// response bytes using [`svrkit_web::protocol::sse::SseDecoder`].
 pub fn parse_sse_frames(bytes: &[u8]) -> Result<Vec<SseFrame>, SseParseError> {
     let items = parse_sse_items(bytes)?;
     Ok(items

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use svrkit_core::runtime::{
-    DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, Lifecycle,
+    DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, EpochClock, Lifecycle,
     ReadinessRegistrationError, ReadinessRegistry, ShutdownSignal, TaskSupervisor,
 };
 
@@ -20,6 +20,7 @@ pub struct RuntimeScope {
     pub lifecycle: Arc<Lifecycle>,
     pub shutdown: ShutdownSignal,
     pub readiness: ReadinessRegistry,
+    clock: EpochClock,
     on_close_hooks: Arc<Mutex<Vec<ShutdownHook>>>,
 }
 
@@ -42,29 +43,48 @@ impl Default for RuntimeScope {
 }
 
 impl RuntimeScope {
-    /// Creates a [`RuntimeScope`] with default readiness intervals.
+    /// Creates a [`RuntimeScope`] with the system clock and default readiness intervals.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_readiness_intervals(
+        Self::with_clock(
+            EpochClock::system(),
             DEFAULT_READINESS_REFRESH_INTERVAL,
             DEFAULT_READINESS_MAX_AGE,
         )
     }
 
-    /// Creates a [`RuntimeScope`] with custom readiness intervals sharing the same
-    /// [`ShutdownSignal`].
+    /// Creates a [`RuntimeScope`] with the system clock and custom readiness intervals sharing the
+    /// same [`ShutdownSignal`].
     #[must_use]
     pub fn with_readiness_intervals(refresh_interval: Duration, max_age: Duration) -> Self {
+        Self::with_clock(EpochClock::system(), refresh_interval, max_age)
+    }
+
+    /// Creates a [`RuntimeScope`] backed by an explicit [`EpochClock`] so `self.clock()` and
+    /// `self.readiness` share the exact same clock source.
+    #[must_use]
+    pub fn with_clock(clock: EpochClock, refresh_interval: Duration, max_age: Duration) -> Self {
         let lifecycle = Arc::new(Lifecycle::default());
         let shutdown = lifecycle.signal();
-        let readiness =
-            ReadinessRegistry::with_intervals(shutdown.clone(), refresh_interval, max_age);
+        let readiness = ReadinessRegistry::with_clock(
+            shutdown.clone(),
+            clock.clone(),
+            refresh_interval,
+            max_age,
+        );
         Self {
             lifecycle,
             shutdown,
             readiness,
+            clock,
             on_close_hooks: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Returns the shared [`EpochClock`] backing this [`RuntimeScope`] and its [`ReadinessRegistry`].
+    #[must_use]
+    pub const fn clock(&self) -> &EpochClock {
+        &self.clock
     }
 
     /// Creates a [`TaskSupervisor`] already bound to this context's [`Lifecycle`].
@@ -150,6 +170,20 @@ impl RuntimeScope {
 
     pub(crate) fn on_close_handle(&self) -> Arc<Mutex<Vec<ShutdownHook>>> {
         Arc::clone(&self.on_close_hooks)
+    }
+
+    /// Executes all Stage 4 `on_close` hooks registered on this [`RuntimeScope`] in deterministic
+    /// LIFO order, draining the hook list.
+    ///
+    /// Primarily useful for in-process test harnesses (such as `svrkit-testing::TestContext`)
+    /// driving a [`RuntimeScope`] outside [`crate::Server::run`].
+    pub async fn run_on_close_hooks(&self) {
+        let mut hooks = match self.on_close_hooks.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        };
+        hooks.reverse();
+        crate::server::shutdown::run_shutdown_hooks(hooks).await;
     }
 }
 
