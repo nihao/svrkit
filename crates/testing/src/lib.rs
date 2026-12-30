@@ -75,11 +75,15 @@ pub use response::{
     DEFAULT_MAX_RESPONSE_BYTES, TestAssertionError, TestResponse, TestResponseError,
     TestStreamError, TestStreamResponse,
 };
-pub use sse::{SseFrame, SseItem, SseParseError, SseReadLimits, parse_sse_frames, parse_sse_items};
+pub use sse::{SseParseError, SseReadLimits, parse_sse_frames, parse_sse_items};
 
 #[cfg(doctest)]
 #[doc = include_str!("../../../README.md")]
 mod readme_doctests {}
+
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/extending.md")]
+mod extending_doctests {}
 
 #[cfg(test)]
 mod tests;

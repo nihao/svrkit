@@ -168,8 +168,9 @@ fn build_router(
     codec: SignedTokenCodec,
     clock: EpochClock,
     readiness: &ReadinessRegistry,
-) -> Router {
-    let mut auth_cfg = AuthnConfig::new(OwnedIdentityBinding::new(TOKEN_ISSUER, TOKEN_AUDIENCE));
+) -> Result<Router, BoxError> {
+    let mut auth_cfg =
+        AuthnConfig::new(OwnedIdentityBinding::try_new(TOKEN_ISSUER, TOKEN_AUDIENCE)?);
     auth_cfg.clock = clock.clone();
     auth_cfg.problem_policy = Some(ProblemPolicy::new(PROBLEM_BASE_URI));
 
@@ -180,13 +181,13 @@ fn build_router(
     http_policy.idempotency_policy = Some(IdempotencyPolicy::REQUIRED_160_SAFE);
     http_policy.request_context = Some(ctx_cfg);
 
-    Router::<TaskState>::new()
+    Ok(Router::<TaskState>::new()
         .route("/v1/tasks", post(create_task))
         .route("/v1/tasks/stats", get(task_stats))
         .with_auth(SignedTokenAuthenticator::new(codec, auth_cfg))
         .with_state(state)
         .with_health_routes("sqlite-service", "0.9.0", readiness)
-        .with_http_policy(http_policy)
+        .with_http_policy(http_policy))
 }
 
 async fn assemble_service(
@@ -215,7 +216,7 @@ async fn assemble_service(
     .await?;
 
     let wakeup = OutboxWakeup::new();
-    let mut worker_cfg = OutboxWorkerConfig::new("sqlite-edge-worker")?;
+    let mut worker_cfg = OutboxWorkerConfig::try_new("sqlite-edge-worker")?;
     worker_cfg.batch_size = 16;
     let worker = OutboxWorker::new(
         SqliteOutboxStore::new(pool.clone()),
@@ -232,8 +233,8 @@ async fn assemble_service(
     rt.spawn_worker(&mut supervisor, "outbox-worker", move |s| async move {
         worker.run_until_shutdown(s).await;
     });
-    let codec = SignedTokenCodec::new("SQL1", secret)?;
-    let router = build_router(TaskState { pool, wakeup }, codec, clock, &rt.readiness);
+    let codec = SignedTokenCodec::try_new("SQL1", secret)?;
+    let router = build_router(TaskState { pool, wakeup }, codec, clock, &rt.readiness)?;
     Ok(ServerParts::new(router, supervisor))
 }
 
@@ -261,19 +262,14 @@ mod tests {
 
     use axum::http::StatusCode;
     use serde_json::Value;
-    use svrkit_authn::PrincipalKind;
     use svrkit_authn::web::SignedTokenClaims;
-    use svrkit_core::{DeterministicIdGenerator, EpochMs, EpochSecs};
+    use svrkit_core::{DeterministicIdGenerator, EpochMs, EpochSecs, PrincipalKind};
     use svrkit_db::OutboxStatus;
     use svrkit_testing::TestClient;
 
     use super::*;
 
-    fn sign_token(
-        codec: &SignedTokenCodec,
-        sub: &str,
-        now: EpochMs,
-    ) -> Result<String, Box<dyn std::error::Error>> {
+    fn sign_token(codec: &SignedTokenCodec, sub: &str, now: EpochMs) -> Result<String, BoxError> {
         let claims = SignedTokenClaims::new(
             sub,
             format!("sess-{sub}"),
@@ -288,7 +284,7 @@ mod tests {
 
     #[tokio::test]
     async fn end_to_end_sqlite_service_auth_idempotency_replay_mismatch_outbox_and_health()
-    -> Result<(), Box<dyn std::error::Error>> {
+    -> Result<(), BoxError> {
         let now = EpochMs::from_millis(1_760_000_000_000);
         let clock = EpochClock::fixed(now);
         let id_gen = Arc::new(DeterministicIdGenerator::new(123));
@@ -315,7 +311,8 @@ mod tests {
         .await?;
         assert_eq!(mig_report.newly_applied, vec![1, 2, 10]);
 
-        let codec = SignedTokenCodec::new("SQL1", b"sqlite-example-signing-key-32b!!".to_vec())?;
+        let codec =
+            SignedTokenCodec::try_new("SQL1", b"sqlite-example-signing-key-32b!!".to_vec())?;
         let router = build_router(
             TaskState {
                 pool: pool.clone(),
@@ -324,7 +321,7 @@ mod tests {
             codec.clone(),
             clock.clone(),
             &rt.readiness,
-        );
+        )?;
         let ready_report = rt.readiness.refresh_all().await;
         assert!(ready_report.public.ready);
 
@@ -425,7 +422,7 @@ mod tests {
             },
             clock,
             {
-                let mut worker_cfg = OutboxWorkerConfig::new("test-sqlite-worker")?;
+                let mut worker_cfg = OutboxWorkerConfig::try_new("test-sqlite-worker")?;
                 worker_cfg.batch_size = 10;
                 worker_cfg
             },

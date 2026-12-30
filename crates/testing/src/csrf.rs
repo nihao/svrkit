@@ -117,3 +117,16 @@ impl TestCsrfConfig {
         }
     }
 }
+
+impl svrkit_core::config::ValidateConfig for TestCsrfConfig {
+    fn validate(&self, issues: &mut svrkit_core::config::ConfigIssues) {
+        if let Some(name) = &self.session_cookie_name
+            && name.trim().is_empty()
+        {
+            issues.push(
+                "test_csrf.session_cookie_name",
+                "session_cookie_name must not be empty when set",
+            );
+        }
+    }
+}

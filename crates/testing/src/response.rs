@@ -14,9 +14,10 @@ use svrkit_web::protocol::{
     PROBLEM_JSON_CONTENT_TYPE, ProblemDetails,
 };
 
+use svrkit_web::protocol::sse::{SseFrame, SseItem};
+
 use crate::sse::{
-    SseFrame, SseIncrementalParser, SseItem, SseParseError, SseReadLimits, parse_sse_frames,
-    parse_sse_items,
+    SseIncrementalParser, SseParseError, SseReadLimits, parse_sse_frames, parse_sse_items,
 };
 
 /// Default maximum response body byte bound enforced by [`crate::TestClient`] and

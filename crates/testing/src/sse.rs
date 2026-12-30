@@ -3,8 +3,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use svrkit_web::protocol::sse::{SseDecodeError, SseDecoder};
-pub use svrkit_web::protocol::sse::{SseFrame, SseItem};
+use svrkit_web::protocol::sse::{SseDecodeError, SseDecoder, SseFrame, SseItem};
 
 /// Error returned when parsing SSE frames from collected response bytes fails.
 #[derive(Debug, thiserror::Error)]

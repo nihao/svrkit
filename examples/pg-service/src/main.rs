@@ -126,7 +126,7 @@ async fn write_order_in_tx(
     .map_err(PgError::from)?;
     let (outbox_job_id, _) = tx.outbox().enqueue(&spec).await?;
 
-    let draft = AuditEntryDraft::new(
+    let draft = AuditEntryDraft::try_new(
         "orders",
         "order.created",
         "order",
@@ -186,8 +186,9 @@ fn build_router(
     codec: SignedTokenCodec,
     clock: EpochClock,
     readiness: &ReadinessRegistry,
-) -> Router {
-    let mut auth_cfg = AuthnConfig::new(OwnedIdentityBinding::new(TOKEN_ISSUER, TOKEN_AUDIENCE));
+) -> Result<Router, BoxError> {
+    let mut auth_cfg =
+        AuthnConfig::new(OwnedIdentityBinding::try_new(TOKEN_ISSUER, TOKEN_AUDIENCE)?);
     auth_cfg.clock = clock.clone();
     auth_cfg.problem_policy = Some(ProblemPolicy::new(PROBLEM_BASE_URI));
 
@@ -198,12 +199,12 @@ fn build_router(
     http_policy.idempotency_policy = Some(IdempotencyPolicy::REQUIRED_160_SAFE);
     http_policy.request_context = Some(ctx_cfg);
 
-    Router::<OrderState>::new()
+    Ok(Router::<OrderState>::new()
         .route("/v1/orders", post(create_order))
         .with_auth(SignedTokenAuthenticator::new(codec, auth_cfg))
         .with_state(state)
         .with_health_routes("pg-service", "0.9.0", readiness)
-        .with_http_policy(http_policy)
+        .with_http_policy(http_policy))
 }
 
 async fn assemble_service(
@@ -223,7 +224,7 @@ async fn assemble_service(
     apply_migrations(&pool, &schema, &service_migrations(&schema)?).await?;
 
     let wakeup = OutboxWakeup::new();
-    let mut worker_cfg = OutboxWorkerConfig::new("pg-order-worker")?;
+    let mut worker_cfg = OutboxWorkerConfig::try_new("pg-order-worker")?;
     worker_cfg.batch_size = 32;
     let worker = OutboxWorker::new(
         PgOutboxStore::new(pool.clone()),
@@ -240,8 +241,8 @@ async fn assemble_service(
     rt.spawn_worker(&mut supervisor, "outbox-worker", move |s| async move {
         worker.run_until_shutdown(s).await;
     });
-    let codec = SignedTokenCodec::new("ORD1", secret)?;
-    let router = build_router(OrderState { pool, wakeup }, codec, clock, &rt.readiness);
+    let codec = SignedTokenCodec::try_new("ORD1", secret)?;
+    let router = build_router(OrderState { pool, wakeup }, codec, clock, &rt.readiness)?;
     Ok(ServerParts::new(router, supervisor))
 }
 
@@ -275,9 +276,8 @@ async fn main() -> Result<(), BoxError> {
 mod tests {
     use axum::http::StatusCode;
     use sqlx::postgres::PgPoolOptions;
-    use svrkit_authn::PrincipalKind;
     use svrkit_authn::web::SignedTokenClaims;
-    use svrkit_core::{EpochMs, EpochSecs};
+    use svrkit_core::{EpochMs, EpochSecs, PrincipalKind};
     use svrkit_db::pg::PgSearchPath;
     use svrkit_testing::TestClient;
 
@@ -317,7 +317,8 @@ mod tests {
         let pool =
             PgPoolHandle::from_pool(lazy_pg, schema, PgSearchPath::CatalogOnly, clock.clone());
         let rt = RuntimeScope::new();
-        let codec = SignedTokenCodec::new("ORD1", b"pg-example-signing-secret-32byt!".to_vec())?;
+        let codec =
+            SignedTokenCodec::try_new("ORD1", b"pg-example-signing-secret-32byt!".to_vec())?;
         let router = build_router(
             OrderState {
                 pool,
@@ -326,7 +327,7 @@ mod tests {
             codec.clone(),
             clock,
             &rt.readiness,
-        );
+        )?;
         let client = TestClient::with_clock(router, now);
 
         client
@@ -399,7 +400,7 @@ mod tests {
             assert!(report.public.ready);
 
             let codec =
-                SignedTokenCodec::new("ORD1", b"pg-example-live-signing-key-32b!".to_vec())?;
+                SignedTokenCodec::try_new("ORD1", b"pg-example-live-signing-key-32b!".to_vec())?;
             let token = sign_token(&codec, "alice", now)?;
             let client = TestClient::with_clock(parts.router, now);
 

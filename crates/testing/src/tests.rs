@@ -20,8 +20,8 @@ use svrkit_web::extract::{cookie_value, extract_optional_bearer_str};
 use svrkit_web::layer::DEFAULT_CSRF_HEADER;
 use svrkit_web::layer::RequestContext;
 use svrkit_web::protocol::HEADER_IDEMPOTENCY_KEY;
-use svrkit_web::protocol::SseFrame;
 use svrkit_web::protocol::{HostCookieAttributes, ProblemPolicy};
+use svrkit_web::protocol::{SseFrame, SseItem};
 use svrkit_web::response::{
     ApiError, Reply, SequencedSseHub, SseConfig, conditional_immutable_response,
     spawn_sequenced_sse_response, spawn_sse_response,
@@ -181,8 +181,8 @@ async fn test_context_synchronizes_business_clock_observation_readiness_stalenes
 
     let initial_ms = 1_760_000_000_000_i64;
     let initial_secs = initial_ms / 1_000;
-    let codec =
-        SignedTokenCodec::new("TOK1", b"test-signing-secret-32-bytes!!!!".to_vec()).expect("codec");
+    let codec = SignedTokenCodec::try_new("TOK1", b"test-signing-secret-32-bytes!!!!".to_vec())
+        .expect("codec");
     let token = codec
         .encode(&AccessClaims {
             sub: "usr-42".to_owned(),
@@ -219,11 +219,9 @@ async fn test_context_synchronizes_business_clock_observation_readiness_stalenes
                                     "Bearer token required",
                                 ))
                             })?;
-                        let now_secs = state.clock.now_secs().as_secs();
-                        let claims = state
-                            .codec
-                            .decode::<AccessClaims>(bearer, now_secs)
-                            .map_err(|err| match err {
+                        let now = state.clock.now_secs();
+                        let claims = state.codec.decode::<AccessClaims>(bearer, now).map_err(
+                            |err| match err {
                                 SignedTokenError::Expired => {
                                     ApiError::new(ApplicationError::unauthenticated(
                                         "TOKEN_EXPIRED",
@@ -234,12 +232,13 @@ async fn test_context_synchronizes_business_clock_observation_readiness_stalenes
                                     "INVALID_TOKEN",
                                     "Access token is invalid",
                                 )),
-                            })?;
+                            },
+                        )?;
                         Ok::<_, ApiError>(Json(json!({
                             "sub": claims.sub,
                             "business_ms": state.clock.now_ms().as_millis(),
                             "observed_started_at_ms": obs.started_at_ms(),
-                            "now_secs": now_secs,
+                            "now_secs": now.as_secs(),
                         })))
                     },
                 ),
