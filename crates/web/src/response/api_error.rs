@@ -214,15 +214,6 @@ impl ApiError {
         self
     }
 
-    /// Controls whether `requestId` falls back to `correlationId` when
-    /// [`ProblemPolicy::include_request_id`] is enabled and no explicit/external request ID is
-    /// present.
-    #[must_use]
-    pub fn with_request_id_fallback(mut self, include: bool) -> Self {
-        self.0.render_options = self.0.render_options.with_request_id_fallback(include);
-        self
-    }
-
     /// Replaces the [`ProblemRenderOptions`] forwarded to [`render_problem_with_options`].
     #[must_use]
     pub fn with_render_options(mut self, options: ProblemRenderOptions) -> Self {

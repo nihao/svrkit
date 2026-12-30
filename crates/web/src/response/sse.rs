@@ -188,6 +188,27 @@ impl SseConfig {
     }
 }
 
+impl svrkit_core::config::ValidateConfig for SseConfig {
+    fn validate(&self, issues: &mut svrkit_core::config::ConfigIssues) {
+        if self.capacity == 0 {
+            issues.push("sse.capacity", "capacity must be at least 1");
+        }
+        if let Some(interval) = self.heartbeat
+            && interval.is_zero()
+        {
+            issues.push(
+                "sse.heartbeat",
+                "heartbeat interval must be greater than zero",
+            );
+        }
+        if let Some(timeout) = self.idle_timeout
+            && timeout.is_zero()
+        {
+            issues.push("sse.idle_timeout", "idle_timeout must be greater than zero");
+        }
+    }
+}
+
 fn encode_comment_frame(comment: &str) -> Bytes {
     Bytes::from(crate::protocol::sse::format_sse_comment(comment))
 }

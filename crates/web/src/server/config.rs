@@ -5,14 +5,12 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use svrkit_core::config::{
-    ConfigIssues, ValidateConfig, require_non_zero_duration_ms,
+    ConfigIssues, RuntimeEnv, ValidateConfig, require_non_zero_duration_ms,
     require_optional_non_zero_duration_ms,
 };
 use svrkit_core::runtime::TelemetryConfig;
 
 use crate::server::shutdown::{GRACEFUL_SHUTDOWN_TIMEOUT, ProtocolLimits};
-
-pub use svrkit_core::config::RuntimeEnv;
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
 const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 30_000;

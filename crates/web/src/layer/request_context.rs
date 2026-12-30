@@ -192,6 +192,10 @@ impl RequestContextConfig {
     }
 }
 
+impl svrkit_core::config::ValidateConfig for RequestContextConfig {
+    fn validate(&self, _issues: &mut svrkit_core::config::ConfigIssues) {}
+}
+
 /// Tower [`Layer`] creating a [`RequestContextService`].
 #[derive(Debug, Clone, Default)]
 pub struct RequestContextLayer {

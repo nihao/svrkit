@@ -11,7 +11,6 @@
 //!   its static title when rendered as `503`, stripping `detail`, `hint`, `invalidParams`, custom
 //!   `type`, and `.source()`.
 //! - Internal (`5xx`) errors can never be downgraded below `500` via [`ProblemRenderOptions`].
-//! - Static [`ProblemAlias`] rules execute at most once after fail-closed sanitization.
 
 use std::borrow::Cow;
 
@@ -120,34 +119,12 @@ impl TraceIds {
     }
 }
 
-/// Static post-sanitization compatibility projection mapping a public problem `code` to a
-/// replacement non-empty static `to_code` and `title`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ProblemAlias {
-    pub from_code: &'static str,
-    pub to_code: &'static str,
-    pub title: &'static str,
-}
-
-impl ProblemAlias {
-    /// Creates a static [`ProblemAlias`].
-    #[must_use]
-    pub const fn new(from_code: &'static str, to_code: &'static str, title: &'static str) -> Self {
-        Self {
-            from_code,
-            to_code,
-            title,
-        }
-    }
-}
-
 /// Value-typed rendering policy controlling RFC 9457 [`ProblemDetails`] shape per application.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProblemPolicy {
     urn_prefix: Cow<'static, str>,
     include_request_id: bool,
     fallback_5xx_title: Cow<'static, str>,
-    aliases: &'static [ProblemAlias],
 }
 
 impl Default for ProblemPolicy {
@@ -156,7 +133,6 @@ impl Default for ProblemPolicy {
             urn_prefix: Cow::Borrowed("urn:problem:"),
             include_request_id: true,
             fallback_5xx_title: Cow::Borrowed("Internal Server Error"),
-            aliases: &[],
         }
     }
 }
@@ -183,14 +159,6 @@ impl ProblemPolicy {
         self
     }
 
-    /// Configures static post-sanitization error code aliases applied at most once
-    /// in slice priority order.
-    #[must_use]
-    pub const fn with_aliases(mut self, aliases: &'static [ProblemAlias]) -> Self {
-        self.aliases = aliases;
-        self
-    }
-
     /// Returns the configured RFC 9457 problem type URN prefix.
     #[must_use]
     pub fn urn_prefix(&self) -> &str {
@@ -208,12 +176,6 @@ impl ProblemPolicy {
     pub fn fallback_5xx_title(&self) -> &str {
         self.fallback_5xx_title.as_ref()
     }
-
-    /// Returns the configured static post-sanitization error code aliases.
-    #[must_use]
-    pub const fn aliases(&self) -> &'static [ProblemAlias] {
-        self.aliases
-    }
 }
 
 /// Safe per-response HTTP Problem Details overrides passed to [`render_problem_with_options`].
@@ -221,18 +183,15 @@ impl ProblemPolicy {
 pub struct ProblemRenderOptions {
     pub status_override: Option<u16>,
     pub problem_type: Option<Cow<'static, str>>,
-    pub include_request_id_fallback: bool,
 }
 
 impl ProblemRenderOptions {
-    /// Creates default [`ProblemRenderOptions`] with no status/type override and no `requestId`
-    /// fallback to `correlationId`.
+    /// Creates default [`ProblemRenderOptions`] with no status or type overrides.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             status_override: None,
             problem_type: None,
-            include_request_id_fallback: false,
         }
     }
 
@@ -248,15 +207,6 @@ impl ProblemRenderOptions {
     #[must_use]
     pub fn with_problem_type(mut self, problem_type: impl Into<Cow<'static, str>>) -> Self {
         self.problem_type = Some(problem_type.into());
-        self
-    }
-
-    /// Controls whether `requestId` falls back to `correlationId` when
-    /// [`ProblemPolicy::include_request_id`] is enabled and neither explicit nor external request
-    /// IDs are provided.
-    #[must_use]
-    pub const fn with_request_id_fallback(mut self, include: bool) -> Self {
-        self.include_request_id_fallback = include;
         self
     }
 }
@@ -339,12 +289,6 @@ pub fn render_problem_with_options(
     let request_id = if policy.include_request_id {
         non_empty_trimmed(trace_ids.explicit_request_id.as_deref())
             .or_else(|| non_empty_trimmed(trace_ids.external_request_id.as_deref()))
-            .or_else(|| {
-                options
-                    .include_request_id_fallback
-                    .then(|| non_empty_trimmed(Some(&trace_ids.correlation_id)))
-                    .flatten()
-            })
     } else {
         None
     };
@@ -352,8 +296,7 @@ pub fn render_problem_with_options(
     let exposure = err.exposure();
     let status = resolve_status_code(err, options.status_override);
 
-    let (status, mut code, mut title, explicit_type, detail, hint, invalid_params) = match exposure
-    {
+    let (status, code, title, explicit_type, detail, hint, invalid_params) = match exposure {
         ErrorExposure::CorruptFact => (
             500,
             "DATA_INTEGRITY_VIOLATION".to_owned(),
@@ -400,18 +343,6 @@ pub fn render_problem_with_options(
             err.invalid_parameters().to_vec(),
         ),
     };
-
-    if exposure != ErrorExposure::CorruptFact
-        && let Some(alias) = policy.aliases.iter().find(|alias| {
-            !alias.from_code.is_empty()
-                && alias.from_code == code
-                && !alias.to_code.trim().is_empty()
-                && !alias.title.trim().is_empty()
-        })
-    {
-        code = alias.to_code.trim().to_owned();
-        title = alias.title.trim().to_owned();
-    }
 
     let problem_type = explicit_type
         .unwrap_or_else(|| format!("{}{}", policy.urn_prefix, code.to_ascii_lowercase()));
@@ -526,25 +457,23 @@ mod tests {
 
         let err_override = ApplicationError::bad_request("INVALID_QUERY", "Bad Request")
             .with_detail("missing cursor");
-        let opts_override = ProblemRenderOptions::new()
-            .with_problem_type("about:blank")
-            .with_request_id_fallback(true);
+        let opts_override = ProblemRenderOptions::new().with_problem_type("about:blank");
 
-        let doc_fallback = render_problem_with_options(
+        let doc_override = render_problem_with_options(
             &err_override,
-            &TraceIds::new("corr-200"),
+            &TraceIds::new("corr-200").with_external_request_id("req-200"),
             &policy_modern,
             &opts_override,
         );
         assert_eq!(
-            serde_json::to_value(&doc_fallback).unwrap(),
+            serde_json::to_value(&doc_override).unwrap(),
             serde_json::json!({
                 "type": "about:blank",
                 "title": "Bad Request",
                 "status": 400,
                 "code": "INVALID_QUERY",
                 "correlationId": "corr-200",
-                "requestId": "corr-200",
+                "requestId": "req-200",
                 "detail": "missing cursor"
             })
         );
@@ -624,56 +553,6 @@ mod tests {
         assert_eq!(from_def_doc.status, 503);
         assert_eq!(from_def_doc.code, "SERVICE_NOT_READY");
         assert_eq!(from_def_doc.detail, None);
-    }
-
-    #[test]
-    fn problem_alias_post_sanitization_projection_fail_closed_and_priority() {
-        const ALIASES: &[ProblemAlias] = &[
-            ProblemAlias::new("INTERNAL_ERROR", "   ", "Ignored blank code"),
-            ProblemAlias::new("INTERNAL_ERROR", "ignored_blank_title", "  "),
-            ProblemAlias::new("", "EMPTY_FROM", "Ignored"),
-            ProblemAlias::new("INTERNAL_ERROR", "internal_error", "Internal server error"),
-            ProblemAlias::new("INTERNAL_ERROR", "SECOND_WINS_NOT", "Should not match"),
-            ProblemAlias::new("SQL_SECRET", "LEAKED_SQL", "Raw SQL leaked"),
-            ProblemAlias::new(
-                "DATA_INTEGRITY_VIOLATION",
-                "DOWNGRADED_CORRUPT",
-                "Raw corrupt leaked",
-            ),
-            ProblemAlias::new("ORIGIN_FORBIDDEN", "FORBIDDEN", "Access denied"),
-            ProblemAlias::new("STEP_A", "STEP_B", "Step B title"),
-            ProblemAlias::new("STEP_B", "STEP_C", "Step C title"),
-        ];
-
-        let trace = TraceIds::new("corr-alias");
-        let aliased_policy = ProblemPolicy::new("urn:acme:problem:")
-            .with_fallback_5xx_title("Fallback title")
-            .with_aliases(ALIASES);
-
-        let raw_500 = ApplicationError::internal("SQL_SECRET", "postgres://secret")
-            .with_detail("SELECT password")
-            .with_source(SensitiveCause);
-        let doc_500 = render_problem(&raw_500, &trace, &aliased_policy);
-        assert_eq!(doc_500.code, "internal_error");
-        assert_eq!(doc_500.title, "Internal server error");
-
-        // DataIntegrityError stays fail-closed DATA_INTEGRITY_VIOLATION even if aliased!
-        let corrupt: ApplicationError =
-            DataIntegrityError::with_source("ledger", "row", "secret", SensitiveCause).into();
-        let corrupt_doc = render_problem(&corrupt, &trace, &aliased_policy);
-        assert_eq!(corrupt_doc.status, 500);
-        assert_eq!(corrupt_doc.code, "DATA_INTEGRITY_VIOLATION");
-        assert_eq!(
-            corrupt_doc.problem_type,
-            "urn:acme:problem:data_integrity_violation"
-        );
-
-        let step_doc = render_problem(
-            &ApplicationError::bad_request("STEP_A", "Initial"),
-            &trace,
-            &aliased_policy,
-        );
-        assert_eq!(step_doc.code, "STEP_B");
     }
 
     #[cfg(feature = "utoipa")]

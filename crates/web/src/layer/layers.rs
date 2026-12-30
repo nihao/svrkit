@@ -57,6 +57,17 @@ impl HstsConfig {
     }
 }
 
+impl svrkit_core::config::ValidateConfig for HstsConfig {
+    fn validate(&self, issues: &mut svrkit_core::config::ConfigIssues) {
+        if self.max_age_secs == 0 {
+            issues.push(
+                "hsts.max_age_secs",
+                "max_age_secs must be greater than zero",
+            );
+        }
+    }
+}
+
 /// Configuration for [`SecurityHeadersLayer`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +95,14 @@ impl Default for SecurityHeadersConfig {
             hsts: None,
             content_security_policy: None,
             permissions_policy: None,
+        }
+    }
+}
+
+impl svrkit_core::config::ValidateConfig for SecurityHeadersConfig {
+    fn validate(&self, issues: &mut svrkit_core::config::ConfigIssues) {
+        if let Some(hsts) = &self.hsts {
+            hsts.validate(issues);
         }
     }
 }

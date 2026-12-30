@@ -140,6 +140,43 @@ impl HttpPolicyConfig {
     }
 }
 
+impl svrkit_core::config::ValidateConfig for HttpPolicyConfig {
+    fn validate(&self, issues: &mut svrkit_core::config::ConfigIssues) {
+        if self.max_body_bytes == Some(0) {
+            issues.push(
+                "http_policy.max_body_bytes",
+                "max_body_bytes must be greater than zero when set",
+            );
+        }
+        if self.max_in_flight == Some(0) {
+            issues.push(
+                "http_policy.max_in_flight",
+                "max_in_flight must be greater than zero when set",
+            );
+        }
+        if self.max_stream_subscriptions == Some(0) {
+            issues.push(
+                "http_policy.max_stream_subscriptions",
+                "max_stream_subscriptions must be greater than zero when set",
+            );
+        }
+        if let Some((_, timeout)) = self.request_timeout
+            && timeout.is_zero()
+        {
+            issues.push(
+                "http_policy.request_timeout",
+                "request_timeout duration must be greater than zero",
+            );
+        }
+        if let Some(sec) = &self.security_headers {
+            sec.validate(issues);
+        }
+        if let Some(ctx) = &self.request_context {
+            ctx.validate(issues);
+        }
+    }
+}
+
 /// Native extension trait applying `svrkit` HTTP policy layers directly to [`axum::Router<S>`].
 pub trait RouterPolicyExt<S>: Sized
 where
