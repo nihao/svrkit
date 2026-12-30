@@ -842,3 +842,59 @@ fn auto_addressing_regression_minio_loopback_aws_and_r2() {
             .starts_with("https://uploads.acct.r2.cloudflarestorage.com/blobs/item.bin?")
     );
 }
+
+#[cfg(any(feature = "local-fs", feature = "s3"))]
+#[test]
+fn storage_error_into_application_error_preserves_phase_retry_snapshot() {
+    use svrkit_core::{ApplicationError, CommitPhase, RetryClass, SafeDiagnosticError as _};
+
+    let redirect: ApplicationError = StorageError::UnexpectedRedirect { status: 302 }.into();
+    assert_eq!(
+        redirect.retry_class(CommitPhase::BeforeCommit),
+        RetryClass::Permanent
+    );
+    assert_eq!(
+        redirect.retry_class(CommitPhase::DuringCommit),
+        RetryClass::Permanent
+    );
+
+    let bad_403: ApplicationError = StorageError::HttpStatus {
+        status: 403,
+        code: Some("AccessDenied".to_owned()),
+    }
+    .into();
+    assert_eq!(
+        bad_403.retry_class(CommitPhase::BeforeCommit),
+        RetryClass::Permanent
+    );
+
+    let cancelled: ApplicationError = StorageError::Cancelled.into();
+    assert_eq!(
+        cancelled.retry_class(CommitPhase::BeforeCommit),
+        RetryClass::Permanent
+    );
+
+    let status_503: ApplicationError = StorageError::HttpStatus {
+        status: 503,
+        code: None,
+    }
+    .into();
+    assert_eq!(
+        status_503.retry_class(CommitPhase::BeforeCommit),
+        RetryClass::Transient
+    );
+
+    let status_504: ApplicationError = StorageError::HttpStatus {
+        status: 504,
+        code: None,
+    }
+    .into();
+    assert_eq!(
+        status_504.retry_class(CommitPhase::BeforeCommit),
+        RetryClass::Transient
+    );
+    assert_eq!(
+        status_504.retry_class(CommitPhase::DuringCommit),
+        RetryClass::UnknownOutcome
+    );
+}

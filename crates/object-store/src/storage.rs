@@ -502,36 +502,36 @@ impl From<StorageError> for svrkit_core::ApplicationError {
             | StorageError::InvalidCursor(_)
             | StorageError::PathSecurity(_) => {
                 Self::bad_request("INVALID_STORAGE_REQUEST", "Invalid object storage request")
-                    .with_source(err)
+                    .with_diagnostic_source(err)
             }
             StorageError::ObjectTooLarge { .. } => Self::new(
                 ErrorKind::PayloadTooLarge,
                 "OBJECT_TOO_LARGE",
                 "Object size exceeds limit",
             )
-            .with_source(err),
+            .with_diagnostic_source(err),
             StorageError::DigestMismatch { .. } => Self::new(
                 ErrorKind::PreconditionFailed,
                 "OBJECT_DIGEST_MISMATCH",
                 "Object digest verification failed",
             )
-            .with_source(err),
+            .with_diagnostic_source(err),
             StorageError::Timeout { .. } => Self::new(
                 ErrorKind::GatewayTimeout,
                 "STORAGE_TIMEOUT",
                 "Object storage request timed out",
             )
-            .with_source(err),
+            .with_diagnostic_source(err),
             StorageError::Cancelled => {
                 Self::unavailable("STORAGE_CANCELLED", "Object storage request cancelled")
-                    .with_source(err)
+                    .with_diagnostic_source(err)
             }
             StorageError::HttpStatus { status, .. } if *status == 429 || *status == 503 => {
                 Self::unavailable(
                     "STORAGE_UNAVAILABLE",
                     "Object storage temporarily unavailable",
                 )
-                .with_source(err)
+                .with_diagnostic_source(err)
             }
             StorageError::UnexpectedRedirect { .. }
             | StorageError::InvalidServerResponse(_)
@@ -541,7 +541,7 @@ impl From<StorageError> for svrkit_core::ApplicationError {
                 "STORAGE_BACKEND_ERROR",
                 "Object storage backend failed",
             )
-            .with_source(err),
+            .with_diagnostic_source(err),
             StorageError::InvalidConfig(_) | StorageError::Io(_) => {
                 Self::internal_with_diagnostic(err)
             }

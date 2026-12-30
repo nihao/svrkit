@@ -48,7 +48,7 @@ mod handle;
 mod key;
 mod list;
 #[cfg(any(feature = "local-fs", feature = "s3"))]
-pub mod providers;
+mod providers;
 mod range;
 mod sigv4;
 #[cfg(any(feature = "local-fs", feature = "s3"))]

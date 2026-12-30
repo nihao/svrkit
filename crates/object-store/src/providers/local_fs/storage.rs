@@ -73,6 +73,26 @@ impl LocalFsConfig {
     }
 }
 
+impl svrkit_core::config::ValidateConfig for LocalFsConfig {
+    fn validate(&self, issues: &mut svrkit_core::config::ConfigIssues) {
+        if self.root_dir.as_os_str().is_empty() {
+            issues.push("local_fs.root_dir", "root_dir must not be empty");
+        }
+        if self.max_object_bytes == 0 {
+            issues.push(
+                "local_fs.max_object_bytes",
+                "max_object_bytes must be greater than zero",
+            );
+        }
+        if self.max_range_bytes == 0 {
+            issues.push(
+                "local_fs.max_range_bytes",
+                "max_range_bytes must be greater than zero",
+            );
+        }
+    }
+}
+
 /// Summary returned by [`LocalFsStorage::cleanup_stale_temp_files`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CleanupReport {

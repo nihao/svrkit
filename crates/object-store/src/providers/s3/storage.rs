@@ -134,6 +134,67 @@ impl S3StorageConfig {
     }
 }
 
+impl svrkit_core::config::ValidateConfig for S3StorageConfig {
+    fn validate(&self, issues: &mut svrkit_core::config::ConfigIssues) {
+        let _ = issues.record(
+            "s3.endpoint_base_url",
+            svrkit_core::config::require_http_url_normalized(
+                "s3",
+                "endpoint_base_url",
+                &self.endpoint_base_url,
+            ),
+        );
+        let _ = issues.record(
+            "s3.bucket",
+            svrkit_core::config::require_non_empty("s3", "bucket", &self.bucket),
+        );
+        let _ = issues.record(
+            "s3.region",
+            svrkit_core::config::require_non_empty("s3", "region", &self.region),
+        );
+        let _ = issues.record(
+            "s3.access_key_id",
+            svrkit_core::config::require_non_empty(
+                "s3",
+                "access_key_id",
+                self.access_key_id.expose_secret(),
+            ),
+        );
+        let _ = issues.record(
+            "s3.secret_access_key",
+            svrkit_core::config::require_non_empty(
+                "s3",
+                "secret_access_key",
+                self.secret_access_key.expose_secret(),
+            ),
+        );
+        if self.connect_timeout.is_zero() {
+            issues.push(
+                "s3.connect_timeout",
+                "connect_timeout must be greater than zero",
+            );
+        }
+        if self.request_timeout.is_zero() {
+            issues.push(
+                "s3.request_timeout",
+                "request_timeout must be greater than zero",
+            );
+        }
+        if self.max_object_bytes == 0 {
+            issues.push(
+                "s3.max_object_bytes",
+                "max_object_bytes must be greater than zero",
+            );
+        }
+        if self.max_range_bytes == 0 {
+            issues.push(
+                "s3.max_range_bytes",
+                "max_range_bytes must be greater than zero",
+            );
+        }
+    }
+}
+
 /// Async S3-compatible [`crate::ObjectStorage`] backend routed exclusively through
 /// [`svrkit_http_client::HttpClient`].
 #[derive(Clone)]
