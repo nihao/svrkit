@@ -383,6 +383,11 @@ pub const fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
 /// Converts whole days relative to the UNIX epoch (`1970-01-01` = `0`) into a proleptic
 /// Gregorian UTC civil date `(year, month, day)` using Howard Hinnant's `civil_from_days`
 /// algorithm.
+///
+/// Lossless for all dates representable with an `i32` year (`i32::MIN`-01-01 through
+/// `i32::MAX`-12-31, i.e. `days_from_civil(i32::MIN, 1, 1)..=days_from_civil(i32::MAX, 12, 31)`).
+/// For extreme `days` values whose computed year lies outside `i32::MIN..=i32::MAX`, `year` is
+/// clamped to `i32::MIN` or `i32::MAX` instead of wrapping.
 #[must_use]
 pub const fn civil_from_days(days: i64) -> (i32, u32, u32) {
     let z = days.saturating_add(719_468);
@@ -395,7 +400,14 @@ pub const fn civil_from_days(days: i64) -> (i32, u32, u32) {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { y + 1 } else { y };
-    (year as i32, month as u32, day as u32)
+    let clamped_year = if year < i32::MIN as i64 {
+        i32::MIN
+    } else if year > i32::MAX as i64 {
+        i32::MAX
+    } else {
+        year as i32
+    };
+    (clamped_year, month as u32, day as u32)
 }
 
 #[cfg(test)]
@@ -496,5 +508,25 @@ mod tests {
             let (y, m, day) = civil_from_days(d);
             assert_eq!(days_from_civil(y, m, day), d);
         }
+
+        // Lossless at the i32 year boundaries.
+        let min_days = days_from_civil(i32::MIN, 1, 1);
+        let max_days = days_from_civil(i32::MAX, 12, 31);
+        assert_eq!(civil_from_days(min_days), (i32::MIN, 1, 1));
+        assert_eq!(civil_from_days(max_days), (i32::MAX, 12, 31));
+
+        // Extreme i64 inputs saturate year to i32::MIN / i32::MAX instead of wrapping.
+        let (max_y, max_m, max_d) = civil_from_days(i64::MAX);
+        assert_eq!(max_y, i32::MAX);
+        assert!((1..=12).contains(&max_m));
+        assert!((1..=31).contains(&max_d));
+
+        let (min_y, min_m, min_d) = civil_from_days(i64::MIN);
+        assert_eq!(min_y, i32::MIN);
+        assert!((1..=12).contains(&min_m));
+        assert!((1..=31).contains(&min_d));
+
+        assert_eq!(civil_from_days(max_days + 1).0, i32::MAX);
+        assert_eq!(civil_from_days(min_days - 1).0, i32::MIN);
     }
 }

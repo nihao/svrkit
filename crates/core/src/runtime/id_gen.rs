@@ -7,9 +7,11 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ring::rand::{SecureRandom as _, SystemRandom};
+use secrecy::SecretBox;
+use secrecy::zeroize::Zeroize as _;
 
 use crate::crypto::hmac_sha256_slices;
 use crate::{IdGenerator, Secret};
@@ -43,11 +45,14 @@ impl OsIdGenerator {
     /// availability and seeding its 256-bit backup PRF key.
     pub fn try_new() -> Result<Self, OsRngError> {
         let rng = SystemRandom::new();
-        let mut seed = [0_u8; 32];
-        rng.fill(&mut seed).map_err(|_| OsRngError)?;
+        let mut fill_res = Ok(());
+        let backup_key = SecretBox::init_with_mut(|seed: &mut [u8; 32]| {
+            fill_res = rng.fill(seed).map_err(|_| OsRngError);
+        });
+        fill_res?;
         Ok(Self {
             rng,
-            backup_key: Arc::new(Secret::new(seed)),
+            backup_key: Arc::new(Secret::from(backup_key)),
             backup_counter: Arc::new(AtomicU64::new(1)),
         })
     }
@@ -63,9 +68,10 @@ impl OsIdGenerator {
                 tracing::error!(
                     "OS cryptographic entropy pre-check failed during OsIdGenerator::new; seeding backup PRF from std RandomState"
                 );
+                let backup_key = SecretBox::init_with_mut(fill_fallback_seed);
                 Self {
                     rng: SystemRandom::new(),
-                    backup_key: Arc::new(Secret::new(derive_fallback_seed())),
+                    backup_key: Arc::new(Secret::from(backup_key)),
                     backup_counter: Arc::new(AtomicU64::new(1)),
                 }
             }
@@ -94,18 +100,29 @@ impl OsIdGenerator {
     }
 }
 
-fn derive_fallback_seed() -> [u8; 32] {
+fn fill_fallback_seed(out: &mut [u8; 32]) {
+    let start = Instant::now();
+    let pid = std::process::id();
     let mut material = [0_u8; 32];
+    let stack_addr = std::ptr::from_ref(&material) as usize;
+    let out_addr = std::ptr::from_ref(out) as usize;
     for (idx, chunk) in material.as_chunks_mut::<8>().0.iter_mut().enumerate() {
         let mut hasher = RandomState::new().build_hasher();
         hasher.write_usize(idx);
+        hasher.write_u32(pid);
+        hasher.write_usize(stack_addr);
+        hasher.write_usize(out_addr);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0_u128, |d| d.as_nanos());
         hasher.write_u128(nanos);
+        hasher.write_u128(start.elapsed().as_nanos());
         *chunk = hasher.finish().to_be_bytes();
     }
-    crate::crypto::sha256(&material)
+    let mut digest = crate::crypto::sha256(&material);
+    material.zeroize();
+    *out = digest;
+    digest.zeroize();
 }
 
 impl IdGenerator for OsIdGenerator {
@@ -155,5 +172,12 @@ mod tests {
         generator.derive_backup_random_bytes(&mut b);
         assert_ne!(a, [0_u8; 10]);
         assert_ne!(a, b);
+
+        let mut s1 = [0_u8; 32];
+        let mut s2 = [0_u8; 32];
+        fill_fallback_seed(&mut s1);
+        fill_fallback_seed(&mut s2);
+        assert_ne!(s1, [0_u8; 32]);
+        assert_ne!(s1, s2);
     }
 }
