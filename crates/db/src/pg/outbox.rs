@@ -30,8 +30,13 @@ fn parse_job_uuid(job_id: &str) -> Result<Uuid, PgError> {
 fn map_typed_outbox_err(err: TypedOutboxError) -> PgError {
     match err {
         TypedOutboxError::Validation(v) => PgError::OutboxValidation(v),
-        TypedOutboxError::Json(j) => PgError::Serialization(j),
-        TypedOutboxError::TopicMismatch { .. } => PgError::InvalidInput(err.to_string()),
+        TypedOutboxError::EncodeJson(j) => PgError::Serialization(j),
+        TypedOutboxError::DecodeJson(j) => PgError::DataIntegrity(DataIntegrityError::new(
+            OUTBOX_JOBS_TABLE,
+            "payload",
+            j.to_string(),
+        )),
+        TypedOutboxError::TopicMismatch { .. } => PgError::InvalidConfig(err.to_string()),
     }
 }
 

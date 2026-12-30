@@ -16,7 +16,7 @@ use svrkit_authn::web::{AuthenticatedPrincipal, AuthnConfig, SignedTokenAuthenti
 use svrkit_core::runtime::{EpochClock, ReadinessRegistry};
 use svrkit_core::{
     ApplicationError, IdempotencyPolicy, IdempotencyPrincipal, IdempotencyReceipt,
-    IdempotentExecution, IdempotentTxConfig, NamespacedMigration,
+    NamespacedMigration,
 };
 use svrkit_db::sqlite::{
     IdempotentTxRequest, SqliteError, SqliteOutboxStore, SqliteOutboxTxExt as _, SqlitePoolConfig,
@@ -48,6 +48,18 @@ struct TaskState {
 struct CreateTaskRequest {
     title: String,
     priority: i64,
+}
+
+impl CreateTaskRequest {
+    fn validate(&self) -> Result<(), ApplicationError> {
+        if self.title.trim().is_empty() || !(1..=5).contains(&self.priority) {
+            return Err(ApplicationError::validation(
+                "INVALID_TASK",
+                "Task title must be non-empty and priority must be in 1..=5",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -100,6 +112,14 @@ fn openapi_document() -> Value {
                         "priority": { "type": "integer", "format": "int64" },
                         "outbox_job_id": { "type": "string" }
                     }
+                },
+                "TaskStatsResponse": {
+                    "type": "object",
+                    "required": ["owner_id", "owned_tasks"],
+                    "properties": {
+                        "owner_id": { "type": "string" },
+                        "owned_tasks": { "type": "integer", "format": "int64" }
+                    }
                 }
             }
         },
@@ -107,6 +127,14 @@ fn openapi_document() -> Value {
             "/v1/tasks": {
                 "post": {
                     "operationId": "createTask",
+                    "parameters": [
+                        {
+                            "name": "Idempotency-Key",
+                            "in": "header",
+                            "required": true,
+                            "schema": { "type": "string", "minLength": 1, "maxLength": 160 }
+                        }
+                    ],
                     "requestBody": {
                         "required": true,
                         "content": {
@@ -130,7 +158,16 @@ fn openapi_document() -> Value {
             "/v1/tasks/stats": {
                 "get": {
                     "operationId": "getTaskStats",
-                    "responses": { "200": { "description": "Task counts for caller" } }
+                    "responses": {
+                        "200": {
+                            "description": "Task counts for caller",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": "#/components/schemas/TaskStatsResponse" }
+                                }
+                            }
+                        }
+                    }
                 }
             },
             "/health/live": {
@@ -138,6 +175,16 @@ fn openapi_document() -> Value {
                     "operationId": "healthLive",
                     "security": [],
                     "responses": { "200": { "description": "Service liveness probe" } }
+                }
+            },
+            "/health/ready": {
+                "get": {
+                    "operationId": "healthReady",
+                    "security": [],
+                    "responses": {
+                        "200": { "description": "Service readiness probe healthy" },
+                        "503": { "description": "Service readiness probe unhealthy" }
+                    }
                 }
             }
         }
@@ -200,27 +247,18 @@ async fn create_task(
     req_ctx: Option<RequestContext>,
     Json(cmd): Json<CreateTaskRequest>,
 ) -> Result<Reply<CreateTaskResponse>, ApiError> {
-    if cmd.title.trim().is_empty() || !(1..=5).contains(&cmd.priority) {
-        return Err(ApiError::unprocessable(
-            "INVALID_TASK",
-            "Task title must be non-empty and priority must be in 1..=5",
-        ));
-    }
-    let tx_req = IdempotentTxRequest::new(
-        IdempotencyPrincipal::Authenticated(principal.id()),
-        "tasks.create",
-        &cmd,
-    )
-    .with_idempotency_key(Some(&idem_key))
-    .with_correlation_id(req_ctx.as_ref().map(RequestContext::correlation_id))
-    .with_config(IdempotentTxConfig::default());
+    cmd.validate()?;
+    let scope = IdempotencyPrincipal::Authenticated(principal.id());
+    let tx_req = IdempotentTxRequest::new(scope, "tasks.create", &cmd)
+        .with_idempotency_key(Some(&idem_key))
+        .with_correlation_id(req_ctx.as_ref().map(RequestContext::correlation_id));
     let (owner_id, cmd_owned) = (principal.id().as_str().to_owned(), cmd.clone());
     let exec = idempotent_write_tx(&state.pool, &tx_req, async move |tx| {
         let created = insert_task_and_outbox(tx, &owner_id, &cmd_owned).await?;
         Ok::<_, ApplicationError>(IdempotencyReceipt::with_code(201, created))
     })
     .await?;
-    if matches!(exec, IdempotentExecution::Executed(_)) {
+    if exec.is_executed() {
         state.wakeup.notify();
     }
     Reply::from_idempotent_receipt(exec, mismatch_policy)
@@ -259,7 +297,10 @@ fn build_router(
     http_policy.idempotency_policy = Some(IdempotencyPolicy::REQUIRED_160_SAFE);
     http_policy.request_context = Some(ctx_cfg);
 
-    let public_paths = [PublicOpenApiPath::try_new("GET", "/health/live")?];
+    let public_paths = [
+        PublicOpenApiPath::try_new("GET", "/health/live")?,
+        PublicOpenApiPath::try_new("GET", "/health/ready")?,
+    ];
     let openapi = openapi_audited_router(
         "/openapi.json",
         &openapi_document(),
@@ -435,7 +476,19 @@ mod tests {
         );
         assert!(
             spec_json
-                .pointer("/paths/~1v1~1tasks/post")
+                .pointer("/paths/~1v1~1tasks/post/parameters/0/name")
+                .and_then(Value::as_str)
+                == Some("Idempotency-Key")
+        );
+        assert!(
+            spec_json
+                .pointer("/paths/~1v1~1tasks~1stats/get/responses/200/content/application~1json/schema/$ref")
+                .and_then(Value::as_str)
+                == Some("#/components/schemas/TaskStatsResponse")
+        );
+        assert!(
+            spec_json
+                .pointer("/paths/~1health~1ready/get/responses/503")
                 .is_some_and(Value::is_object)
         );
 

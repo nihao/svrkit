@@ -22,7 +22,12 @@ pub const OUTBOX_JOBS_TABLE: &str = "outbox_jobs";
 fn map_typed_outbox_err(err: TypedOutboxError) -> SqliteError {
     match err {
         TypedOutboxError::Validation(v) => SqliteError::OutboxValidation(v),
-        TypedOutboxError::Json(j) => SqliteError::Serialization(j),
+        TypedOutboxError::EncodeJson(j) => SqliteError::Serialization(j),
+        TypedOutboxError::DecodeJson(j) => SqliteError::DataIntegrity(DataIntegrityError::new(
+            OUTBOX_JOBS_TABLE,
+            "payload_json",
+            j.to_string(),
+        )),
         TypedOutboxError::TopicMismatch { .. } => SqliteError::InvalidConfig(err.to_string()),
     }
 }

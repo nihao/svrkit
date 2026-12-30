@@ -25,7 +25,7 @@ use svrkit_authn::web::{AuthenticatedPrincipal, AuthnConfig, SignedTokenAuthenti
 use svrkit_core::runtime::{EpochClock, ReadinessRegistry};
 use svrkit_core::{
     ApplicationError, IdempotencyPolicy, IdempotencyPrincipal, IdempotencyReceipt,
-    IdempotentExecution, IdempotentTxConfig, NamespacedMigration,
+    NamespacedMigration,
 };
 use svrkit_db::pg::{
     AuditEntryDraft, IdempotentTxRequest, PgAuditTxExt as _, PgError, PgOutboxStore,
@@ -58,6 +58,18 @@ struct OrderState {
 struct CreateOrderRequest {
     sku: String,
     amount_cents: i64,
+}
+
+impl CreateOrderRequest {
+    fn validate(&self) -> Result<(), ApplicationError> {
+        if self.sku.trim().is_empty() || self.amount_cents <= 0 {
+            return Err(ApplicationError::validation(
+                "INVALID_ORDER",
+                "Order sku must be non-empty and amount_cents must be positive",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -115,6 +127,14 @@ fn openapi_document() -> Value {
             "/v1/orders": {
                 "post": {
                     "operationId": "createOrder",
+                    "parameters": [
+                        {
+                            "name": "Idempotency-Key",
+                            "in": "header",
+                            "required": true,
+                            "schema": { "type": "string", "minLength": 1, "maxLength": 160 }
+                        }
+                    ],
                     "requestBody": {
                         "required": true,
                         "content": {
@@ -140,6 +160,16 @@ fn openapi_document() -> Value {
                     "operationId": "healthLive",
                     "security": [],
                     "responses": { "200": { "description": "Service liveness probe" } }
+                }
+            },
+            "/health/ready": {
+                "get": {
+                    "operationId": "healthReady",
+                    "security": [],
+                    "responses": {
+                        "200": { "description": "Service readiness probe healthy" },
+                        "503": { "description": "Service readiness probe unhealthy" }
+                    }
                 }
             }
         }
@@ -224,28 +254,19 @@ async fn create_order(
     req_ctx: Option<RequestContext>,
     Json(cmd): Json<CreateOrderRequest>,
 ) -> Result<Reply<CreateOrderResponse>, ApiError> {
-    if cmd.sku.trim().is_empty() || cmd.amount_cents <= 0 {
-        return Err(ApiError::unprocessable(
-            "INVALID_ORDER",
-            "Order sku must be non-empty and amount_cents must be positive",
-        ));
-    }
-    let tx_req = IdempotentTxRequest::new(
-        state.pool.default_schema(),
-        IdempotencyPrincipal::Authenticated(principal.id()),
-        "orders.create",
-        &cmd,
-    )
-    .with_idempotency_key(Some(&idem_key))
-    .with_correlation_id(req_ctx.as_ref().map(RequestContext::correlation_id))
-    .with_config(IdempotentTxConfig::default());
+    cmd.validate()?;
+    let schema = state.pool.default_schema();
+    let scope = IdempotencyPrincipal::Authenticated(principal.id());
+    let tx_req = IdempotentTxRequest::new(schema, scope, "orders.create", &cmd)
+        .with_idempotency_key(Some(&idem_key))
+        .with_correlation_id(req_ctx.as_ref().map(RequestContext::correlation_id));
     let (owner_id, cmd_owned) = (principal.id().as_str().to_owned(), cmd.clone());
     let exec = idempotent_write_tx(&state.pool, &tx_req, async move |tx| {
         let created = write_order_in_tx(tx, &owner_id, &cmd_owned).await?;
         Ok::<_, ApplicationError>(IdempotencyReceipt::with_code(201, created))
     })
     .await?;
-    if matches!(exec, IdempotentExecution::Executed(_)) {
+    if exec.is_executed() {
         state.wakeup.notify();
     }
     Reply::from_idempotent_receipt(exec, mismatch_policy)
@@ -268,7 +289,10 @@ fn build_router(
     http_policy.idempotency_policy = Some(IdempotencyPolicy::REQUIRED_160_SAFE);
     http_policy.request_context = Some(ctx_cfg);
 
-    let public_paths = [PublicOpenApiPath::try_new("GET", "/health/live")?];
+    let public_paths = [
+        PublicOpenApiPath::try_new("GET", "/health/live")?,
+        PublicOpenApiPath::try_new("GET", "/health/ready")?,
+    ];
     let openapi = openapi_audited_router(
         "/openapi.json",
         &openapi_document(),
@@ -423,7 +447,13 @@ mod tests {
         );
         assert!(
             spec_json
-                .pointer("/paths/~1v1~1orders/post")
+                .pointer("/paths/~1v1~1orders/post/parameters/0/name")
+                .and_then(Value::as_str)
+                == Some("Idempotency-Key")
+        );
+        assert!(
+            spec_json
+                .pointer("/paths/~1health~1ready/get/responses/503")
                 .is_some_and(Value::is_object)
         );
 

@@ -2,7 +2,9 @@
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use svrkit_core::{ApplicationError, CommitPhase, EpochMs, RetryClass, SafeDiagnosticError};
+use svrkit_core::{
+    ApplicationError, CommitPhase, DataIntegrityError, EpochMs, RetryClass, SafeDiagnosticError,
+};
 
 use crate::shared::outbox::model::{
     OutboxJob, OutboxJobSpec, OutboxRetryPolicy, OutboxTopic, OutboxValidationError,
@@ -18,8 +20,10 @@ pub enum TypedOutboxError {
         expected: &'static str,
         actual: String,
     },
-    #[error("failed to serialize or deserialize outbox job payload: {0}")]
-    Json(#[from] serde_json::Error),
+    #[error("failed to serialize outbox job payload: {0}")]
+    EncodeJson(#[source] serde_json::Error),
+    #[error("failed to decode persisted outbox job payload: {0}")]
+    DecodeJson(#[source] serde_json::Error),
 }
 
 impl SafeDiagnosticError for TypedOutboxError {
@@ -32,9 +36,17 @@ impl From<TypedOutboxError> for ApplicationError {
     fn from(err: TypedOutboxError) -> Self {
         match err {
             TypedOutboxError::Validation(v) => Self::from(v),
-            other @ (TypedOutboxError::TopicMismatch { .. } | TypedOutboxError::Json(_)) => {
-                Self::internal_with_diagnostic(other)
-            }
+            TypedOutboxError::EncodeJson(_) => Self::internal_with_diagnostic(err),
+            TypedOutboxError::TopicMismatch { .. } => Self::corrupt_fact(DataIntegrityError::new(
+                "outbox_jobs",
+                "topic",
+                err.to_string(),
+            )),
+            TypedOutboxError::DecodeJson(_) => Self::corrupt_fact(DataIntegrityError::new(
+                "outbox_jobs",
+                "payload",
+                err.to_string(),
+            )),
         }
     }
 }
@@ -57,7 +69,7 @@ pub trait TypedOutboxJob: Serialize + DeserializeOwned {
     /// Converts this typed job into a validated [`OutboxJobSpec`] scheduled at `available_at`.
     fn to_job_spec(&self, available_at: EpochMs) -> Result<OutboxJobSpec, TypedOutboxError> {
         let topic = OutboxTopic::parse(Self::TOPIC)?;
-        let payload = serde_json::to_value(self)?;
+        let payload = serde_json::to_value(self).map_err(TypedOutboxError::EncodeJson)?;
         let mut spec =
             OutboxJobSpec::new(topic, payload, available_at).with_max_attempts(self.max_attempts());
         if let Some(key) = self.dedup_key() {
@@ -74,7 +86,7 @@ pub trait TypedOutboxJob: Serialize + DeserializeOwned {
                 actual: job.topic.as_str().to_owned(),
             });
         }
-        Ok(serde_json::from_value(job.payload.clone())?)
+        serde_json::from_value(job.payload.clone()).map_err(TypedOutboxError::DecodeJson)
     }
 }
 
@@ -134,15 +146,28 @@ mod tests {
         };
         assert_eq!(SendReceiptEmail::from_outbox_job(&claimed)?, msg);
 
-        let mut wrong = claimed;
+        let mut wrong = claimed.clone();
         wrong.topic = OutboxTopic::parse("other.topic")?;
         let err = SendReceiptEmail::from_outbox_job(&wrong).expect_err("topic mismatch");
         assert!(matches!(err, TypedOutboxError::TopicMismatch { .. }));
         let mismatch_app = ApplicationError::from(err);
         assert_eq!(mismatch_app.kind(), svrkit_core::ErrorKind::Internal);
-        assert!(mismatch_app.is_internal());
+        assert!(mismatch_app.is_corrupt_fact());
         assert_eq!(
             mismatch_app.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
+
+        let mut corrupt_payload = claimed;
+        corrupt_payload.payload = serde_json::json!({ "wrong": 1 });
+        let decode_err =
+            SendReceiptEmail::from_outbox_job(&corrupt_payload).expect_err("corrupt payload");
+        assert!(matches!(decode_err, TypedOutboxError::DecodeJson(_)));
+        let decode_app = ApplicationError::from(decode_err);
+        assert_eq!(decode_app.kind(), svrkit_core::ErrorKind::Internal);
+        assert!(decode_app.is_corrupt_fact());
+        assert_eq!(
+            decode_app.retry_class(CommitPhase::DuringCommit),
             RetryClass::Permanent
         );
 
@@ -155,11 +180,12 @@ mod tests {
         assert!(!val_app.is_internal());
 
         let json_err = serde_json::from_str::<SendReceiptEmail>("{invalid").expect_err("bad json");
-        let json_app = ApplicationError::from(TypedOutboxError::Json(json_err));
-        assert_eq!(json_app.kind(), svrkit_core::ErrorKind::Internal);
-        assert!(json_app.is_internal());
+        let encode_app = ApplicationError::from(TypedOutboxError::EncodeJson(json_err));
+        assert_eq!(encode_app.kind(), svrkit_core::ErrorKind::Internal);
+        assert!(encode_app.is_internal());
+        assert!(!encode_app.is_corrupt_fact());
         assert_eq!(
-            json_app.retry_class(CommitPhase::DuringCommit),
+            encode_app.retry_class(CommitPhase::DuringCommit),
             RetryClass::Permanent
         );
         Ok(())
