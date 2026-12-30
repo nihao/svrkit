@@ -2,12 +2,7 @@
 
 安全、轻量、按内聚能力组合的 Rust HTTP 服务端基础底座（Edition 2024，MSRV `1.101`，`#![forbid(unsafe_code)]`）。
 
-> **Breaking Release（`0.9.0`）**：`0.9.0` 在 `0.8.0` 扁平 8 包拓扑基础上完成全仓配置双分类收口与幂等摘要正确性硬化：
-> - **全仓 `*Config` / `*Policy` 双分类硬门禁**：所有扁平运行配置 `*Config` 统一为 100% 公开字段 + `#[non_exhaustive]` + `Default`（禁止机械 `with_*` 样板）；含安全不变量的值对象（`RateLimitPolicy`、`OriginGuardPolicy`、`CsrfOriginGuardPolicy`、`WebhookVerifyPolicy`）保持 100% 私有字段与解析构造；`ObjectStoreConfig` 收敛为带标签枚举；
-> - **真规范化 JSON 幂等摘要**：`RequestDigest::from_canonical_json` / `compute_payload_sha256` 改为流式递归排序键 SHA-256（免疫 `HashMap` 随机序、字段声明序与 `serde_json/preserve_order`）；
-> - **`svrkit-db/postgres` 去重减负**：移除未在底座使用的强制依赖 `rust_decimal`（下游按需直接启用 `sqlx/rust_decimal`）。
->
-> 完整迁移对照见 [docs/migration/0.8-to-0.9.md](docs/migration/0.8-to-0.9.md)（历史迁移已归档于 [docs/archive/migration/0.7-to-0.8.md](docs/archive/migration/0.7-to-0.8.md)），外部机制扩展契约见 [docs/extending.md](docs/extending.md)。
+> 升级变更与迁移对照见 [docs/migration/0.8-to-0.9.md](docs/migration/0.8-to-0.9.md)，外部机制扩展契约见 [docs/extending.md](docs/extending.md)，全仓权威术语规范见 [docs/glossary.md](docs/glossary.md)。
 
 ---
 
@@ -17,10 +12,10 @@
 
 | 包名（目录） | 角色 | 核心职责与可选 Feature |
 | :--- | :--- | :--- |
-| `svrkit-core`（`crates/core`） | `core` | 默认零 Tokio 纯核：`Id<Tag>`/`SymbolId`/`IdGenerator`、`EpochMs`/`Clock`、`PrincipalId`、`Secret`/`SecretString`、指针大小 `ApplicationError`（含重试快照）、`CanonicalJson`、幂等/迁移纯契约、只读零 `setenv` 配置校验；可选 `rt`（`Lifecycle`/`ReadinessRegistry`/`TaskSupervisor`/`BlockingExecutor`/`OsIdGenerator`）、`telemetry`、`toml`、`utoipa`、`schemars` |
+| `svrkit-core`（`crates/core`） | `core` | 默认零 Tokio 纯核：`crypto`、`Id<Tag>`/`SymbolId`/`IdGenerator`、`EpochMs`/`Clock`、`PrincipalId`、`Secret`/`SecretString`、指针大小 `ApplicationError`（含重试快照）、`CanonicalJson`、幂等/迁移纯契约、只读零 `setenv` 配置校验；可选 `dotenv`、`toml`、`rt`（`Lifecycle`/`ReadinessRegistry`/`TaskSupervisor`/`BlockingExecutor`/`OsIdGenerator`）、`telemetry`、`utoipa`、`schemars` |
 | `svrkit-web`（`crates/web`） | `capability` | 一站式硬化 Web 服务端引擎，包内严格单向 DAG `protocol` → `layer` → `extract`/`response`/`routing` → `server`：RFC 9457 `ApiError`、零 `task_local!`/零 `Box::pin` `RequestContextLayer`、双池并发预算、64 分片纯整数 GCRA 限流、CSRF/Origin、静态泛型 `Authenticator`、`RouterPolicyExt`、零拷贝 `SequencedSseHub`、`hyper-util` H1 Slowloris + H2 Rapid Reset 宿主与四阶段 LIFO `RuntimeScope` |
-| `svrkit-db`（`crates/db`） | `capability` | 单包多后端硬化存储（零运行时抹平）：`shared/{idempotency,migration,outbox}` + `#[cfg(feature = "postgres")] pg/`（`CatalogOnly` `search_path = pg_catalog`、`<schema>.` 全限定、`PgTxEnv`、审计哈希链、Outbox）+ `#[cfg(feature = "sqlite")] sqlite/`（1W+NR WAL、`SqliteTxEnv`、Outbox）；每后端单一领域错误（`PgError` / `SqliteError`） |
-| `svrkit-authn`（`crates/authn`） | `capability` | 通用认证原语：多密钥 `kid` `SignedTokenCodec`、RFC 7519/8707 `(iss, aud)` 绑定、RFC 9700 刷新轮换纯核、Argon2id（`password` Feature）与 `svrkit_web::Authenticator` 一等实现（`web` Feature） |
+| `svrkit-db`（`crates/db`） | `capability` | 单包多后端硬化存储（零运行时抹平）：`shared/{idempotency,outbox}` + `#[cfg(feature = "postgres")] pg/`（`CatalogOnly` `search_path = pg_catalog`、`<schema>.` 全限定、`PgTxEnv`、审计哈希链、Outbox）+ `#[cfg(feature = "sqlite")] sqlite/`（1W+NR WAL、`SqliteTxEnv`、Outbox）；每后端单一领域错误（`PgError` / `SqliteError`） |
+| `svrkit-authn`（`crates/authn`） | `capability` | 通用认证原语：默认零 Tokio 多密钥 `kid` `SignedTokenCodec` 与 `Principal`；可选 `identity`（RFC 7519/8707 `(iss, aud)` 绑定与 RFC 9700 刷新轮换纯核）、`password`（Argon2id）、`runtime`（`PasswordService`）与 `web`（`svrkit_web::Authenticator` 一等实现） |
 | `svrkit-http-client`（`crates/http-client`） | `capability` | 防 DNS-Rebinding（解析后 IP 复核）与逐跳重定向守卫的出站 `HttpClient`、三级超时、默认 `no_proxy = true`、`HttpBaseUrl`、`OutboundUrlPolicy`、`SingleflightTokenCache`；可选 `oidc` |
 | `svrkit-testing`（`crates/testing`） | `testing` | `publish = false`：零端口内存 `TestContext`/`TestClient`、`http_client_from_router`、`run_cancel_matrix` 取消安全矩阵；可选 `sqlite` |
 | `svrkit-openapi`（`crates/openapi`） | `capability`（边缘） | OpenAPI 3.1 JSON-AST 审计、安全闭合校验、Canonical JSON 导出；可选 `fs`/`axum`/`scalar`/`utoipa`/`schemars` |
@@ -126,7 +121,8 @@ async fn create_order(
         let topic = OutboxTopic::parse("orders.created").map_err(PgError::from)?;
         let spec = OutboxJobSpec::new(topic, json!({ "order_id": &order_id, "sku": &sku }), now);
         tx.outbox().enqueue(&spec).await?;
-        let draft = AuditEntryDraft::new("orders", "order.created", "order", &order_id, json!({}))?;
+        let draft =
+            AuditEntryDraft::try_new("orders", "order.created", "order", &order_id, json!({}))?;
         let audit = tx.audit().append(&draft).await?;
         Ok::<_, ApplicationError>(IdempotencyReceipt::with_code(
             201,
@@ -164,8 +160,12 @@ async fn main() -> Result<(), BoxError> {
                 ],
             )
             .await?;
-            let codec = SignedTokenCodec::new("ORD1", b"dev-only-32-byte-pg-secret-key!!".to_vec())?;
-            let auth = AuthnConfig::new(OwnedIdentityBinding::new("https://auth.example.com", "pg-service"));
+            let codec =
+                SignedTokenCodec::try_new("ORD1", b"dev-only-32-byte-pg-secret-key!!".to_vec())?;
+            let auth = AuthnConfig::new(OwnedIdentityBinding::try_new(
+                "https://auth.example.com",
+                "pg-service",
+            )?);
             let mut http_policy = HttpPolicyConfig::default();
             http_policy.idempotency_policy = Some(IdempotencyPolicy::REQUIRED_160_SAFE);
             let router = Router::new()
@@ -249,6 +249,4 @@ SVRKIT_TEST_PG_URL=postgres://user:pass@127.0.0.1:5432/svrkit_test \
 - 架构设计与模块方向门禁：[docs/architecture.md](docs/architecture.md)
 - 全局术语表与词源统一规范：[docs/glossary.md](docs/glossary.md)
 - 外部机制与下游扩展指南：[docs/extending.md](docs/extending.md)
-- DOP / FCIS 工程实践：[docs/dop-fcis-guide.md](docs/dop-fcis-guide.md)
-- 迁移指南：[0.8 → 0.9](docs/migration/0.8-to-0.9.md)（历史归档：[0.7 → 0.8](docs/archive/migration/0.7-to-0.8.md) | [0.6 → 0.7](docs/archive/migration/0.6-to-0.7.md)）
-- 下游适配参考：[sport](docs/downstream/sport.md) | [tproject](docs/downstream/tproject.md)
+- 迁移指南：[0.8 → 0.9](docs/migration/0.8-to-0.9.md)（历史归档：[0.7 → 0.8](docs/archive/migration/0.7-to-0.8.md) | [0.6 → 0.7](docs/archive/migration/0.6-to-0.7.md) | [0.9 收敛台账](docs/archive/0.9-convergence-log.md)）

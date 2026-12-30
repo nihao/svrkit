@@ -1,6 +1,8 @@
 # DOP / FCIS 弹性分层与 `3+1` 切片指南（`svrkit` `0.9.0`）
 
-`svrkit` `0.9.0` 推荐下游业务采用 **面向数据编程（DOP）+ 函数式核心 / 命令式外壳（FCIS）** 作为工程实践：让多分支状态决策可零 I/O 秒级穷举测试，让副作用与失败边界清晰可控。**按复杂度弹性选用，不为简单 CRUD 强造空心样板层。** 架构拓扑与门禁见 [docs/architecture.md](./architecture.md)，外部机制扩展见 [docs/extending.md](./extending.md)。
+> **Archived**：本文档属于下游业务工程组织方法论参考，不属于 `svrkit` 底座 API 契约，已归档。底座架构规范见 [docs/architecture.md](../architecture.md)，外部机制扩展见 [docs/extending.md](../extending.md)。
+
+`svrkit` `0.9.0` 推荐下游业务采用 **面向数据编程（DOP）+ 函数式核心 / 命令式外壳（FCIS）** 作为工程实践：让多分支状态决策可零 I/O 秒级穷举测试，让副作用与失败边界清晰可控。**按复杂度弹性选用，不为简单 CRUD 强造空心样板层。** 架构拓扑与门禁见 [docs/architecture.md](../architecture.md)，外部机制扩展见 [docs/extending.md](../extending.md)。
 
 ---
 
@@ -42,7 +44,7 @@ modules/<feature>/
 
 ### 3.1 Parse, Don't Validate + L2 纯状态决策（`model.rs`）
 
-```rust,ignore
+```rust,no_run
 use serde::{Deserialize, Serialize};
 use svrkit_core::{ApplicationError, EpochMs, Id, ValidationErrors};
 
@@ -142,7 +144,7 @@ pub fn decide_pay_order(
 
 ### 3.2 薄外壳写命令（`commands.rs`，零自定义 `*TxError`）
 
-完整可运行参考见 [examples/pg-service/src/main.rs](../examples/pg-service/src/main.rs) 与 [examples/sqlite-service/src/main.rs](../examples/sqlite-service/src/main.rs)：
+完整可运行参考见 [examples/pg-service/src/main.rs](../../examples/pg-service/src/main.rs) 与 [examples/sqlite-service/src/main.rs](../../examples/sqlite-service/src/main.rs)：
 
 ```rust,ignore
 use axum::extract::{Extension, State};

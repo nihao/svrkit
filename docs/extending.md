@@ -1,6 +1,6 @@
 # `svrkit` `0.9.0` 外部机制与下游扩展指南
 
-`svrkit` `0.9.0` 聚焦纯粹的服务端基础底座，将领域机制与厂商适配器（如 IAM 权限格、复式记账、支付、审批流、通知渠道、LLM、MCP 网关、微信等）抽离至独立仓 `bizkit`。本指南说明外部机制包或下游业务仓如何基于 `0.9.0` 稳定的 6 条扩展接缝进行零样板正交组合。
+`svrkit` `0.9.0` 聚焦纯粹的服务端基础底座，领域机制与第三方厂商适配器（如 IAM 权限格、复式记账、支付、审批流、通知渠道、LLM、MCP 网关等）均在外部独立仓演进。本指南说明外部机制包或下游业务仓如何基于 `0.9.0` 稳定的 6 条扩展接缝进行零样板正交组合。
 
 ---
 
@@ -23,7 +23,7 @@
 
 外部机制包（例如 `my-ledger`）在自身 `postgres` Feature 下无需声明独立连接池或 `*Store` / `*PoolStore` 包装层，只需针对 `PgTxEnv` 提供 blanket 扩展 Trait，并将自身 DDL 声明为独立命名空间迁移：
 
-```rust,ignore
+```rust,no_run
 use svrkit_core::{ApplicationError, NamespacedMigration};
 use svrkit_db::pg::{PgError, PgSchema, PgTxEnv};
 
@@ -61,7 +61,11 @@ impl<E: PgTxEnv + ?Sized> PgLedgerRepo<'_, E> {
     pub async fn record(&mut self, amount_cents: i64) -> Result<String, ApplicationError> {
         let now = self.env.clock().now_ms();
         let id = self.env.id_generator().next_uuid_v7(now).to_string();
-        let table = self.env.default_schema().qualify_table("ledger_entries")?;
+        let table = self
+            .env
+            .default_schema()
+            .qualify_table("ledger_entries")
+            .map_err(PgError::from)?;
         let sql = format!(
             "INSERT INTO {table} (entry_id, amount_cents, created_at_ms) VALUES ($1, $2, $3)"
         );
@@ -97,10 +101,31 @@ let exec = svrkit_db::pg::idempotent_write_tx(&pool, &tx_req, async move |tx| {
 
 ## 3. 配方二：自定义错误保留重试分类
 
-当外部包有自身领域错误（如 `LedgerError`）并需要穿透 `ApplicationError` 进入重试判定时，实现 `SafeDiagnosticError` 并在 `From<MyError> for ApplicationError` 中调用 `ApplicationError::internal_with_diagnostic`：
+当外部包有自身领域错误（如 `LedgerError`）并需要穿透 `ApplicationError` 进入重试判定时，实现 `SafeDiagnosticError` 并在 `From<MyError> for ApplicationError` 中调用 `ApplicationError::internal_with_diagnostic`（或对特定 `ErrorKind` 调用 `.with_diagnostic_source(err)`）：
 
-```rust,ignore
+```rust,no_run
+use std::fmt;
 use svrkit_core::{ApplicationError, CommitPhase, RetryClass, SafeDiagnosticError};
+
+#[derive(Debug)]
+struct MyStorageError;
+
+impl fmt::Display for MyStorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("storage transient failure")
+    }
+}
+
+impl std::error::Error for MyStorageError {}
+
+impl SafeDiagnosticError for MyStorageError {
+    fn retry_class(&self, phase: CommitPhase) -> RetryClass {
+        match phase {
+            CommitPhase::BeforeCommit => RetryClass::Transient,
+            CommitPhase::DuringCommit => RetryClass::UnknownOutcome,
+        }
+    }
+}
 
 impl From<MyStorageError> for ApplicationError {
     fn from(err: MyStorageError) -> Self {
@@ -109,16 +134,16 @@ impl From<MyStorageError> for ApplicationError {
 }
 ```
 
-`ApplicationError::internal_with_diagnostic` 在堆分配内部结构中直接快照 `(BeforeCommit, DuringCommit)` 两阶段 `RetryClass`，保持 `ApplicationError` 严格的 8 字节指针大小与 Fail-Closed 对外脱敏。
+`ApplicationError::internal_with_diagnostic` / `with_diagnostic_source` 在堆分配内部结构中直接快照 `(BeforeCommit, DuringCommit)` 两阶段 `RetryClass`，保持 `ApplicationError` 严格的 8 字节指针大小与 Fail-Closed 对外脱敏。
 
 ---
 
 ## 4. 配方三：自定义 `svrkit_web::Authenticator`
 
-外部认证源（如 API Key、外部 IdP 校验器、多租户 Session 存储）直接实现 `svrkit_web::Authenticator`，即可通过 `RouterPolicyExt::with_auth` 零装箱挂载，并在 Handler 中用 `AuthClaims<MyPrincipal>` 提取：
+外部认证源（如 API Key、外部 IdP 校验器、多租户 Session 存储）直接实现 `svrkit_web::Authenticator`（通过关联类型 `type Future` 避免装箱），即可通过 `RouterPolicyExt::with_auth` 零 `Box::pin` 挂载，并在 Handler 中用 `AuthClaims<MyPrincipal>` 提取：
 
-```rust,ignore
-use std::future::Future;
+```rust,no_run
+use std::future::{Ready, ready};
 use http::request::Parts;
 use svrkit_web::{ApiError, Authenticator};
 
@@ -132,24 +157,23 @@ pub struct ApiClient {
 
 impl Authenticator for ApiKeyAuth {
     type Claims = ApiClient;
+    type Future = Ready<Result<Self::Claims, ApiError>>;
 
-    fn authenticate(
-        &self,
-        parts: &Parts,
-    ) -> impl Future<Output = Result<Self::Claims, ApiError>> + Send {
+    fn authenticate(&self, parts: &Parts) -> Self::Future {
         let key = parts
             .headers
             .get("x-api-key")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        async move {
-            match key.as_deref() {
-                Some("valid-key") => Ok(ApiClient {
-                    client_id: "partner-1".to_owned(),
-                }),
-                _ => Err(ApiError::unauthorized("UNAUTHENTICATED", "Invalid API key")),
-            }
-        }
+            .and_then(|v| v.to_str().ok());
+        ready(match key {
+            Some("valid-key") => Ok(ApiClient {
+                client_id: "partner-1".to_owned(),
+            }),
+            _ => Err(ApiError::unauthenticated("UNAUTHENTICATED", "Invalid API key")),
+        })
+    }
+
+    fn subject_id(claims: &Self::Claims) -> Option<&str> {
+        Some(&claims.client_id)
     }
 }
 ```
@@ -160,7 +184,7 @@ impl Authenticator for ApiKeyAuth {
 
 所有出站第三方调用必须绑定显式 `OutboundUrlPolicy`（白名单主机 + 强制 HTTPS + DNS 解析后私有/环回/IMDS IP 阻断 + 默认 `no_proxy = true` + 禁用开放重定向）：
 
-```rust,ignore
+```rust,no_run
 use std::time::Duration;
 use svrkit_http_client::{HttpClient, HttpClientConfig, OutboundUrlPolicy};
 

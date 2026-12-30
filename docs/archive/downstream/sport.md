@@ -1,6 +1,8 @@
 # `sport` 服务端边缘适配与迁移指南（`svrkit` `0.9.0`）
 
-本文档面向 `sport` 仓库，给出对齐至 `svrkit` `0.9.0`（8 包纯粹服务端底座）的依赖映射与薄边缘适配模式。分层实践见 [DOP / FCIS 工程指南](../dop-fcis-guide.md)，完整 `0.8 → 0.9` 变更见 [0.8 → 0.9 迁移指南](../migration/0.8-to-0.9.md)（`0.7 → 0.8` 历史归档见 [0.7 → 0.8 迁移指南](../archive/migration/0.7-to-0.8.md)）。
+> **Archived**：本文档为特定下游仓库的阶段性接入参考，已归档以保持 `svrkit` 底座文档的产品中立性（`SK-AR-07`）。通用扩展接缝见 [外部机制与下游扩展指南](../../extending.md)，最新迁移指南见 [0.8 → 0.9 迁移指南](../../migration/0.8-to-0.9.md)。
+
+本文档面向 `sport` 仓库，给出对齐至 `svrkit` `0.9.0`（8 包纯粹服务端底座）的依赖映射与薄边缘适配模式。分层实践见 [DOP / FCIS 工程指南](../dop-fcis-guide.md)，完整 `0.8 → 0.9` 变更见 [0.8 → 0.9 迁移指南](../../migration/0.8-to-0.9.md)（`0.7 → 0.8` 历史归档见 [0.7 → 0.8 迁移指南](../migration/0.7-to-0.8.md)）。
 
 > **核心原则：零领域层耦合。**
 > `crates/core`（`sport_core`）、`crates/club`、`crates/billing`、`crates/game`、`crates/commerce`、`crates/competition`、`crates/community`、`crates/venue`、`crates/media`、`crates/capture`、`crates/ffi` 等纯业务域与边缘端 crate **全部保持零 `svrkit` 依赖**；仅在 `apps/server` 组合根与极少数平台适配点引入 4–6 个内聚包。
@@ -12,7 +14,7 @@
 | `sport` 落点 / 职责 | `svrkit` `0.9.0` 对应包与核心类型 | 说明 |
 | :--- | :--- | :--- |
 | 纯核、配置与运行时（`config.rs`） | `svrkit-core`（`rt`, `telemetry`, `toml`） | `EpochMs`/`Clock`、`ApplicationError`（内置重试快照）、`load_toml`、`ReadinessRegistry`、`TelemetryConfig` |
-| HTTP 管线、路由与宿主（`apps/server`） | `svrkit-web` | `Server::from_config(&cfg)?.init_tracing()?.run(\|rt\| ...)`、`rt.manage(...)`、`RouterPolicyExt`、`HttpPolicyConfig`、`ApiError`、`Reply`（`.with_etag`）；参考基准 [sqlite-service](../../examples/sqlite-service/src/main.rs) |
+| HTTP 管线、路由与宿主（`apps/server`） | `svrkit-web` | `Server::from_config(&cfg)?.init_tracing()?.run(\|rt\| ...)`、`rt.manage(...)`、`RouterPolicyExt`、`HttpPolicyConfig`、`ApiError`、`Reply`（`.with_etag`）；参考基准 [sqlite-service](../../../examples/sqlite-service/src/main.rs) |
 | SQLite WAL、幂等与发件箱（`platform/idempotency.rs`） | `svrkit-db`（`sqlite`） | 1W+NR WAL `SqlitePoolHandle`、`SqliteTx`/`SqliteTxEnv`、主体隔离 `idempotent_write_tx`、`SqliteOutboxStore`/`OutboxWorker`；单错误 `SqliteError` 穿透 `ApplicationError` |
 | 签名令牌与会话纯核（`platform/auth.rs`, `identity`） | `svrkit-authn`（`web`） | 4 段多密钥 `kid` `SignedTokenCodec`（`<prefix>.<kid>.<payload>.<mac>`）、RFC 9700 刷新轮换与零 `Box::pin` `SignedTokenAuthenticator` |
 | 出站 HTTP 与 S3 预签名（`s3_presign.rs`, `llm_client.rs`） | `svrkit-http-client` + `svrkit-object-store`（边缘） | 显式 `OutboundUrlPolicy` 防 DNS-Rebinding；`svrkit-object-store` 默认零 Tokio 提供 SigV4 预签名 |
@@ -74,7 +76,7 @@ pub fn render_sport_mobile_problem(
     policy: &ProblemPolicy,
     trace_ids: &TraceIds,
 ) -> Response {
-    let problem = render_problem(err, policy, trace_ids);
+    let problem = render_problem(err, trace_ids, policy);
     let status = StatusCode::from_u16(problem.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut body: Value = serde_json::to_value(&problem).unwrap_or_else(|_| json!({}));
     if let Some(obj) = body.as_object_mut() {
@@ -94,4 +96,4 @@ pub fn render_sport_mobile_problem(
 
 ### 2.3 SQLite 写事务与 Outbox 零样板装配
 
-移除 `0.7.0` 的 `SqliteServiceApp` / `SqliteTxContext` / 手写 `TaskWriteError`，直接使用 `&mut SqliteTx` + `ApplicationError` `?` + `rt.manage("sqlite", ...)`，完整示例见 [examples/sqlite-service/src/main.rs](../../examples/sqlite-service/src/main.rs)。
+移除 `0.7.0` 的 `SqliteServiceApp` / `SqliteTxContext` / 手写 `TaskWriteError`，直接使用 `&mut SqliteTx` + `ApplicationError` `?` + `rt.manage("sqlite", ...)`，完整示例见 [examples/sqlite-service/src/main.rs](../../../examples/sqlite-service/src/main.rs)。
