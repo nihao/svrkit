@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use crate::outbound::{OutboundUrlError, OutboundUrlPolicy};
 use oauth2::{AsyncHttpClient, HttpRequest, HttpResponse};
+use svrkit_core::config::{ConfigIssues, ValidateConfig};
 use svrkit_core::{ApplicationError, CommitPhase, ErrorKind, RetryClass, SafeDiagnosticError};
 use url::Url;
 
@@ -81,6 +82,35 @@ impl OidcHttpConfig {
             return Ok(());
         };
         Err(OidcHttpError::InvalidConfig { reason })
+    }
+}
+
+impl ValidateConfig for OidcHttpConfig {
+    fn validate(&self, issues: &mut ConfigIssues) {
+        if self.connect_timeout.is_zero() {
+            issues.push(
+                "oidc_http.connect_timeout",
+                "connect_timeout must be non-zero",
+            );
+        }
+        if self.total_timeout.is_zero() {
+            issues.push("oidc_http.total_timeout", "total_timeout must be non-zero");
+        }
+        if !self.connect_timeout.is_zero()
+            && !self.total_timeout.is_zero()
+            && self.connect_timeout > self.total_timeout
+        {
+            issues.push(
+                "oidc_http.connect_timeout",
+                "connect_timeout must not exceed total_timeout",
+            );
+        }
+        if self.max_response_bytes == 0 {
+            issues.push(
+                "oidc_http.max_response_bytes",
+                "max_response_bytes must be non-zero",
+            );
+        }
     }
 }
 
@@ -159,13 +189,13 @@ impl From<OidcHttpError> for ApplicationError {
                 "OIDC_UPSTREAM_TIMEOUT",
                 "Identity provider request timed out",
             )
-            .with_source(err),
+            .with_diagnostic_source(err),
             OidcHttpError::ResponseTooLarge { .. } | OidcHttpError::Transport { .. } => Self::new(
                 ErrorKind::BadGateway,
                 "OIDC_UPSTREAM_ERROR",
                 "Identity provider request failed",
             )
-            .with_source(err),
+            .with_diagnostic_source(err),
             OidcHttpError::InvalidConfig { .. }
             | OidcHttpError::TlsConfig
             | OidcHttpError::Boundary { .. } => Self::internal_with_diagnostic(err),
@@ -747,5 +777,28 @@ mod tests {
             }
         );
         assert_redacted(&conn_err, &[secret, &closed_addr.to_string()]);
+    }
+
+    #[test]
+    fn oidc_error_into_application_error_preserves_phase_retry_snapshot() {
+        let too_large: ApplicationError = OidcHttpError::ResponseTooLarge { max_bytes: 64 }.into();
+        assert_eq!(
+            too_large.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
+        assert_eq!(
+            too_large.retry_class(CommitPhase::DuringCommit),
+            RetryClass::Permanent
+        );
+
+        let timeout: ApplicationError = OidcHttpError::Timeout.into();
+        assert_eq!(
+            timeout.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Transient
+        );
+        assert_eq!(
+            timeout.retry_class(CommitPhase::DuringCommit),
+            RetryClass::UnknownOutcome
+        );
     }
 }

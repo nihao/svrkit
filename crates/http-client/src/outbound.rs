@@ -1,10 +1,11 @@
-//! Fail-closed syntactic outbound URL policy for webhook and external provider delivery.
+//! Fail-closed outbound URL policy for webhook, OIDC, and external provider delivery.
 //!
-//! This policy guards against accidental plaintext HTTP, embedded credentials (`userinfo@`),
+//! Guards against accidental plaintext HTTP, embedded credentials (`userinfo@`),
 //! backslash/parser smuggling, obfuscated IP literals, non-global/reserved IPv4 & IPv6 ranges,
 //! and unapproved hostnames before any outbound HTTP call is made.
-//! Note: DNS-rebinding defenses at socket connect time remain the responsibility of network
-//! egress controls or a resolving connector.
+//! When attached to [`crate::HttpClientConfig::outbound_policy`] or
+//! `OidcHttpConfig::outbound_policy`, [`crate::PolicyDnsResolver`] also re-verifies resolved
+//! socket IPs after DNS lookup (DNS-rebinding defense) and re-checks every redirect hop.
 
 use core::net::{Ipv4Addr, Ipv6Addr};
 use std::collections::BTreeSet;

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::outbound::{OutboundUrlError, OutboundUrlPolicy};
 use crate::retry::classify_http_status_code;
+use svrkit_core::config::{ConfigIssues, ValidateConfig};
 use svrkit_core::runtime::cancel::CancellationToken;
 use svrkit_core::{
     ApplicationError, CommitPhase, ErrorKind, RetryClass, SafeDiagnosticError, SecretString,
@@ -76,6 +77,35 @@ impl HttpClientConfig {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+}
+
+impl ValidateConfig for HttpClientConfig {
+    fn validate(&self, issues: &mut ConfigIssues) {
+        if self.first_byte_timeout.is_zero() {
+            issues.push(
+                "http_client.first_byte_timeout",
+                "first_byte_timeout must be greater than zero",
+            );
+        }
+        if self.chunk_idle_timeout.is_zero() {
+            issues.push(
+                "http_client.chunk_idle_timeout",
+                "chunk_idle_timeout must be greater than zero",
+            );
+        }
+        if self.total_wall_timeout.is_zero() {
+            issues.push(
+                "http_client.total_wall_timeout",
+                "total_wall_timeout must be greater than zero",
+            );
+        }
+        if self.max_response_bytes == 0 {
+            issues.push(
+                "http_client.max_response_bytes",
+                "max_response_bytes must be greater than zero",
+            );
+        }
     }
 }
 
@@ -213,31 +243,31 @@ impl From<TransportError> for ApplicationError {
                 "UPSTREAM_TIMEOUT",
                 "Upstream request timed out",
             )
-            .with_source(err),
+            .with_diagnostic_source(err),
             TransportError::Cancelled => Self::new(
                 ErrorKind::Unavailable,
                 "UPSTREAM_CANCELLED",
                 "Upstream request cancelled",
             )
-            .with_source(err),
+            .with_diagnostic_source(err),
             TransportError::HttpStatus { status } if *status == 429 => Self::new(
                 ErrorKind::Unavailable,
                 "UPSTREAM_RATE_LIMITED",
                 "Upstream service temporarily rate limited",
             )
-            .with_source(err),
+            .with_diagnostic_source(err),
             TransportError::HttpStatus { status } if *status == 503 => Self::new(
                 ErrorKind::Unavailable,
                 "UPSTREAM_UNAVAILABLE",
                 "Upstream service unavailable",
             )
-            .with_source(err),
+            .with_diagnostic_source(err),
             TransportError::HttpStatus { status } if *status == 504 => Self::new(
                 ErrorKind::GatewayTimeout,
                 "UPSTREAM_TIMEOUT",
                 "Upstream request timed out",
             )
-            .with_source(err),
+            .with_diagnostic_source(err),
             TransportError::HttpStatus { .. }
             | TransportError::ResponseTooLarge { .. }
             | TransportError::InvalidUtf8
@@ -247,7 +277,7 @@ impl From<TransportError> for ApplicationError {
                 "UPSTREAM_ERROR",
                 "Upstream service request failed",
             )
-            .with_source(err),
+            .with_diagnostic_source(err),
             TransportError::InvalidUrl(_)
             | TransportError::OutboundPolicyDenied { .. }
             | TransportError::TlsConfig

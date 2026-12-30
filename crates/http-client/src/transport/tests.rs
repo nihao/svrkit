@@ -635,3 +635,50 @@ async fn exchange_supports_streaming_timeouts_cancellation_and_outbound_policy()
     let parsed: Value = raw.json().expect("json");
     assert_eq!(parsed["code"], "ORDERPAID");
 }
+
+#[test]
+fn transport_error_into_application_error_preserves_phase_retry_snapshot() {
+    use svrkit_core::{ApplicationError, CommitPhase, RetryClass, SafeDiagnosticError as _};
+
+    let bad_400: ApplicationError = TransportError::HttpStatus { status: 400 }.into();
+    assert_eq!(
+        bad_400.retry_class(CommitPhase::BeforeCommit),
+        RetryClass::Permanent
+    );
+    assert_eq!(
+        bad_400.retry_class(CommitPhase::DuringCommit),
+        RetryClass::Permanent
+    );
+
+    let too_large: ApplicationError = TransportError::ResponseTooLarge { max_bytes: 1024 }.into();
+    assert_eq!(
+        too_large.retry_class(CommitPhase::BeforeCommit),
+        RetryClass::Permanent
+    );
+
+    let cancelled: ApplicationError = TransportError::Cancelled.into();
+    assert_eq!(
+        cancelled.retry_class(CommitPhase::BeforeCommit),
+        RetryClass::Permanent
+    );
+
+    let status_503: ApplicationError = TransportError::HttpStatus { status: 503 }.into();
+    assert_eq!(
+        status_503.retry_class(CommitPhase::BeforeCommit),
+        RetryClass::Transient
+    );
+    assert_eq!(
+        status_503.retry_class(CommitPhase::DuringCommit),
+        RetryClass::Transient
+    );
+
+    let status_504: ApplicationError = TransportError::HttpStatus { status: 504 }.into();
+    assert_eq!(
+        status_504.retry_class(CommitPhase::BeforeCommit),
+        RetryClass::Transient
+    );
+    assert_eq!(
+        status_504.retry_class(CommitPhase::DuringCommit),
+        RetryClass::UnknownOutcome
+    );
+}
