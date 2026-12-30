@@ -838,16 +838,31 @@ async fn send_stream_raw_streams_incrementally_preserves_non_2xx_and_drops_early
         .await
         .expect("dropping StreamResponse must close upstream channel");
 
-    // 3. Non-2xx response is returned without erroring so caller can inspect status/body.
+    // 3. Non-2xx response with Content-Length > max_response_bytes still yields status/headers
+    //    via send_stream_raw while incremental reads remain strictly bounded by max_response_bytes.
     let err_url = HttpBaseUrl::parse("https://api.example.com/forbidden").expect("url");
     let err_stream = client
-        .send_stream_raw(Method::GET, &err_url, None, &RequestOptions::new())
+        .send_stream_raw(
+            Method::GET,
+            &err_url,
+            None,
+            &RequestOptions::new().with_max_response_bytes(16),
+        )
         .await
-        .expect("non-2xx stream");
+        .expect("non-2xx stream must expose status even when Content-Length > max_response_bytes");
     assert_eq!(err_stream.status(), 403);
     assert!(!err_stream.is_success());
     assert_eq!(err_stream.header("x-err"), Some("denied"));
-    let (status, _headers, body) = err_stream.into_raw_parts().await.expect("raw parts");
+    assert_eq!(
+        err_stream.into_raw_parts().await,
+        Err(TransportError::ResponseTooLarge { max_bytes: 16 })
+    );
+
+    let err_stream_full = client
+        .send_stream_raw(Method::GET, &err_url, None, &RequestOptions::new())
+        .await
+        .expect("non-2xx stream");
+    let (status, _headers, body) = err_stream_full.into_raw_parts().await.expect("raw parts");
     assert_eq!(status, 403);
     assert!(body.starts_with(b"<Error><Code>AccessDenied</Code>"));
 }

@@ -457,7 +457,11 @@ impl HttpClient {
             });
         }
 
-        if let Some(content_len) = raw_head.content_length
+        // For non-2xx raw streams (`fail_on_non_2xx == false`), defer body size enforcement to
+        // incremental `StreamResponse::next_chunk` reads so callers can inspect the HTTP status
+        // code and headers first instead of losing 4xx/5xx status behind `ResponseTooLarge`.
+        if (fail_on_non_2xx || is_success)
+            && let Some(content_len) = raw_head.content_length
             && content_len > u64::try_from(max_response_bytes).unwrap_or(u64::MAX)
         {
             return Err(TransportError::ResponseTooLarge {

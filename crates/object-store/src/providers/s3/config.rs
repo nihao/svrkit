@@ -12,7 +12,7 @@ use futures_core::Stream;
 use svrkit_core::config::ConfigIssues;
 use svrkit_core::runtime::clock::EpochClock;
 use svrkit_core::{CommitPhase, SafeDiagnosticError as _, SecretString};
-use svrkit_http_client::{OutboundUrlPolicy, RawHttpResponse, StreamResponse, TransportError};
+use svrkit_http_client::{OutboundUrlPolicy, StreamResponse, TransportError};
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::sigv4::redact_endpoint_for_debug;
@@ -359,7 +359,10 @@ impl Stream for S3ByteStream {
                     }
                     Poll::Ready((_resp, Err(err))) => {
                         this.finish();
-                        return Poll::Ready(Some(Err(map_transport_error(err))));
+                        return Poll::Ready(Some(Err(normalize_object_too_large(
+                            map_transport_error(err),
+                            this.max_object_bytes,
+                        ))));
                     }
                 },
             }
@@ -371,16 +374,22 @@ pub(super) const fn is_redirect_status(status: u16) -> bool {
     matches!(status, 300..=399)
 }
 
-pub(super) fn extract_header_str(resp: &RawHttpResponse, name: &str) -> Option<String> {
+pub(super) fn extract_stream_header_str(resp: &StreamResponse, name: &str) -> Option<String> {
     resp.header(name)
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
 }
 
-pub(super) fn extract_stream_header_str(resp: &StreamResponse, name: &str) -> Option<String> {
-    resp.header(name)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+pub(super) fn normalize_object_too_large(
+    err: StorageError,
+    max_object_bytes: usize,
+) -> StorageError {
+    match err {
+        StorageError::ObjectTooLarge { .. } => StorageError::ObjectTooLarge {
+            max_bytes: max_object_bytes,
+        },
+        other => other,
+    }
 }
 
 pub(super) async fn read_bounded_stream_error_body(mut stream: StreamResponse) -> Vec<u8> {
@@ -454,10 +463,6 @@ pub(crate) fn map_transport_error(err: TransportError) -> StorageError {
             StorageError::InvalidServerResponse("unexpected HTTP transport serialization failure")
         }
     }
-}
-
-pub(super) fn map_error_status(resp: &RawHttpResponse, config: &S3StorageConfig) -> StorageError {
-    map_error_status_bytes(resp.status(), resp.body().as_ref(), config)
 }
 
 pub(super) fn map_error_status_bytes(

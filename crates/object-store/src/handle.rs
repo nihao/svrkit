@@ -82,6 +82,7 @@ fn build_s3_outbound_policy(
     allow_http: bool,
     allow_private_and_loopback: bool,
 ) -> OutboundUrlPolicy {
+    let normalized_endpoint = endpoint_base_url.trim().trim_end_matches('/');
     let mut policy = OutboundUrlPolicy::new()
         .with_require_https(!allow_http)
         .with_deny_private_and_loopback(!allow_private_and_loopback);
@@ -91,7 +92,7 @@ fn build_s3_outbound_policy(
         }
         return policy;
     }
-    if let Ok(parsed) = HttpBaseUrl::parse(endpoint_base_url) {
+    if let Ok(parsed) = HttpBaseUrl::parse(normalized_endpoint) {
         let host = parsed.host().trim_start_matches('[').trim_end_matches(']');
         policy = policy.allow_host(host);
         if addressing_style != S3AddressingStyle::PathStyle
@@ -343,8 +344,9 @@ impl ObjectStoreConfig {
                 allow_private_and_loopback,
                 ..
             } => {
+                let normalized_endpoint = endpoint_base_url.trim().trim_end_matches('/');
                 let policy = build_s3_outbound_policy(
-                    endpoint_base_url,
+                    normalized_endpoint,
                     bucket,
                     *addressing_style,
                     allowed_hosts,
@@ -781,5 +783,20 @@ mod tests {
         let mut issues = ConfigIssues::new();
         public_https.validate(&mut issues);
         assert!(issues.is_empty(), "public https S3 endpoint should pass");
+
+        // Leading/trailing whitespace and trailing slash are normalized before policy host extraction.
+        let padded_https = ObjectStoreConfig::s3(
+            "  https://s3.us-east-1.amazonaws.com/  ",
+            "demo",
+            "us-east-1",
+            "ak",
+            "sk",
+        );
+        let mut issues = ConfigIssues::new();
+        padded_https.validate(&mut issues);
+        assert!(
+            issues.is_empty(),
+            "whitespace-padded public https S3 endpoint should pass: {issues:?}"
+        );
     }
 }

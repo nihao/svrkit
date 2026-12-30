@@ -1008,3 +1008,301 @@ async fn s3_get_stream_is_truly_incremental_and_early_drop_releases_read_permit(
         .await
         .expect("dropping ObjectByteStream must close upstream channel");
 }
+
+#[tokio::test]
+async fn s3_get_stream_and_get_fault_paths_enforce_exact_limits_and_release_permits() {
+    use http::{HeaderMap, Request, StatusCode, header};
+    use svrkit_core::BoxFuture;
+    use svrkit_http_client::{
+        ExchangeResponse, HttpClient, HttpClientConfig, OutboundBodyStream, OutboundExchange,
+        TransportError,
+    };
+
+    struct VecStream(std::collections::VecDeque<Bytes>);
+    impl OutboundBodyStream for VecStream {
+        fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, TransportError>> {
+            let next = self.0.pop_front();
+            Box::pin(async move { Ok(next) })
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum FaultCase {
+        TruncatedBeforeContentLength,
+        ExceedsContentLength,
+        ExceedsSmallMaxObjectByHeader,
+        ExceedsSmallMaxObjectByChunks,
+        NotFound404,
+        Forbidden403LargeBody,
+        ServiceUnavailable503,
+        Redirect302,
+    }
+
+    struct FaultExchange {
+        case: Arc<Mutex<FaultCase>>,
+    }
+
+    impl OutboundExchange for FaultExchange {
+        fn exchange(
+            &self,
+            _request: Request<Bytes>,
+        ) -> BoxFuture<'_, Result<ExchangeResponse, TransportError>> {
+            let case = *self.case.lock().expect("lock");
+            Box::pin(async move {
+                match case {
+                    FaultCase::TruncatedBeforeContentLength => {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(header::CONTENT_LENGTH, "100".parse().expect("cl"));
+                        Ok(ExchangeResponse::streaming(
+                            StatusCode::OK,
+                            headers,
+                            Some(100),
+                            VecStream(std::collections::VecDeque::from([
+                                Bytes::from_static(b"hello-"),
+                                Bytes::from_static(b"short"),
+                            ])),
+                        ))
+                    }
+                    FaultCase::ExceedsContentLength => {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(header::CONTENT_LENGTH, "5".parse().expect("cl"));
+                        Ok(ExchangeResponse::streaming(
+                            StatusCode::OK,
+                            headers,
+                            Some(5),
+                            VecStream(std::collections::VecDeque::from([
+                                Bytes::from_static(b"1234"),
+                                Bytes::from_static(b"5678"),
+                            ])),
+                        ))
+                    }
+                    FaultCase::ExceedsSmallMaxObjectByHeader => {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(header::CONTENT_LENGTH, "32768".parse().expect("cl"));
+                        Ok(ExchangeResponse::streaming(
+                            StatusCode::OK,
+                            headers,
+                            Some(32_768),
+                            VecStream(std::collections::VecDeque::from([Bytes::from(vec![
+                                b'a';
+                                32_768
+                            ])])),
+                        ))
+                    }
+                    FaultCase::ExceedsSmallMaxObjectByChunks => Ok(ExchangeResponse::streaming(
+                        StatusCode::OK,
+                        HeaderMap::new(),
+                        None,
+                        VecStream(std::collections::VecDeque::from([
+                            Bytes::from(vec![b'a'; 600]),
+                            Bytes::from(vec![b'b'; 600]),
+                        ])),
+                    )),
+                    FaultCase::NotFound404 => {
+                        let body = Bytes::from_static(b"<Error><Code>NoSuchKey</Code></Error>");
+                        let mut headers = HeaderMap::new();
+                        headers.insert(
+                            header::CONTENT_LENGTH,
+                            body.len().to_string().parse().expect("cl"),
+                        );
+                        Ok(ExchangeResponse::streaming(
+                            StatusCode::NOT_FOUND,
+                            headers,
+                            Some(body.len() as u64),
+                            VecStream(std::collections::VecDeque::from([body])),
+                        ))
+                    }
+                    FaultCase::Forbidden403LargeBody => {
+                        // Oversized 403 body (> MAX_ERROR_BODY_BYTES and > max_object_bytes)
+                        // must still surface HTTP 403 (AccessDenied), never ObjectTooLarge!
+                        let prefix = b"<Error><Code>AccessDenied</Code><Message>";
+                        let suffix = b"</Message></Error>";
+                        let pad = vec![b'x'; 24 * 1024];
+                        let total_len = prefix.len() + pad.len() + suffix.len();
+                        let mut headers = HeaderMap::new();
+                        headers.insert(
+                            header::CONTENT_LENGTH,
+                            total_len.to_string().parse().expect("cl"),
+                        );
+                        Ok(ExchangeResponse::streaming(
+                            StatusCode::FORBIDDEN,
+                            headers,
+                            Some(total_len as u64),
+                            VecStream(std::collections::VecDeque::from([
+                                Bytes::from_static(prefix),
+                                Bytes::from(pad),
+                                Bytes::from_static(suffix),
+                            ])),
+                        ))
+                    }
+                    FaultCase::ServiceUnavailable503 => {
+                        let body = Bytes::from_static(b"<Error><Code>SlowDown</Code></Error>");
+                        let mut headers = HeaderMap::new();
+                        headers.insert(
+                            header::CONTENT_LENGTH,
+                            body.len().to_string().parse().expect("cl"),
+                        );
+                        Ok(ExchangeResponse::streaming(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            headers,
+                            Some(body.len() as u64),
+                            VecStream(std::collections::VecDeque::from([body])),
+                        ))
+                    }
+                    FaultCase::Redirect302 => {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(
+                            header::LOCATION,
+                            "https://evil.example.com/x".parse().expect("loc"),
+                        );
+                        headers.insert(header::CONTENT_LENGTH, "0".parse().expect("cl"));
+                        Ok(ExchangeResponse::streaming(
+                            StatusCode::FOUND,
+                            headers,
+                            Some(0),
+                            VecStream(std::collections::VecDeque::new()),
+                        ))
+                    }
+                }
+            })
+        }
+    }
+
+    let case = Arc::new(Mutex::new(FaultCase::TruncatedBeforeContentLength));
+    let http_client = HttpClient::try_from_exchange(
+        HttpClientConfig::default(),
+        FaultExchange {
+            case: Arc::clone(&case),
+        },
+    )
+    .expect("exchange client");
+
+    let mut cfg = S3StorageConfig::new(
+        "https://s3.example.com",
+        MOCK_BUCKET,
+        MOCK_REGION,
+        MOCK_AK,
+        MOCK_SK,
+    );
+    // Deliberately smaller than MAX_ERROR_BODY_BYTES (16 KiB).
+    cfg.max_object_bytes = 1024;
+    cfg.concurrency = StorageConcurrency::new(1, 1);
+    cfg.clock = EpochClock::fixed(EpochMs::from_secs(1_700_000_000));
+    let storage = S3Storage::with_http_client(cfg, http_client).expect("s3 storage");
+    let key = ObjectKey::parse("faults/item.bin").expect("key");
+
+    // 1. Truncated stream (EOF before declared Content-Length) fails closed and returns permit.
+    *case.lock().unwrap() = FaultCase::TruncatedBeforeContentLength;
+    let mut s = storage.get_stream(&key).await.expect("open truncated");
+    assert_eq!(storage.available_read_permits(), 0);
+    assert_eq!(
+        s.next_chunk().await.expect("c1").as_deref(),
+        Some(&b"hello-"[..])
+    );
+    assert_eq!(
+        s.next_chunk().await.expect("c2").as_deref(),
+        Some(&b"short"[..])
+    );
+    let trunc_err = s
+        .next_chunk()
+        .await
+        .expect_err("premature EOF must return InvalidServerResponse");
+    assert!(matches!(trunc_err, StorageError::InvalidServerResponse(_)));
+    assert_eq!(storage.available_read_permits(), 1);
+
+    // 2. Stream exceeding declared Content-Length fails closed and returns permit.
+    *case.lock().unwrap() = FaultCase::ExceedsContentLength;
+    let mut s = storage.get_stream(&key).await.expect("open overflow cl");
+    assert_eq!(storage.available_read_permits(), 0);
+    assert_eq!(
+        s.next_chunk().await.expect("c1").as_deref(),
+        Some(&b"1234"[..])
+    );
+    let cl_err = s
+        .next_chunk()
+        .await
+        .expect_err("body exceeding Content-Length must fail");
+    assert!(matches!(cl_err, StorageError::InvalidServerResponse(_)));
+    assert_eq!(storage.available_read_permits(), 1);
+
+    // 3. 200 + Content-Length > max_object_bytes (with max_object_bytes = 1024 < 16 KiB)
+    //    reports exact `max_bytes == 1024` for BOTH `get_stream` and `get`, and releases permit.
+    *case.lock().unwrap() = FaultCase::ExceedsSmallMaxObjectByHeader;
+    assert!(matches!(
+        storage.get_stream(&key).await,
+        Err(StorageError::ObjectTooLarge { max_bytes: 1024 })
+    ));
+    assert_eq!(storage.available_read_permits(), 1);
+    assert!(matches!(
+        storage.get(&key, None).await,
+        Err(StorageError::ObjectTooLarge { max_bytes: 1024 })
+    ));
+    assert_eq!(storage.available_read_permits(), 1);
+
+    // 4. Chunked 200 without Content-Length exceeding max_object_bytes = 1024 reports exact 1024.
+    *case.lock().unwrap() = FaultCase::ExceedsSmallMaxObjectByChunks;
+    let mut s = storage.get_stream(&key).await.expect("open chunked big");
+    assert_eq!(
+        s.next_chunk().await.expect("c1").map(|b| b.len()),
+        Some(600)
+    );
+    assert!(matches!(
+        s.next_chunk().await,
+        Err(StorageError::ObjectTooLarge { max_bytes: 1024 })
+    ));
+    assert_eq!(storage.available_read_permits(), 1);
+    assert!(matches!(
+        storage.get(&key, None).await,
+        Err(StorageError::ObjectTooLarge { max_bytes: 1024 })
+    ));
+    assert_eq!(storage.available_read_permits(), 1);
+
+    // 5. 404 NotFound -> StorageError::NotFound and releases permit.
+    *case.lock().unwrap() = FaultCase::NotFound404;
+    assert!(matches!(
+        storage.get_stream(&key).await,
+        Err(StorageError::NotFound)
+    ));
+    assert_eq!(storage.available_read_permits(), 1);
+
+    // 6. 403 Forbidden with oversized body (> 16 KiB and > 1 KiB max_object_bytes) still maps
+    //    to HttpStatus { status: 403, code: Some("AccessDenied") } (never ObjectTooLarge!).
+    *case.lock().unwrap() = FaultCase::Forbidden403LargeBody;
+    for res in [
+        storage.get_stream(&key).await.map(|_| ()),
+        storage.get(&key, None).await.map(|_| ()),
+    ] {
+        let err = res.expect_err("403 must fail");
+        assert!(
+            matches!(
+                &err,
+                StorageError::HttpStatus {
+                    status: 403,
+                    code: Some(code)
+                } if code == "AccessDenied"
+            ),
+            "expected 403 AccessDenied, got {err:?}"
+        );
+        assert_eq!(storage.available_read_permits(), 1);
+    }
+
+    // 7. 503 Service Unavailable -> HttpStatus { status: 503, code: Some("SlowDown") }.
+    *case.lock().unwrap() = FaultCase::ServiceUnavailable503;
+    let err_503 = storage.get_stream(&key).await.expect_err("503 must fail");
+    assert!(matches!(
+        &err_503,
+        StorageError::HttpStatus {
+            status: 503,
+            code: Some(code)
+        } if code == "SlowDown"
+    ));
+    assert_eq!(storage.available_read_permits(), 1);
+
+    // 8. 302 Redirect -> UnexpectedRedirect { status: 302 } and releases permit.
+    *case.lock().unwrap() = FaultCase::Redirect302;
+    assert!(matches!(
+        storage.get_stream(&key).await,
+        Err(StorageError::UnexpectedRedirect { status: 302 })
+    ));
+    assert_eq!(storage.available_read_permits(), 1);
+}

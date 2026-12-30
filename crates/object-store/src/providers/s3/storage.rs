@@ -15,7 +15,7 @@ use svrkit_core::crypto::Sha256Hasher;
 use svrkit_core::runtime::clock::EpochClock;
 use svrkit_core::{Clock as _, SecretString};
 use svrkit_http_client::{
-    HttpBaseUrl, HttpClient, HttpClientConfig, RawHttpResponse, RequestOptions, StreamResponse,
+    HttpBaseUrl, HttpClient, HttpClientConfig, RequestOptions, StreamResponse,
 };
 use tokio::sync::Semaphore;
 
@@ -31,9 +31,9 @@ use crate::{
 };
 
 use super::config::{
-    MAX_ERROR_BODY_BYTES, S3_CONFIG_KEYS, S3ByteStream, S3StorageConfig, extract_header_str,
-    extract_stream_header_str, is_redirect_status, map_error_status, map_error_status_bytes,
-    map_transport_error, read_bounded_stream_error_body, validate_s3_common_fields,
+    MAX_ERROR_BODY_BYTES, S3_CONFIG_KEYS, S3ByteStream, S3StorageConfig, extract_stream_header_str,
+    is_redirect_status, map_error_status_bytes, map_transport_error, normalize_object_too_large,
+    read_bounded_stream_error_body, validate_s3_common_fields,
 };
 
 /// Async S3-compatible [`crate::ObjectStorage`] backend routed exclusively through
@@ -307,34 +307,6 @@ impl S3Storage {
             .map_err(map_transport_error)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper bundling SigV4 signing parameters, payload, and response budget"
-    )]
-    async fn send_signed(
-        &self,
-        method: SigV4Method,
-        target: SigV4Target<'_>,
-        query_params: &[(&str, &str)],
-        extra_headers: &[(&str, &str)],
-        payload: SigV4Payload<'_>,
-        body: Option<Bytes>,
-        max_response_bytes: usize,
-    ) -> Result<RawHttpResponse, StorageError> {
-        let (url, req_opts) = self.build_signed_request(
-            method,
-            target,
-            query_params,
-            extra_headers,
-            payload,
-            max_response_bytes,
-        )?;
-        self.client
-            .send_raw(method.to_http_method(), &url, body, &req_opts)
-            .await
-            .map_err(map_transport_error)
-    }
-
     async fn put_with_verified_digest(
         &self,
         key: &ObjectKey,
@@ -350,8 +322,8 @@ impl S3Storage {
         let extra_headers = [("content-type", effective_ct)];
 
         let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        let resp = self
-            .send_signed(
+        let stream = self
+            .send_signed_stream(
                 SigV4Method::Put,
                 SigV4Target::Object(key.as_str()),
                 &[],
@@ -362,15 +334,16 @@ impl S3Storage {
             )
             .await?;
 
-        let status = resp.status();
+        let status = stream.status();
         if is_redirect_status(status) {
             return Err(StorageError::UnexpectedRedirect { status });
         }
-        if !resp.is_success() {
-            return Err(map_error_status(&resp, &self.config));
+        if !stream.is_success() {
+            let err_body = read_bounded_stream_error_body(stream).await;
+            return Err(map_error_status_bytes(status, &err_body, &self.config));
         }
 
-        let etag = extract_header_str(&resp, "etag");
+        let etag = extract_stream_header_str(&stream, "etag");
         Ok(ObjectMeta {
             size,
             sha256: Some(actual_sha256),
@@ -475,8 +448,8 @@ impl ObjectStorage for S3Storage {
             .await
             .map_err(|_| StorageError::Cancelled)?;
 
-        let resp = self
-            .send_signed(
+        let stream = self
+            .send_signed_stream(
                 SigV4Method::Get,
                 SigV4Target::Object(key.as_str()),
                 &[],
@@ -485,9 +458,10 @@ impl ObjectStorage for S3Storage {
                 None,
                 self.config.max_object_bytes.max(MAX_ERROR_BODY_BYTES),
             )
-            .await?;
+            .await
+            .map_err(|err| normalize_object_too_large(err, self.config.max_object_bytes))?;
 
-        let status = resp.status();
+        let status = stream.status();
         if status == StatusCode::NOT_FOUND.as_u16() {
             return Err(StorageError::NotFound);
         }
@@ -495,17 +469,39 @@ impl ObjectStorage for S3Storage {
             return Err(StorageError::UnexpectedRedirect { status });
         }
         if status != StatusCode::OK.as_u16() {
-            return Err(map_error_status(&resp, &self.config));
+            let err_body = read_bounded_stream_error_body(stream).await;
+            return Err(map_error_status_bytes(status, &err_body, &self.config));
         }
 
-        let content_type = extract_header_str(&resp, "content-type");
-        let etag = extract_header_str(&resp, "etag");
-        let body = resp.into_body();
-        if body.len() > self.config.max_object_bytes {
+        if let Some(raw_cl) = stream.header("content-length").map(str::trim)
+            && !raw_cl.is_empty()
+            && let Ok(parsed) = raw_cl.parse::<u64>()
+            && parsed > u64::try_from(self.config.max_object_bytes).unwrap_or(u64::MAX)
+        {
             return Err(StorageError::ObjectTooLarge {
                 max_bytes: self.config.max_object_bytes,
             });
         }
+
+        let content_type = extract_stream_header_str(&stream, "content-type");
+        let etag = extract_stream_header_str(&stream, "etag");
+        let mut body_stream = stream;
+        let mut buf = Vec::new();
+        while let Some(chunk) = body_stream
+            .next_chunk()
+            .await
+            .map_err(map_transport_error)
+            .map_err(|err| normalize_object_too_large(err, self.config.max_object_bytes))?
+        {
+            let next_total = buf.len().checked_add(chunk.len());
+            if next_total.is_none_or(|t| t > self.config.max_object_bytes) {
+                return Err(StorageError::ObjectTooLarge {
+                    max_bytes: self.config.max_object_bytes,
+                });
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let body = Bytes::from(buf);
 
         let actual_sha256 = compute_sha256_offloaded(body.clone()).await?;
         if let Some(expected) = expected_sha256
@@ -545,7 +541,8 @@ impl ObjectStorage for S3Storage {
                 None,
                 self.config.max_object_bytes.max(MAX_ERROR_BODY_BYTES),
             )
-            .await?;
+            .await
+            .map_err(|err| normalize_object_too_large(err, self.config.max_object_bytes))?;
 
         let status = stream.status();
         if status == StatusCode::NOT_FOUND.as_u16() {
@@ -609,8 +606,8 @@ impl ObjectStorage for S3Storage {
         let range_limit = expected_usize.min(self.config.max_range_bytes);
         let range_header = range.to_http_header();
 
-        let resp = self
-            .send_signed(
+        let stream = self
+            .send_signed_stream(
                 SigV4Method::Get,
                 SigV4Target::Object(key.as_str()),
                 &[],
@@ -627,7 +624,7 @@ impl ObjectStorage for S3Storage {
                 other => other,
             })?;
 
-        let status = resp.status();
+        let status = stream.status();
         if status == StatusCode::NOT_FOUND.as_u16() {
             return Err(StorageError::NotFound);
         }
@@ -635,7 +632,7 @@ impl ObjectStorage for S3Storage {
             return Err(StorageError::UnexpectedRedirect { status });
         }
         if status == StatusCode::RANGE_NOT_SATISFIABLE.as_u16() {
-            let object_len = extract_header_str(&resp, "content-range")
+            let object_len = extract_stream_header_str(&stream, "content-range")
                 .and_then(|raw| parse_content_range(&raw).ok())
                 .map(|cr| match cr {
                     ContentRange::Unsatisfied { total_len }
@@ -653,10 +650,11 @@ impl ObjectStorage for S3Storage {
             ));
         }
         if status != StatusCode::PARTIAL_CONTENT.as_u16() {
-            return Err(map_error_status(&resp, &self.config));
+            let err_body = read_bounded_stream_error_body(stream).await;
+            return Err(map_error_status_bytes(status, &err_body, &self.config));
         }
 
-        let raw_cr = extract_header_str(&resp, "content-range").ok_or(
+        let raw_cr = extract_stream_header_str(&stream, "content-range").ok_or(
             StorageError::InvalidServerResponse(
                 "missing Content-Range header on 206 Partial Content response",
             ),
@@ -690,12 +688,31 @@ impl ObjectStorage for S3Storage {
             ));
         }
 
-        let body = resp.into_body();
-        if body.len() > range_limit {
-            return Err(StorageError::InvalidServerResponse(
-                "206 Partial Content body exceeded requested byte range length",
-            ));
+        let mut body_stream = stream;
+        let mut buf = Vec::with_capacity(range_limit.min(64 * 1024));
+        while let Some(chunk) = body_stream
+            .next_chunk()
+            .await
+            .map_err(map_transport_error)
+            .map_err(|err| match err {
+                StorageError::ObjectTooLarge { .. } => StorageError::InvalidServerResponse(
+                    "206 Partial Content body exceeded requested byte range length",
+                ),
+                other => other,
+            })?
+        {
+            if buf
+                .len()
+                .checked_add(chunk.len())
+                .is_none_or(|t| t > range_limit)
+            {
+                return Err(StorageError::InvalidServerResponse(
+                    "206 Partial Content body exceeded requested byte range length",
+                ));
+            }
+            buf.extend_from_slice(&chunk);
         }
+        let body = Bytes::from(buf);
         if body.len() != expected_usize {
             return Err(StorageError::InvalidServerResponse(
                 "206 Partial Content body length does not match Content-Range span",
@@ -715,8 +732,8 @@ impl ObjectStorage for S3Storage {
             .await
             .map_err(|_| StorageError::Cancelled)?;
 
-        let resp = self
-            .send_signed(
+        let stream = self
+            .send_signed_stream(
                 SigV4Method::Head,
                 SigV4Target::Object(key.as_str()),
                 &[],
@@ -727,24 +744,25 @@ impl ObjectStorage for S3Storage {
             )
             .await?;
 
-        let status = resp.status();
+        let status = stream.status();
         if status == StatusCode::NOT_FOUND.as_u16() {
             return Err(StorageError::NotFound);
         }
         if is_redirect_status(status) {
             return Err(StorageError::UnexpectedRedirect { status });
         }
-        if !resp.is_success() {
-            return Err(map_error_status(&resp, &self.config));
+        if !stream.is_success() {
+            let err_body = read_bounded_stream_error_body(stream).await;
+            return Err(map_error_status_bytes(status, &err_body, &self.config));
         }
 
-        let size = extract_header_str(&resp, "content-length")
+        let size = extract_stream_header_str(&stream, "content-length")
             .and_then(|v| v.parse::<u64>().ok())
             .ok_or(StorageError::InvalidServerResponse(
                 "missing or invalid Content-Length header on HEAD response",
             ))?;
-        let content_type = extract_header_str(&resp, "content-type");
-        let etag = extract_header_str(&resp, "etag");
+        let content_type = extract_stream_header_str(&stream, "content-type");
+        let etag = extract_stream_header_str(&stream, "etag");
 
         Ok(ObjectMeta {
             size,
@@ -760,8 +778,8 @@ impl ObjectStorage for S3Storage {
             .await
             .map_err(|_| StorageError::Cancelled)?;
 
-        let resp = self
-            .send_signed(
+        let stream = self
+            .send_signed_stream(
                 SigV4Method::Delete,
                 SigV4Target::Object(key.as_str()),
                 &[],
@@ -772,15 +790,16 @@ impl ObjectStorage for S3Storage {
             )
             .await?;
 
-        let status = resp.status();
+        let status = stream.status();
         if is_redirect_status(status) {
             return Err(StorageError::UnexpectedRedirect { status });
         }
-        if status == StatusCode::NOT_FOUND.as_u16() || resp.is_success() {
+        if status == StatusCode::NOT_FOUND.as_u16() || stream.is_success() {
             return Ok(());
         }
 
-        Err(map_error_status(&resp, &self.config))
+        let err_body = read_bounded_stream_error_body(stream).await;
+        Err(map_error_status_bytes(status, &err_body, &self.config))
     }
 
     async fn list_prefix(
@@ -806,8 +825,8 @@ impl ObjectStorage for S3Storage {
             query_params.push(("continuation-token", token));
         }
 
-        let resp = self
-            .send_signed(
+        let stream = self
+            .send_signed_stream(
                 SigV4Method::Get,
                 SigV4Target::Bucket,
                 &query_params,
@@ -818,15 +837,17 @@ impl ObjectStorage for S3Storage {
             )
             .await?;
 
-        let status = resp.status();
+        let status = stream.status();
         if is_redirect_status(status) {
             return Err(StorageError::UnexpectedRedirect { status });
         }
         if status != StatusCode::OK.as_u16() {
-            return Err(map_error_status(&resp, &self.config));
+            let err_body = read_bounded_stream_error_body(stream).await;
+            return Err(map_error_status_bytes(status, &err_body, &self.config));
         }
 
-        let xml = std::str::from_utf8(resp.body()).map_err(|_| {
+        let body = stream.into_bytes().await.map_err(map_transport_error)?;
+        let xml = std::str::from_utf8(&body).map_err(|_| {
             StorageError::InvalidServerResponse("S3 ListObjectsV2 response is not valid UTF-8")
         })?;
         parse_s3_list_objects_v2_xml(xml).map_err(|_| {
@@ -840,8 +861,8 @@ impl ObjectStorage for S3Storage {
             .await
             .map_err(|_| StorageError::Cancelled)?;
 
-        let resp = self
-            .send_signed(
+        let stream = self
+            .send_signed_stream(
                 SigV4Method::Head,
                 SigV4Target::Bucket,
                 &[],
@@ -852,13 +873,14 @@ impl ObjectStorage for S3Storage {
             )
             .await?;
 
-        let status = resp.status();
+        let status = stream.status();
         if is_redirect_status(status) {
             return Err(StorageError::UnexpectedRedirect { status });
         }
-        if resp.is_success() {
+        if stream.is_success() {
             return Ok(());
         }
-        Err(map_error_status(&resp, &self.config))
+        let err_body = read_bounded_stream_error_body(stream).await;
+        Err(map_error_status_bytes(status, &err_body, &self.config))
     }
 }
