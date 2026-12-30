@@ -15,8 +15,9 @@ use std::sync::Arc;
 use axum::extract::FromRequestParts;
 use http::HeaderMap;
 use http::request::Parts;
+use svrkit_core::config::{ConfigIssues, ValidateConfig};
 use svrkit_core::runtime::EpochClock;
-use svrkit_core::{ApplicationError, BoxFuture, Clock as _, EpochMs, EpochSecs};
+use svrkit_core::{ApplicationError, BoxFuture, Clock as _, EpochMs, EpochSecs, PrincipalKind};
 use svrkit_web::extract::{AuthClaims, Authenticator};
 use svrkit_web::protocol::ProblemPolicy;
 use svrkit_web::protocol::auth_header::parse_bearer_authorization;
@@ -27,7 +28,7 @@ use crate::identity::{
     AccessSessionRecord, IdentityFact, IdentityRejectReason, OwnedIdentityBinding,
     SessionRejectReason, VerifiedIdentity, evaluate_identity,
 };
-use crate::principal::{Principal, PrincipalKind, PrincipalSource};
+use crate::principal::{Principal, PrincipalSource};
 
 /// Controls whether authentication (`401`) failure responses conceal granular sub-reasons behind
 /// generic error codes.
@@ -124,8 +125,8 @@ impl TokenExtractionStrategy {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct AuthnConfig {
-    /// Expected RFC 7519/8707 `(issuer, audience)` binding.
-    pub expected_binding: OwnedIdentityBinding,
+    /// Expected RFC 7519/8707 `(issuer, audience)` binding (`None` fails closed until set).
+    pub expected_binding: Option<OwnedIdentityBinding>,
     /// Clock used to evaluate expiration and validity timestamps.
     pub clock: EpochClock,
     /// Extraction strategy (`BearerOnly` by default).
@@ -139,7 +140,7 @@ pub struct AuthnConfig {
 impl Default for AuthnConfig {
     fn default() -> Self {
         Self {
-            expected_binding: OwnedIdentityBinding::new("", ""),
+            expected_binding: None,
             clock: EpochClock::system(),
             strategy: TokenExtractionStrategy::BearerOnly,
             error_policy: AuthnErrorPolicy::concealed(),
@@ -153,8 +154,31 @@ impl AuthnConfig {
     #[must_use]
     pub fn new(expected_binding: OwnedIdentityBinding) -> Self {
         Self {
-            expected_binding,
+            expected_binding: Some(expected_binding),
             ..Self::default()
+        }
+    }
+}
+
+impl ValidateConfig for AuthnConfig {
+    fn validate(&self, issues: &mut ConfigIssues) {
+        if self.expected_binding.is_none() {
+            issues.push(
+                "authn.expected_binding",
+                "expected_binding (issuer, audience) must be configured",
+            );
+        }
+        match &self.strategy {
+            TokenExtractionStrategy::CookieOnly { cookie_name }
+            | TokenExtractionStrategy::BearerOrCookie { cookie_name }
+                if cookie_name.trim().is_empty() =>
+            {
+                issues.push(
+                    "authn.strategy.cookie_name",
+                    "cookie_name must not be empty",
+                );
+            }
+            _ => {}
         }
     }
 }
@@ -409,8 +433,17 @@ impl SignedTokenAuthenticator {
                 pp,
             ));
         };
+        let Some(expected_binding) = self.config.expected_binding.as_ref() else {
+            return Err(apply_problem_policy(
+                identity_reject_to_api_error(
+                    IdentityRejectReason::InvalidBinding,
+                    self.config.error_policy,
+                ),
+                pp,
+            ));
+        };
         let now = self.config.clock.now_ms();
-        let claims: SignedTokenClaims = match self.codec.decode_at(raw_token, now.to_secs()) {
+        let claims: SignedTokenClaims = match self.codec.decode(raw_token, now.to_secs()) {
             Ok(c) => c,
             Err(SignedTokenError::Expired) => {
                 return Err(apply_problem_policy(
@@ -442,18 +475,22 @@ impl SignedTokenAuthenticator {
             ));
         };
 
+        let Ok(presented_binding) = OwnedIdentityBinding::try_new(claims.iss, claims.aud) else {
+            return Err(apply_problem_policy(
+                identity_reject_to_api_error(
+                    IdentityRejectReason::InvalidBinding,
+                    self.config.error_policy,
+                ),
+                pp,
+            ));
+        };
         let fact = OwnedIdentityFact::new(
             Some(session),
-            OwnedIdentityBinding::new(claims.iss, claims.aud),
+            presented_binding,
             claims.kind,
             PrincipalSource::SignedToken,
         );
-        evaluate_identity(
-            &fact.as_fact(),
-            self.config.expected_binding.as_binding(),
-            now,
-        )
-        .map_err(|reason| {
+        evaluate_identity(&fact.as_fact(), expected_binding.as_binding(), now).map_err(|reason| {
             apply_problem_policy(
                 identity_reject_to_api_error(reason, self.config.error_policy),
                 pp,
@@ -519,16 +556,26 @@ impl<L: OpaqueSessionLoader> Authenticator for OpaqueSessionAuthenticator<L> {
 
         Box::pin(async move {
             let pp = config.problem_policy.as_ref();
+            let Some(expected_binding) = config.expected_binding.as_ref() else {
+                return Err(apply_problem_policy(
+                    identity_reject_to_api_error(
+                        IdentityRejectReason::InvalidBinding,
+                        config.error_policy,
+                    ),
+                    pp,
+                ));
+            };
             let now = config.clock.now_ms();
             match loader.load_access_session(digest).await {
                 Ok(Some(fact)) => {
-                    evaluate_identity(&fact.as_fact(), config.expected_binding.as_binding(), now)
-                        .map_err(|reason| {
+                    evaluate_identity(&fact.as_fact(), expected_binding.as_binding(), now).map_err(
+                        |reason| {
                             apply_problem_policy(
                                 identity_reject_to_api_error(reason, config.error_policy),
                                 pp,
                             )
-                        })
+                        },
+                    )
                 }
                 Ok(None) => Err(apply_problem_policy(
                     identity_reject_to_api_error(
@@ -618,11 +665,11 @@ mod tests {
     async fn signed_token_authenticator_integrates_directly_with_router_with_auth()
     -> Result<(), Box<dyn std::error::Error>> {
         let now = EpochMs::from_millis(1_760_000_000_000);
-        let codec = SignedTokenCodec::new("K1", b"authn-web-signing-key-32-bytes!!".to_vec())?;
-        let mut cfg = AuthnConfig::new(OwnedIdentityBinding::new(
+        let codec = SignedTokenCodec::try_new("K1", b"authn-web-signing-key-32-bytes!!".to_vec())?;
+        let mut cfg = AuthnConfig::new(OwnedIdentityBinding::try_new(
             "https://idp.test",
             "https://api.test",
-        ));
+        )?);
         cfg.clock = EpochClock::fixed(now);
 
         let auth = SignedTokenAuthenticator::new(codec.clone(), cfg);

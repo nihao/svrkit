@@ -40,12 +40,13 @@ impl From<PasswordServiceError> for ApplicationError {
     fn from(err: PasswordServiceError) -> Self {
         match err {
             PasswordServiceError::Password(err) => Self::from(err),
-            PasswordServiceError::Blocking(
+            other @ PasswordServiceError::Blocking(
                 BlockingError::PoolBusy | BlockingError::AcquireTimeout { .. },
             ) => Self::unavailable(
                 "PASSWORD_SERVICE_BUSY",
                 "Password verification capacity temporarily exhausted",
-            ),
+            )
+            .with_diagnostic_source(other),
             other @ PasswordServiceError::Blocking(_) => Self::internal_with_diagnostic(other),
         }
     }

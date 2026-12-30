@@ -36,7 +36,7 @@ use crate::credential::hash_opaque_token;
 
 /// Configuration error returned when constructing a [`RefreshRotationPolicy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
-pub enum SessionPolicyError {
+pub enum RefreshRotationPolicyError {
     /// Access token TTL must be strictly positive.
     #[error("access token TTL in milliseconds must be greater than zero")]
     NonPositiveAccessTtl,
@@ -45,8 +45,8 @@ pub enum SessionPolicyError {
     NonPositiveRefreshTtl,
 }
 
-impl From<SessionPolicyError> for svrkit_core::ApplicationError {
-    fn from(err: SessionPolicyError) -> Self {
+impl From<RefreshRotationPolicyError> for svrkit_core::ApplicationError {
+    fn from(err: RefreshRotationPolicyError) -> Self {
         Self::internal_with_source(err)
     }
 }
@@ -63,12 +63,12 @@ impl RefreshRotationPolicy {
     pub const fn try_new(
         access_ttl_ms: i64,
         refresh_ttl_ms: i64,
-    ) -> Result<Self, SessionPolicyError> {
+    ) -> Result<Self, RefreshRotationPolicyError> {
         if access_ttl_ms <= 0 {
-            return Err(SessionPolicyError::NonPositiveAccessTtl);
+            return Err(RefreshRotationPolicyError::NonPositiveAccessTtl);
         }
         if refresh_ttl_ms <= 0 {
-            return Err(SessionPolicyError::NonPositiveRefreshTtl);
+            return Err(RefreshRotationPolicyError::NonPositiveRefreshTtl);
         }
         Ok(Self {
             access_ttl_ms,

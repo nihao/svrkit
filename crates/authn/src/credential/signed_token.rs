@@ -22,7 +22,7 @@ use thiserror::Error;
 /// Character length of an unpadded Base64URL-encoded 256-bit (32-byte) HMAC-SHA256 MAC.
 const BASE64URL_256BIT_LEN: usize = 43;
 
-/// Default key identifier (`kid`) assigned by [`SignedTokenCodec::new`].
+/// Default key identifier (`kid`) assigned by [`SignedTokenCodec::try_new`].
 pub const DEFAULT_TOKEN_KEY_ID: &str = "k1";
 
 /// Default maximum decoded JSON claims payload size in bytes (`8 KiB`).
@@ -59,7 +59,7 @@ pub trait ExpiringClaims {
 
 /// Configuration error returned when constructing or mutating a [`SignedTokenCodec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
-pub enum SignedTokenConfigError {
+pub enum SignedTokenCodecError {
     /// Prefix is empty, exceeds [`MAX_TOKEN_PREFIX_LEN`], or contains characters outside `[A-Za-z0-9_-]`.
     #[error("token prefix must be 1..=32 ASCII alphanumeric, '-' or '_' characters")]
     InvalidPrefix,
@@ -80,8 +80,8 @@ pub enum SignedTokenConfigError {
     LeewayTooLarge { max_secs: u32 },
 }
 
-impl From<SignedTokenConfigError> for svrkit_core::ApplicationError {
-    fn from(err: SignedTokenConfigError) -> Self {
+impl From<SignedTokenCodecError> for svrkit_core::ApplicationError {
+    fn from(err: SignedTokenCodecError) -> Self {
         Self::internal_with_source(err)
     }
 }
@@ -154,10 +154,10 @@ impl SignedTokenCodec {
     /// Constructs a single-key codec with `prefix` (e.g. `"TOK1"`), default active key ID
     /// [`DEFAULT_TOKEN_KEY_ID`], non-empty HMAC `secret`, `leeway_secs = 0`, and
     /// [`DEFAULT_MAX_TOKEN_PAYLOAD_BYTES`] (`8 KiB`).
-    pub fn new(
+    pub fn try_new(
         prefix: impl Into<String>,
         secret: impl Into<Vec<u8>>,
-    ) -> Result<Self, SignedTokenConfigError> {
+    ) -> Result<Self, SignedTokenCodecError> {
         Self::with_active_key(prefix, DEFAULT_TOKEN_KEY_ID, secret)
     }
 
@@ -167,7 +167,7 @@ impl SignedTokenCodec {
         prefix: impl Into<String>,
         active_kid: impl Into<String>,
         secret: impl Into<Vec<u8>>,
-    ) -> Result<Self, SignedTokenConfigError> {
+    ) -> Result<Self, SignedTokenCodecError> {
         let active_kid = validate_kid(active_kid.into())?;
         Self::from_keyring(prefix, active_kid.clone(), [(active_kid, secret.into())])
     }
@@ -180,7 +180,7 @@ impl SignedTokenCodec {
         prefix: impl Into<String>,
         active_kid: impl Into<String>,
         keys: I,
-    ) -> Result<Self, SignedTokenConfigError>
+    ) -> Result<Self, SignedTokenCodecError>
     where
         K: Into<String>,
         S: Into<Vec<u8>>,
@@ -193,12 +193,12 @@ impl SignedTokenCodec {
             let kid = validate_kid(raw_kid.into())?;
             let secret = Secret::new(raw_secret.into());
             if secret.expose().is_empty() {
-                return Err(SignedTokenConfigError::EmptySecret);
+                return Err(SignedTokenCodecError::EmptySecret);
             }
             keyring.insert(kid, secret);
         }
         if !keyring.contains_key(&active_kid) {
-            return Err(SignedTokenConfigError::MissingActiveKey);
+            return Err(SignedTokenCodecError::MissingActiveKey);
         }
         Ok(Self {
             prefix,
@@ -215,11 +215,11 @@ impl SignedTokenCodec {
         mut self,
         kid: impl Into<String>,
         secret: impl Into<Vec<u8>>,
-    ) -> Result<Self, SignedTokenConfigError> {
+    ) -> Result<Self, SignedTokenCodecError> {
         let kid = validate_kid(kid.into())?;
         let secret = Secret::new(secret.into());
         if secret.expose().is_empty() {
-            return Err(SignedTokenConfigError::EmptySecret);
+            return Err(SignedTokenCodecError::EmptySecret);
         }
         self.keyring.insert(kid, secret);
         Ok(self)
@@ -231,11 +231,11 @@ impl SignedTokenCodec {
         mut self,
         new_kid: impl Into<String>,
         new_secret: impl Into<Vec<u8>>,
-    ) -> Result<Self, SignedTokenConfigError> {
+    ) -> Result<Self, SignedTokenCodecError> {
         let new_kid = validate_kid(new_kid.into())?;
         let secret = Secret::new(new_secret.into());
         if secret.expose().is_empty() {
-            return Err(SignedTokenConfigError::EmptySecret);
+            return Err(SignedTokenCodecError::EmptySecret);
         }
         self.keyring.insert(new_kid.clone(), secret);
         self.active_kid = new_kid;
@@ -246,9 +246,9 @@ impl SignedTokenCodec {
     pub fn with_max_payload_bytes(
         mut self,
         max_payload_bytes: usize,
-    ) -> Result<Self, SignedTokenConfigError> {
+    ) -> Result<Self, SignedTokenCodecError> {
         if max_payload_bytes == 0 {
-            return Err(SignedTokenConfigError::InvalidMaxPayloadBytes);
+            return Err(SignedTokenCodecError::InvalidMaxPayloadBytes);
         }
         self.max_payload_bytes = max_payload_bytes;
         Ok(self)
@@ -256,9 +256,9 @@ impl SignedTokenCodec {
 
     /// Configures clock skew tolerance in seconds (`0..=300`) applied symmetrically to `exp` and
     /// `nbf` verification.
-    pub fn with_leeway_secs(mut self, leeway_secs: u32) -> Result<Self, SignedTokenConfigError> {
+    pub fn with_leeway_secs(mut self, leeway_secs: u32) -> Result<Self, SignedTokenCodecError> {
         if leeway_secs > MAX_TOKEN_LEEWAY_SECS {
-            return Err(SignedTokenConfigError::LeewayTooLarge {
+            return Err(SignedTokenCodecError::LeewayTooLarge {
                 max_secs: MAX_TOKEN_LEEWAY_SECS,
             });
         }
@@ -346,40 +346,28 @@ impl SignedTokenCodec {
     }
 
     /// Verifies and decodes a token whose claims implement [`ExpiringClaims`] at explicit
-    /// `now_epoch_secs` (enforcing both `nbf` and `exp` with `leeway_secs`).
+    /// typed [`EpochSecs`] `now` (enforcing both `nbf` and `exp` with `leeway_secs`).
     pub fn decode<T: DeserializeOwned + ExpiringClaims>(
-        &self,
-        token: &str,
-        now_epoch_secs: i64,
-    ) -> Result<T, SignedTokenError> {
-        self.decode_with_times(token, now_epoch_secs, |c: &T| {
-            (c.exp_epoch_secs(), c.nbf_epoch_secs())
-        })
-    }
-
-    /// Verifies and decodes a token whose claims implement [`ExpiringClaims`] at an explicit
-    /// typed [`EpochSecs`] timestamp.
-    pub fn decode_at<T: DeserializeOwned + ExpiringClaims>(
         &self,
         token: &str,
         now: EpochSecs,
     ) -> Result<T, SignedTokenError> {
-        self.decode(token, now.as_secs())
+        self.decode_with_times(token, now, |c: &T| (c.exp_epoch_secs(), c.nbf_epoch_secs()))
     }
 
     /// Verifies and decodes a token using an explicit expiration accessor `exp_epoch_secs` and
-    /// caller-supplied `now_epoch_secs`.
+    /// caller-supplied [`EpochSecs`] `now`.
     pub fn decode_with_exp<T: DeserializeOwned>(
         &self,
         token: &str,
-        now_epoch_secs: i64,
+        now: EpochSecs,
         exp_epoch_secs: impl FnOnce(&T) -> i64,
     ) -> Result<T, SignedTokenError> {
-        self.decode_with_times(token, now_epoch_secs, |c| (exp_epoch_secs(c), None))
+        self.decode_with_times(token, now, |c| (exp_epoch_secs(c), None))
     }
 
     /// Verifies and decodes a token using an explicit `(exp_epoch_secs, nbf_epoch_secs)` accessor
-    /// and caller-supplied `now_epoch_secs`.
+    /// and caller-supplied [`EpochSecs`] `now`.
     ///
     /// Verification order (fail-closed):
     /// 1. Encoded token byte bound (`max_encoded_token_len`)
@@ -392,9 +380,10 @@ impl SignedTokenCodec {
     pub fn decode_with_times<T: DeserializeOwned>(
         &self,
         token: &str,
-        now_epoch_secs: i64,
+        now: EpochSecs,
         times: impl FnOnce(&T) -> (i64, Option<i64>),
     ) -> Result<T, SignedTokenError> {
+        let now_epoch_secs = now.as_secs();
         let max_token_len = self.max_encoded_token_len();
         if token.len() > max_token_len {
             return Err(SignedTokenError::TokenTooLarge {
@@ -491,26 +480,26 @@ impl fmt::Debug for SignedTokenCodec {
     }
 }
 
-fn validate_prefix(prefix: String) -> Result<String, SignedTokenConfigError> {
+fn validate_prefix(prefix: String) -> Result<String, SignedTokenCodecError> {
     if prefix.is_empty()
         || prefix.len() > MAX_TOKEN_PREFIX_LEN
         || !prefix
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
-        return Err(SignedTokenConfigError::InvalidPrefix);
+        return Err(SignedTokenCodecError::InvalidPrefix);
     }
     Ok(prefix)
 }
 
-fn validate_kid(kid: String) -> Result<String, SignedTokenConfigError> {
+fn validate_kid(kid: String) -> Result<String, SignedTokenCodecError> {
     if kid.is_empty()
         || kid.len() > MAX_TOKEN_KEY_ID_LEN
         || !kid
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
-        return Err(SignedTokenConfigError::InvalidKeyId);
+        return Err(SignedTokenCodecError::InvalidKeyId);
     }
     Ok(kid)
 }
@@ -579,65 +568,65 @@ mod tests {
         assert!(token_v2.starts_with("TOK1.key-2026-02."));
 
         // Both v1 and v2 tokens verify under the rotated keyring.
+        let s = EpochSecs::from_secs;
         assert_eq!(
-            codec_v2.decode::<SyntheticPrincipalClaims>(&token_v1, 1_500)?,
+            codec_v2.decode::<SyntheticPrincipalClaims>(&token_v1, s(1_500))?,
             claims
         );
         assert_eq!(
-            codec_v2.decode::<SyntheticPrincipalClaims>(&token_v2, 1_500)?,
+            codec_v2.decode::<SyntheticPrincipalClaims>(&token_v2, s(1_500))?,
             claims
         );
 
         // Leeway = 10s applies symmetrically to nbf (1000) and exp (2000).
         assert_eq!(
-            codec_v2.decode::<SyntheticPrincipalClaims>(&token_v2, 989),
+            codec_v2.decode::<SyntheticPrincipalClaims>(&token_v2, s(989)),
             Err(SignedTokenError::NotBefore)
         );
         assert_eq!(
-            codec_v2.decode::<SyntheticPrincipalClaims>(&token_v2, 990)?,
+            codec_v2.decode::<SyntheticPrincipalClaims>(&token_v2, s(990))?,
             claims
         );
         assert_eq!(
-            codec_v2.decode::<SyntheticPrincipalClaims>(&token_v2, 2_009)?,
+            codec_v2.decode::<SyntheticPrincipalClaims>(&token_v2, s(2_009))?,
             claims
         );
         assert_eq!(
-            codec_v2.decode::<SyntheticPrincipalClaims>(&token_v2, 2_010),
+            codec_v2.decode::<SyntheticPrincipalClaims>(&token_v2, s(2_010)),
             Err(SignedTokenError::Expired)
         );
 
         // Substituting `kid` without re-signing fails MAC verification.
         let swapped_kid = token_v1.replacen("key-2026-01", "key-2026-02", 1);
         assert_eq!(
-            codec_v2.decode::<SyntheticPrincipalClaims>(&swapped_kid, 1_500),
+            codec_v2.decode::<SyntheticPrincipalClaims>(&swapped_kid, s(1_500)),
             Err(SignedTokenError::InvalidSignature)
         );
 
         // Unknown kid is rejected before decoding payload.
         let unknown_kid = token_v1.replacen("key-2026-01", "key-retired", 1);
         assert_eq!(
-            codec_v2.decode::<SyntheticPrincipalClaims>(&unknown_kid, 1_500),
+            codec_v2.decode::<SyntheticPrincipalClaims>(&unknown_kid, s(1_500)),
             Err(SignedTokenError::UnknownKeyId)
         );
 
         // Single-key constructor remains backward compatible.
-        let simple = SignedTokenCodec::new("TOK1", key_v1)?;
+        let simple = SignedTokenCodec::try_new("TOK1", key_v1)?;
         let simple_tok = simple.encode(&claims)?;
         assert_eq!(
-            simple.decode::<SyntheticPrincipalClaims>(&simple_tok, 1_000)?,
+            simple.decode::<SyntheticPrincipalClaims>(&simple_tok, s(1_000))?,
             claims
         );
         assert_eq!(
-            simple.decode::<SyntheticPrincipalClaims>(&simple_tok, 999),
+            simple.decode::<SyntheticPrincipalClaims>(&simple_tok, s(999)),
             Err(SignedTokenError::NotBefore)
         );
         assert_eq!(
-            simple.decode::<SyntheticPrincipalClaims>(&simple_tok, 2_000),
+            simple.decode::<SyntheticPrincipalClaims>(&simple_tok, s(2_000)),
             Err(SignedTokenError::Expired)
         );
         assert_eq!(
-            simple
-                .decode_at::<SyntheticPrincipalClaims>(&simple_tok, EpochSecs::from_secs(1_999))?,
+            simple.decode::<SyntheticPrincipalClaims>(&simple_tok, s(1_999))?,
             claims
         );
         Ok(())
@@ -647,9 +636,10 @@ mod tests {
     fn rejects_malformed_tampered_oversized_and_invalid_config()
     -> Result<(), Box<dyn std::error::Error>> {
         let secret = b"synthetic-secret-alpha-0123456789";
-        let codec = SignedTokenCodec::new("TOK1", secret.to_vec())?.with_max_payload_bytes(160)?;
-        let other_prefix = SignedTokenCodec::new("TOK2", secret.to_vec())?;
-        let other_secret = SignedTokenCodec::new("TOK1", b"different-secret".to_vec())?;
+        let codec =
+            SignedTokenCodec::try_new("TOK1", secret.to_vec())?.with_max_payload_bytes(160)?;
+        let other_prefix = SignedTokenCodec::try_new("TOK2", secret.to_vec())?;
+        let other_secret = SignedTokenCodec::try_new("TOK1", b"different-secret".to_vec())?;
 
         let claims = SyntheticPrincipalClaims {
             sub: "u-1".to_owned(),
@@ -720,7 +710,7 @@ mod tests {
 
         for &(input, expected) in cases {
             let err = codec
-                .decode::<SyntheticPrincipalClaims>(input, 5_000)
+                .decode::<SyntheticPrincipalClaims>(input, EpochSecs::from_secs(5_000))
                 .err()
                 .ok_or("expected decode error")?;
             assert_eq!(err, expected);
@@ -731,23 +721,23 @@ mod tests {
 
         // Config validation + Debug redaction.
         assert_eq!(
-            SignedTokenCodec::new("A.B", b"secret".to_vec()).err(),
-            Some(SignedTokenConfigError::InvalidPrefix)
+            SignedTokenCodec::try_new("A.B", b"secret".to_vec()).err(),
+            Some(SignedTokenCodecError::InvalidPrefix)
         );
         assert_eq!(
             SignedTokenCodec::with_active_key("TOK1", "bad.kid", b"secret".to_vec()).err(),
-            Some(SignedTokenConfigError::InvalidKeyId)
+            Some(SignedTokenCodecError::InvalidKeyId)
         );
         assert_eq!(
             SignedTokenCodec::from_keyring("TOK1", "missing", [("k1", b"sec".to_vec())]).err(),
-            Some(SignedTokenConfigError::MissingActiveKey)
+            Some(SignedTokenCodecError::MissingActiveKey)
         );
         assert_eq!(
             codec
                 .clone()
                 .with_leeway_secs(MAX_TOKEN_LEEWAY_SECS + 1)
                 .err(),
-            Some(SignedTokenConfigError::LeewayTooLarge {
+            Some(SignedTokenCodecError::LeewayTooLarge {
                 max_secs: MAX_TOKEN_LEEWAY_SECS
             })
         );

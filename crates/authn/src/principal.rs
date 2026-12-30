@@ -1,15 +1,13 @@
-//! Strongly-typed actor identifier and upstream authentication provenance.
+//! Strongly-typed actor provenance and [`Principal`] trust-boundary value object.
 //!
-//! [`PrincipalId`], [`PrincipalIdError`], [`MAX_PRINCIPAL_ID_LEN`], and [`PrincipalKind`] are
-//! defined in [`svrkit_core::principal`] and re-exported here.
+//! Actor identifier primitives ([`svrkit_core::PrincipalId`], [`svrkit_core::PrincipalKind`])
+//! live canonically in `svrkit_core`.
 
 use serde::{Deserialize, Serialize};
+use svrkit_core::{PrincipalId, PrincipalKind};
 
 #[cfg(feature = "identity")]
 pub(crate) use svrkit_core::is_valid_visible_token as is_valid_token;
-pub use svrkit_core::principal::{
-    MAX_PRINCIPAL_ID_LEN, PrincipalId, PrincipalIdError, PrincipalKind,
-};
 
 /// Upstream verification mechanism that established a [`Principal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

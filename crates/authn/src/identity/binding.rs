@@ -12,12 +12,12 @@
 //! - This module performs no JWT/OIDC signature validation, JWKS retrieval, cookie parsing, clock
 //!   reads, or database queries.
 
-use svrkit_core::EpochMs;
+use svrkit_core::{EpochMs, PrincipalId, PrincipalKind};
 use thiserror::Error;
 
 use super::session::{AccessSessionRecord, SessionRejectReason};
 use crate::is_valid_token;
-use crate::principal::{Principal, PrincipalId, PrincipalKind, PrincipalSource};
+use crate::principal::{Principal, PrincipalSource};
 
 /// Borrowed RFC 7519 / RFC 8707 `(issuer, audience)` identity context binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -78,21 +78,16 @@ pub struct OwnedIdentityBinding {
 }
 
 impl OwnedIdentityBinding {
-    /// Constructs an [`OwnedIdentityBinding`].
-    #[must_use]
-    pub fn new(issuer: impl Into<String>, audience: impl Into<String>) -> Self {
-        Self {
-            issuer: issuer.into(),
-            audience: audience.into(),
-        }
-    }
-
-    /// Validates and constructs an [`OwnedIdentityBinding`].
+    /// Validates and constructs an [`OwnedIdentityBinding`] enforcing RFC 7519/8707 non-empty
+    /// visible ASCII token syntax on both `issuer` and `audience`.
     pub fn try_new(
         issuer: impl Into<String>,
         audience: impl Into<String>,
     ) -> Result<Self, IdentityRejectReason> {
-        let candidate = Self::new(issuer, audience);
+        let candidate = Self {
+            issuer: issuer.into(),
+            audience: audience.into(),
+        };
         if !candidate.as_binding().is_valid() {
             return Err(IdentityRejectReason::InvalidBinding);
         }
