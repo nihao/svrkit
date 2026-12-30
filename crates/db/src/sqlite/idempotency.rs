@@ -206,7 +206,12 @@ where
 
         let attempt_res: Result<IdempotentExecution<IdempotencyReceipt<T>>, E> =
             match (request.idempotency_key, owned_digest.as_ref()) {
-                (None, _) => work(&mut tx).await.map(IdempotentExecution::Executed),
+                (None, _) => match work(&mut tx).await {
+                    Ok(receipt) => validate_write_receipt_code(receipt.code)
+                        .map_err(E::from)
+                        .map(|_| IdempotentExecution::Executed(receipt)),
+                    Err(err) => Err(err),
+                },
                 (Some(key), Some(digest)) => {
                     let params = KeyedAttempt {
                         principal_scope: &principal_scope,
@@ -296,13 +301,7 @@ where
     .map_err(E::from)?;
 
     let receipt = work(tx).await?;
-    if !is_valid_receipt_code(receipt.code) {
-        return Err(E::from(SqliteError::InvalidConfig(format!(
-            "invalid receipt status_code {}: expected {MIN_RECEIPT_CODE}..={MAX_RECEIPT_CODE}",
-            receipt.code
-        ))));
-    }
-    let status_code = i64::from(receipt.code);
+    let status_code = validate_write_receipt_code(receipt.code).map_err(E::from)?;
     let response_body = serde_json::to_string(&receipt.payload)
         .map_err(SqliteError::Serialization)
         .map_err(E::from)?;
@@ -344,6 +343,15 @@ where
             "ON CONFLICT DO NOTHING occurred without visible active receipt",
         ),
     )))
+}
+
+fn validate_write_receipt_code(code: u16) -> Result<i64, SqliteError> {
+    if !is_valid_receipt_code(code) {
+        return Err(SqliteError::InvalidConfig(format!(
+            "invalid receipt status_code {code}: expected {MIN_RECEIPT_CODE}..={MAX_RECEIPT_CODE}"
+        )));
+    }
+    Ok(i64::from(code))
 }
 
 fn replay_existing<T, E>(

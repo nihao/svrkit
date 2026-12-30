@@ -287,9 +287,14 @@ where
 
         let attempt_res: Result<KeyedAttemptOutcome<T>, E> =
             match (request.idempotency_key, owned_digest.as_ref()) {
-                (None, _) => work(&mut tx).await.map(|receipt| {
-                    KeyedAttemptOutcome::Resolved(IdempotentExecution::Executed(receipt))
-                }),
+                (None, _) => match work(&mut tx).await {
+                    Ok(receipt) => validate_write_receipt_code(receipt.code)
+                        .map_err(E::from)
+                        .map(|_| {
+                            KeyedAttemptOutcome::Resolved(IdempotentExecution::Executed(receipt))
+                        }),
+                    Err(err) => Err(err),
+                },
                 (Some(key), Some(digest)) => {
                     let params = KeyedAttempt {
                         qualified_table: &table,
@@ -401,9 +406,7 @@ where
                     }
                     SnapshotConflictAction::RetryAttempt => continue,
                     SnapshotConflictAction::FailConflict => {
-                        return Err(E::from(PgError::InvalidInput(
-                            "concurrent idempotency key conflict did not resolve to an active receipt within retry budget".to_owned(),
-                        )));
+                        return Err(E::from(PgError::IdempotencyConflict));
                     }
                 }
             }

@@ -337,6 +337,10 @@ fn receipt_code_validation_enforces_min_and_max_bounds() {
     );
 
     let app_err = ApplicationError::from(IdempotencyReceiptCodeError { code: 600 });
-    assert_eq!(app_err.kind(), ErrorKind::BadRequest);
-    assert_eq!(app_err.code(), "INVALID_IDEMPOTENCY_RECEIPT_CODE");
+    assert_eq!(app_err.kind(), ErrorKind::Internal);
+    assert!(app_err.is_internal());
+    assert_eq!(
+        app_err.retry_class(CommitPhase::BeforeCommit),
+        RetryClass::Permanent
+    );
 }

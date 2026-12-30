@@ -798,7 +798,8 @@ async fn sqlite_idempotent_write_tx_retries_begin_lock_conflict_and_enforces_rec
         IdempotentExecution::Executed(IdempotencyReceipt::new(OrderReceipt { order_seq: 7 }))
     );
 
-    // Out-of-range receipt codes (99, 600) are rejected before persisting.
+    // Out-of-range receipt codes (99, 600) are rejected before persisting (keyed AND unkeyed)
+    // and roll back any domain write in the transaction, mapping to 500 Internal.
     for bad_code in [99_u16, 600_u16] {
         let bad_key =
             IdempotencyPolicy::REQUIRED_160_SAFE.parse_key(&format!("idem-bad-code-{bad_code}"))?;
@@ -808,7 +809,11 @@ async fn sqlite_idempotent_write_tx_retries_begin_lock_conflict_and_enforces_rec
             &cmd,
         )
         .with_idempotency_key(Some(&bad_key));
-        let err = idempotent_write_tx(&pool, &bad_req, async |_tx| {
+        let err = idempotent_write_tx(&pool, &bad_req, async |tx| {
+            sqlx::query("INSERT INTO begin_retry_items (v) VALUES (999)")
+                .execute(tx.conn())
+                .await
+                .map_err(SqliteError::Database)?;
             Ok::<_, SqliteError>(IdempotencyReceipt::with_code(
                 bad_code,
                 OrderReceipt { order_seq: 1 },
@@ -817,7 +822,41 @@ async fn sqlite_idempotent_write_tx_retries_begin_lock_conflict_and_enforces_rec
         .await
         .expect_err("out-of-range receipt code must be rejected before write");
         assert!(matches!(err, SqliteError::InvalidConfig(_)));
+        let app_err = svrkit_core::ApplicationError::from(err);
+        assert_eq!(app_err.kind(), svrkit_core::ErrorKind::Internal);
+        assert!(app_err.is_internal());
+
+        let unkeyed_bad_req = IdempotentTxRequest::new(
+            IdempotencyPrincipal::Authenticated(&p),
+            "items.unkeyed_bad",
+            &cmd,
+        );
+        let unkeyed_err = idempotent_write_tx(&pool, &unkeyed_bad_req, async |tx| {
+            sqlx::query("INSERT INTO begin_retry_items (v) VALUES (999)")
+                .execute(tx.conn())
+                .await
+                .map_err(SqliteError::Database)?;
+            Ok::<_, SqliteError>(IdempotencyReceipt::with_code(
+                bad_code,
+                OrderReceipt { order_seq: 1 },
+            ))
+        })
+        .await
+        .expect_err("unkeyed fast path must also reject out-of-range receipt code");
+        assert!(matches!(unkeyed_err, SqliteError::InvalidConfig(_)));
+        let unkeyed_app = svrkit_core::ApplicationError::from(unkeyed_err);
+        assert_eq!(unkeyed_app.kind(), svrkit_core::ErrorKind::Internal);
+        assert!(unkeyed_app.is_internal());
     }
+
+    // Confirm none of the rejected transactions committed their domain writes.
+    let mut check_tx = pool.begin_read().await?;
+    let leaked_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM begin_retry_items WHERE v = 999")
+            .fetch_one(check_tx.conn())
+            .await?;
+    check_tx.rollback().await?;
+    assert_eq!(leaked_rows, 0);
 
     // Corrupt persisted status_code outside 100..=599 fails closed with DataIntegrity.
     for corrupt_code in [99_i64, 600_i64] {

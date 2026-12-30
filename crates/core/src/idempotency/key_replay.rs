@@ -379,11 +379,7 @@ pub struct IdempotencyReceiptCodeError {
 
 impl From<IdempotencyReceiptCodeError> for ApplicationError {
     fn from(err: IdempotencyReceiptCodeError) -> Self {
-        Self::bad_request(
-            "INVALID_IDEMPOTENCY_RECEIPT_CODE",
-            "Invalid idempotency receipt code",
-        )
-        .with_detail(err.to_string())
+        Self::internal_with_source(err)
     }
 }
 

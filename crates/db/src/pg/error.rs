@@ -81,6 +81,8 @@ pub enum PgError {
     MigrationVerification(#[from] MigrationVerificationError),
     #[error("persisted data integrity violation: {0}")]
     DataIntegrity(#[from] DataIntegrityError),
+    #[error("concurrent idempotency key conflict exhausted retry budget")]
+    IdempotencyConflict,
     #[error("failed to serialize or deserialize JSON payload: {0}")]
     Serialization(#[source] serde_json::Error),
     #[error("commit outcome unknown (do not blind-retry): {0}")]
@@ -167,6 +169,10 @@ impl SafeDiagnosticError for PgError {
         }
         match self {
             Self::DataIntegrity(_) => RetryClass::Permanent,
+            Self::IdempotencyConflict => match phase {
+                CommitPhase::BeforeCommit => RetryClass::Transient,
+                CommitPhase::DuringCommit => RetryClass::UnknownOutcome,
+            },
             Self::UnknownCommitOutcome(_) => RetryClass::UnknownOutcome,
             Self::Database(err) => classify_pg_error(err, phase),
             Self::InvalidConfig(_)
@@ -197,6 +203,11 @@ impl From<PgError> for ApplicationError {
                 Self::bad_request("INVALID_DB_INPUT", "Invalid database input").with_detail(detail)
             }
             PgError::InvalidIdempotencyScope(err) => Self::from(err),
+            PgError::IdempotencyConflict => Self::conflict(
+                "IDEMPOTENCY_CONFLICT",
+                "Concurrent idempotency conflict; please retry",
+            )
+            .with_diagnostic_source(PgError::IdempotencyConflict),
             PgError::OutboxValidation(err) => {
                 Self::bad_request("INVALID_OUTBOX_INPUT", "Invalid outbox job input")
                     .with_detail(err.to_string())
@@ -365,5 +376,27 @@ mod tests {
         assert_eq!(scope_app.kind(), svrkit_core::ErrorKind::BadRequest);
         assert_eq!(scope_app.code(), "INVALID_IDEMPOTENCY_SCOPE");
         assert!(!scope_app.is_internal());
+
+        let conflict_pg = PgError::IdempotencyConflict;
+        assert_eq!(
+            conflict_pg.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Transient
+        );
+        assert_eq!(
+            conflict_pg.retry_class(CommitPhase::DuringCommit),
+            RetryClass::UnknownOutcome
+        );
+        let conflict_app = ApplicationError::from(conflict_pg);
+        assert_eq!(conflict_app.kind(), svrkit_core::ErrorKind::Conflict);
+        assert_eq!(conflict_app.code(), "IDEMPOTENCY_CONFLICT");
+        assert!(!conflict_app.is_internal());
+        assert_eq!(
+            conflict_app.retry_class(CommitPhase::BeforeCommit),
+            RetryClass::Transient
+        );
+        assert_eq!(
+            conflict_app.retry_class(CommitPhase::DuringCommit),
+            RetryClass::UnknownOutcome
+        );
     }
 }
