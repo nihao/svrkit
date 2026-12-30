@@ -833,6 +833,7 @@ mod scalar_tests {
             "vbscript:msgbox(1)",
             "http://example.com/openapi.json",
             "//evil.example.com/openapi.json",
+            "/api//openapi.json",
             "/\\evil.example.com/openapi.json",
             "/openapi.json\" onload=\"alert(1)",
             "/openapi.json'><script>",
@@ -1138,6 +1139,20 @@ mod scalar_tests {
                 ref spec_path,
             } if spec_url == "/v1/openapi.json" && spec_path == "/openapi.json"
         ));
+
+        // Trailing-slash mismatch is also rejected.
+        let trailing_slash_cfg = ScalarConfig::try_new("/openapi.json/").expect("valid");
+        assert!(matches!(
+            scalar_docs_router::<()>("/docs", "/openapi.json", &doc, trailing_slash_cfg),
+            Err(ScalarConfigError::MismatchedSpecUrl {
+                ref spec_url,
+                ref spec_path,
+            }) if spec_url == "/openapi.json/" && spec_path == "/openapi.json"
+        ));
+
+        // Query-string cache-busting on the matching local path is accepted.
+        let query_cfg = ScalarConfig::try_new("/openapi.json?v=1").expect("valid");
+        assert!(scalar_docs_router::<()>("/docs", "/openapi.json", &doc, query_cfg).is_ok());
 
         // Explicit `https://` spec_url (e.g. behind reverse proxy prefix) is allowed.
         let https_cfg =

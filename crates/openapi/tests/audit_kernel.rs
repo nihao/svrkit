@@ -1410,3 +1410,329 @@ fn atomic_export_creates_overwrites_and_leaves_no_temp_files() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn additional_operations_rejects_fixed_http_methods_and_case_insensitive_duplicates() {
+    // PublicOpenApiPath::additional rejects all 9 fixed OpenAPI HTTP methods (case-insensitive).
+    for fixed in [
+        "GET", "get", "Post", "PUT", "delete", "OPTIONS", "head", "PATCH", "trace", "QUERY",
+    ] {
+        assert!(
+            matches!(
+                PublicOpenApiPath::additional(fixed, "/items"),
+                Err(PublicPathError::InvalidMethod { .. })
+            ),
+            "PublicOpenApiPath::additional must reject fixed method `{fixed}`"
+        );
+    }
+
+    // Both structural audit and security closure reject fixed methods & case-insensitive duplicates
+    // inside `additionalOperations`.
+    let doc = json!({
+        "openapi": "3.2.0",
+        "info": { "title": "Additional Ops Guard API", "version": "1.0.0" },
+        "security": [{ "bearerAuth": [] }],
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": { "type": "http", "scheme": "bearer" }
+            }
+        },
+        "paths": {
+            "/dav": {
+                "additionalOperations": {
+                    "GET": {
+                        "operationId": "badFixedGet",
+                        "responses": { "200": { "description": "ok" } }
+                    },
+                    "query": {
+                        "operationId": "badFixedQuery",
+                        "responses": { "200": { "description": "ok" } }
+                    },
+                    "PROPFIND": {
+                        "operationId": "propfindUpper",
+                        "responses": { "207": { "description": "ok" } }
+                    },
+                    "propfind": {
+                        "operationId": "propfindLower",
+                        "responses": { "207": { "description": "ok" } }
+                    }
+                }
+            }
+        }
+    });
+
+    let policy_32 = OpenApiAuditPolicy::default().with_allow_openapi_32(true);
+    let audit_err = audit_openapi_31_with_policy(&doc, &policy_32).expect_err(
+        "fixed methods and case-insensitive duplicates in additionalOperations must fail",
+    );
+    assert!(
+        audit_err.issues().iter().any(|i| matches!(
+            i,
+            OpenApiAuditIssue::InvalidAdditionalOperations { path, reason }
+                if path == "/dav" && reason.contains("`GET`") && reason.contains("forbidden")
+        )),
+        "expected fixed GET rejection, got {audit_err}"
+    );
+    assert!(
+        audit_err.issues().iter().any(|i| matches!(
+            i,
+            OpenApiAuditIssue::InvalidAdditionalOperations { path, reason }
+                if path == "/dav" && reason.contains("`query`") && reason.contains("forbidden")
+        )),
+        "expected fixed query rejection, got {audit_err}"
+    );
+    assert!(
+        audit_err.issues().iter().any(|i| matches!(
+            i,
+            OpenApiAuditIssue::InvalidAdditionalOperations { path, reason }
+                if path == "/dav" && reason.contains("case-insensitive duplicate")
+        )),
+        "expected case-insensitive duplicate rejection, got {audit_err}"
+    );
+
+    let sec_err = audit_security_closure(&doc, &[])
+        .expect_err("security closure must also reject fixed methods and duplicates");
+    assert!(
+        sec_err.issues().iter().any(|i| matches!(
+            i,
+            SecurityAuditIssue::InvalidAdditionalOperations { path, reason }
+                if path == "/dav" && reason.contains("`GET`") && reason.contains("forbidden")
+        )),
+        "expected security closure fixed GET rejection, got {sec_err}"
+    );
+    assert!(
+        sec_err.issues().iter().any(|i| matches!(
+            i,
+            SecurityAuditIssue::InvalidAdditionalOperations { path, reason }
+                if path == "/dav" && reason.contains("case-insensitive duplicate")
+        )),
+        "expected security closure duplicate rejection, got {sec_err}"
+    );
+}
+
+#[test]
+fn path_item_ref_direct_self_cycle_and_max_depth_fail_closed() {
+    // Direct self-cycle on first node: `/self` -> `#/paths/~1self`.
+    let self_cycle = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Self Cycle", "version": "1.0.0" },
+        "paths": {
+            "/self": {
+                "$ref": "#/paths/~1self"
+            }
+        }
+    });
+    let audit_err =
+        audit_openapi_31(&self_cycle).expect_err("direct self-cycle on PathItem must fail closed");
+    assert!(audit_err.issues().iter().any(|i| matches!(
+        i,
+        OpenApiAuditIssue::InvalidPathItemRef { path, reason }
+            if path == "/self" && reason.contains("cyclic")
+    )));
+    let sec_err = audit_security_closure(&self_cycle, &[])
+        .expect_err("direct self-cycle on PathItem must fail closed in security closure");
+    assert!(sec_err.issues().iter().any(|i| matches!(
+        i,
+        SecurityAuditIssue::InvalidPathItemRef { path, reason }
+            if path == "/self" && reason.contains("cyclic")
+    )));
+
+    // Deep chain exceeding MAX_REF_DEPTH (64 hops -> 70 hops).
+    let mut path_items = Map::new();
+    for i in 0..70usize {
+        let next = if i + 1 < 70 {
+            json!({ "$ref": format!("#/components/pathItems/P{}", i + 1) })
+        } else {
+            json!({
+                "get": {
+                    "operationId": "deepLeaf",
+                    "responses": { "200": { "description": "ok" } }
+                }
+            })
+        };
+        path_items.insert(format!("P{i}"), next);
+    }
+    let deep_doc = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Deep Chain", "version": "1.0.0" },
+        "components": {
+            "pathItems": Value::Object(path_items)
+        },
+        "paths": {
+            "/deep": { "$ref": "#/components/pathItems/P0" }
+        }
+    });
+    let depth_err =
+        audit_openapi_31(&deep_doc).expect_err("pathItem ref chain > MAX_REF_DEPTH must fail");
+    assert!(depth_err.issues().iter().any(|i| matches!(
+        i,
+        OpenApiAuditIssue::InvalidPathItemRef { path, reason }
+            if path == "/deep" && reason.contains("maximum resolution depth")
+    )));
+    let sec_depth_err = audit_security_closure(&deep_doc, &[])
+        .expect_err("pathItem ref chain > MAX_REF_DEPTH must fail in security closure");
+    assert!(sec_depth_err.issues().iter().any(|i| matches!(
+        i,
+        SecurityAuditIssue::InvalidPathItemRef { path, reason }
+            if path == "/deep" && reason.contains("maximum resolution depth")
+    )));
+}
+
+#[test]
+fn path_item_ref_merges_sibling_parameters_and_preserves_malformed_inner_fields() {
+    // Component PathItem declares `{org_id}` path param; outer sibling adds `X-Trace-Id` header
+    // parameter (plus a `$ref` parameter) without wiping out `org_id`.
+    let merged_params_doc = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Merged Params API", "version": "1.0.0" },
+        "security": [{ "bearerAuth": [] }],
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": { "type": "http", "scheme": "bearer" }
+            },
+            "parameters": {
+                "OrgIdParam": {
+                    "name": "org_id",
+                    "in": "path",
+                    "required": true,
+                    "schema": { "type": "string" }
+                }
+            },
+            "pathItems": {
+                "OrgScoped": {
+                    "parameters": [
+                        { "$ref": "#/components/parameters/OrgIdParam" },
+                        { "name": "X-Tenant", "in": "header", "required": false, "schema": { "type": "string" } }
+                    ],
+                    "get": {
+                        "operationId": "getOrgResource",
+                        "responses": { "200": { "description": "ok" } }
+                    }
+                }
+            }
+        },
+        "paths": {
+            "/orgs/{org_id}/summary": {
+                "$ref": "#/components/pathItems/OrgScoped",
+                "parameters": [
+                    { "name": "X-Trace-Id", "in": "header", "required": false, "schema": { "type": "string" } }
+                ]
+            }
+        }
+    });
+
+    audit_openapi_31(&merged_params_doc)
+        .expect("component path param `org_id` must be preserved when sibling adds header param");
+    audit_security_closure(&merged_params_doc, &[])
+        .expect("security closure must also pass on merged PathItem parameters");
+
+    // Malformed inner `parameters` or `additionalOperations` must NOT be silently masked by outer siblings.
+    let masked_bad_inner = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Inner Malformed API", "version": "1.0.0" },
+        "security": [{ "bearerAuth": [] }],
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": { "type": "http", "scheme": "bearer" }
+            },
+            "pathItems": {
+                "BadInner": {
+                    "parameters": "not-an-array",
+                    "additionalOperations": "not-an-object",
+                    "get": {
+                        "operationId": "getBadInner",
+                        "responses": { "200": { "description": "ok" } }
+                    }
+                }
+            }
+        },
+        "paths": {
+            "/broken": {
+                "$ref": "#/components/pathItems/BadInner",
+                "parameters": [],
+                "additionalOperations": {}
+            }
+        }
+    });
+
+    let audit_err = audit_openapi_31(&masked_bad_inner)
+        .expect_err("outer sibling must not mask malformed inner parameters/additionalOperations");
+    assert!(
+        audit_err
+            .issues()
+            .iter()
+            .any(|i| matches!(i, OpenApiAuditIssue::InvalidParametersField { path, .. } if path == "/broken")),
+        "expected InvalidParametersField preserved from inner PathItem, got {audit_err}"
+    );
+    assert!(
+        audit_err
+            .issues()
+            .iter()
+            .any(|i| matches!(i, OpenApiAuditIssue::InvalidAdditionalOperations { path, .. } if path == "/broken")),
+        "expected InvalidAdditionalOperations preserved from inner PathItem, got {audit_err}"
+    );
+    let sec_err = audit_security_closure(&masked_bad_inner, &[]).expect_err(
+        "security closure must also report unmasked malformed inner additionalOperations",
+    );
+    assert!(
+        sec_err
+            .issues()
+            .iter()
+            .any(|i| matches!(i, SecurityAuditIssue::InvalidAdditionalOperations { path, .. } if path == "/broken"))
+    );
+}
+
+#[test]
+fn untyped_object_schema_check_resolves_media_type_component_refs() {
+    let doc = json!({
+        "openapi": "3.2.0",
+        "info": { "title": "MediaType Ref API", "version": "1.0.0" },
+        "components": {
+            "mediaTypes": {
+                "UntypedJson": {
+                    "schema": { "type": "object" }
+                }
+            }
+        },
+        "paths": {
+            "/events": {
+                "post": {
+                    "operationId": "ingestEvent",
+                    "requestBody": {
+                        "content": {
+                            "application/json": { "$ref": "#/components/mediaTypes/UntypedJson" }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "ok",
+                            "content": {
+                                "application/json": { "$ref": "#/components/mediaTypes/UntypedJson" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let policy = OpenApiAuditPolicy::default()
+        .with_allow_openapi_32(true)
+        .with_forbid_untyped_object_schemas(true);
+    let err = audit_openapi_31_with_policy(&doc, &policy)
+        .expect_err("untyped object schema behind mediaType $ref must be detected");
+    assert!(
+        err.issues()
+            .contains(&OpenApiAuditIssue::UntypedObjectSchema {
+                location: "POST /events requestBody[application/json]".to_owned(),
+            }),
+        "expected UntypedObjectSchema on requestBody mediaType $ref, got {err}"
+    );
+    assert!(
+        err.issues()
+            .contains(&OpenApiAuditIssue::UntypedObjectSchema {
+                location: "POST /events response[200][application/json]".to_owned(),
+            }),
+        "expected UntypedObjectSchema on response mediaType $ref, got {err}"
+    );
+}

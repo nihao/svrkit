@@ -1,11 +1,14 @@
 //! Pure RFC 6901 JSON Pointer helpers, local `$ref` resolution, Path Item traversal, and
 //! deterministic snapshot drift evaluation (`SK-AR-02`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
 use crate::model::OpenApiHttpMethod;
+
+/// Maximum local `$ref` indirection depth allowed before failing closed.
+pub(crate) const MAX_REF_DEPTH: usize = 64;
 
 /// Returns `true` when `existing` is absent or differs byte-for-byte from `expected_canonical`.
 #[must_use]
@@ -121,16 +124,28 @@ pub(crate) fn resolve_local_ref_chain<'a>(
     doc: &'a Value,
     mut current: &'a Value,
 ) -> Result<&'a Value, &'static str> {
-    let mut visited = BTreeSet::new();
+    let mut visited_nodes: Vec<*const Value> = vec![std::ptr::from_ref(current)];
+    let mut visited_pointers: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut depth = 0usize;
+
     while let Some(ref_val) = current.as_object().and_then(|obj| obj.get("$ref")) {
+        if depth >= MAX_REF_DEPTH {
+            return Err("`$ref` chain exceeds maximum resolution depth");
+        }
         let Some(ref_str) = ref_val.as_str() else {
             return Err("`$ref` must be a JSON string");
         };
-        if !visited.insert(ref_str.to_owned()) {
+        let tokens = parse_local_json_pointer(ref_str)?;
+        if !visited_pointers.insert(tokens.clone()) {
             return Err("cyclic `$ref` chain");
         }
-        let tokens = parse_local_json_pointer(ref_str)?;
-        current = resolve_json_pointer_tokens(doc, &tokens).ok_or("dangling `$ref`")?;
+        let target = resolve_json_pointer_tokens(doc, &tokens).ok_or("dangling `$ref`")?;
+        if visited_nodes.iter().any(|&seen| std::ptr::eq(seen, target)) {
+            return Err("cyclic `$ref` chain");
+        }
+        visited_nodes.push(std::ptr::from_ref(target));
+        current = target;
+        depth += 1;
     }
     Ok(current)
 }
@@ -157,7 +172,8 @@ pub(crate) enum PathItemOperationEntry<'a> {
 }
 
 /// Resolves a Path Item's local `$ref` chain (e.g. `#/components/pathItems/...`) with cycle
-/// detection, merging OAS 3.1/3.2 sibling overrides cleanly from innermost to outermost.
+/// detection and depth bounding, merging OAS 3.1/3.2 sibling overrides cleanly from innermost
+/// to outermost (merging `parameters` by `(name, in)` and preserving malformed inner fields).
 pub(crate) fn resolve_path_item_object(
     doc: &Value,
     path_item_val: &Value,
@@ -170,14 +186,21 @@ pub(crate) fn resolve_path_item_object(
     }
 
     let mut chain: Vec<&Map<String, Value>> = Vec::new();
-    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut visited_nodes: Vec<*const Value> = vec![std::ptr::from_ref(path_item_val)];
+    let mut visited_pointers: BTreeSet<Vec<String>> = BTreeSet::new();
     let mut current_obj = first_obj;
+    let mut depth = 0usize;
 
     loop {
         chain.push(current_obj);
         let Some(ref_val) = current_obj.get("$ref") else {
             break;
         };
+        if depth >= MAX_REF_DEPTH {
+            return Err(PathItemResolveError::InvalidRef(
+                "path item `$ref` chain exceeds maximum resolution depth",
+            ));
+        }
         let Some(ref_str) = ref_val.as_str() else {
             return Err(PathItemResolveError::InvalidRef(
                 "path item `$ref` must be a JSON string",
@@ -188,33 +211,60 @@ pub(crate) fn resolve_path_item_object(
                 "external path item `$ref` is disallowed (expected local `#/...` pointer)",
             ));
         }
-        if !visited.insert(ref_str.to_owned()) {
+        let tokens = parse_local_json_pointer(ref_str).map_err(PathItemResolveError::InvalidRef)?;
+        if !visited_pointers.insert(tokens.clone()) {
             return Err(PathItemResolveError::InvalidRef(
                 "cyclic `$ref` chain while resolving path item",
             ));
         }
-        let tokens = parse_local_json_pointer(ref_str).map_err(PathItemResolveError::InvalidRef)?;
         let target = resolve_json_pointer_tokens(doc, &tokens).ok_or(
             PathItemResolveError::InvalidRef("dangling `$ref` while resolving path item"),
         )?;
+        if visited_nodes.iter().any(|&seen| std::ptr::eq(seen, target)) {
+            return Err(PathItemResolveError::InvalidRef(
+                "cyclic `$ref` chain while resolving path item",
+            ));
+        }
+        visited_nodes.push(std::ptr::from_ref(target));
         current_obj = target.as_object().ok_or(PathItemResolveError::InvalidRef(
             "path item `$ref` target must be a JSON object",
         ))?;
+        depth += 1;
     }
 
-    // Merge from innermost target to outermost referrer so sibling fields override target fields.
+    // Merge from innermost target to outermost referrer so sibling fields override target fields
+    // without silently discarding component-level `parameters` or masking malformed inner fields.
     let mut merged = Map::new();
     for layer in chain.into_iter().rev() {
         for (k, v) in layer {
             if k == "$ref" {
                 continue;
             }
-            if k == "additionalOperations"
-                && let (Some(Value::Object(existing)), Value::Object(incoming)) =
-                    (merged.get_mut("additionalOperations"), v)
-            {
-                for (method, op) in incoming {
-                    existing.insert(method.clone(), op.clone());
+            if k == "additionalOperations" {
+                match (merged.get_mut("additionalOperations"), v) {
+                    (Some(Value::Object(existing)), Value::Object(incoming)) => {
+                        for (method, op) in incoming {
+                            existing.insert(method.clone(), op.clone());
+                        }
+                    }
+                    // Preserve malformed inner non-object so outer layers cannot mask it.
+                    (Some(existing), _) if !existing.is_object() => {}
+                    _ => {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                }
+                continue;
+            }
+            if k == "parameters" {
+                match (merged.get_mut("parameters"), v) {
+                    (Some(Value::Array(existing)), Value::Array(incoming)) => {
+                        merge_parameter_arrays(doc, existing, incoming);
+                    }
+                    // Preserve malformed inner non-array so outer layers cannot mask it.
+                    (Some(existing), _) if !existing.is_array() => {}
+                    _ => {
+                        merged.insert(k.clone(), v.clone());
+                    }
                 }
                 continue;
             }
@@ -223,6 +273,32 @@ pub(crate) fn resolve_path_item_object(
     }
 
     Ok(merged)
+}
+
+fn parameter_identity_key(doc: &Value, item: &Value) -> Option<(String, String)> {
+    let resolved = resolve_local_ref_chain(doc, item).ok()?;
+    let obj = resolved.as_object()?;
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())?;
+    let location = obj.get("in").and_then(Value::as_str)?;
+    Some((name.to_owned(), location.to_owned()))
+}
+
+fn merge_parameter_arrays(doc: &Value, existing: &mut Vec<Value>, incoming: &[Value]) {
+    let incoming_keys: BTreeSet<(String, String)> = incoming
+        .iter()
+        .filter_map(|item| parameter_identity_key(doc, item))
+        .collect();
+
+    // Remove inner parameters overridden by outer `(name, in)` while retaining unresolvable or
+    // malformed inner entries and intra-layer duplicates so auditing still surfaces them.
+    existing.retain(|item| match parameter_identity_key(doc, item) {
+        Some(key) => !incoming_keys.contains(&key),
+        None => true,
+    });
+    existing.extend(incoming.iter().cloned());
 }
 
 /// Collects all operations declared on a resolved Path Item in deterministic order:
@@ -247,6 +323,7 @@ pub(crate) fn collect_path_item_operations(
             return entries;
         };
 
+        let mut seen_normalized: BTreeMap<String, &str> = BTreeMap::new();
         for (custom_method, value) in sorted_object_entries(additional_map) {
             if custom_method.is_empty() || !custom_method.bytes().all(svrkit_core::is_rfc9110_tchar)
             {
@@ -257,6 +334,24 @@ pub(crate) fn collect_path_item_operations(
                 });
                 continue;
             }
+            if OpenApiHttpMethod::parse(custom_method).is_ok() {
+                entries.push(PathItemOperationEntry::InvalidAdditionalOperations {
+                    reason: format!(
+                        "fixed HTTP method `{custom_method}` is forbidden in `additionalOperations` (declare it as a standard Path Item field instead)"
+                    ),
+                });
+                continue;
+            }
+            let normalized = custom_method.to_ascii_lowercase();
+            if let Some(first) = seen_normalized.get(&normalized) {
+                entries.push(PathItemOperationEntry::InvalidAdditionalOperations {
+                    reason: format!(
+                        "case-insensitive duplicate HTTP method `{custom_method}` in `additionalOperations` (conflicts with `{first}`)"
+                    ),
+                });
+                continue;
+            }
+            seen_normalized.insert(normalized, custom_method);
             entries.push(PathItemOperationEntry::Additional {
                 method: custom_method,
                 value,

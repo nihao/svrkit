@@ -409,6 +409,10 @@ fn validate_safe_url_or_path(field: &'static str, value: &str) -> Result<(), Sca
         if rest.starts_with('/') {
             return Err(reject("protocol-relative `//` URLs are forbidden"));
         }
+        let path_part = value.split(['?', '#']).next().unwrap_or(value);
+        if path_part.contains("//") {
+            return Err(reject("path must not contain empty segments (`//`)"));
+        }
         return Ok(());
     }
 

@@ -168,13 +168,17 @@ impl PublicOpenApiPath {
     }
 
     /// Parses and validates an allowlist entry targeting an OpenAPI 3.2 `additionalOperations`
-    /// custom HTTP method (must be a non-empty RFC 9110 token, e.g. `"PROPFIND"` or `"PURGE"`).
+    /// custom HTTP method (must be a non-empty RFC 9110 token, e.g. `"PROPFIND"` or `"PURGE"`,
+    /// and must not be one of the nine fixed OpenAPI HTTP methods).
     pub fn additional(
         method: impl AsRef<str>,
         path: impl AsRef<str>,
     ) -> Result<Self, PublicPathError> {
         let raw_method = method.as_ref();
-        if raw_method.is_empty() || !raw_method.bytes().all(svrkit_core::is_rfc9110_tchar) {
+        if raw_method.is_empty()
+            || !raw_method.bytes().all(svrkit_core::is_rfc9110_tchar)
+            || OpenApiHttpMethod::parse(raw_method).is_ok()
+        {
             return Err(PublicPathError::InvalidMethod {
                 method: raw_method.to_owned(),
             });

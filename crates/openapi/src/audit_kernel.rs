@@ -429,8 +429,9 @@ fn check_operation_untyped_object_schemas(
         && let Ok(resolved_rb) = resolve_local_ref_chain(doc, rb_val)
         && let Some(content) = resolved_rb.get("content").and_then(Value::as_object)
     {
-        for (media_type, media_obj) in sorted_object_entries(content) {
-            if let Some(schema) = media_obj.get("schema")
+        for (media_type, media_val) in sorted_object_entries(content) {
+            if let Ok(resolved_media) = resolve_local_ref_chain(doc, media_val)
+                && let Some(schema) = resolved_media.get("schema")
                 && is_bare_untyped_object_schema(schema)
             {
                 issues.push(OpenApiAuditIssue::UntypedObjectSchema {
@@ -445,8 +446,9 @@ fn check_operation_untyped_object_schemas(
             if let Ok(resolved_resp) = resolve_local_ref_chain(doc, resp_val)
                 && let Some(content) = resolved_resp.get("content").and_then(Value::as_object)
             {
-                for (media_type, media_obj) in sorted_object_entries(content) {
-                    if let Some(schema) = media_obj.get("schema")
+                for (media_type, media_val) in sorted_object_entries(content) {
+                    if let Ok(resolved_media) = resolve_local_ref_chain(doc, media_val)
+                        && let Some(schema) = resolved_media.get("schema")
                         && is_bare_untyped_object_schema(schema)
                     {
                         issues.push(OpenApiAuditIssue::UntypedObjectSchema {
