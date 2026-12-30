@@ -9,12 +9,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
+use svrkit_core::{to_canonical_json, to_canonical_json_pretty};
 use svrkit_openapi::{
     AnonymousAccessReason, OpenApiAuditIssue, OpenApiAuditPolicy, OpenApiHttpMethod,
     PublicOpenApiPath, PublicPathError, SecurityAuditIssue, SecurityScope, audit_openapi_31,
     audit_openapi_31_with_policy, audit_security_closure, canonical_openapi_sha256,
-    decode_json_pointer_token, encode_json_pointer_token, to_canonical_json,
-    to_canonical_json_pretty,
+    decode_json_pointer_token, encode_json_pointer_token,
 };
 #[cfg(feature = "fs")]
 use svrkit_openapi::{

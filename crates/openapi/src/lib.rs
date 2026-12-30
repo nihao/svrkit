@@ -11,9 +11,10 @@
 //!
 //! ```
 //! use serde_json::json;
+//! use svrkit_core::to_canonical_json;
 //! use svrkit_openapi::{
 //!     OpenApiAuditPolicy, PublicOpenApiPath, audit_openapi_31_with_policy,
-//!     audit_security_closure, to_canonical_json,
+//!     audit_security_closure,
 //! };
 //!
 //! let doc = json!({
@@ -86,9 +87,8 @@ mod utoipa_adapter;
 
 pub use audit_kernel::{audit_openapi_31, audit_openapi_31_with_policy};
 pub use canonical_json::{
-    CanonicalJson, JsonPointerError, canonical_openapi_sha256, canonicalize_value,
-    decode_json_pointer_token, encode_json_pointer_token, evaluate_openapi_snapshot_drift,
-    to_canonical_json, to_canonical_json_pretty,
+    JsonPointerError, canonical_openapi_sha256, decode_json_pointer_token,
+    encode_json_pointer_token, evaluate_openapi_snapshot_drift,
 };
 pub use model::{
     AnonymousAccessReason, OpenApiAuditError, OpenApiAuditIssue, OpenApiAuditPolicy,

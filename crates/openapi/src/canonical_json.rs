@@ -4,9 +4,6 @@
 use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
-pub use svrkit_core::canonical_json::{
-    CanonicalJson, canonicalize_value, to_canonical_json, to_canonical_json_pretty,
-};
 
 /// Computes the deterministic lowercase SHA-256 hex digest of `value`'s compact canonical JSON.
 pub fn canonical_openapi_sha256(value: &Value) -> Result<String, serde_json::Error> {

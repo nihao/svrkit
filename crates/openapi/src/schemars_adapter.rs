@@ -8,7 +8,7 @@ use schemars::schema::RootSchema;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::canonical_json::{canonicalize_value, to_canonical_json};
+use svrkit_core::{canonicalize_value, to_canonical_json};
 
 /// Errors produced while normalizing `schemars` 0.8 schemas or inserting them into an OpenAPI 3.1 doc.
 #[derive(Debug, Error)]

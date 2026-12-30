@@ -13,8 +13,8 @@ use thiserror::Error;
 use crate::axum_route::{
     HEADER_NOSNIFF, OpenApiRouteError, openapi_router_with_policy, validate_static_route_path,
 };
-use crate::canonical_json::to_canonical_json;
 use crate::model::{OpenApiAuditError, OpenApiAuditPolicy};
+use svrkit_core::to_canonical_json;
 
 /// Default self-hosted root-relative path for the Scalar browser bundle (offline, CSP `script-src 'self'`).
 pub const DEFAULT_SCALAR_SCRIPT_URL: &str = "/_openapi/scalar.js";
@@ -83,7 +83,7 @@ impl ScalarConfig {
     ///
     /// `spec_url` must be a safe root-relative path starting with `/` (never `//`) or an explicit
     /// `https://` URL.
-    pub fn new(spec_url: impl AsRef<str>) -> Result<Self, ScalarConfigError> {
+    pub fn try_new(spec_url: impl AsRef<str>) -> Result<Self, ScalarConfigError> {
         let raw = spec_url.as_ref();
         validate_safe_url_or_path("spec_url", raw)?;
         Ok(Self {
@@ -102,6 +102,25 @@ impl ScalarConfig {
             return Err(ScalarConfigError::CustomConfigNotObject);
         }
         Ok(())
+    }
+}
+
+impl svrkit_core::config::ValidateConfig for ScalarConfig {
+    fn validate(&self, issues: &mut svrkit_core::config::ConfigIssues) {
+        if let Err(err) = validate_safe_url_or_path("spec_url", &self.spec_url) {
+            issues.push("scalar.spec_url", err.to_string());
+        }
+        if let Err(err) = validate_safe_url_or_path("script_url", &self.script_url) {
+            issues.push("scalar.script_url", err.to_string());
+        }
+        if let Some(cfg) = &self.custom_configuration
+            && !cfg.is_object()
+        {
+            issues.push(
+                "scalar.custom_configuration",
+                "custom_configuration must be a JSON object",
+            );
+        }
     }
 }
 

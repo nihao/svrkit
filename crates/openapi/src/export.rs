@@ -6,9 +6,8 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::canonical_json::{
-    evaluate_openapi_snapshot_drift, first_differing_line, to_canonical_json_pretty,
-};
+use crate::canonical_json::{evaluate_openapi_snapshot_drift, first_differing_line};
+use svrkit_core::to_canonical_json_pretty;
 
 /// Mode for [`verify_or_export_openapi`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

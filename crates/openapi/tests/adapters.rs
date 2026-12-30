@@ -433,9 +433,10 @@ mod axum_tests {
     use axum::http::{Method, Request, StatusCode};
     use http_body_util::BodyExt as _;
     use serde_json::{Map, Value, json};
+    use svrkit_core::to_canonical_json;
     use svrkit_openapi::{
         OpenApiAuditIssue, OpenApiAuditPolicy, OpenApiHttpMethod, OpenApiRouteError,
-        openapi_router, openapi_router_with_policy, to_canonical_json,
+        openapi_router, openapi_router_with_policy,
     };
     use tower::ServiceExt as _;
 
@@ -777,7 +778,7 @@ mod scalar_tests {
         ] {
             assert!(
                 matches!(
-                    ScalarConfig::new(bad_url),
+                    ScalarConfig::try_new(bad_url),
                     Err(ScalarConfigError::InvalidSetting {
                         field: "spec_url",
                         ..
@@ -785,7 +786,7 @@ mod scalar_tests {
                 ),
                 "spec_url must reject `{bad_url}`"
             );
-            let mut bad_script = ScalarConfig::new("/openapi.json").expect("valid");
+            let mut bad_script = ScalarConfig::try_new("/openapi.json").expect("valid");
             bad_script.script_url = bad_url.to_owned();
             assert!(
                 matches!(
@@ -799,14 +800,14 @@ mod scalar_tests {
             );
         }
 
-        let mut bad_custom = ScalarConfig::new("/openapi.json").expect("valid");
+        let mut bad_custom = ScalarConfig::try_new("/openapi.json").expect("valid");
         bad_custom.custom_configuration = Some(json!(["not-an-object"]));
         assert!(matches!(
             bad_custom.validate(),
             Err(ScalarConfigError::CustomConfigNotObject)
         ));
 
-        let mut config = ScalarConfig::new("/openapi.json").expect("valid");
+        let mut config = ScalarConfig::try_new("/openapi.json").expect("valid");
         config.title = "Docs <script>alert(1)</script>".to_owned();
         config.theme = Some("moon".to_owned());
         config.custom_configuration = Some(json!({ "customCss": "</script><img src=x>" }));
@@ -825,7 +826,7 @@ mod scalar_tests {
         assert!(html.contains("&lt;/script&gt;&lt;img src=x&gt;"));
 
         // Explicit https:// URLs are accepted when explicitly configured.
-        let mut https_cfg = ScalarConfig::new("https://api.example.com/openapi.json")
+        let mut https_cfg = ScalarConfig::try_new("https://api.example.com/openapi.json")
             .expect("valid https spec_url");
         https_cfg.script_url = "https://assets.example.com/scalar.js".to_owned();
         https_cfg.validate().expect("valid https script_url");
@@ -843,7 +844,7 @@ mod scalar_tests {
             "info": { "version": "1.0.0", "title": "Scalar Demo" }
         });
 
-        let mut config = ScalarConfig::new("/openapi.json").expect("valid");
+        let mut config = ScalarConfig::try_new("/openapi.json").expect("valid");
         config.title = "Scalar Demo".to_owned();
 
         // Rejects colliding routes.
@@ -857,7 +858,7 @@ mod scalar_tests {
             .merge(
                 scalar_ui_router::<AppState>(
                     "/alt-docs",
-                    ScalarConfig::new("/openapi.json").expect("valid"),
+                    ScalarConfig::try_new("/openapi.json").expect("valid"),
                 )
                 .expect("build ui router"),
             )
@@ -977,7 +978,7 @@ mod scalar_tests {
             }
         });
 
-        let config = ScalarConfig::new("/openapi.json").expect("valid");
+        let config = ScalarConfig::try_new("/openapi.json").expect("valid");
         let err = scalar_docs_router::<()>("/docs", "/openapi.json", &invalid_doc, config.clone())
             .expect_err("invalid doc must be rejected by scalar_docs_router");
         let ScalarConfigError::InvalidDocument(audit_err) = err else {
