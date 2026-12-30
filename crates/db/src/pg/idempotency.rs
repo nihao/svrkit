@@ -458,7 +458,7 @@ where
          ON CONFLICT (principal_scope, operation, idempotency_key) DO NOTHING",
         params.qualified_table
     );
-    let inserted = sqlx::query(&insert_sql)
+    let insert_result = sqlx::query(&insert_sql)
         .bind(params.principal_scope)
         .bind(params.operation)
         .bind(params.key)
@@ -469,8 +469,17 @@ where
         .bind(PgTimestamptz::from_epoch_ms(params.expires_at))
         .execute(tx.conn())
         .await
-        .map_err(PgError::Database)
-        .map_err(E::from)?;
+        .map_err(PgError::Database);
+
+    let inserted = match insert_result {
+        Ok(res) => res,
+        // Under REPEATABLE READ / SERIALIZABLE, ExecCheckTupleVisible raises 40001 (or 40P01)
+        // on INSERT ... ON CONFLICT DO NOTHING when a concurrent commit holds the unique key.
+        Err(pg_err) if pg_err.is_retryable_tx_conflict() => {
+            return Ok(KeyedAttemptOutcome::SnapshotConflict);
+        }
+        Err(pg_err) => return Err(E::from(pg_err)),
+    };
 
     if inserted.rows_affected() == 1 {
         return Ok(KeyedAttemptOutcome::Resolved(
