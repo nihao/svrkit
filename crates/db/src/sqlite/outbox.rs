@@ -134,13 +134,8 @@ impl<E: SqliteTxEnv + ?Sized> SqliteOutboxRepo<'_, E> {
             validate_outbox_dedup_key(key)?;
         }
         let now = self.env.clock().now_ms();
-        let payload_json = serde_json::to_string(spec.payload()).map_err(|_| {
-            SqliteError::DataIntegrity(DataIntegrityError::new(
-                OUTBOX_JOBS_TABLE,
-                "payload_json",
-                "failed to serialize outbox payload JSON",
-            ))
-        })?;
+        let payload_json =
+            serde_json::to_string(spec.payload()).map_err(SqliteError::Serialization)?;
         let max_attempts = i64::from(spec.max_attempts().max(1));
 
         if let Some(dedup_key) = spec.dedup_key() {

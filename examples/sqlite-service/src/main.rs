@@ -5,10 +5,10 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use axum::Router;
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
-use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use svrkit_authn::SignedTokenCodec;
@@ -29,7 +29,7 @@ use svrkit_db::{
     OutboxWorkerConfig,
 };
 use svrkit_web::{
-    ApiError, BoxError, HttpPolicyConfig, IdempotencyMismatchPolicy, ProblemPolicy, Reply,
+    ApiError, BoxError, HttpPolicyConfig, IdempotencyMismatchPolicy, Json, ProblemPolicy, Reply,
     RequestContext, RequestContextConfig, RequiredIdempotencyKey, RouterPolicyExt as _,
     RuntimeScope, Server, ServerConfig, ServerParts,
 };
@@ -350,6 +350,17 @@ mod tests {
             .send()
             .await
             .check_problem(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED")?;
+
+        // Malformed JSON must return sanitized RFC 9457 application/problem+json (via svrkit_web::Json).
+        client
+            .post("/v1/tasks")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body_bytes("{not-valid-json")
+            .bearer(&alice_token)
+            .idempotency_key("task-key-malformed")
+            .send()
+            .await
+            .check_problem(StatusCode::BAD_REQUEST, "INVALID_JSON")?;
 
         let r1 = client
             .post_json("/v1/tasks", &task_cmd)?

@@ -701,3 +701,162 @@ async fn sqlite_idempotent_write_tx_canonicalizes_hashmap_across_insertion_order
     pool.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn sqlite_idempotent_write_tx_retries_begin_lock_conflict_and_enforces_receipt_bounds()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let db_path = dir.path().join("begin_retry.sqlite");
+    let clock = EpochClock::fixed(EpochMs::from_millis(1_760_000_000_000));
+
+    let mut cfg = SqlitePoolConfig::file(&db_path);
+    cfg.clock = clock.clone();
+    cfg.busy_timeout = Duration::from_millis(50);
+    cfg.acquire_timeout = Duration::from_secs(2);
+    let pool = SqlitePoolHandle::connect(cfg).await?;
+    apply_migrations(
+        &pool,
+        &[
+            idempotency_migration(1),
+            NamespacedMigration::new(
+                2,
+                "create_begin_retry_items",
+                "CREATE TABLE begin_retry_items (id INTEGER PRIMARY KEY AUTOINCREMENT, v INTEGER NOT NULL);",
+            ),
+        ],
+    )
+    .await?;
+
+    // Open a separate external SQLite connection holding BEGIN IMMEDIATE so the first
+    // `pool.begin_with_context` attempt hits SQLITE_BUSY after busy_timeout (50ms), then release
+    // the external lock so a subsequent retry inside `idempotent_write_tx` succeeds.
+    let mut blocker_cfg = SqlitePoolConfig::file(&db_path);
+    blocker_cfg.clock = clock.clone();
+    blocker_cfg.busy_timeout = Duration::from_millis(500);
+    let blocker_pool = SqlitePoolHandle::connect(blocker_cfg).await?;
+    let blocker_tx = blocker_pool.begin().await?;
+
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = blocker_tx.rollback().await;
+    });
+
+    let p = PrincipalId::parse("user-begin-retry")?;
+    let key = IdempotencyPolicy::REQUIRED_160_SAFE.parse_key("idem-begin-retry-1")?;
+    let cmd = OrderCmd { amount_cents: 42 };
+    let mut tx_cfg = IdempotentTxConfig::default();
+    tx_cfg.max_attempts = 5;
+    let req = IdempotentTxRequest::new(
+        IdempotencyPrincipal::Authenticated(&p),
+        "items.create",
+        &cmd,
+    )
+    .with_idempotency_key(Some(&key))
+    .with_config(tx_cfg);
+
+    let exec = idempotent_write_tx(&pool, &req, async |tx| {
+        sqlx::query("INSERT INTO begin_retry_items (v) VALUES (42)")
+            .execute(tx.conn())
+            .await
+            .map_err(SqliteError::Database)?;
+        Ok::<_, SqliteError>(IdempotencyReceipt::with_code(
+            201,
+            OrderReceipt { order_seq: 1 },
+        ))
+    })
+    .await?;
+    releaser.await?;
+    assert_eq!(
+        exec,
+        IdempotentExecution::Executed(IdempotencyReceipt::with_code(
+            201,
+            OrderReceipt { order_seq: 1 }
+        ))
+    );
+
+    // Unkeyed fast path skips canonical JSON hashing on `None` idempotency key.
+    struct FailingSerialize;
+    impl Serialize for FailingSerialize {
+        fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom(
+                "must not serialize when idempotency_key is None",
+            ))
+        }
+    }
+    let unkeyed_cmd = FailingSerialize;
+    let unkeyed_req = IdempotentTxRequest::new(
+        IdempotencyPrincipal::Authenticated(&p),
+        "items.unkeyed",
+        &unkeyed_cmd,
+    );
+    let unkeyed_exec = idempotent_write_tx(&pool, &unkeyed_req, async |_tx| {
+        Ok::<_, SqliteError>(IdempotencyReceipt::new(OrderReceipt { order_seq: 7 }))
+    })
+    .await?;
+    assert_eq!(
+        unkeyed_exec,
+        IdempotentExecution::Executed(IdempotencyReceipt::new(OrderReceipt { order_seq: 7 }))
+    );
+
+    // Out-of-range receipt codes (99, 600) are rejected before persisting.
+    for bad_code in [99_u16, 600_u16] {
+        let bad_key =
+            IdempotencyPolicy::REQUIRED_160_SAFE.parse_key(&format!("idem-bad-code-{bad_code}"))?;
+        let bad_req = IdempotentTxRequest::new(
+            IdempotencyPrincipal::Authenticated(&p),
+            "items.create",
+            &cmd,
+        )
+        .with_idempotency_key(Some(&bad_key));
+        let err = idempotent_write_tx(&pool, &bad_req, async |_tx| {
+            Ok::<_, SqliteError>(IdempotencyReceipt::with_code(
+                bad_code,
+                OrderReceipt { order_seq: 1 },
+            ))
+        })
+        .await
+        .expect_err("out-of-range receipt code must be rejected before write");
+        assert!(matches!(err, SqliteError::InvalidConfig(_)));
+    }
+
+    // Corrupt persisted status_code outside 100..=599 fails closed with DataIntegrity.
+    for corrupt_code in [99_i64, 600_i64] {
+        let corrupt_key = IdempotencyPolicy::REQUIRED_160_SAFE
+            .parse_key(&format!("idem-corrupt-{corrupt_code}"))?;
+        let mut wtx = pool.begin().await?;
+        let now_ms = clock.now_ms().as_millis();
+        sqlx::query(
+            "INSERT INTO idempotency_receipts \
+                (principal_scope, operation, idempotency_key, request_sha256, status_code, response_body, created_at_ms, expires_at_ms) \
+             VALUES (?1, 'items.create', ?2, 'deadbeef', ?3, '{\"order_seq\":1}', ?4, ?5)",
+        )
+        .bind("principal:user-begin-retry")
+        .bind(corrupt_key.as_str())
+        .bind(corrupt_code)
+        .bind(now_ms)
+        .bind(now_ms + 60_000)
+        .execute(wtx.conn())
+        .await?;
+        wtx.commit().await?;
+
+        let read_req = IdempotentTxRequest::new(
+            IdempotencyPrincipal::Authenticated(&p),
+            "items.create",
+            &cmd,
+        )
+        .with_idempotency_key(Some(&corrupt_key));
+        let err = idempotent_write_tx(&pool, &read_req, async |_tx| {
+            Ok::<_, SqliteError>(IdempotencyReceipt::with_code(
+                201,
+                OrderReceipt { order_seq: 1 },
+            ))
+        })
+        .await
+        .expect_err("corrupt persisted status_code must fail closed with DataIntegrity");
+        assert!(matches!(err, SqliteError::DataIntegrity(_)));
+    }
+
+    blocker_pool.close().await;
+    pool.close().await;
+    Ok(())
+}

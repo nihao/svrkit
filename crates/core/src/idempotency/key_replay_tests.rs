@@ -295,3 +295,48 @@ fn evaluate_idempotency_replay_and_digest_binding_table_driven() {
     }
     assert!(evaluate_digest_binding("CREATE_ORDER", &dig_a, "  ", &dig_a).is_err());
 }
+
+#[test]
+fn receipt_code_validation_enforces_min_and_max_bounds() {
+    assert!(is_valid_receipt_code(MIN_RECEIPT_CODE));
+    assert!(is_valid_receipt_code(DEFAULT_RECEIPT_CODE));
+    assert!(is_valid_receipt_code(MAX_RECEIPT_CODE));
+    assert!(!is_valid_receipt_code(0));
+    assert!(!is_valid_receipt_code(MIN_RECEIPT_CODE - 1));
+    assert!(!is_valid_receipt_code(MAX_RECEIPT_CODE + 1));
+    assert!(!is_valid_receipt_code(u16::MAX));
+
+    assert_eq!(
+        IdempotencyReceipt::try_with_code(100, "ok"),
+        Ok(IdempotencyReceipt::with_code(100, "ok"))
+    );
+    assert_eq!(
+        IdempotencyReceipt::try_with_code(599, "ok"),
+        Ok(IdempotencyReceipt::with_code(599, "ok"))
+    );
+    assert_eq!(
+        IdempotencyReceipt::try_with_code(99, "bad"),
+        Err(IdempotencyReceiptCodeError { code: 99 })
+    );
+    assert_eq!(
+        IdempotencyReceipt::try_with_code(600, "bad"),
+        Err(IdempotencyReceiptCodeError { code: 600 })
+    );
+    assert!(
+        IdempotencyReceipt::with_code(201, "ok")
+            .validate_code()
+            .is_ok()
+    );
+    assert_eq!(
+        IdempotencyReceipt::with_code(99, "bad").validate_code(),
+        Err(IdempotencyReceiptCodeError { code: 99 })
+    );
+    assert_eq!(
+        IdempotencyReceipt::with_code(600, "bad").validate_code(),
+        Err(IdempotencyReceiptCodeError { code: 600 })
+    );
+
+    let app_err = ApplicationError::from(IdempotencyReceiptCodeError { code: 600 });
+    assert_eq!(app_err.kind(), ErrorKind::BadRequest);
+    assert_eq!(app_err.code(), "INVALID_IDEMPOTENCY_RECEIPT_CODE");
+}

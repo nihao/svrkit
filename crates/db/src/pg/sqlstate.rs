@@ -33,6 +33,8 @@ pub enum PgSqlState {
     ConnectionFailure,
     /// `08007` — `transaction_resolution_unknown`
     TransactionResolutionUnknown,
+    /// `57014` — `query_canceled` (including `statement_timeout` cancellation)
+    QueryCanceled,
     /// `57P01` — `admin_shutdown`
     AdminShutdown,
     /// `57P02` — `crash_shutdown`
@@ -62,6 +64,7 @@ impl PgSqlState {
             "08004" => Self::ConnectionRejected,
             "08006" => Self::ConnectionFailure,
             "08007" => Self::TransactionResolutionUnknown,
+            "57014" => Self::QueryCanceled,
             "57P01" => Self::AdminShutdown,
             "57P02" => Self::CrashShutdown,
             "57P03" => Self::CannotConnectNow,
@@ -79,6 +82,7 @@ impl PgSqlState {
                 Self::ConnectionException
                 | Self::ConnectionDoesNotExist
                 | Self::ConnectionFailure
+                | Self::QueryCanceled
                 | Self::AdminShutdown
                 | Self::CrashShutdown,
             ) => RetryClass::UnknownOutcome,
@@ -93,6 +97,7 @@ impl PgSqlState {
                 | Self::ConnectionDoesNotExist
                 | Self::ConnectionRejected
                 | Self::ConnectionFailure
+                | Self::QueryCanceled
                 | Self::AdminShutdown
                 | Self::CrashShutdown
                 | Self::CannotConnectNow,
@@ -101,11 +106,15 @@ impl PgSqlState {
         }
     }
 
-    /// Returns `true` when this SQLSTATE represents a serialization conflict (`40001`) or deadlock
-    /// (`40P01`) that warrants transaction rollback and re-execution.
+    /// Returns `true` when this SQLSTATE represents a serialization conflict (`40001`), deadlock
+    /// (`40P01`), or lock-not-available timeout (`55P03`) where PostgreSQL guarantees rollback and
+    /// warrants transaction re-execution.
     #[must_use]
     pub const fn is_tx_retryable_conflict(self) -> bool {
-        matches!(self, Self::SerializationFailure | Self::DeadlockDetected)
+        matches!(
+            self,
+            Self::SerializationFailure | Self::DeadlockDetected | Self::LockNotAvailable
+        )
     }
 }
 
@@ -128,6 +137,26 @@ mod tests {
         assert_eq!(
             classify_sqlstate_in_phase("40P01", CommitPhase::BeforeCommit),
             RetryClass::Transient
+        );
+        assert_eq!(
+            classify_sqlstate_in_phase("55P03", CommitPhase::BeforeCommit),
+            RetryClass::Transient
+        );
+        assert_eq!(
+            classify_sqlstate_in_phase("55P03", CommitPhase::DuringCommit),
+            RetryClass::Transient
+        );
+        assert!(PgSqlState::from_code("40001").is_tx_retryable_conflict());
+        assert!(PgSqlState::from_code("40P01").is_tx_retryable_conflict());
+        assert!(PgSqlState::from_code("55P03").is_tx_retryable_conflict());
+        assert!(!PgSqlState::from_code("57014").is_tx_retryable_conflict());
+        assert_eq!(
+            classify_sqlstate_in_phase("57014", CommitPhase::BeforeCommit),
+            RetryClass::Transient
+        );
+        assert_eq!(
+            classify_sqlstate_in_phase("57014", CommitPhase::DuringCommit),
+            RetryClass::UnknownOutcome
         );
         assert_eq!(
             classify_sqlstate_in_phase("23505", CommitPhase::BeforeCommit),

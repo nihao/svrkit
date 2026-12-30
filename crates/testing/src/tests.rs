@@ -1592,6 +1592,128 @@ fn run_cancel_matrix_verifies_auth_service_required_and_optional_paths()
     Ok(())
 }
 
+#[test]
+fn run_cancel_matrix_verifies_sqlite_idempotent_write_tx_cancellation_safety()
+-> Result<(), Box<dyn std::error::Error>> {
+    use svrkit_core::{
+        IdempotencyPolicy, IdempotencyPrincipal, IdempotencyReceipt, IdempotentExecution,
+        NamespacedMigration, PrincipalId,
+    };
+    use svrkit_db::sqlite::{
+        IdempotentTxRequest, SqliteError, SqlitePoolConfig, SqlitePoolHandle, SqliteTxEnv as _,
+        apply_migrations, idempotency_migration, idempotent_write_tx,
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let pool = rt.block_on(async {
+        let pool = SqlitePoolHandle::connect(SqlitePoolConfig::in_memory()).await?;
+        apply_migrations(
+            &pool,
+            &[
+                idempotency_migration(1),
+                NamespacedMigration::new(
+                    2,
+                    "create_cancel_items",
+                    "CREATE TABLE cancel_items (id INTEGER PRIMARY KEY AUTOINCREMENT, tag TEXT NOT NULL);",
+                ),
+            ],
+        )
+        .await?;
+        Ok::<_, SqliteError>(pool)
+    })?;
+
+    let principal = PrincipalId::parse("user-cancel-matrix")?;
+    let key = IdempotencyPolicy::REQUIRED_160_SAFE.parse_key("idem-cancel-matrix-1")?;
+    let cmd = serde_json::json!({ "tag": "alpha" });
+
+    let rt_guard = rt.enter();
+    let report = run_cancel_matrix(
+        64,
+        || {
+            let pool = pool.clone();
+            let principal = principal.clone();
+            let key = key.clone();
+            let cmd = cmd.clone();
+            async move {
+                let req = IdempotentTxRequest::new(
+                    IdempotencyPrincipal::Authenticated(&principal),
+                    "cancel_items.create",
+                    &cmd,
+                )
+                .with_idempotency_key(Some(&key));
+                idempotent_write_tx(&pool, &req, async move |tx| {
+                    YieldOnce::new().await;
+                    sqlx::query("INSERT INTO cancel_items (tag) VALUES ('alpha')")
+                        .execute(tx.conn())
+                        .await
+                        .map_err(SqliteError::Database)?;
+                    YieldOnce::new().await;
+                    Ok::<_, SqliteError>(IdempotencyReceipt::with_code(201, "created".to_owned()))
+                })
+                .await
+            }
+        },
+        |drop_step| -> Result<(), Box<dyn std::error::Error>> {
+            let pool = pool.clone();
+            let (items_cnt, receipts_cnt): (i64, i64) = std::thread::scope(|s| {
+                s.spawn(|| {
+                    rt.block_on(async {
+                        let mut wtx = pool.begin().await?;
+                        let items: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cancel_items")
+                            .fetch_one(wtx.conn())
+                            .await?;
+                        let receipts: i64 =
+                            sqlx::query_scalar("SELECT COUNT(*) FROM idempotency_receipts")
+                                .fetch_one(wtx.conn())
+                                .await?;
+                        wtx.rollback().await?;
+                        Ok::<_, SqliteError>((items, receipts))
+                    })
+                })
+                .join()
+                .map_err(|_| "cancel-matrix verification thread panicked")?
+                .map_err(Box::<dyn std::error::Error>::from)
+            })?;
+            assert_eq!(
+                items_cnt, 0,
+                "uncommitted item leaked at drop_step {drop_step}"
+            );
+            assert_eq!(
+                receipts_cnt, 0,
+                "uncommitted receipt leaked at drop_step {drop_step}"
+            );
+            Ok(())
+        },
+    )?;
+    drop(rt_guard);
+
+    assert!(report.total_pending_steps >= 2);
+    assert!(report.dropped_steps_tested >= 3);
+    assert_eq!(
+        report.final_output?,
+        IdempotentExecution::Executed(IdempotencyReceipt::with_code(201, "created".to_owned()))
+    );
+
+    rt.block_on(async {
+        let mut rtx = pool.begin_read().await?;
+        let items_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cancel_items")
+            .fetch_one(rtx.conn())
+            .await?;
+        let receipts_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM idempotency_receipts")
+            .fetch_one(rtx.conn())
+            .await?;
+        rtx.rollback().await?;
+        assert_eq!(items_cnt, 1);
+        assert_eq!(receipts_cnt, 1);
+        pool.close().await;
+        Ok::<_, SqliteError>(())
+    })?;
+    Ok(())
+}
+
 #[tokio::test]
 #[should_panic(expected = "expected ProblemDetails code")]
 async fn assert_problem_panics_with_helpful_message_on_code_mismatch() {

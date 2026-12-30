@@ -7,11 +7,14 @@ use sqlx::SqliteConnection;
 use svrkit_core::{
     Clock as _, CommitPhase, DataIntegrityError, EpochMs, IdempotencyKey, IdempotencyPrincipal,
     IdempotencyReceipt, IdempotentAttemptDecision, IdempotentAttemptTransition,
-    IdempotentExecution, IdempotentTxConfig, NamespacedMigration, RequestDigest,
-    SafeDiagnosticError, compute_receipt_expires_at, is_valid_visible_token,
+    IdempotentExecution, IdempotentTxConfig, MAX_RECEIPT_CODE, MIN_RECEIPT_CODE,
+    NamespacedMigration, RequestDigest, SafeDiagnosticError, compute_receipt_expires_at,
+    is_valid_receipt_code, is_valid_visible_token,
 };
 
-use crate::shared::idempotency::{RawStoredReceipt, project_replay};
+use crate::shared::idempotency::{
+    RawStoredReceipt, project_replay, validate_persisted_receipt_code,
+};
 use crate::sqlite::error::SqliteError;
 use crate::sqlite::pool::SqlitePoolHandle;
 use crate::sqlite::tx::{SqliteTx, SqliteTxEnv as _};
@@ -166,11 +169,14 @@ where
         )));
     }
 
-    let owned_digest = match request.precomputed_digest {
-        Some(d) => d.clone(),
-        None => RequestDigest::from_canonical_json(request.command)
-            .map_err(SqliteError::Serialization)
-            .map_err(E::from)?,
+    let owned_digest = match (request.idempotency_key, request.precomputed_digest) {
+        (None, _) => None,
+        (Some(_), Some(d)) => Some(d.clone()),
+        (Some(_), None) => Some(
+            RequestDigest::from_canonical_json(request.command)
+                .map_err(SqliteError::Serialization)
+                .map_err(E::from)?,
+        ),
     };
 
     let mut transition = IdempotentAttemptTransition::new(
@@ -179,27 +185,42 @@ where
     );
 
     loop {
-        let mut tx = pool
+        let mut tx = match pool
             .begin_with_context(request.principal.principal_id(), request.correlation_id)
             .await
-            .map_err(E::from)?;
+        {
+            Ok(tx) => tx,
+            Err(sqlite_err) => {
+                let class = sqlite_err.retry_class(CommitPhase::BeforeCommit);
+                if matches!(
+                    transition.on_failure(class, CommitPhase::BeforeCommit, pool.clock().now_ms()),
+                    IdempotentAttemptDecision::Retry { .. }
+                ) {
+                    continue;
+                }
+                return Err(E::from(sqlite_err));
+            }
+        };
         let now = tx.clock().now_ms();
         let expires_at = compute_receipt_expires_at(now, request.config.ttl);
 
         let attempt_res: Result<IdempotentExecution<IdempotencyReceipt<T>>, E> =
-            match request.idempotency_key {
-                None => work(&mut tx).await.map(IdempotentExecution::Executed),
-                Some(key) => {
+            match (request.idempotency_key, owned_digest.as_ref()) {
+                (None, _) => work(&mut tx).await.map(IdempotentExecution::Executed),
+                (Some(key), Some(digest)) => {
                     let params = KeyedAttempt {
                         principal_scope: &principal_scope,
                         operation: request.operation,
                         key: key.as_str(),
-                        request_sha256: owned_digest.as_str(),
+                        request_sha256: digest.as_str(),
                         now,
                         expires_at,
                     };
                     execute_with_key(&mut tx, &params, &mut work).await
                 }
+                (Some(_), None) => Err(E::from(SqliteError::InvalidConfig(
+                    "missing request digest for keyed idempotent transaction".to_owned(),
+                ))),
             };
 
         match attempt_res {
@@ -275,6 +296,12 @@ where
     .map_err(E::from)?;
 
     let receipt = work(tx).await?;
+    if !is_valid_receipt_code(receipt.code) {
+        return Err(E::from(SqliteError::InvalidConfig(format!(
+            "invalid receipt status_code {}: expected {MIN_RECEIPT_CODE}..={MAX_RECEIPT_CODE}",
+            receipt.code
+        ))));
+    }
     let status_code = i64::from(receipt.code);
     let response_body = serde_json::to_string(&receipt.payload)
         .map_err(SqliteError::Serialization)
@@ -352,13 +379,15 @@ async fn load_active_receipt(
     let Some((request_sha256, status_code, payload_json)) = row else {
         return Ok(None);
     };
-    let code = u16::try_from(status_code).map_err(|_| {
+    let raw_code = u16::try_from(status_code).map_err(|_| {
         SqliteError::DataIntegrity(DataIntegrityError::new(
             IDEMPOTENCY_RECEIPTS_TABLE,
             "status_code",
             format!("invalid persisted status_code {status_code}"),
         ))
     })?;
+    let code = validate_persisted_receipt_code(IDEMPOTENCY_RECEIPTS_TABLE, raw_code)
+        .map_err(SqliteError::DataIntegrity)?;
     Ok(Some(RawStoredReceipt {
         request_sha256,
         code,

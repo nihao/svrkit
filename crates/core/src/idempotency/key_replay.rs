@@ -360,6 +360,33 @@ pub const MIN_RECEIPT_CODE: u16 = 100;
 /// Maximum permitted persisted receipt code (`599`).
 pub const MAX_RECEIPT_CODE: u16 = 599;
 
+/// Returns `true` when `code` is within the storage-constrained receipt code range
+/// (`MIN_RECEIPT_CODE..=MAX_RECEIPT_CODE`, i.e. `100..=599`).
+#[must_use]
+pub const fn is_valid_receipt_code(code: u16) -> bool {
+    code >= MIN_RECEIPT_CODE && code <= MAX_RECEIPT_CODE
+}
+
+/// Validation error returned when an [`IdempotencyReceipt`] code falls outside
+/// `MIN_RECEIPT_CODE..=MAX_RECEIPT_CODE` (`100..=599`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "idempotency receipt code {code} is outside valid range {MIN_RECEIPT_CODE}..={MAX_RECEIPT_CODE}"
+)]
+pub struct IdempotencyReceiptCodeError {
+    pub code: u16,
+}
+
+impl From<IdempotencyReceiptCodeError> for ApplicationError {
+    fn from(err: IdempotencyReceiptCodeError) -> Self {
+        Self::bad_request(
+            "INVALID_IDEMPOTENCY_RECEIPT_CODE",
+            "Invalid idempotency receipt code",
+        )
+        .with_detail(err.to_string())
+    }
+}
+
 /// Persisted protocol-agnostic idempotency receipt carrying a serialized payload and an opaque
 /// storage-constrained receipt code (`100..=599`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +409,22 @@ impl<T> IdempotencyReceipt<T> {
     #[must_use]
     pub const fn with_code(code: u16, payload: T) -> Self {
         Self { code, payload }
+    }
+
+    /// Creates a receipt with an explicit `code`, rejecting values outside `100..=599`.
+    pub fn try_with_code(code: u16, payload: T) -> Result<Self, IdempotencyReceiptCodeError> {
+        if !is_valid_receipt_code(code) {
+            return Err(IdempotencyReceiptCodeError { code });
+        }
+        Ok(Self { code, payload })
+    }
+
+    /// Validates that `self.code` falls within `MIN_RECEIPT_CODE..=MAX_RECEIPT_CODE` (`100..=599`).
+    pub const fn validate_code(&self) -> Result<(), IdempotencyReceiptCodeError> {
+        if !is_valid_receipt_code(self.code) {
+            return Err(IdempotencyReceiptCodeError { code: self.code });
+        }
+        Ok(())
     }
 }
 

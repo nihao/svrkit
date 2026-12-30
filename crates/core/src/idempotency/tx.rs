@@ -201,8 +201,11 @@ impl IdempotentAttemptTransition {
 
     /// Advances the state machine after a failed attempt in `phase` with `retry_class`.
     ///
-    /// - Never retries [`RetryClass::UnknownOutcome`] or [`CommitPhase::DuringCommit`] unknown
-    ///   outcomes.
+    /// - Never retries [`RetryClass::UnknownOutcome`] or [`RetryClass::Permanent`].
+    /// - Retries [`RetryClass::Transient`] in [`CommitPhase::BeforeCommit`] or in
+    ///   [`CommitPhase::DuringCommit`] (when the backend explicitly guaranteed rollback, such as
+    ///   PostgreSQL `40001` on `COMMIT`) while `attempt < max_attempts`; returns
+    ///   [`IdempotentAttemptDecision::FailPermanent`] once the retry budget is exhausted.
     /// - Tolerates wall-clock rollback (`now < last_observed_at`) by clamping monotonic progress.
     /// - Uses saturating arithmetic so attempt counters never overflow.
     #[must_use]
@@ -215,15 +218,10 @@ impl IdempotentAttemptTransition {
         if now.as_millis() > self.last_observed_at.as_millis() {
             self.last_observed_at = now;
         }
-        match retry_class {
-            RetryClass::UnknownOutcome => IdempotentAttemptDecision::FailUnknownOutcome,
-            RetryClass::Permanent => IdempotentAttemptDecision::FailPermanent,
-            RetryClass::Transient => {
-                if phase == CommitPhase::DuringCommit {
-                    // Transient commit-phase error is still only retryable if the backend
-                    // explicitly guaranteed rollback (e.g. PG 40001 on COMMIT); if attempts remain
-                    // we allow bounded retry, otherwise fail.
-                }
+        match (retry_class, phase) {
+            (RetryClass::UnknownOutcome, _) => IdempotentAttemptDecision::FailUnknownOutcome,
+            (RetryClass::Permanent, _) => IdempotentAttemptDecision::FailPermanent,
+            (RetryClass::Transient, CommitPhase::BeforeCommit | CommitPhase::DuringCommit) => {
                 if self.attempt < self.max_attempts {
                     self.attempt = self.attempt.saturating_add(1);
                     IdempotentAttemptDecision::Retry {
@@ -374,6 +372,57 @@ mod tests {
             IdempotentAttemptDecision::FailUnknownOutcome
         );
         assert_eq!(t.elapsed_ms(), 50);
+
+        // Permanent errors never retry in either phase.
+        let mut perm = IdempotentAttemptTransition::new(3, EpochMs::from_millis(100));
+        assert_eq!(
+            perm.on_failure(
+                RetryClass::Permanent,
+                CommitPhase::BeforeCommit,
+                EpochMs::from_millis(110),
+            ),
+            IdempotentAttemptDecision::FailPermanent
+        );
+        assert_eq!(
+            perm.on_failure(
+                RetryClass::Permanent,
+                CommitPhase::DuringCommit,
+                EpochMs::from_millis(120),
+            ),
+            IdempotentAttemptDecision::FailPermanent
+        );
+        assert_eq!(perm.attempt(), 1);
+
+        // Transient DuringCommit (backend-confirmed rollback, e.g. PG 40001) retries up to cap.
+        let mut commit_transient = IdempotentAttemptTransition::new(2, EpochMs::from_millis(200));
+        assert_eq!(
+            commit_transient.on_failure(
+                RetryClass::Transient,
+                CommitPhase::DuringCommit,
+                EpochMs::from_millis(225),
+            ),
+            IdempotentAttemptDecision::Retry { next_attempt: 2 }
+        );
+        assert_eq!(
+            commit_transient.on_failure(
+                RetryClass::Transient,
+                CommitPhase::DuringCommit,
+                EpochMs::from_millis(250),
+            ),
+            IdempotentAttemptDecision::FailPermanent
+        );
+
+        // UnknownOutcome before commit also fails closed without retry.
+        let mut unk = IdempotentAttemptTransition::new(3, EpochMs::from_millis(300));
+        assert_eq!(
+            unk.on_failure(
+                RetryClass::UnknownOutcome,
+                CommitPhase::BeforeCommit,
+                EpochMs::from_millis(310),
+            ),
+            IdempotentAttemptDecision::FailUnknownOutcome
+        );
+        assert_eq!(unk.attempt(), 1);
 
         // Saturating expiration never overflows on extreme timestamps/durations.
         let max_exp = compute_receipt_expires_at(EpochMs::from_millis(i64::MAX - 5), Duration::MAX);

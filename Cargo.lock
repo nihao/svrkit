@@ -1981,7 +1981,6 @@ dependencies = [
  "svrkit-web",
  "tokio",
  "tracing",
- "uuid",
 ]
 
 [[package]]

@@ -21,7 +21,6 @@ svrkit-db = { workspace = true, features = ["sqlite"] }
 svrkit-web.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]
 svrkit-testing.workspace = true

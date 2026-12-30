@@ -61,6 +61,8 @@ pub enum PgError {
     InvalidIdentifier(#[from] PgIdentifierError),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("invalid idempotency scope: {0}")]
+    InvalidIdempotencyScope(#[from] IdempotencyPrincipalError),
     #[error("invalid outbox input: {0}")]
     OutboxValidation(#[from] OutboxValidationError),
     #[error("invalid PostgreSQL outbox job UUID `{raw}`: {source}")]
@@ -85,12 +87,6 @@ pub enum PgError {
     UnknownCommitOutcome(#[source] UnknownOutcomeError),
     #[error("PostgreSQL database error: {0}")]
     Database(#[from] sqlx::Error),
-}
-
-impl From<IdempotencyPrincipalError> for PgError {
-    fn from(err: IdempotencyPrincipalError) -> Self {
-        Self::InvalidConfig(err.to_string())
-    }
 }
 
 impl PgError {
@@ -176,6 +172,7 @@ impl SafeDiagnosticError for PgError {
             Self::InvalidConfig(_)
             | Self::InvalidIdentifier(_)
             | Self::InvalidInput(_)
+            | Self::InvalidIdempotencyScope(_)
             | Self::OutboxValidation(_)
             | Self::InvalidOutboxJobId { .. }
             | Self::AuditTampered(_)
@@ -199,6 +196,7 @@ impl From<PgError> for ApplicationError {
             PgError::InvalidInput(detail) => {
                 Self::bad_request("INVALID_DB_INPUT", "Invalid database input").with_detail(detail)
             }
+            PgError::InvalidIdempotencyScope(err) => Self::from(err),
             PgError::OutboxValidation(err) => {
                 Self::bad_request("INVALID_OUTBOX_INPUT", "Invalid outbox job input")
                     .with_detail(err.to_string())
@@ -346,5 +344,26 @@ mod tests {
                 .retry_class(CommitPhase::DuringCommit)
                 .may_retry_safely()
         );
+    }
+
+    #[test]
+    fn query_canceled_57014_escalates_during_commit_and_principal_error_preserves_bad_request() {
+        let canceled = sqlx::Error::Database(Box::new(MockPgDbError { code: "57014" }));
+        assert_eq!(
+            classify_pg_error(&canceled, CommitPhase::BeforeCommit),
+            RetryClass::Transient
+        );
+        assert_eq!(
+            classify_pg_error(&canceled, CommitPhase::DuringCommit),
+            RetryClass::UnknownOutcome
+        );
+        let commit_canceled = PgError::from_commit_error(canceled);
+        assert!(matches!(commit_canceled, PgError::UnknownCommitOutcome(_)));
+
+        let scope_pg = PgError::from(IdempotencyPrincipalError::InvalidSystemScope);
+        let scope_app = ApplicationError::from(scope_pg);
+        assert_eq!(scope_app.kind(), svrkit_core::ErrorKind::BadRequest);
+        assert_eq!(scope_app.code(), "INVALID_IDEMPOTENCY_SCOPE");
+        assert!(!scope_app.is_internal());
     }
 }

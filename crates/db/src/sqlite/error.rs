@@ -33,7 +33,7 @@ pub fn classify_sqlite_error(err: &sqlx::Error, phase: CommitPhase) -> RetryClas
             CommitPhase::BeforeCommit => RetryClass::Transient,
             CommitPhase::DuringCommit => RetryClass::UnknownOutcome,
         },
-        sqlx::Error::Protocol(_) => match phase {
+        sqlx::Error::Protocol(_) | sqlx::Error::WorkerCrashed => match phase {
             CommitPhase::BeforeCommit => RetryClass::Permanent,
             CommitPhase::DuringCommit => RetryClass::UnknownOutcome,
         },
@@ -49,6 +49,8 @@ pub enum SqliteError {
     InvalidConfig(String),
     #[error("invalid SQLite URI: {0}")]
     InvalidUri(#[from] SqliteUriError),
+    #[error("invalid idempotency scope: {0}")]
+    InvalidIdempotencyScope(#[from] IdempotencyPrincipalError),
     #[error("invalid outbox input: {0}")]
     OutboxValidation(#[from] OutboxValidationError),
     #[error("SQLite WAL journal mode unavailable (got `{actual}`)")]
@@ -63,12 +65,6 @@ pub enum SqliteError {
     UnknownCommitOutcome(#[source] UnknownOutcomeError),
     #[error("SQLite database error: {0}")]
     Database(#[from] sqlx::Error),
-}
-
-impl From<IdempotencyPrincipalError> for SqliteError {
-    fn from(err: IdempotencyPrincipalError) -> Self {
-        Self::InvalidConfig(err.to_string())
-    }
 }
 
 impl SqliteError {
@@ -159,6 +155,7 @@ impl SafeDiagnosticError for SqliteError {
             Self::Database(err) => classify_sqlite_error(err, phase),
             Self::InvalidConfig(_)
             | Self::InvalidUri(_)
+            | Self::InvalidIdempotencyScope(_)
             | Self::OutboxValidation(_)
             | Self::WalModeUnavailable { .. }
             | Self::MigrationVerification(_)
@@ -171,6 +168,7 @@ impl From<SqliteError> for ApplicationError {
     fn from(err: SqliteError) -> Self {
         match err {
             SqliteError::DataIntegrity(fact) => Self::corrupt_fact(fact),
+            SqliteError::InvalidIdempotencyScope(err) => Self::from(err),
             SqliteError::OutboxValidation(err) => {
                 Self::bad_request("INVALID_OUTBOX_INPUT", "Invalid outbox job input")
                     .with_detail(err.to_string())
@@ -305,5 +303,33 @@ mod tests {
                 .retry_class(CommitPhase::DuringCommit)
                 .may_retry_safely()
         );
+    }
+
+    #[test]
+    fn worker_crashed_escalates_during_commit_and_principal_error_preserves_bad_request() {
+        let crashed = sqlx::Error::WorkerCrashed;
+        assert_eq!(
+            classify_sqlite_error(&crashed, CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
+        assert_eq!(
+            classify_sqlite_error(&crashed, CommitPhase::DuringCommit),
+            RetryClass::UnknownOutcome
+        );
+        let commit_crashed = SqliteError::from_commit_error(crashed);
+        assert!(matches!(
+            commit_crashed,
+            SqliteError::UnknownCommitOutcome(_)
+        ));
+        assert_eq!(
+            commit_crashed.retry_class(CommitPhase::DuringCommit),
+            RetryClass::UnknownOutcome
+        );
+
+        let scope_sqlite = SqliteError::from(IdempotencyPrincipalError::InvalidSystemScope);
+        let scope_app = ApplicationError::from(scope_sqlite);
+        assert_eq!(scope_app.kind(), svrkit_core::ErrorKind::BadRequest);
+        assert_eq!(scope_app.code(), "INVALID_IDEMPOTENCY_SCOPE");
+        assert!(!scope_app.is_internal());
     }
 }

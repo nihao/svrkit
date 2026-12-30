@@ -170,6 +170,20 @@ impl SqlitePoolHandle {
                     Ok(())
                 })
             })
+            .after_release(|conn, _meta| {
+                // `sqlx-sqlite`'s `begin_with("BEGIN IMMEDIATE")` has an extra `.await`
+                // (`lock_handle`) after incrementing `transaction_depth` and before constructing
+                // `sqlx::Transaction`. If that future is cancelled in that window, the connection
+                // returns to the pool with `transaction_depth > 0`. Roll it back through
+                // `SqliteTransactionManager::rollback` so `transaction_depth` resets to 0.
+                Box::pin(async move {
+                    use sqlx::TransactionManager as _;
+                    while sqlx::sqlite::SqliteTransactionManager::get_transaction_depth(conn) > 0 {
+                        sqlx::sqlite::SqliteTransactionManager::rollback(conn).await?;
+                    }
+                    Ok(true)
+                })
+            })
             .connect_with(resolved.writer)
             .await
             .map_err(map_wal_open_error)?;
@@ -197,6 +211,16 @@ impl SqlitePoolHandle {
                         ));
                     }
                     Ok(())
+                })
+            })
+            .after_release(|conn, _meta| {
+                // Mirror writer pool guard for cancelled `begin_with("BEGIN DEFERRED")` futures.
+                Box::pin(async move {
+                    use sqlx::TransactionManager as _;
+                    while sqlx::sqlite::SqliteTransactionManager::get_transaction_depth(conn) > 0 {
+                        sqlx::sqlite::SqliteTransactionManager::rollback(conn).await?;
+                    }
+                    Ok(true)
                 })
             })
             .connect_with(resolved.reader)

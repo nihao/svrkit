@@ -14,7 +14,7 @@ use svrkit_core::{
 };
 use svrkit_db::pg::{
     AuditChainTamperError, AuditEntryDraft, IdempotentTxRequest, PgAuditTxExt as _, PgPoolConfig,
-    PgPoolHandle, PgSchema, PgTimestamptz, apply_migrations, audit_migration,
+    PgPoolHandle, PgSchema, PgTimestamptz, PgTxEnv as _, apply_migrations, audit_migration,
     idempotency_migration, idempotent_write_tx, purge_expired_idempotency_receipts,
     verify_audit_chain,
 };
@@ -240,6 +240,151 @@ async fn audit_hash_chain_and_tamper_detection_on_real_postgres()
             verify_audit_chain(&loaded),
             Err(AuditChainTamperError::EntryHashMismatch { seq: 1, .. })
         ));
+        Ok(())
+    }
+    .await;
+
+    let drop_schema = format!("DROP SCHEMA IF EXISTS {} CASCADE", schema.quoted());
+    let _ = pool.pool().execute(drop_schema.as_str()).await;
+    pool.close().await;
+    test_result
+}
+
+#[tokio::test]
+#[ignore = "requires SVRKIT_TEST_PG_URL pointing to a disposable PostgreSQL database"]
+async fn repeatable_read_and_serializable_concurrent_key_collision_resolves_without_500()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    let url = std::env::var("SVRKIT_TEST_PG_URL")?;
+    let suffix = uuid::Uuid::now_v7().simple().to_string();
+    let schema_name = format!("svrkit_pg_iso_{}", suffix.get(..10).unwrap_or("test"));
+    let schema = PgSchema::parse(&schema_name)?;
+    let clock = EpochClock::fixed(EpochMs::from_millis(1_760_000_000_000));
+
+    let mut cfg = PgPoolConfig::hardened(4, schema.clone());
+    cfg.clock = clock.clone();
+    let pool = PgPoolHandle::connect(&url, cfg).await?;
+
+    let create_schema = format!("CREATE SCHEMA {}", schema.quoted());
+    pool.pool().execute(create_schema.as_str()).await?;
+
+    let test_result: Result<(), Box<dyn std::error::Error>> = async {
+        let items_table = schema.qualify_table("collision_items")?;
+        let migs = vec![
+            idempotency_migration(&schema, 1)?,
+            svrkit_core::NamespacedMigration::new(
+                2,
+                "collision_items",
+                format!(
+                    "CREATE TABLE {items_table} (id SERIAL PRIMARY KEY, tag TEXT NOT NULL);"
+                ),
+            ),
+        ];
+        apply_migrations(&pool, &schema, &migs).await?;
+
+        let principal = PrincipalId::parse("user-concurrent")?;
+        for (idx, isolation) in [
+            svrkit_db::pg::PgTxIsolation::RepeatableRead,
+            svrkit_db::pg::PgTxIsolation::Serializable,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key =
+                IdempotencyPolicy::REQUIRED_160_SAFE.parse_key(&format!("idem-collision-{idx}"))?;
+            let barrier = Arc::new(Barrier::new(2));
+            let cmd = DemoCmd { amount: 777 };
+            let mut tx_cfg = IdempotentTxConfig::default();
+            tx_cfg.max_attempts = 1;
+
+            let p1 = pool.clone();
+            let s1 = schema.clone();
+            let pr1 = principal.clone();
+            let k1 = key.clone();
+            let b1 = Arc::clone(&barrier);
+            let tbl1 = items_table.clone();
+            let h1 = tokio::spawn(async move {
+                let req = IdempotentTxRequest::new(
+                    &s1,
+                    IdempotencyPrincipal::Authenticated(&pr1),
+                    "collision.create",
+                    &cmd,
+                )
+                .with_idempotency_key(Some(&k1))
+                .with_isolation(isolation)
+                .with_config(tx_cfg);
+                idempotent_write_tx(&p1, &req, async move |tx| {
+                    // Both transactions pass initial load_active_receipt before either inserts.
+                    b1.wait().await;
+                    let sql = format!("INSERT INTO {tbl1} (tag) VALUES ('t1-{idx}')");
+                    sqlx::query(&sql)
+                        .execute(tx.conn())
+                        .await
+                        .map_err(svrkit_db::pg::PgError::Database)?;
+                    Ok::<_, svrkit_db::pg::PgError>(IdempotencyReceipt::with_code(
+                        201,
+                        DemoRes {
+                            ok: true,
+                            attempt: 1,
+                        },
+                    ))
+                })
+                .await
+            });
+
+            let p2 = pool.clone();
+            let s2 = schema.clone();
+            let pr2 = principal.clone();
+            let k2 = key.clone();
+            let b2 = Arc::clone(&barrier);
+            let tbl2 = items_table.clone();
+            let h2 = tokio::spawn(async move {
+                let cmd2 = DemoCmd { amount: 777 };
+                let req = IdempotentTxRequest::new(
+                    &s2,
+                    IdempotencyPrincipal::Authenticated(&pr2),
+                    "collision.create",
+                    &cmd2,
+                )
+                .with_idempotency_key(Some(&k2))
+                .with_isolation(isolation)
+                .with_config(tx_cfg);
+                idempotent_write_tx(&p2, &req, async move |tx| {
+                    b2.wait().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let sql = format!("INSERT INTO {tbl2} (tag) VALUES ('t2-{idx}')");
+                    sqlx::query(&sql)
+                        .execute(tx.conn())
+                        .await
+                        .map_err(svrkit_db::pg::PgError::Database)?;
+                    Ok::<_, svrkit_db::pg::PgError>(IdempotencyReceipt::with_code(
+                        201,
+                        DemoRes {
+                            ok: true,
+                            attempt: 2,
+                        },
+                    ))
+                })
+                .await
+            });
+
+            let r1 = h1.await??;
+            let r2 = h2.await??;
+            assert!(
+                (r1.is_executed() && r2.is_replayed()) || (r1.is_replayed() && r2.is_executed()),
+                "expected one Executed and one Replayed under {isolation:?}, got r1={r1:?}, r2={r2:?}"
+            );
+            assert_eq!(r1.receipt(), r2.receipt());
+        }
+
+        // Exactly 2 business rows committed (1 per isolation test; losing tx rolled back!).
+        let count_sql = format!("SELECT COUNT(*) FROM {items_table}");
+        let count: i64 = sqlx::query_scalar(&count_sql)
+            .fetch_one(pool.pool())
+            .await?;
+        assert_eq!(count, 2);
         Ok(())
     }
     .await;
