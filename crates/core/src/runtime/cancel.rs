@@ -1,5 +1,5 @@
 //! Cooperative cancellation primitives with a cheap atomic synchronous fast path
-//! and optional async wakeup support under the `tokio` feature.
+//! and optional async wakeup support under the `rt` feature.
 //!
 //! Cancellation in `svrkit_core::runtime` is **cooperative**: invoking [`CancellationToken::cancel`]
 //! (directly or via [`CancelOnDrop`]) flips an atomic flag and wakes async waiters,
@@ -24,7 +24,7 @@ struct CancelState {
 /// Cheaply cloneable cooperative cancellation token shared across tasks and threads.
 ///
 /// Checking [`CancellationToken::is_cancelled`] or [`CancellationToken::checkpoint`] is a single
-/// atomic load with zero Tokio dependency. When the `tokio` feature is enabled,
+/// atomic load with zero Tokio dependency. When the `rt` feature is enabled,
 /// [`CancellationToken::cancelled`] provides a lost-wakeup-free async waiter backed by
 /// `tokio_util::sync::CancellationToken`.
 ///

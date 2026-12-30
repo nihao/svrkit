@@ -1,11 +1,10 @@
-//! Process environment variable parsing and zero-mutation read-only `.env` loading helpers.
+//! Process environment lookup and zero-mutation read-only `.env` file loading helpers.
 
 #[cfg(feature = "dotenv")]
 use std::collections::HashMap;
 #[cfg(feature = "dotenv")]
 use std::path::Path;
 
-use crate::config::env_policy::{self, EnvError};
 #[cfg(feature = "toml")]
 use crate::config::template::ConfigTemplateError;
 
@@ -29,61 +28,6 @@ pub(crate) fn merged_env_lookup(
         return Ok(Some(os_val));
     }
     Ok(dotenv.and_then(|map| map.get(name).cloned()))
-}
-
-/// Parses an optional environment variable, trimming surrounding whitespace.
-///
-/// Missing or whitespace-only values return `Ok(None)`.
-pub fn parse_optional_env(
-    name: &'static str,
-    raw: Result<String, std::env::VarError>,
-) -> Result<Option<String>, EnvError> {
-    match raw {
-        Ok(value) => Ok(env_policy::parse_optional_trimmed(Some(value))),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(EnvError::InvalidUnicode { name }),
-    }
-}
-
-/// Parses a required non-blank environment variable.
-pub fn parse_required_env(
-    name: &'static str,
-    raw: Result<String, std::env::VarError>,
-) -> Result<String, EnvError> {
-    match parse_optional_env(name, raw)? {
-        Some(value) => Ok(value),
-        None => Err(EnvError::Required { name }),
-    }
-}
-
-/// Parses an optional unsigned 64-bit integer environment variable with a default.
-pub fn parse_optional_u64(
-    name: &'static str,
-    default: u64,
-    raw: Result<String, std::env::VarError>,
-) -> Result<u64, EnvError> {
-    let val = parse_optional_env(name, raw)?;
-    env_policy::parse_u64_option(name, default, val)
-}
-
-/// Parses an optional strictly positive `u32` environment variable (`>= 1`).
-pub fn parse_positive_u32(
-    name: &'static str,
-    default: u32,
-    raw: Result<String, std::env::VarError>,
-) -> Result<u32, EnvError> {
-    let val = parse_optional_env(name, raw)?;
-    env_policy::parse_positive_u32_option(name, default, val)
-}
-
-/// Parses an optional boolean environment variable (`1|true|yes|on` vs `0|false|no|off`).
-pub fn parse_bool_env(
-    name: &'static str,
-    default: bool,
-    raw: Result<String, std::env::VarError>,
-) -> Result<bool, EnvError> {
-    let val = parse_optional_env(name, raw)?;
-    env_policy::parse_bool_option(name, default, val)
 }
 
 /// Errors returned when reading an optional `.env` file fails due to I/O or syntax errors.

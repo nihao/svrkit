@@ -1,6 +1,5 @@
-//! Testable UNIX epoch clock ([`EpochClock`]), monotonic nanosecond clocks ([`MonotonicClock`],
-//! [`SystemMonotonicClock`], [`ManualMonotonicClock`]), and OS-backed UUIDv7 generator
-//! ([`OsIdGenerator`]).
+//! Testable UNIX epoch clock ([`EpochClock`]) and monotonic nanosecond clocks
+//! ([`MonotonicClock`], [`SystemMonotonicClock`], [`ManualMonotonicClock`]).
 
 use std::fmt;
 use std::sync::Arc;
@@ -274,50 +273,6 @@ impl Clock for EpochClock {
     }
 }
 
-/// Cryptographically secure OS-RNG [`crate::IdGenerator`] backed by `ring::rand::SystemRandom`.
-#[cfg(feature = "rt")]
-#[derive(Debug, Clone)]
-pub struct OsIdGenerator {
-    rng: ring::rand::SystemRandom,
-}
-
-#[cfg(feature = "rt")]
-impl Default for OsIdGenerator {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[cfg(feature = "rt")]
-impl OsIdGenerator {
-    /// Creates a new OS-entropy UUIDv7 identifier generator.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            rng: ring::rand::SystemRandom::new(),
-        }
-    }
-}
-
-#[cfg(feature = "rt")]
-impl crate::IdGenerator for OsIdGenerator {
-    fn next_random_bytes(&self, out: &mut [u8; 10]) {
-        use ring::rand::SecureRandom as _;
-
-        if self.rng.fill(out).is_err() {
-            // Fallback only if OS entropy unexpectedly fails: mix monotonic counter + pointer entropy.
-            static FALLBACK_SEQ: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(1);
-            let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
-            let digest = crate::crypto::sha256_slices(&[
-                &seq.to_be_bytes(),
-                &(std::ptr::from_ref(self) as usize).to_be_bytes(),
-            ]);
-            out.copy_from_slice(digest.get(..10).unwrap_or(&[0_u8; 10]));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,19 +324,5 @@ mod tests {
         assert!(clock.set(EpochMs::from_millis(1_700_000_002_000)));
         assert_eq!(cloned.now_secs(), EpochSecs::from_secs(1_700_000_002));
         assert!(format!("{clock:?}").contains("EpochClock::Fixed"));
-    }
-
-    #[cfg(feature = "rt")]
-    #[test]
-    fn os_id_generator_produces_unique_uuid_v7_values() {
-        use crate::IdGenerator as _;
-
-        let generator = OsIdGenerator::new();
-        let now = EpochMs::from_millis(1_700_000_000_000);
-        let a = generator.next_uuid_v7(now);
-        let b = generator.next_uuid_v7(now);
-        assert_eq!(a.get_version_num(), 7);
-        assert_eq!(b.get_version_num(), 7);
-        assert_ne!(a, b);
     }
 }

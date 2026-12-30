@@ -359,6 +359,45 @@ impl From<EpochMs> for EpochMicros {
     }
 }
 
+/// Converts a proleptic Gregorian UTC civil date `(year, month, day)` into whole days relative
+/// to the UNIX epoch (`1970-01-01` = `0`) using Howard Hinnant's `days_from_civil` algorithm.
+///
+/// The caller is responsible for passing a valid calendar date (`month` in `1..=12` and `day`
+/// within the valid range for `(year, month)`).
+#[must_use]
+pub const fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 {
+        (year as i64) - 1
+    } else {
+        year as i64
+    };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = month as i64;
+    let d = day as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Converts whole days relative to the UNIX epoch (`1970-01-01` = `0`) into a proleptic
+/// Gregorian UTC civil date `(year, month, day)` using Howard Hinnant's `civil_from_days`
+/// algorithm.
+#[must_use]
+pub const fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days.saturating_add(719_468);
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    (year as i32, month as u32, day as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,5 +458,43 @@ mod tests {
             fixed.now_micros(),
             EpochMicros::from_micros(1_700_000_001_500_000)
         );
+    }
+
+    #[test]
+    fn civil_calendar_conversions_handle_epoch_leap_years_and_bounds() {
+        let cases: &[(i32, u32, u32, i64)] = &[
+            (-1, 12, 31, -719_529),
+            (0, 1, 1, -719_528),
+            (1900, 2, 28, -25_509),
+            (1900, 3, 1, -25_508),
+            (1969, 12, 31, -1),
+            (1970, 1, 1, 0),
+            (1970, 1, 2, 1),
+            (2000, 1, 1, 10_957),
+            (2000, 2, 29, 11_016),
+            (2000, 3, 1, 11_017),
+            (2024, 2, 29, 19_782),
+            (2024, 3, 1, 19_783),
+            (9999, 12, 31, 2_932_896),
+        ];
+
+        for &(year, month, day, expected_days) in cases {
+            assert_eq!(
+                days_from_civil(year, month, day),
+                expected_days,
+                "days_from_civil({year}, {month}, {day})"
+            );
+            assert_eq!(
+                civil_from_days(expected_days),
+                (year, month, day),
+                "civil_from_days({expected_days})"
+            );
+        }
+
+        // Verify consecutive monotonicity across a full 400-year Gregorian cycle (146_097 days).
+        for d in 0..=146_097_i64 {
+            let (y, m, day) = civil_from_days(d);
+            assert_eq!(days_from_civil(y, m, day), d);
+        }
     }
 }

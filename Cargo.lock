@@ -2289,7 +2289,6 @@ dependencies = [
  "quick-xml",
  "serde",
  "serde_json",
- "sha2",
  "svrkit-core",
  "svrkit-http-client",
  "thiserror 2.0.24",

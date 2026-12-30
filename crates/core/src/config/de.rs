@@ -12,6 +12,7 @@ use serde::de::{
     Visitor,
 };
 
+use crate::config::env_policy::parse_bool_literal;
 use crate::config::template::{ConfigTemplateError, try_expand_env_template};
 
 /// Deserialization error emitted when projecting an interpolated TOML AST into a typed struct.
@@ -116,24 +117,9 @@ fn contains_placeholder(s: &str) -> bool {
 }
 
 fn parse_interpolated_bool(raw: &str) -> Result<bool, ConfigDeError> {
-    let trimmed = raw.trim();
-    if trimmed == "1"
-        || trimmed.eq_ignore_ascii_case("true")
-        || trimmed.eq_ignore_ascii_case("yes")
-        || trimmed.eq_ignore_ascii_case("on")
-    {
-        Ok(true)
-    } else if trimmed == "0"
-        || trimmed.eq_ignore_ascii_case("false")
-        || trimmed.eq_ignore_ascii_case("no")
-        || trimmed.eq_ignore_ascii_case("off")
-    {
-        Ok(false)
-    } else {
-        Err(de::Error::custom(
-            "expected boolean (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`)",
-        ))
-    }
+    parse_bool_literal(raw).ok_or_else(|| {
+        de::Error::custom("expected boolean (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`)")
+    })
 }
 
 macro_rules! impl_deserialize_int {

@@ -26,12 +26,10 @@ pub enum PasswordServiceError {
 }
 
 impl SafeDiagnosticError for PasswordServiceError {
-    fn retry_class(&self, _phase: CommitPhase) -> RetryClass {
+    fn retry_class(&self, phase: CommitPhase) -> RetryClass {
         match self {
-            Self::Blocking(BlockingError::PoolBusy | BlockingError::AcquireTimeout { .. }) => {
-                RetryClass::Transient
-            }
-            Self::Password(_) | Self::Blocking(_) => RetryClass::Permanent,
+            Self::Blocking(err) => err.retry_class(phase),
+            Self::Password(_) => RetryClass::Permanent,
         }
     }
 }
@@ -47,7 +45,7 @@ impl From<PasswordServiceError> for ApplicationError {
                 "Password verification capacity temporarily exhausted",
             )
             .with_diagnostic_source(other),
-            other @ PasswordServiceError::Blocking(_) => Self::internal_with_diagnostic(other),
+            PasswordServiceError::Blocking(err) => Self::from(err),
         }
     }
 }

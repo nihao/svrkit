@@ -2,6 +2,7 @@
 //! FIPS 180-4 SHA-256 (`sha2`), RFC 2104 HMAC-SHA256 (`hmac`), constant-time equality (`subtle`),
 //! lowercase hex, and strict RFC 4648 Base64 (`base64`, unpadded URL-safe and standard padded).
 
+use std::fmt;
 use std::io;
 
 use base64::Engine as _;
@@ -12,24 +13,55 @@ use subtle::ConstantTimeEq as _;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Zero-allocation `std::io::Write` sink feeding serialized bytes directly into SHA-256.
-pub(crate) struct Sha256Writer(Sha256);
+/// Streaming FIPS 180-4 SHA-256 incremental hasher implementing [`std::io::Write`] without
+/// exposing third-party digest crate types in the public API.
+#[derive(Clone)]
+pub struct Sha256Hasher {
+    inner: Sha256,
+}
 
-impl Sha256Writer {
-    #[must_use]
-    pub(crate) fn new() -> Self {
-        Self(Sha256::new())
-    }
-
-    #[must_use]
-    pub(crate) fn finalize_bytes(self) -> [u8; 32] {
-        self.0.finalize().into()
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-impl io::Write for Sha256Writer {
+impl fmt::Debug for Sha256Hasher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sha256Hasher").finish_non_exhaustive()
+    }
+}
+
+impl Sha256Hasher {
+    /// Creates a new SHA-256 incremental hasher.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Sha256::new(),
+        }
+    }
+
+    /// Feeds `bytes` into the running SHA-256 state.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.inner.update(bytes);
+    }
+
+    /// Consumes the hasher and returns the raw 32-byte SHA-256 digest.
+    #[must_use]
+    pub fn finalize(self) -> [u8; 32] {
+        self.inner.finalize().into()
+    }
+
+    /// Consumes the hasher and returns the 64-character lowercase hexadecimal SHA-256 digest.
+    #[must_use]
+    pub fn finalize_hex(self) -> String {
+        hex_lower(&self.finalize())
+    }
+}
+
+impl io::Write for Sha256Hasher {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.update(buf);
+        self.update(buf);
         Ok(buf.len())
     }
 
@@ -76,11 +108,11 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 /// concatenation.
 #[must_use]
 pub fn sha256_slices(parts: &[&[u8]]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Hasher::new();
     for part in parts {
         hasher.update(part);
     }
-    hasher.finalize().into()
+    hasher.finalize()
 }
 
 /// Pure-Rust, 100% safe RFC 2104 HMAC-SHA256 implementation.
@@ -157,6 +189,26 @@ mod tests {
             sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn sha256_hasher_streams_incrementally_and_implements_io_write() {
+        use std::io::Write as _;
+
+        let mut hasher = Sha256Hasher::default();
+        hasher.update(b"ab");
+        let cloned = hasher.clone();
+        hasher.update(b"c");
+        assert_eq!(hasher.finalize(), sha256(b"abc"));
+
+        let mut writer = cloned;
+        writer.write_all(b"c").expect("write");
+        writer.flush().expect("flush");
+        assert_eq!(
+            writer.finalize_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(format!("{:?}", Sha256Hasher::new()).contains("Sha256Hasher"));
     }
 
     #[test]

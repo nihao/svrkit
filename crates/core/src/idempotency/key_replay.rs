@@ -7,7 +7,6 @@ use core::ops::Deref;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 
-use crate::canonical_json::{canonical_serialize_sha256, canonical_serialize_sha256_bytes};
 use crate::crypto::constant_time_eq;
 use crate::error::{ApplicationError, DataIntegrityError};
 
@@ -480,20 +479,6 @@ pub struct StoredIdempotencyRecord<'a> {
     pub payload_json: &'a str,
 }
 
-/// Computes a deterministic 64-character lowercase SHA-256 hex digest over the canonical JSON
-/// serialization of `payload` (recursively lexicographically sorted object keys).
-pub fn compute_payload_sha256<P: Serialize>(payload: &P) -> Result<String, serde_json::Error> {
-    canonical_serialize_sha256(payload)
-}
-
-/// Computes a deterministic 32-byte raw SHA-256 digest over the canonical JSON serialization of
-/// `payload` (recursively lexicographically sorted object keys).
-pub fn compute_payload_sha256_bytes<P: Serialize>(
-    payload: &P,
-) -> Result<[u8; 32], serde_json::Error> {
-    canonical_serialize_sha256_bytes(payload)
-}
-
 /// Evaluates an optional stored idempotency record against the incoming `(operation, request_digest)`.
 ///
 /// - Missing record -> `Ok(None)`.
@@ -507,7 +492,7 @@ pub fn compute_payload_sha256_bytes<P: Serialize>(
 /// ```
 /// use serde::{Deserialize, Serialize};
 /// use svrkit_core::{
-///     IdempotentExecution, StoredIdempotencyRecord, compute_payload_sha256,
+///     IdempotentExecution, StoredIdempotencyRecord, canonical_serialize_sha256,
 ///     evaluate_idempotency_replay,
 /// };
 ///
@@ -516,7 +501,7 @@ pub fn compute_payload_sha256_bytes<P: Serialize>(
 /// #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 /// struct Receipt { id: String }
 ///
-/// let digest = compute_payload_sha256(&Cmd { qty: 2 }).expect("hash");
+/// let digest = canonical_serialize_sha256(&Cmd { qty: 2 }).expect("hash");
 /// let record = StoredIdempotencyRecord {
 ///     operation: "create_order",
 ///     request_digest: &digest,

@@ -16,7 +16,6 @@ local-fs = [
     "dep:bytes",
     "dep:futures-core",
     "dep:serde_json",
-    "dep:sha2",
     "dep:tokio",
     "svrkit-core/rt",
 ]
@@ -24,7 +23,6 @@ s3 = [
     "dep:bytes",
     "dep:futures-core",
     "dep:quick-xml",
-    "dep:sha2",
     "dep:svrkit-http-client",
     "dep:tokio",
     "svrkit-core/rt",
@@ -41,7 +39,6 @@ bytes = { workspace = true, optional = true }
 futures-core = { workspace = true, optional = true }
 quick-xml = { workspace = true, default-features = false, optional = true }
 serde_json = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
 svrkit-http-client = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 

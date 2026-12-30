@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_core::Stream;
-use sha2::{Digest as _, Sha256};
+use svrkit_core::crypto::Sha256Hasher;
 #[cfg(feature = "s3")]
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
@@ -321,7 +321,7 @@ impl ObjectByteStream {
         mut self,
         expected_sha256: Option<Sha256Digest>,
     ) -> Result<ObjectData, StorageError> {
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         let cap = usize::try_from(self.meta.size).unwrap_or(0).min(64 * 1024);
         let mut buf = Vec::with_capacity(cap);
 
@@ -330,7 +330,7 @@ impl ObjectByteStream {
             buf.extend_from_slice(&chunk);
         }
 
-        let digest_bytes: [u8; 32] = hasher.finalize().into();
+        let digest_bytes = hasher.finalize();
         let actual_sha256 = Sha256Digest::from_bytes(digest_bytes);
         if let Some(expected) = expected_sha256
             && actual_sha256 != expected

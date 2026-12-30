@@ -497,7 +497,7 @@ fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     {
         return None;
     }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let year: i32 = s.get(0..4)?.parse().ok()?;
     let month: u32 = s.get(5..7)?.parse().ok()?;
     let day: u32 = s.get(8..10)?.parse().ok()?;
     let hour: i64 = s.get(11..13)?.parse().ok()?;
@@ -547,7 +547,7 @@ fn parse_rfc3339_ms(s: &str) -> Option<i64> {
         return None;
     };
 
-    let days = days_from_civil(year, month, day);
+    let days = svrkit_core::time::days_from_civil(year, month, day);
     let secs = days
         .checked_mul(86_400)?
         .checked_add(hour * 3600 + minute * 60 + second)?
@@ -556,12 +556,12 @@ fn parse_rfc3339_ms(s: &str) -> Option<i64> {
 }
 
 #[cfg(feature = "s3")]
-const fn is_leap_year(year: i64) -> bool {
+const fn is_leap_year(year: i32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
 }
 
 #[cfg(feature = "s3")]
-const fn days_in_month(year: i64, month: u32) -> u32 {
+const fn days_in_month(year: i32, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -569,19 +569,6 @@ const fn days_in_month(year: i64, month: u32) -> u32 {
         2 => 28,
         _ => 0,
     }
-}
-
-/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
-#[cfg(feature = "s3")]
-const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m = month as i64;
-    let d = day as i64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 #[cfg(test)]

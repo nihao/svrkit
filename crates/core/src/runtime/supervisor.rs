@@ -1,17 +1,52 @@
 //! Background task supervisor with tiered task classes (`spawn_critical`, `spawn_one_shot`,
 //! `spawn_periodic`), early-exit notification, and abort-on-drop semantics.
 
+use std::any::Any;
+use std::error::Error;
+use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::{DiagnosticRedactor, SafeDiagnostic};
+use crate::{ApplicationError, DataIntegrityError, DiagnosticRedactor, SafeDiagnostic};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::runtime::lifecycle::{Lifecycle, ShutdownSignal};
 use crate::runtime::timer::{MAX_TIMER_DURATION, checked_deadline, clamp_timer_duration};
+
+type TaskErrorFormatter<E> = fn(&E, Option<DiagnosticRedactor>) -> String;
+
+fn format_any_task_error<E: 'static>(err: &E, redactor: Option<DiagnosticRedactor>) -> String {
+    let any: &dyn Any = err;
+    if let Some(boxed) = any.downcast_ref::<Box<dyn Error + Send + Sync + 'static>>() {
+        return SafeDiagnostic::new(boxed.as_ref(), redactor).to_string();
+    }
+    if let Some(boxed) = any.downcast_ref::<Box<dyn Error + 'static>>() {
+        return SafeDiagnostic::new(boxed.as_ref(), redactor).to_string();
+    }
+    if let Some(arc) = any.downcast_ref::<Arc<dyn Error + Send + Sync + 'static>>() {
+        return SafeDiagnostic::new(arc.as_ref(), redactor).to_string();
+    }
+    if let Some(app_err) = any.downcast_ref::<ApplicationError>() {
+        return SafeDiagnostic::new(app_err, redactor).to_string();
+    }
+    if let Some(fact) = any.downcast_ref::<DataIntegrityError>() {
+        return SafeDiagnostic::new(fact, redactor).to_string();
+    }
+    if let Some(io_err) = any.downcast_ref::<std::io::Error>() {
+        return SafeDiagnostic::new(io_err, redactor).to_string();
+    }
+    crate::error::DEFAULT_SAFE_DIAGNOSTIC_FALLBACK.to_owned()
+}
+
+fn format_typed_error_diagnostic<E: Error + 'static>(
+    err: &E,
+    redactor: Option<DiagnosticRedactor>,
+) -> String {
+    SafeDiagnostic::new(err, redactor).to_string()
+}
 
 /// Error returned when one or more supervised background tasks fail or panic.
 #[derive(Debug, thiserror::Error)]
@@ -142,15 +177,25 @@ impl PeriodicTask {
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<(), E>>,
+        E: 'static,
     {
-        self.run_from(Instant::now(), shutdown, job).await
+        self.run_from_with_diagnostic(
+            Instant::now(),
+            shutdown,
+            job,
+            format_any_task_error::<E>,
+            None,
+        )
+        .await
     }
 
-    async fn run_from<F, Fut, E>(
+    async fn run_from_with_diagnostic<F, Fut, E>(
         &self,
         started_at: Instant,
         shutdown: ShutdownSignal,
         mut job: F,
+        format_err: TaskErrorFormatter<E>,
+        redactor: Option<DiagnosticRedactor>,
     ) -> Result<(), E>
     where
         F: FnMut() -> Fut,
@@ -198,11 +243,20 @@ impl PeriodicTask {
                             tracing::debug!(task = %self.name, "periodic task error ignored during shutdown");
                             return Ok(());
                         }
+                        let diag = format_err(&err, redactor);
                         if self.stop_on_error {
-                            tracing::error!(task = %self.name, "periodic task tick failed; stopping");
+                            tracing::error!(
+                                task = %self.name,
+                                error = %diag,
+                                "periodic task tick failed; stopping"
+                            );
                             return Err(err);
                         }
-                        tracing::warn!(task = %self.name, "periodic task tick failed; continuing");
+                        tracing::warn!(
+                            task = %self.name,
+                            error = %diag,
+                            "periodic task tick failed; continuing"
+                        );
                     }
                 }
             }
@@ -236,13 +290,23 @@ fn deterministic_jitter(name: &str, max_jitter: Duration, seed: u64) -> Duration
 
 /// Supervises background tasks using a [`JoinSet`] bound to a shared [`Lifecycle`] from birth,
 /// with early-exit notification, failure aggregation, and automatic abort-on-drop semantics.
-#[derive(Debug)]
 pub struct TaskSupervisor<E: 'static = String> {
     tasks: JoinSet<Result<(), E>>,
     exited_tx: Arc<watch::Sender<bool>>,
     exited_rx: watch::Receiver<bool>,
     lifecycle: Arc<Lifecycle>,
     diagnostic_redactor: Option<DiagnosticRedactor>,
+    format_task_error: TaskErrorFormatter<E>,
+}
+
+impl<E: 'static> fmt::Debug for TaskSupervisor<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskSupervisor")
+            .field("tasks_len", &self.tasks.len())
+            .field("lifecycle", &self.lifecycle)
+            .field("diagnostic_redactor", &self.diagnostic_redactor)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<E: 'static> TaskSupervisor<E> {
@@ -257,10 +321,18 @@ impl<E: 'static> TaskSupervisor<E> {
             exited_rx,
             lifecycle,
             diagnostic_redactor: None,
+            format_task_error: format_any_task_error::<E>,
         }
     }
 
-    /// Attaches an optional [`DiagnosticRedactor`] for structured failure logging.
+    /// Attaches an optional [`DiagnosticRedactor`] for fail-closed structured failure logging
+    /// across [`Self::spawn_critical`], [`Self::spawn_one_shot_with_policy`],
+    /// [`Self::spawn_periodic`], and [`Self::join_all`].
+    ///
+    /// Automatically unwraps `Box<dyn Error + Send + Sync>`, `Box<dyn Error>`,
+    /// `Arc<dyn Error + Send + Sync>`, [`ApplicationError`], [`DataIntegrityError`], and
+    /// [`std::io::Error`]. For arbitrary custom `E: std::error::Error`, prefer
+    /// [`Self::with_typed_diagnostic_redactor`].
     #[must_use]
     pub const fn with_diagnostic_redactor(mut self, redactor: DiagnosticRedactor) -> Self {
         self.diagnostic_redactor = Some(redactor);
@@ -298,6 +370,17 @@ impl<E: 'static> TaskSupervisor<E> {
     /// Aborts all remaining supervised tasks immediately.
     pub fn abort_all(&mut self) {
         self.tasks.abort_all();
+    }
+}
+
+impl<E: Error + 'static> TaskSupervisor<E> {
+    /// Attaches a [`DiagnosticRedactor`] for any concrete `E: std::error::Error + 'static` so
+    /// [`SafeDiagnostic`] inspects `E` directly on all task failure log paths.
+    #[must_use]
+    pub const fn with_typed_diagnostic_redactor(mut self, redactor: DiagnosticRedactor) -> Self {
+        self.diagnostic_redactor = Some(redactor);
+        self.format_task_error = format_typed_error_diagnostic::<E>;
+        self
     }
 }
 
@@ -341,6 +424,8 @@ impl<E: Send + 'static> TaskSupervisor<E> {
         let name = name.into();
         let exited_tx = Arc::clone(&self.exited_tx);
         let lifecycle = self.lifecycle.clone();
+        let redactor = self.diagnostic_redactor;
+        let format_err = self.format_task_error;
         self.tasks.spawn(async move {
             let mut guard = TaskExitGuard {
                 name,
@@ -365,10 +450,11 @@ impl<E: Send + 'static> TaskSupervisor<E> {
                     );
                     guard.trigger_escalation();
                 }
-                Err(_) => {
+                Err(err) => {
+                    let diag = format_err(err, redactor);
                     tracing::error!(
                         task = %guard.name,
-                        error = crate::error::DEFAULT_SAFE_DIAGNOSTIC_FALLBACK,
+                        error = %diag,
                         "critical supervised task failed"
                     );
                     guard.trigger_escalation();
@@ -401,6 +487,8 @@ impl<E: Send + 'static> TaskSupervisor<E> {
         let name = name.into();
         let exited_tx = Arc::clone(&self.exited_tx);
         let lifecycle = self.lifecycle.clone();
+        let redactor = self.diagnostic_redactor;
+        let format_err = self.format_task_error;
         self.tasks.spawn(async move {
             let mut guard = TaskExitGuard {
                 name,
@@ -419,9 +507,10 @@ impl<E: Send + 'static> TaskSupervisor<E> {
                     Ok(())
                 }
                 Err(err) => {
+                    let diag = format_err(&err, redactor);
                     tracing::error!(
                         task = %guard.name,
-                        error = crate::error::DEFAULT_SAFE_DIAGNOSTIC_FALLBACK,
+                        error = %diag,
                         "one-shot supervised task failed"
                     );
                     guard.trigger_escalation();
@@ -448,6 +537,8 @@ impl<E: Send + 'static> TaskSupervisor<E> {
         let lifecycle = self.lifecycle.clone();
         let name = task.name().to_owned();
         let started_at = Instant::now();
+        let redactor = self.diagnostic_redactor;
+        let format_err = self.format_task_error;
         self.tasks.spawn(async move {
             let mut guard = TaskExitGuard {
                 name,
@@ -457,7 +548,9 @@ impl<E: Send + 'static> TaskSupervisor<E> {
                 lifecycle,
                 completed: false,
             };
-            let result = task.run_from(started_at, shutdown.clone(), job).await;
+            let result = task
+                .run_from_with_diagnostic(started_at, shutdown.clone(), job, format_err, redactor)
+                .await;
             guard.completed = true;
 
             match &result {
@@ -934,5 +1027,139 @@ mod tests {
         let err = supervisor.join_all().await.expect_err("multiple errors");
         assert_eq!(err.failure_count(), 2);
         assert!(matches!(err, TaskSupervisionError::Multiple(ref errs) if errs.len() == 2));
+    }
+
+    #[tokio::test]
+    async fn diagnostic_redactor_formats_task_failure_logs_for_all_spawn_classes() {
+        use std::sync::Mutex;
+
+        static CAPTURED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        #[derive(Debug, thiserror::Error)]
+        #[error("raw secret: {secret}")]
+        struct SecretWorkerError {
+            code: &'static str,
+            secret: &'static str,
+        }
+
+        fn redact_worker_err(err: &(dyn Error + 'static)) -> Option<String> {
+            let worker = err.downcast_ref::<SecretWorkerError>()?;
+            let redacted = format!("worker_code={}", worker.code);
+            CAPTURED.lock().expect("lock").push(redacted.clone());
+            Some(redacted)
+        }
+
+        let redactor = DiagnosticRedactor::new(redact_worker_err);
+
+        // Verify direct formatting across concrete Error, BoxError, ApplicationError, and String.
+        type BoxErr = Box<dyn Error + Send + Sync + 'static>;
+        let sample_boxed: BoxErr = Box::new(SecretWorkerError {
+            code: "E_DIRECT",
+            secret: "super-secret-direct",
+        });
+        let direct_diag = format_any_task_error(&sample_boxed, Some(redactor));
+        assert_eq!(direct_diag, "worker_code=E_DIRECT");
+        assert!(!direct_diag.contains("super-secret"));
+
+        let app_err = ApplicationError::internal("INTERNAL_ERROR", "Internal Server Error")
+            .with_source(SecretWorkerError {
+                code: "E_APP",
+                secret: "super-secret-app",
+            });
+        assert_eq!(
+            format_any_task_error(&app_err, Some(redactor)),
+            "worker_code=E_APP"
+        );
+        assert_eq!(
+            format_any_task_error(&"raw-secret-string".to_owned(), Some(redactor)),
+            crate::error::DEFAULT_SAFE_DIAGNOSTIC_FALLBACK
+        );
+
+        CAPTURED.lock().expect("lock").clear();
+
+        // 1. Concrete error type across critical and one-shot tasks.
+        let lifecycle = Arc::new(Lifecycle::default());
+        let mut supervisor = TaskSupervisor::<SecretWorkerError>::new(Arc::clone(&lifecycle))
+            .with_typed_diagnostic_redactor(redactor);
+
+        supervisor.spawn_one_shot_with_policy(
+            "oneshot-task",
+            OneShotFailurePolicy::LogOnly,
+            async {
+                Err(SecretWorkerError {
+                    code: "E_ONESHOT",
+                    secret: "super-secret-oneshot",
+                })
+            },
+        );
+        supervisor.spawn_critical("critical-task", async {
+            Err(SecretWorkerError {
+                code: "E_CRITICAL",
+                secret: "super-secret-critical",
+            })
+        });
+        let _ = supervisor.join_all().await;
+
+        // 2. Type-erased Box<dyn Error + Send + Sync> (matching RuntimeScope::supervisor::<BoxError>()).
+        let lifecycle2 = Arc::new(Lifecycle::default());
+        let mut boxed_sup = TaskSupervisor::<BoxErr>::new(Arc::clone(&lifecycle2))
+            .with_diagnostic_redactor(redactor);
+        let tick_count = Arc::new(AtomicUsize::new(0));
+        let tick_count_c = Arc::clone(&tick_count);
+        let lifecycle2_c = Arc::clone(&lifecycle2);
+        boxed_sup.spawn_periodic(
+            PeriodicTask::new("periodic-continue", Duration::from_millis(1))
+                .with_stop_on_error(false),
+            lifecycle2.signal(),
+            move || {
+                let n = tick_count_c.fetch_add(1, Ordering::AcqRel);
+                let lc = Arc::clone(&lifecycle2_c);
+                async move {
+                    if n == 0 {
+                        return Err(Box::new(SecretWorkerError {
+                            code: "E_PERIODIC_WARN",
+                            secret: "super-secret-periodic-warn",
+                        }) as BoxErr);
+                    }
+                    lc.begin_shutdown();
+                    Ok(())
+                }
+            },
+        );
+        let _ = boxed_sup.join_all().await;
+
+        let lifecycle3 = Arc::new(Lifecycle::default());
+        let mut boxed_sup3 = TaskSupervisor::<BoxErr>::new(Arc::clone(&lifecycle3))
+            .with_diagnostic_redactor(redactor);
+        boxed_sup3.spawn_periodic(
+            PeriodicTask::new("periodic-stop", Duration::from_millis(5)),
+            lifecycle3.signal(),
+            || async {
+                Err(Box::new(SecretWorkerError {
+                    code: "E_PERIODIC_STOP",
+                    secret: "super-secret-periodic-stop",
+                }) as BoxErr)
+            },
+        );
+        let _ = boxed_sup3.join_all().await;
+
+        let recorded = CAPTURED.lock().expect("lock").clone();
+        for expected in [
+            "worker_code=E_ONESHOT",
+            "worker_code=E_CRITICAL",
+            "worker_code=E_PERIODIC_WARN",
+            "worker_code=E_PERIODIC_STOP",
+        ] {
+            assert!(
+                recorded.iter().any(|entry| entry == expected),
+                "missing redacted diagnostic `{expected}` in {recorded:?}"
+            );
+        }
+        for entry in &recorded {
+            assert!(
+                !entry.contains("super-secret"),
+                "raw secret leaked into diagnostic: {entry}"
+            );
+        }
     }
 }

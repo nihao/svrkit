@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::StatusCode;
-use sha2::{Digest as _, Sha256};
+use svrkit_core::crypto::Sha256Hasher;
 use svrkit_core::runtime::clock::EpochClock;
 use svrkit_core::{Clock as _, SecretString};
 use svrkit_http_client::{
@@ -519,7 +519,7 @@ impl ObjectStorage for S3Storage {
         let (content_type, expected_sha256, _) = options.into_parts();
         let max_bytes = self.config.max_object_bytes;
         let mut buf = Vec::new();
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
 
         while let Some(chunk_res) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
             let chunk = chunk_res?;
@@ -534,7 +534,7 @@ impl ObjectStorage for S3Storage {
             buf.extend_from_slice(&chunk);
         }
 
-        let digest_bytes: [u8; 32] = hasher.finalize().into();
+        let digest_bytes = hasher.finalize();
         let actual_sha256 = Sha256Digest::from_bytes(digest_bytes);
         if let Some(expected) = expected_sha256
             && actual_sha256 != expected

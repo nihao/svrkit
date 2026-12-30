@@ -4,7 +4,7 @@ use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::crypto::{Sha256Writer, hex_lower};
+use crate::crypto::{Sha256Hasher, hex_lower};
 
 /// Wrapper that serializes any [`serde_json::Value`] with recursively lexicographically sorted
 /// object keys, even when Cargo feature unification enables `serde_json/preserve_order`.
@@ -61,9 +61,9 @@ pub fn to_canonical_json_pretty(value: &Value) -> Result<String, serde_json::Err
 /// Computes the deterministic raw 32-byte SHA-256 digest of `value`'s compact canonical JSON,
 /// streaming directly into SHA-256 without allocating an intermediate JSON string.
 pub fn canonical_json_sha256_bytes(value: &Value) -> Result<[u8; 32], serde_json::Error> {
-    let mut writer = Sha256Writer::new();
-    serde_json::to_writer(&mut writer, &CanonicalJson(value))?;
-    Ok(writer.finalize_bytes())
+    let mut hasher = Sha256Hasher::new();
+    serde_json::to_writer(&mut hasher, &CanonicalJson(value))?;
+    Ok(hasher.finalize())
 }
 
 /// Computes the deterministic lowercase SHA-256 hex digest of `value`'s compact canonical JSON,

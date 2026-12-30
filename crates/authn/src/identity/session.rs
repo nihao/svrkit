@@ -27,8 +27,8 @@
 
 use std::fmt;
 
-use svrkit_core::EpochMs;
 use svrkit_core::crypto::constant_time_eq;
+use svrkit_core::{EpochMs, is_valid_visible_token};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -331,11 +331,7 @@ pub fn encode_refresh_token(
     generation: u64,
     raw_secret: &str,
 ) -> Result<String, SessionRejectReason> {
-    if raw_secret.is_empty()
-        || raw_secret
-            .bytes()
-            .any(|b| b == b'.' || !(0x21..=0x7e).contains(&b))
-    {
+    if !is_valid_visible_token(raw_secret) || raw_secret.contains('.') {
         return Err(SessionRejectReason::InvalidSessionState);
     }
     Ok(format!("{family_id}.{generation}.{raw_secret}"))
@@ -352,7 +348,7 @@ pub fn parse_refresh_token(
     else {
         return Err(SessionRejectReason::Unrecognized);
     };
-    if secret.is_empty() || !secret.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+    if !is_valid_visible_token(secret) {
         return Err(SessionRejectReason::Unrecognized);
     }
     let family_id = Uuid::parse_str(family_str).map_err(|_| SessionRejectReason::Unrecognized)?;

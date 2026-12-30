@@ -15,7 +15,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reexports_constant_time_eq_and_hashes_opaque_tokens_without_io() {
+    fn hashes_opaque_tokens_without_io() {
         assert!(constant_time_eq(b"token", b"token"));
         assert!(!constant_time_eq(b"token", b"other"));
         assert_eq!(hash_opaque_token("opaque-v1").len(), 64);

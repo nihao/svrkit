@@ -6,9 +6,6 @@
 use serde::{Deserialize, Serialize};
 use svrkit_core::{PrincipalId, PrincipalKind};
 
-#[cfg(feature = "identity")]
-pub(crate) use svrkit_core::is_valid_visible_token as is_valid_token;
-
 /// Upstream verification mechanism that established a [`Principal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

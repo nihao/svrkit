@@ -52,9 +52,8 @@ pub use idempotency::{
     IdempotencyPrincipal, IdempotencyPrincipalError, IdempotencyReceipt,
     IdempotencyReceiptCodeError, IdempotentAttemptDecision, IdempotentAttemptTransition,
     IdempotentExecution, IdempotentTxConfig, MAX_IDEMPOTENT_TX_ATTEMPTS, MAX_RECEIPT_CODE,
-    MIN_RECEIPT_CODE, RequestDigest, StoredIdempotencyRecord, compute_payload_sha256,
-    compute_payload_sha256_bytes, compute_receipt_expires_at, evaluate_digest_binding,
-    evaluate_idempotency_replay, is_valid_receipt_code,
+    MIN_RECEIPT_CODE, RequestDigest, StoredIdempotencyRecord, compute_receipt_expires_at,
+    evaluate_digest_binding, evaluate_idempotency_replay, is_valid_receipt_code,
 };
 pub use migration::{
     AppliedNamespacedMigration, DEFAULT_MIGRATION_NAMESPACE, MigrationReport,

@@ -23,6 +23,4 @@ pub use credential::{
 };
 #[cfg(all(feature = "password", feature = "runtime"))]
 pub use password_service::{PasswordService, PasswordServiceError};
-#[cfg(feature = "identity")]
-pub(crate) use principal::is_valid_token;
 pub use principal::{Principal, PrincipalSource};

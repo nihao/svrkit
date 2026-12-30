@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use svrkit_core::Clock as _;
-use svrkit_core::runtime::blocking::{BlockingContext, BlockingExecutor};
+use svrkit_core::runtime::blocking::{BlockingContext, BlockingError, BlockingExecutor};
 use svrkit_core::runtime::clock::EpochClock;
 use tokio::sync::{mpsc, oneshot};
 
@@ -220,15 +220,22 @@ impl LocalFsStorage {
     }
 }
 
+fn map_blocking_error(err: BlockingError) -> StorageError {
+    match err {
+        BlockingError::AcquireTimeout { timeout } => StorageError::Timeout { timeout },
+        BlockingError::DeadlineExceeded { deadline } => StorageError::Timeout { timeout: deadline },
+        BlockingError::Cancelled | BlockingError::Closed => StorageError::Cancelled,
+        BlockingError::PoolBusy => StorageError::Io("blocking executor saturated".into()),
+        BlockingError::Panicked => StorageError::Io("blocking task panicked".into()),
+    }
+}
+
 async fn run_blocking_op<F, T>(executor: &BlockingExecutor, work: F) -> Result<T, StorageError>
 where
     F: FnOnce(&BlockingContext) -> Result<T, StorageError> + Send + 'static,
     T: Send + 'static,
 {
-    executor
-        .run(work)
-        .await
-        .map_err(|_| StorageError::Cancelled)?
+    executor.run(work).await.map_err(map_blocking_error)?
 }
 
 impl ObjectStorage for LocalFsStorage {

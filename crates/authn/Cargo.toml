@@ -12,10 +12,10 @@ io_modules = ["password_service", "web"]
 
 [features]
 default = []
-identity = []
+identity = ["dep:uuid"]
 password = ["dep:argon2"]
 runtime = ["svrkit-core/rt"]
-web = ["identity", "runtime", "dep:axum", "dep:http", "dep:svrkit-web"]
+web = ["identity", "dep:axum", "dep:http", "dep:svrkit-web"]
 
 [dependencies]
 argon2 = { workspace = true, optional = true }
@@ -26,7 +26,7 @@ serde_json.workspace = true
 svrkit-core.workspace = true
 svrkit-web = { workspace = true, optional = true }
 thiserror.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
 http-body-util.workspace = true

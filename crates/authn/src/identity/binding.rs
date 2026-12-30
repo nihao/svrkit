@@ -12,11 +12,10 @@
 //! - This module performs no JWT/OIDC signature validation, JWKS retrieval, cookie parsing, clock
 //!   reads, or database queries.
 
-use svrkit_core::{EpochMs, PrincipalId, PrincipalKind};
+use svrkit_core::{EpochMs, PrincipalId, PrincipalKind, is_valid_visible_token};
 use thiserror::Error;
 
 use super::session::{AccessSessionRecord, SessionRejectReason};
-use crate::is_valid_token;
 use crate::principal::{Principal, PrincipalSource};
 
 /// Borrowed RFC 7519 / RFC 8707 `(issuer, audience)` identity context binding.
@@ -48,7 +47,7 @@ impl<'a> IdentityBinding<'a> {
     /// Returns `true` when both `issuer` and `audience` are valid non-blank visible tokens.
     #[must_use]
     pub fn is_valid(self) -> bool {
-        is_valid_token(self.issuer) && is_valid_token(self.audience)
+        is_valid_visible_token(self.issuer) && is_valid_visible_token(self.audience)
     }
 
     /// Verifies that `self` (presented binding) matches `expected` `(issuer, audience)` fail-closed.

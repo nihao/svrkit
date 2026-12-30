@@ -163,7 +163,7 @@ fn parse_pg_timestamptz_text(raw: &str) -> Option<PgTimestamptz> {
     if s.len() < 19 {
         return None;
     }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let year: i32 = s.get(0..4)?.parse().ok()?;
     if s.as_bytes().get(4).copied() != Some(b'-') {
         return None;
     }
@@ -238,7 +238,7 @@ fn parse_pg_timestamptz_text(raw: &str) -> Option<PgTimestamptz> {
         sign * (tz_h * 3_600 + tz_m * 60 + tz_s)
     };
 
-    let days = days_from_civil(year, month, day)?;
+    let days = svrkit_core::time::days_from_civil(year, month, day);
     let secs = days
         .checked_mul(86_400)?
         .checked_add(i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))?
@@ -247,18 +247,6 @@ fn parse_pg_timestamptz_text(raw: &str) -> Option<PgTimestamptz> {
     Some(PgTimestamptz::from_epoch_micros(EpochMicros::from_micros(
         total_micros,
     )))
-}
-
-/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
-fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    let m = i64::from(month);
-    let d = i64::from(day);
-    let y = if m <= 2 { year.checked_sub(1)? } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
 }
 
 #[cfg(test)]

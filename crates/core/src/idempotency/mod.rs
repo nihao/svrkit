@@ -9,8 +9,7 @@ pub use key_replay::{
     IdempotencyPolicy, IdempotencyPrincipalError, IdempotencyReceipt, IdempotencyReceiptCodeError,
     IdempotentExecution, MAX_PRINTABLE_IDEMPOTENCY_KEY_LEN, MAX_RECEIPT_CODE,
     MAX_SAFE_IDEMPOTENCY_KEY_LEN, MAX_SYSTEM_SCOPE_LEN, MIN_RECEIPT_CODE, StoredIdempotencyRecord,
-    compute_payload_sha256, compute_payload_sha256_bytes, evaluate_digest_binding,
-    evaluate_idempotency_replay, is_valid_receipt_code,
+    evaluate_digest_binding, evaluate_idempotency_replay, is_valid_receipt_code,
 };
 pub use tx::{
     DEFAULT_IDEMPOTENCY_TTL, DEFAULT_IDEMPOTENT_TX_MAX_ATTEMPTS, IdempotencyPrincipal,

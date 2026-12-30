@@ -17,7 +17,7 @@ struct Resp {
 }
 
 #[test]
-fn compute_payload_sha256_is_deterministic_and_distinct() {
+fn canonical_request_digest_is_deterministic_and_distinct() {
     let a = Req {
         id: "item-1".into(),
         qty: 1,
@@ -26,15 +26,20 @@ fn compute_payload_sha256_is_deterministic_and_distinct() {
         id: "item-1".into(),
         qty: 2,
     };
-    let h1 = compute_payload_sha256(&a).unwrap();
-    let h2 = compute_payload_sha256(&a).unwrap();
-    let h3 = compute_payload_sha256(&b).unwrap();
+    let h1 = crate::canonical_serialize_sha256(&a).unwrap();
+    let h2 = crate::canonical_serialize_sha256(&a).unwrap();
+    let h3 = crate::canonical_serialize_sha256(&b).unwrap();
     assert_eq!(h1, h2);
     assert_eq!(h1.len(), 64);
     assert_ne!(h1, h3);
 
-    let raw1 = compute_payload_sha256_bytes(&a).unwrap();
-    let raw2 = compute_payload_sha256_bytes(&b).unwrap();
+    let d1 = crate::idempotency::RequestDigest::from_canonical_json(&a).unwrap();
+    let d2 = crate::idempotency::RequestDigest::from_canonical_json(&b).unwrap();
+    assert_eq!(d1.as_str(), h1);
+    assert_ne!(d1, d2);
+
+    let raw1 = crate::canonical_serialize_sha256_bytes(&a).unwrap();
+    let raw2 = crate::canonical_serialize_sha256_bytes(&b).unwrap();
     assert_ne!(raw1, raw2);
     assert_eq!(crate::crypto::hex_lower(&raw1), h1);
 }

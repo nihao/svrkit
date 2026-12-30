@@ -1,5 +1,5 @@
 //! Pure, zero-I/O runtime environment boundary, zero-dependency secret-only `.env` policy
-//! validators, and typed environment-variable parsers (`SK-AR-02`).
+//! validators, and boolean literal parser (`SK-AR-02`).
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -277,92 +277,25 @@ pub fn validate_dotenv_allowlist(
     Ok(())
 }
 
-/// Errors produced when parsing typed environment variables.
-#[derive(Debug, thiserror::Error)]
-pub enum EnvError {
-    #[error("{name} is required")]
-    Required { name: &'static str },
-    #[error("{name} contains non-unicode data")]
-    InvalidUnicode { name: &'static str },
-    #[error("{name} must be a valid integer")]
-    InvalidInteger {
-        name: &'static str,
-        #[source]
-        source: std::num::ParseIntError,
-    },
-    #[error("{name} must be greater than zero")]
-    MustBePositive { name: &'static str },
-    #[error("invalid boolean value for {name}; expected true or false")]
-    InvalidBool { name: &'static str },
-}
-
-pub(crate) fn parse_optional_trimmed(raw: Option<String>) -> Option<String> {
-    raw.and_then(|value| {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            None
-        } else if trimmed.len() == value.len() {
-            Some(value)
-        } else {
-            Some(trimmed.to_owned())
-        }
-    })
-}
-
-pub(crate) fn parse_u64_option(
-    name: &'static str,
-    default: u64,
-    value: Option<String>,
-) -> Result<u64, EnvError> {
-    match value {
-        None => Ok(default),
-        Some(text) => text
-            .parse::<u64>()
-            .map_err(|source| EnvError::InvalidInteger { name, source }),
-    }
-}
-
-pub(crate) fn parse_positive_u32_option(
-    name: &'static str,
-    default: u32,
-    value: Option<String>,
-) -> Result<u32, EnvError> {
-    let parsed = match value {
-        None => default,
-        Some(text) => text
-            .parse::<u32>()
-            .map_err(|source| EnvError::InvalidInteger { name, source })?,
-    };
-    if parsed == 0 {
-        return Err(EnvError::MustBePositive { name });
-    }
-    Ok(parsed)
-}
-
-pub(crate) fn parse_bool_option(
-    name: &'static str,
-    default: bool,
-    value: Option<String>,
-) -> Result<bool, EnvError> {
-    match value {
-        None => Ok(default),
-        Some(text) => {
-            if text == "1"
-                || text.eq_ignore_ascii_case("true")
-                || text.eq_ignore_ascii_case("yes")
-                || text.eq_ignore_ascii_case("on")
-            {
-                Ok(true)
-            } else if text == "0"
-                || text.eq_ignore_ascii_case("false")
-                || text.eq_ignore_ascii_case("no")
-                || text.eq_ignore_ascii_case("off")
-            {
-                Ok(false)
-            } else {
-                Err(EnvError::InvalidBool { name })
-            }
-        }
+/// Parses a case-insensitive boolean literal (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`),
+/// trimming surrounding whitespace.
+#[must_use]
+pub fn parse_bool_literal(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
     }
 }
 

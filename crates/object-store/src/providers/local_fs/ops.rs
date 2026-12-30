@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
-use sha2::{Digest as _, Sha256};
-use svrkit_core::crypto::sha256;
+use svrkit_core::crypto::{Sha256Hasher, sha256};
 use svrkit_core::runtime::cancel::CancellationToken;
 use tokio::sync::{mpsc, oneshot};
 
@@ -77,7 +76,7 @@ pub(super) fn put_blocking(input: PutBlockingInput<'_>) -> Result<ObjectMeta, St
     // the payload is never hashed twice; otherwise hash incrementally in a single pass while writing.
     let use_precomputed =
         precomputed_sha256.filter(|pre| expected_sha256.is_none_or(|exp| exp == *pre));
-    let mut hasher = use_precomputed.is_none().then(Sha256::new);
+    let mut hasher = use_precomputed.is_none().then(Sha256Hasher::new);
 
     for chunk in data.chunks(IO_CHUNK_BYTES) {
         check_cancel(cancel)?;
@@ -91,8 +90,7 @@ pub(super) fn put_blocking(input: PutBlockingInput<'_>) -> Result<ObjectMeta, St
     let actual_sha256 = match use_precomputed {
         Some(pre) => pre,
         None => {
-            let digest_bytes: [u8; 32] =
-                hasher.map_or_else(|| sha256(data), |h| h.finalize().into());
+            let digest_bytes = hasher.map_or_else(|| sha256(data), Sha256Hasher::finalize);
             Sha256Digest::from_bytes(digest_bytes)
         }
     };
@@ -159,7 +157,7 @@ pub(super) fn put_stream_blocking(
     let (parent_dir, target, leaf) = prepare_target_for_put(root, key)?;
     let (mut file, mut temp_guard) = create_unique_temp_file(&parent_dir, now_secs)?;
 
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Hasher::new();
     let mut total_bytes: usize = 0;
     let mut saw_finish = false;
 
@@ -190,7 +188,7 @@ pub(super) fn put_stream_blocking(
         return Err(StorageError::Cancelled);
     }
 
-    let digest_bytes: [u8; 32] = hasher.finalize().into();
+    let digest_bytes = hasher.finalize();
     let actual_sha256 = Sha256Digest::from_bytes(digest_bytes);
     if let Some(expected) = expected_sha256
         && actual_sha256 != expected
@@ -253,7 +251,7 @@ pub(super) fn get_blocking(
         .unwrap_or(max_bytes)
         .min(max_bytes);
     let mut buf = Vec::with_capacity(initial_cap);
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Hasher::new();
     let mut chunk = [0_u8; IO_CHUNK_BYTES];
 
     loop {
@@ -273,7 +271,7 @@ pub(super) fn get_blocking(
         }
     }
 
-    let digest_bytes: [u8; 32] = hasher.finalize().into();
+    let digest_bytes = hasher.finalize();
     let actual_sha256 = Sha256Digest::from_bytes(digest_bytes);
     if let Some(expected) = expected_sha256
         && actual_sha256 != expected

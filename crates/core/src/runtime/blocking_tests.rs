@@ -328,6 +328,82 @@ async fn concurrency_limit_try_run_with_and_close_are_enforced() {
     assert_eq!(executor.try_run(|_| ()).await, Err(BlockingError::Closed));
 }
 
+#[test]
+fn blocking_error_retry_class_and_application_error_snapshot_are_phase_aware() {
+    use crate::{
+        CommitPhase, ErrorExposure, ErrorKind, RetryClass, SafeDiagnosticError as _,
+        classify_application_error_in_phase,
+    };
+
+    let cases: &[(BlockingError, ErrorKind, RetryClass, RetryClass)] = &[
+        (
+            BlockingError::PoolBusy,
+            ErrorKind::Unavailable,
+            RetryClass::Transient,
+            RetryClass::Transient,
+        ),
+        (
+            BlockingError::AcquireTimeout {
+                timeout: Duration::from_millis(50),
+            },
+            ErrorKind::Unavailable,
+            RetryClass::Transient,
+            RetryClass::Transient,
+        ),
+        (
+            BlockingError::DeadlineExceeded {
+                deadline: Duration::from_secs(1),
+            },
+            ErrorKind::GatewayTimeout,
+            RetryClass::Transient,
+            RetryClass::UnknownOutcome,
+        ),
+        (
+            BlockingError::Cancelled,
+            ErrorKind::Internal,
+            RetryClass::Permanent,
+            RetryClass::UnknownOutcome,
+        ),
+        (
+            BlockingError::Panicked,
+            ErrorKind::Internal,
+            RetryClass::Permanent,
+            RetryClass::UnknownOutcome,
+        ),
+        (
+            BlockingError::Closed,
+            ErrorKind::Internal,
+            RetryClass::Permanent,
+            RetryClass::Permanent,
+        ),
+    ];
+
+    for (err, expected_kind, expected_before, expected_during) in cases {
+        assert_eq!(
+            err.retry_class(CommitPhase::BeforeCommit),
+            *expected_before,
+            "BeforeCommit retry_class for {err:?}"
+        );
+        assert_eq!(
+            err.retry_class(CommitPhase::DuringCommit),
+            *expected_during,
+            "DuringCommit retry_class for {err:?}"
+        );
+
+        let app_err = ApplicationError::from(err.clone());
+        assert_eq!(app_err.kind(), *expected_kind);
+        assert_eq!(app_err.exposure(), ErrorExposure::RedactedInternal);
+        assert_eq!(
+            classify_application_error_in_phase(&app_err, CommitPhase::BeforeCommit),
+            *expected_before
+        );
+        assert_eq!(
+            classify_application_error_in_phase(&app_err, CommitPhase::DuringCommit),
+            *expected_during
+        );
+    }
+}
+
 #[derive(Default)]
 struct RecordingState {
     next_id: AtomicU64,

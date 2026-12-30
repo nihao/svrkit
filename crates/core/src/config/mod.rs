@@ -3,6 +3,7 @@
 
 #[cfg(feature = "toml")]
 mod de;
+#[cfg(any(feature = "toml", feature = "dotenv"))]
 mod env;
 mod env_policy;
 #[cfg(feature = "toml")]
@@ -19,12 +20,9 @@ pub use de::ConfigDeError;
 pub(crate) use env::os_env_lookup;
 #[cfg(feature = "dotenv")]
 pub use env::{DotenvLoadError, read_dotenv_default, read_dotenv_file};
-pub use env::{
-    parse_bool_env, parse_optional_env, parse_optional_u64, parse_positive_u32, parse_required_env,
-};
 pub use env_policy::{
-    EnvError, RuntimeEnv, RuntimeEnvParseError, SecretTemplateError, parse_dotenv_entries,
-    validate_dotenv_allowlist, validate_secret_env_template,
+    RuntimeEnv, RuntimeEnvParseError, SecretTemplateError, parse_bool_literal,
+    parse_dotenv_entries, validate_dotenv_allowlist, validate_secret_env_template,
 };
 #[cfg(feature = "toml")]
 pub use loader::{ConfigLoadError, ConfigSource, TomlConfigLoader, load_toml, load_toml_with_map};

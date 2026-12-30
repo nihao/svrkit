@@ -49,6 +49,7 @@ use tokio::time::Instant;
 
 use crate::config::{ConfigIssues, ValidateConfig};
 use crate::runtime::cancel::{CancellationToken, CancelledError};
+use crate::{ApplicationError, CommitPhase, RetryClass, SafeDiagnosticError};
 
 /// Default maximum concurrent blocking tasks permitted by [`BlockingExecutorConfig::default`].
 pub const DEFAULT_BLOCKING_MAX_CONCURRENCY: usize = 16;
@@ -166,6 +167,46 @@ pub enum BlockingError {
     Closed,
     #[error("blocking task panicked")]
     Panicked,
+}
+
+impl SafeDiagnosticError for BlockingError {
+    fn retry_class(&self, phase: CommitPhase) -> RetryClass {
+        match self {
+            // Rejected before any blocking closure started executing.
+            Self::PoolBusy | Self::AcquireTimeout { .. } => RetryClass::Transient,
+            // Deadline may elapse while the blocking closure is executing on its thread.
+            Self::DeadlineExceeded { .. } => match phase {
+                CommitPhase::BeforeCommit => RetryClass::Transient,
+                CommitPhase::DuringCommit => RetryClass::UnknownOutcome,
+            },
+            // Caller cancellation or task panic during commit leaves mutation outcome uncertain.
+            Self::Cancelled | Self::Panicked => match phase {
+                CommitPhase::BeforeCommit => RetryClass::Permanent,
+                CommitPhase::DuringCommit => RetryClass::UnknownOutcome,
+            },
+            // Closed executor rejects submissions prior to execution and cannot recover.
+            Self::Closed => RetryClass::Permanent,
+        }
+    }
+}
+
+impl From<BlockingError> for ApplicationError {
+    fn from(err: BlockingError) -> Self {
+        match err {
+            BlockingError::PoolBusy | BlockingError::AcquireTimeout { .. } => Self::unavailable(
+                "BLOCKING_EXECUTOR_BUSY",
+                "Blocking executor capacity temporarily exhausted",
+            )
+            .with_diagnostic_source(err),
+            BlockingError::DeadlineExceeded { .. } => {
+                Self::gateway_timeout("BLOCKING_TASK_TIMEOUT", "Blocking task exceeded deadline")
+                    .with_diagnostic_source(err)
+            }
+            BlockingError::Cancelled | BlockingError::Closed | BlockingError::Panicked => {
+                Self::internal_with_diagnostic(err)
+            }
+        }
+    }
 }
 
 /// Error returned when [`BlockingExecutor::drain`] times out before all in-flight blocking
