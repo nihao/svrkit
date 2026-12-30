@@ -55,6 +55,14 @@ const INFRA_TABLES: &[&str] = &[
     "audit_log_entries",
     "outbox_jobs",
 ];
+const L1_DOMAIN_ERRORS: &[(&str, &str)] = &[
+    ("svrkit-db", "PgError"),
+    ("svrkit-db", "SqliteError"),
+    ("svrkit-http-client", "TransportError"),
+    ("svrkit-http-client", "OidcHttpError"),
+    ("svrkit-object-store", "StorageError"),
+    ("svrkit-authn", "PasswordServiceError"),
+];
 const NEUTRALITY_TERMS: &[&str] = &[
     "tproject",
     "bytron",
@@ -82,10 +90,14 @@ pub fn audit_workspace_sources(root: &Path, metadata: &CargoMetadata) -> Result<
         let is_core = pkg.name == "svrkit-core";
         let is_infra_db = pkg.name == "svrkit-db";
 
-        // Parse crate files once to support crate-wide Default impl, duplicate pub const & single-import-path checks.
+        // Parse crate files once to support crate-wide Default/ValidateConfig/SafeDiagnosticError impl, duplicate pub const & single-import-path checks.
         let mut parsed_files: Vec<(PathBuf, PathBuf, usize, syn::File)> = Vec::new();
         let mut default_impl_structs: BTreeSet<String> = BTreeSet::new();
+        let mut validate_config_impls: BTreeSet<String> = BTreeSet::new();
+        let mut safe_diagnostic_impls: BTreeSet<String> = BTreeSet::new();
+        let mut from_app_error_impls: BTreeSet<String> = BTreeSet::new();
         let mut pub_field_configs: Vec<(String, PathBuf, usize, bool)> = Vec::new();
+        let mut pub_enum_configs: Vec<(String, PathBuf, usize)> = Vec::new();
         let mut pub_consts: BTreeMap<(String, String, String), (PathBuf, usize)> = BTreeMap::new();
 
         for file in rs_files {
@@ -103,7 +115,13 @@ pub fn audit_workspace_sources(root: &Path, metadata: &CargoMetadata) -> Result<
             let physical_lines = content.lines().count();
             let parsed = syn::parse_file(&content)
                 .map_err(|e| format!("parse {}: {e}", rel_root.display()))?;
-            collect_default_impls(&parsed, &mut default_impl_structs);
+            collect_trait_impls(
+                &parsed,
+                &mut default_impl_structs,
+                &mut validate_config_impls,
+                &mut safe_diagnostic_impls,
+                &mut from_app_error_impls,
+            );
             parsed_files.push((rel_src, rel_root, physical_lines, parsed));
         }
 
@@ -144,6 +162,7 @@ pub fn audit_workspace_sources(root: &Path, metadata: &CargoMetadata) -> Result<
                 is_infra_db,
                 is_pg_hygiene,
                 pub_field_configs: &mut pub_field_configs,
+                pub_enum_configs: &mut pub_enum_configs,
                 errors: &mut errors,
             };
             for item in &parsed.items {
@@ -182,6 +201,36 @@ pub fn audit_workspace_sources(root: &Path, metadata: &CargoMetadata) -> Result<
                     rel_root.display(),
                     line
                 ));
+            }
+            if !validate_config_impls.contains(&name) {
+                errors.push(format!(
+                    "Config-Validate: {}:{} `{name}` must implement `ValidateConfig`",
+                    rel_root.display(),
+                    line
+                ));
+            }
+        }
+        for (name, rel_root, line) in pub_enum_configs {
+            if !validate_config_impls.contains(&name) {
+                errors.push(format!(
+                    "Config-Validate: {}:{} `{name}` must implement `ValidateConfig`",
+                    rel_root.display(),
+                    line
+                ));
+            }
+        }
+        for &(err_pkg, err_name) in L1_DOMAIN_ERRORS {
+            if pkg.name == err_pkg {
+                if !safe_diagnostic_impls.contains(err_name) {
+                    errors.push(format!(
+                        "L1-Domain-Error: `{err_pkg}::{err_name}` must implement `SafeDiagnosticError`"
+                    ));
+                }
+                if !from_app_error_impls.contains(err_name) {
+                    errors.push(format!(
+                        "L1-Domain-Error: `{err_pkg}::{err_name}` must implement `From<{err_name}> for ApplicationError`"
+                    ));
+                }
             }
         }
     }
@@ -342,7 +391,13 @@ fn collect_exported_use_names(tree: &UseTree, out: &mut Vec<String>) {
     }
 }
 
-fn collect_default_impls(parsed: &syn::File, out: &mut BTreeSet<String>) {
+fn collect_trait_impls(
+    parsed: &syn::File,
+    default_out: &mut BTreeSet<String>,
+    validate_out: &mut BTreeSet<String>,
+    safe_diag_out: &mut BTreeSet<String>,
+    from_app_err_out: &mut BTreeSet<String>,
+) {
     for item in &parsed.items {
         if has_cfg_test_attr(item) {
             continue;
@@ -350,19 +405,38 @@ fn collect_default_impls(parsed: &syn::File, out: &mut BTreeSet<String>) {
         match item {
             Item::Struct(s) => {
                 if has_derive_default(&s.attrs) {
-                    out.insert(s.ident.to_string());
+                    default_out.insert(s.ident.to_string());
                 }
             }
             Item::Impl(imp) => {
                 if let Some((_, trait_path, _)) = &imp.trait_
-                    && trait_path
-                        .segments
-                        .last()
-                        .is_some_and(|seg| seg.ident == "Default")
+                    && let Some(trait_seg) = trait_path.segments.last()
                     && let Type::Path(tp) = imp.self_ty.as_ref()
                     && let Some(seg) = tp.path.segments.last()
                 {
-                    out.insert(seg.ident.to_string());
+                    let trait_name = trait_seg.ident.to_string();
+                    let self_name = seg.ident.to_string();
+                    match trait_name.as_str() {
+                        "Default" => {
+                            default_out.insert(self_name);
+                        }
+                        "ValidateConfig" => {
+                            validate_out.insert(self_name);
+                        }
+                        "SafeDiagnosticError" => {
+                            safe_diag_out.insert(self_name);
+                        }
+                        "From" if self_name == "ApplicationError" => {
+                            if let syn::PathArguments::AngleBracketed(ab) = &trait_seg.arguments
+                                && let Some(syn::GenericArgument::Type(Type::Path(src_tp))) =
+                                    ab.args.first()
+                                && let Some(src_seg) = src_tp.path.segments.last()
+                            {
+                                from_app_err_out.insert(src_seg.ident.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             _ => {}
@@ -483,6 +557,7 @@ struct FileAuditor<'a> {
     is_infra_db: bool,
     is_pg_hygiene: bool,
     pub_field_configs: &'a mut Vec<(String, PathBuf, usize, bool)>,
+    pub_enum_configs: &'a mut Vec<(String, PathBuf, usize)>,
     errors: &'a mut Vec<String>,
 }
 
@@ -633,6 +708,7 @@ impl<'ast> Visit<'ast> for FileAuditor<'_> {
 
     fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
         let name = item.ident.to_string();
+        let line = item.ident.span().start().line;
         if self.pkg_name == "svrkit-db"
             && self.top_mod == "shared"
             && matches!(item.vis, syn::Visibility::Public(_))
@@ -640,9 +716,13 @@ impl<'ast> Visit<'ast> for FileAuditor<'_> {
         {
             self.push_err(
                 "DB-No-Erasure",
-                item.ident.span().start().line,
+                line,
                 format!("`shared` must not define backend-erasing enum `{name}`"),
             );
+        }
+        if matches!(item.vis, syn::Visibility::Public(_)) && name.ends_with("Config") {
+            self.pub_enum_configs
+                .push((name, self.rel_path.to_path_buf(), line));
         }
         visit::visit_item_enum(self, item);
     }
@@ -664,12 +744,23 @@ impl<'ast> Visit<'ast> for FileAuditor<'_> {
         let is_pub = matches!(item_use.vis, syn::Visibility::Public(_));
         let is_root_lib = self.rel_path.file_name().and_then(|n| n.to_str()) == Some("lib.rs");
         for segs in paths {
-            if is_pub && !is_root_lib && segs.first().map(String::as_str) == Some("crate") {
+            let first = segs.first().map(String::as_str).unwrap_or("");
+            if is_pub && !is_root_lib && first == "crate" {
                 self.push_err(
                     "Single-Import-Path",
                     line,
                     format!(
                         "cross-module `pub use {}` creates duplicate public import path",
+                        segs.join("::")
+                    ),
+                );
+            }
+            if is_pub && first.starts_with("svrkit_") {
+                self.push_err(
+                    "Single-Import-Path",
+                    line,
+                    format!(
+                        "cross-crate `pub use {}` duplicates canonical import path from `{first}`",
                         segs.join("::")
                     ),
                 );

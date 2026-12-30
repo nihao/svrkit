@@ -327,7 +327,15 @@ pub fn verify_markdown_links(root: &Path) -> Result<(), String> {
 }
 
 pub fn verify_cargo_tree_isolation(root: &Path, metadata: &CargoMetadata) -> Result<(), String> {
-    const STRICT: &[&str] = &["tokio", "hyper", "reqwest", "rustls", "sqlx", "getrandom"];
+    const STRICT: &[&str] = &[
+        "tokio",
+        "hyper",
+        "reqwest",
+        "rustls",
+        "sqlx",
+        "getrandom",
+        "dotenvy",
+    ];
     let pkgs = workspace_packages(metadata);
     let pkg_names: BTreeSet<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
 
