@@ -23,7 +23,7 @@ io_modules = [
 
 [features]
 default = []
-dotenv = []
+dotenv = ["dep:dotenvy"]
 toml = ["dep:toml"]
 rt = ["dep:ring", "dep:tokio", "dep:tokio-util", "dep:tracing"]
 telemetry = ["dep:tracing", "dep:tracing-subscriber"]
@@ -32,7 +32,7 @@ schemars = ["dep:schemars"]
 
 [dependencies]
 base64.workspace = true
-dotenvy.workspace = true
+dotenvy = { workspace = true, optional = true }
 hmac.workspace = true
 ring = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }

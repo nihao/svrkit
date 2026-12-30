@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::canonical_json::canonical_serialize_sha256;
+use crate::config::{ConfigIssues, ValidateConfig};
 use crate::crypto::constant_time_eq;
 use crate::id::is_valid_visible_token;
 use crate::idempotency::{IdempotencyPrincipalError, MAX_SYSTEM_SCOPE_LEN};
@@ -105,6 +106,20 @@ impl Default for IdempotentTxConfig {
         Self {
             max_attempts: DEFAULT_IDEMPOTENT_TX_MAX_ATTEMPTS,
             ttl: DEFAULT_IDEMPOTENCY_TTL,
+        }
+    }
+}
+
+impl ValidateConfig for IdempotentTxConfig {
+    fn validate(&self, issues: &mut ConfigIssues) {
+        if self.max_attempts == 0 || self.max_attempts > MAX_IDEMPOTENT_TX_ATTEMPTS {
+            issues.push(
+                "idempotency.max_attempts",
+                format!("must be in 1..={MAX_IDEMPOTENT_TX_ATTEMPTS}"),
+            );
+        }
+        if self.ttl.is_zero() {
+            issues.push("idempotency.ttl", "must be greater than zero");
         }
     }
 }

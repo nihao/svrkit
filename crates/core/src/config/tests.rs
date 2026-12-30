@@ -1,7 +1,6 @@
 use std::error::Error as _;
 
 #[cfg(feature = "toml")]
-use super::loader::{parse_toml_str, parse_toml_with_map};
 use crate::SecretString;
 
 use super::*;
@@ -265,8 +264,11 @@ numeric_id = "${NUMERIC_ID:-00999}"
     struct StrictPort {
         _port: u16,
     }
+    impl ValidateConfig for StrictPort {
+        fn validate(&self, _issues: &mut ConfigIssues) {}
+    }
     let literal_err =
-        parse_toml_with_map::<StrictPort, &str, &str, _>("_port = \"8080\"\n", &HashMap::new())
+        load_toml_with_map::<StrictPort, &str, &str, _>("_port = \"8080\"\n", &HashMap::new())
             .expect_err("uninterpolated string literal must not coerce to u16");
     assert!(matches!(literal_err, ConfigLoadError::TomlSchema { .. }));
 }
@@ -279,7 +281,7 @@ fn toml_feature_parses_struct() {
         bind: String,
         port: u16,
     }
-    let parsed: Sample = parse_toml_str("bind = \"127.0.0.1\"\nport = 8080\n").expect("parse toml");
+    let parsed: Sample = toml::from_str("bind = \"127.0.0.1\"\nport = 8080\n").expect("parse toml");
     assert_eq!(
         parsed,
         Sample {

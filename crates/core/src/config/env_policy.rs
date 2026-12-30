@@ -1,4 +1,4 @@
-//! Pure, zero-I/O runtime environment boundary, `dotenvy`-backed secret-only `.env` policy
+//! Pure, zero-I/O runtime environment boundary, zero-dependency secret-only `.env` policy
 //! validators, and typed environment-variable parsers (`SK-AR-02`).
 
 use std::collections::BTreeSet;
@@ -123,20 +123,99 @@ pub enum SecretTemplateError {
     MissingSecretKey { key: String },
 }
 
-/// Parses `KEY=VALUE` entries from `.env` / `.env.example` text using `dotenvy::from_read_iter`
-/// and validates every key as an ASCII identifier.
+/// Parses `KEY=VALUE` entries from `.env` / `.env.example` text without external I/O or `dotenvy`
+/// dependencies, validating every key as an ASCII identifier.
 pub fn parse_dotenv_entries(
     raw_dotenv: &str,
 ) -> Result<Vec<(String, String)>, SecretTemplateError> {
     let mut entries = Vec::new();
-    for item in dotenvy::from_read_iter(raw_dotenv.as_bytes()) {
-        let (key, val) = item.map_err(|_| SecretTemplateError::MalformedLine)?;
-        if key.is_empty() || parse_ascii_identifier_len(&key) != key.len() {
-            return Err(SecretTemplateError::InvalidKey { key });
+    for raw_line in raw_dotenv.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
         }
-        entries.push((key, val));
+        let body = if let Some(rest) = line.strip_prefix("export") {
+            let trimmed_rest = rest.trim_start();
+            if trimmed_rest.len() == rest.len() {
+                line
+            } else {
+                trimmed_rest
+            }
+        } else {
+            line
+        };
+        let Some((raw_key, raw_val)) = body.split_once('=') else {
+            return Err(SecretTemplateError::MalformedLine);
+        };
+        let key = raw_key.trim();
+        if key.is_empty() || parse_ascii_identifier_len(key) != key.len() {
+            return Err(SecretTemplateError::InvalidKey {
+                key: key.to_owned(),
+            });
+        }
+        let val = parse_dotenv_value(raw_val.trim())?;
+        entries.push((key.to_owned(), val));
     }
     Ok(entries)
+}
+
+fn parse_dotenv_value(raw: &str) -> Result<String, SecretTemplateError> {
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    if let Some(rest) = raw.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => {
+                    let trailing = chars.as_str().trim();
+                    if !trailing.is_empty() && !trailing.starts_with('#') {
+                        return Err(SecretTemplateError::MalformedLine);
+                    }
+                    closed = true;
+                    break;
+                }
+                '\\' => match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => return Err(SecretTemplateError::MalformedLine),
+                },
+                other => out.push(other),
+            }
+        }
+        if !closed {
+            return Err(SecretTemplateError::MalformedLine);
+        }
+        return Ok(out);
+    }
+    if let Some(rest) = raw.strip_prefix('\'') {
+        let Some((content, trailing)) = rest.split_once('\'') else {
+            return Err(SecretTemplateError::MalformedLine);
+        };
+        let trailing = trailing.trim();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return Err(SecretTemplateError::MalformedLine);
+        }
+        return Ok(content.to_owned());
+    }
+    // Unquoted value: strip trailing inline `# comment` separated by whitespace.
+    let mut prev_ws = false;
+    for (idx, ch) in raw.char_indices() {
+        if ch == '#' && prev_ws {
+            return Ok(raw.get(..idx).unwrap_or("").trim_end().to_owned());
+        }
+        prev_ws = ch.is_whitespace();
+    }
+    Ok(raw.to_owned())
 }
 
 /// Enforces the secret-only `.env.example` contract:

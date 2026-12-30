@@ -82,39 +82,6 @@ pub enum ConfigLoadError {
     Dotenv(#[from] crate::config::env::DotenvLoadError),
 }
 
-/// Parses a raw TOML string into `T` without environment variable interpolation.
-#[cfg(test)]
-pub(crate) fn parse_toml_str<T: DeserializeOwned>(raw: &str) -> Result<T, toml::de::Error> {
-    toml::from_str(raw)
-}
-
-/// Parses `raw_toml`, expands `${...}` string placeholders using `lookup`, and deserializes `T`.
-pub(crate) fn parse_toml_with_lookup<T, F>(raw_toml: &str, lookup: F) -> Result<T, ConfigLoadError>
-where
-    T: DeserializeOwned,
-    F: Fn(&str) -> Option<String>,
-{
-    parse_source_toml(
-        ConfigSource::Embedded { name: "<inline>" },
-        raw_toml,
-        &|key| Ok(lookup(key)),
-    )
-}
-
-/// Hermetic helper that parses `raw_toml` and expands `${...}` placeholders against `vars`.
-pub(crate) fn parse_toml_with_map<T, K, V, S>(
-    raw_toml: &str,
-    vars: &HashMap<K, V, S>,
-) -> Result<T, ConfigLoadError>
-where
-    T: DeserializeOwned,
-    K: Borrow<str> + Eq + Hash,
-    V: AsRef<str>,
-    S: BuildHasher,
-{
-    parse_toml_with_lookup(raw_toml, |key| vars.get(key).map(|v| v.as_ref().to_owned()))
-}
-
 fn parse_source_toml<T, F>(
     source_desc: ConfigSource,
     raw_toml: &str,
@@ -180,7 +147,11 @@ where
     V: AsRef<str>,
     S: BuildHasher,
 {
-    let cfg: T = parse_toml_with_map(raw_toml, vars)?;
+    let cfg: T = parse_source_toml(
+        ConfigSource::Embedded { name: "<inline>" },
+        raw_toml,
+        &|key| Ok(vars.get(key).map(|v| v.as_ref().to_owned())),
+    )?;
     cfg.validate_all()?;
     Ok(cfg)
 }
@@ -609,23 +580,22 @@ api_key = "${LLM_API_KEY}"
 
     #[test]
     fn reports_syntax_interpolation_and_schema_errors_with_source_context() {
-        let syntax_err =
-            parse_toml_with_map::<SampleConfig, &str, &str, _>("[broken", &HashMap::new())
-                .unwrap_err();
+        let empty = HashMap::<&str, &str>::new();
+        let syntax_err = TomlConfigLoader::new("<inline>", "[broken")
+            .load_with_map::<SampleConfig, _, _, _>(&empty)
+            .unwrap_err();
         assert!(matches!(syntax_err, ConfigLoadError::TomlSyntax { .. }));
 
-        let interp_err = parse_toml_with_map::<SampleConfig, &str, &str, _>(
-            &SAMPLE_SERVER_TOML.replace("${AUTH_HMAC_SECRET}", "${AUTH_HMAC_SECRET:?required}"),
-            &HashMap::new(),
-        )
-        .unwrap_err();
+        let required_toml =
+            SAMPLE_SERVER_TOML.replace("${AUTH_HMAC_SECRET}", "${AUTH_HMAC_SECRET:?required}");
+        let interp_err = TomlConfigLoader::new("<inline>", &required_toml)
+            .load_with_map::<SampleConfig, _, _, _>(&empty)
+            .unwrap_err();
         assert!(matches!(interp_err, ConfigLoadError::Interpolation { .. }));
 
-        let schema_err = parse_toml_with_map::<SampleConfig, &str, &str, _>(
-            SAMPLE_SERVER_TOML,
-            &HashMap::from([("APP_ENV", "staging-typo")]),
-        )
-        .unwrap_err();
+        let schema_err = TomlConfigLoader::new("<inline>", SAMPLE_SERVER_TOML)
+            .load_with_map::<SampleConfig, _, _, _>(&HashMap::from([("APP_ENV", "staging-typo")]))
+            .unwrap_err();
         assert!(matches!(schema_err, ConfigLoadError::TomlSchema { .. }));
     }
 }

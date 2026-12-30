@@ -151,6 +151,9 @@ pub fn classify_application_error_in_phase(
 }
 
 fn classify_application_error_checked(err: &ApplicationError, phase: CommitPhase) -> RetryClass {
+    if let Some(class) = err.retry_snapshot(phase) {
+        return class;
+    }
     match (phase, err.kind()) {
         (
             CommitPhase::DuringCommit,
@@ -164,14 +167,9 @@ fn classify_application_error_checked(err: &ApplicationError, phase: CommitPhase
             | ErrorKind::Unavailable
             | ErrorKind::GatewayTimeout,
         ) => RetryClass::Transient,
-        (_, ErrorKind::Internal) => {
-            if let Some(class) = err.retry_snapshot(phase) {
-                return class;
-            }
-            err.source().map_or(RetryClass::Permanent, |src| {
-                classify_error_chain_checked(src, phase)
-            })
-        }
+        (_, ErrorKind::Internal) => err.source().map_or(RetryClass::Permanent, |src| {
+            classify_error_chain_checked(src, phase)
+        }),
         (
             _,
             ErrorKind::BadRequest
@@ -660,5 +658,22 @@ mod tests {
             RetryClass::Permanent
         );
         assert!(corrupt_diag.is_corrupt_fact());
+
+        // Non-Internal ErrorKind with `with_diagnostic_source` honors exact retry snapshot
+        // instead of falling back to coarse ErrorKind classification (e.g., BadGateway -> Transient).
+        let bad_gateway_permanent = ApplicationError::bad_gateway("UPSTREAM_400", "Bad Gateway")
+            .with_diagnostic_source(SyntheticDiagnosticError {
+                before: RetryClass::Permanent,
+                during: RetryClass::Permanent,
+                source: None,
+            });
+        assert_eq!(
+            SafeDiagnosticError::retry_class(&bad_gateway_permanent, CommitPhase::BeforeCommit),
+            RetryClass::Permanent
+        );
+        assert_eq!(
+            SafeDiagnosticError::retry_class(&bad_gateway_permanent, CommitPhase::DuringCommit),
+            RetryClass::Permanent
+        );
     }
 }

@@ -1,8 +1,7 @@
 //! Pure SHA-256 schema migration checksum computation and applied-history verification (`SK-AR-02`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::crypto::{constant_time_eq, sha256_hex};
@@ -79,14 +78,6 @@ impl NamespacedMigration {
     pub fn checksum_sha256(&self) -> &str {
         &self.checksum_sha256
     }
-
-    pub(crate) fn to_record(&self) -> MigrationRecord {
-        MigrationRecord {
-            version: self.version,
-            name: self.description.clone(),
-            checksum_sha256: self.checksum_sha256.clone(),
-        }
-    }
 }
 
 /// Persisted migration history row loaded from `_schema_migrations`.
@@ -107,7 +98,8 @@ pub struct MigrationReport {
 }
 
 /// Verifies applied migration history across orthogonal `(namespace, version)` tracks and returns
-/// the deterministic list of pending [`NamespacedMigration`]s to execute (sorted by `(namespace, version)`).
+/// the deterministic list of pending [`NamespacedMigration`]s to execute (preserving input order
+/// across namespaces while verifying each namespace's strictly ascending version order).
 pub fn verify_namespaced_migrations(
     expected: &[NamespacedMigration],
     applied: &[AppliedNamespacedMigration],
@@ -117,16 +109,12 @@ pub fn verify_namespaced_migrations(
         expected_by_ns.entry(mig.namespace()).or_default().push(mig);
     }
 
-    let mut applied_by_ns: BTreeMap<&str, Vec<AppliedMigrationRecord>> = BTreeMap::new();
+    let mut applied_by_ns: BTreeMap<&str, Vec<&AppliedNamespacedMigration>> = BTreeMap::new();
     for row in applied {
         applied_by_ns
             .entry(row.namespace.as_str())
             .or_default()
-            .push(AppliedMigrationRecord {
-                version: row.version,
-                name: row.description.clone(),
-                checksum_sha256: row.checksum_sha256.clone(),
-            });
+            .push(row);
     }
 
     // Fail closed if any applied row belongs to an unknown namespace not present in expected.
@@ -136,19 +124,16 @@ pub fn verify_namespaced_migrations(
         {
             return Err(MigrationVerificationError::UnknownAppliedMigration {
                 version: first.version,
-                name: first.name.clone(),
+                name: first.description.clone(),
             });
         }
     }
 
-    let mut pending_keys: std::collections::BTreeSet<(&str, i64)> =
-        std::collections::BTreeSet::new();
+    let mut pending_keys: BTreeSet<(&str, i64)> = BTreeSet::new();
     for (ns, migs) in expected_by_ns {
-        let records: Vec<MigrationRecord> = migs.iter().map(|m| m.to_record()).collect();
         let applied_rows = applied_by_ns.get(ns).map_or(&[][..], Vec::as_slice);
-        let pending_records = verify_applied_migrations(&records, applied_rows)?;
-        for rec in pending_records {
-            pending_keys.insert((ns, rec.version));
+        for version in verify_namespace_track(&migs, applied_rows)? {
+            pending_keys.insert((ns, version));
         }
     }
     let pending = expected
@@ -170,34 +155,6 @@ pub fn migration_checksum_sha256(sql: &str) -> String {
     } else {
         sha256_hex(sql.as_bytes())
     }
-}
-
-/// Internal single-track schema migration descriptor used by [`verify_namespaced_migrations`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct MigrationRecord {
-    pub version: i64,
-    pub name: String,
-    pub checksum_sha256: String,
-}
-
-#[cfg(test)]
-impl MigrationRecord {
-    #[must_use]
-    pub(crate) fn from_sql(version: i64, name: impl Into<String>, sql: &str) -> Self {
-        Self {
-            version,
-            name: name.into(),
-            checksum_sha256: migration_checksum_sha256(sql),
-        }
-    }
-}
-
-/// Internal single-track applied migration row used by [`verify_namespaced_migrations`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct AppliedMigrationRecord {
-    pub version: i64,
-    pub name: String,
-    pub checksum_sha256: String,
 }
 
 /// Errors returned when verifying applied schema migration history against expected definitions.
@@ -234,54 +191,52 @@ pub enum MigrationVerificationError {
     },
 }
 
-/// Verifies single-track `applied` migration history against strictly ascending `expected`
-/// migrations and returns the ordered list of pending [`MigrationRecord`]s yet to be applied.
-pub(crate) fn verify_applied_migrations(
-    expected: &[MigrationRecord],
-    applied: &[AppliedMigrationRecord],
-) -> Result<Vec<MigrationRecord>, MigrationVerificationError> {
+fn verify_namespace_track(
+    expected: &[&NamespacedMigration],
+    applied: &[&AppliedNamespacedMigration],
+) -> Result<Vec<i64>, MigrationVerificationError> {
     let mut prev_version: Option<i64> = None;
     let mut expected_by_version = BTreeMap::new();
-    for mig in expected {
-        if prev_version.is_some_and(|prev| mig.version <= prev) {
+    for &mig in expected {
+        if prev_version.is_some_and(|prev| mig.version() <= prev) {
             return Err(
                 MigrationVerificationError::UnsortedOrDuplicateExpectedVersion {
-                    version: mig.version,
+                    version: mig.version(),
                 },
             );
         }
-        prev_version = Some(mig.version);
-        expected_by_version.insert(mig.version, mig);
+        prev_version = Some(mig.version());
+        expected_by_version.insert(mig.version(), mig);
     }
 
     let mut applied_by_version = BTreeMap::new();
-    for row in applied {
+    for &row in applied {
         if applied_by_version.insert(row.version, row).is_some() {
             return Err(MigrationVerificationError::DuplicateAppliedVersion {
                 version: row.version,
             });
         }
-        let Some(exp) = expected_by_version.get(&row.version) else {
+        let Some(&exp) = expected_by_version.get(&row.version) else {
             return Err(MigrationVerificationError::UnknownAppliedMigration {
                 version: row.version,
-                name: row.name.clone(),
+                name: row.description.clone(),
             });
         };
-        if exp.name != row.name {
+        if exp.description() != row.description {
             return Err(MigrationVerificationError::NameMismatch {
                 version: row.version,
-                expected: exp.name.clone(),
-                applied: row.name.clone(),
+                expected: exp.description().to_owned(),
+                applied: row.description.clone(),
             });
         }
         if !constant_time_eq(
-            exp.checksum_sha256.as_bytes(),
+            exp.checksum_sha256().as_bytes(),
             row.checksum_sha256.as_bytes(),
         ) {
             return Err(MigrationVerificationError::ChecksumMismatch {
                 version: row.version,
-                name: exp.name.clone(),
-                expected: exp.checksum_sha256.clone(),
+                name: exp.description().to_owned(),
+                expected: exp.checksum_sha256().to_owned(),
                 applied: row.checksum_sha256.clone(),
             });
         }
@@ -289,18 +244,18 @@ pub(crate) fn verify_applied_migrations(
 
     let highest_applied = applied_by_version.keys().next_back().copied();
     let mut pending = Vec::new();
-    for mig in expected {
-        if !applied_by_version.contains_key(&mig.version) {
+    for &mig in expected {
+        if !applied_by_version.contains_key(&mig.version()) {
             if let Some(applied_version) = highest_applied
-                && mig.version < applied_version
+                && mig.version() < applied_version
             {
                 return Err(MigrationVerificationError::OutOfOrderPendingMigration {
-                    version: mig.version,
-                    name: mig.name.clone(),
+                    version: mig.version(),
+                    name: mig.description().to_owned(),
                     applied_version,
                 });
             }
-            pending.push(mig.clone());
+            pending.push(mig.version());
         }
     }
 
@@ -311,6 +266,21 @@ pub(crate) fn verify_applied_migrations(
 mod tests {
     use super::*;
 
+    fn applied_row(
+        namespace: &str,
+        version: i64,
+        description: &str,
+        checksum_sha256: &str,
+    ) -> AppliedNamespacedMigration {
+        AppliedNamespacedMigration {
+            namespace: namespace.to_owned(),
+            version,
+            description: description.to_owned(),
+            checksum_sha256: checksum_sha256.to_owned(),
+            applied_at: EpochMs::from_millis(100),
+        }
+    }
+
     #[test]
     fn checksum_normalizes_crlf_and_verify_detects_drift_and_pending() {
         let lf = "CREATE TABLE foo (id INT);\n";
@@ -320,47 +290,31 @@ mod tests {
             migration_checksum_sha256(crlf)
         );
 
-        let m1 = MigrationRecord::from_sql(1, "init", lf);
-        let m2 = MigrationRecord::from_sql(2, "add_idx", "CREATE INDEX i ON foo(id);");
-        let applied = vec![AppliedMigrationRecord {
-            version: 1,
-            name: "init".into(),
-            checksum_sha256: m1.checksum_sha256.clone(),
-        }];
+        let m1 = NamespacedMigration::new(1, "init", lf);
+        let m2 = NamespacedMigration::new(2, "add_idx", "CREATE INDEX i ON foo(id);");
+        let applied = vec![applied_row("app", 1, "init", m1.checksum_sha256())];
 
-        let pending = verify_applied_migrations(&[m1.clone(), m2.clone()], &applied).unwrap();
+        let pending = verify_namespaced_migrations(&[m1.clone(), m2.clone()], &applied).unwrap();
         assert_eq!(pending, vec![m2.clone()]);
 
         // Tampered checksum fails closed.
-        let tampered = vec![AppliedMigrationRecord {
-            version: 1,
-            name: "init".into(),
-            checksum_sha256: "0000".into(),
-        }];
+        let tampered = vec![applied_row("app", 1, "init", "0000")];
         assert!(matches!(
-            verify_applied_migrations(&[m1.clone(), m2.clone()], &tampered),
+            verify_namespaced_migrations(&[m1.clone(), m2.clone()], &tampered),
             Err(MigrationVerificationError::ChecksumMismatch { version: 1, .. })
         ));
 
         // Unknown applied version fails closed.
-        let extra = vec![AppliedMigrationRecord {
-            version: 99,
-            name: "rogue".into(),
-            checksum_sha256: m1.checksum_sha256.clone(),
-        }];
+        let extra = vec![applied_row("app", 99, "rogue", m1.checksum_sha256())];
         assert!(matches!(
-            verify_applied_migrations(std::slice::from_ref(&m1), &extra),
+            verify_namespaced_migrations(std::slice::from_ref(&m1), &extra),
             Err(MigrationVerificationError::UnknownAppliedMigration { version: 99, .. })
         ));
 
         // Out-of-order pending migration before highest applied fails closed.
-        let skipped = vec![AppliedMigrationRecord {
-            version: 2,
-            name: "add_idx".into(),
-            checksum_sha256: m2.checksum_sha256.clone(),
-        }];
+        let skipped = vec![applied_row("app", 2, "add_idx", m2.checksum_sha256())];
         assert!(matches!(
-            verify_applied_migrations(&[m1, m2], &skipped),
+            verify_namespaced_migrations(&[m1, m2], &skipped),
             Err(MigrationVerificationError::OutOfOrderPendingMigration {
                 version: 1,
                 applied_version: 2,

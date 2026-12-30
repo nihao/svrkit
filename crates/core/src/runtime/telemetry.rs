@@ -4,6 +4,8 @@
 //! subscriber implicitly. Application composition roots (`fn main`) invoke [`try_init_tracing`]
 //! explicitly when desired, passing a configured [`TelemetryConfig`].
 
+use crate::config::{ConfigIssues, ValidateConfig, require_non_empty};
+
 /// Default tracing filter directive used when neither an explicit filter nor `RUST_LOG` is set.
 pub const DEFAULT_LOG_FILTER: &str = "info";
 
@@ -51,6 +53,34 @@ impl Default for TelemetryConfig {
             format: None,
             filter: None,
             default_filter: DEFAULT_LOG_FILTER.to_owned(),
+        }
+    }
+}
+
+impl ValidateConfig for TelemetryConfig {
+    fn validate(&self, issues: &mut ConfigIssues) {
+        let _ = issues.record(
+            "telemetry.default_filter",
+            require_non_empty("telemetry", "default_filter", &self.default_filter),
+        );
+        if !self.default_filter.trim().is_empty()
+            && let Err(err) = tracing_subscriber::EnvFilter::try_new(self.default_filter.trim())
+        {
+            issues.push(
+                "telemetry.default_filter",
+                format!("invalid tracing filter directive: {err}"),
+            );
+        }
+        if let Some(filter) = &self.filter {
+            let trimmed = filter.trim();
+            if trimmed.is_empty() {
+                issues.push("telemetry.filter", "must not be empty when set");
+            } else if let Err(err) = tracing_subscriber::EnvFilter::try_new(trimmed) {
+                issues.push(
+                    "telemetry.filter",
+                    format!("invalid tracing filter directive: {err}"),
+                );
+            }
         }
     }
 }

@@ -752,13 +752,12 @@ impl ApplicationError {
     /// classifiers preserve transient and unknown-outcome semantics across type erasure.
     #[must_use]
     pub fn internal_with_diagnostic(source: impl SafeDiagnosticError) -> Self {
-        let snapshot = [
-            source.retry_class(CommitPhase::BeforeCommit),
-            source.retry_class(CommitPhase::DuringCommit),
-        ];
-        let mut err = Self::internal_with_source(source);
-        err.inner.retry_snapshot = Some(snapshot);
-        err
+        Self::new(
+            ErrorKind::Internal,
+            "INTERNAL_ERROR",
+            "Internal Server Error",
+        )
+        .with_diagnostic_source(source)
     }
 
     #[must_use]
@@ -863,6 +862,20 @@ impl ApplicationError {
     pub fn with_source(mut self, source: impl Error + Send + Sync + 'static) -> Self {
         self.inner.source = Some(Box::new(source));
         self.inner.retry_snapshot = None;
+        self
+    }
+
+    /// Attaches a [`SafeDiagnosticError`] source and snapshots its phase-aware [`RetryClass`] for
+    /// both [`CommitPhase`]s so retry classifiers preserve exact transient, permanent, and
+    /// unknown-outcome semantics across type erasure for any [`ErrorKind`].
+    #[must_use]
+    pub fn with_diagnostic_source(mut self, source: impl SafeDiagnosticError) -> Self {
+        let snapshot = [
+            source.retry_class(CommitPhase::BeforeCommit),
+            source.retry_class(CommitPhase::DuringCommit),
+        ];
+        self.inner.source = Some(Box::new(source));
+        self.inner.retry_snapshot = Some(snapshot);
         self
     }
 

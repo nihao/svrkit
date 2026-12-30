@@ -47,6 +47,7 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::time::Instant;
 
+use crate::config::{ConfigIssues, ValidateConfig};
 use crate::runtime::cancel::{CancellationToken, CancelledError};
 
 /// Default maximum concurrent blocking tasks permitted by [`BlockingExecutorConfig::default`].
@@ -67,6 +68,25 @@ impl Default for BlockingExecutorConfig {
         Self {
             max_concurrency: DEFAULT_BLOCKING_MAX_CONCURRENCY,
             default_acquire_timeout: None,
+        }
+    }
+}
+
+impl ValidateConfig for BlockingExecutorConfig {
+    fn validate(&self, issues: &mut ConfigIssues) {
+        if self.max_concurrency == 0 || self.max_concurrency > Semaphore::MAX_PERMITS {
+            issues.push(
+                "blocking.max_concurrency",
+                "must be at least 1 and within semaphore permit bounds",
+            );
+        }
+        if let Some(timeout) = self.default_acquire_timeout
+            && timeout.is_zero()
+        {
+            issues.push(
+                "blocking.default_acquire_timeout",
+                "must be greater than zero when set",
+            );
         }
     }
 }
