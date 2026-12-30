@@ -77,7 +77,7 @@ pub struct AuditEntryDraft {
 
 impl AuditEntryDraft {
     /// Creates a validated [`AuditEntryDraft`].
-    pub fn new(
+    pub fn try_new(
         chain_key: impl Into<String>,
         action: impl Into<String>,
         resource_kind: impl Into<String>,

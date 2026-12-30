@@ -526,33 +526,19 @@ async fn cancellation_safety_and_reader_acquire_timeout_work()
 }
 
 #[tokio::test]
-async fn namespaced_migrations_upgrade_legacy_table_and_allow_orthogonal_versions()
+async fn namespaced_migrations_allow_orthogonal_versions_and_fail_closed_errors()
 -> Result<(), Box<dyn std::error::Error>> {
     let pool = SqlitePoolHandle::connect(SqlitePoolConfig::in_memory()).await?;
 
-    // 1. Seed a legacy single-column `_schema_migrations` table with version=1.
-    let legacy_sql = "CREATE TABLE _schema_migrations (\
-            version INTEGER PRIMARY KEY, \
-            description TEXT NOT NULL, \
-            checksum_sha256 TEXT NOT NULL, \
-            applied_at_ms INTEGER NOT NULL\
-        );\
-        CREATE TABLE legacy_items (id INTEGER PRIMARY KEY);";
-    pool.writer_pool().execute(legacy_sql).await?;
-
+    // 1. Apply initial app migration v1.
     let m_app_1 = NamespacedMigration::new(
         1,
-        "legacy_init",
-        "CREATE TABLE IF NOT EXISTS legacy_items (id INTEGER PRIMARY KEY);",
+        "initial_items",
+        "CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY);",
     );
-    sqlx::query(
-        "INSERT INTO _schema_migrations (version, description, checksum_sha256, applied_at_ms) \
-         VALUES (1, ?1, ?2, 1700000000000)",
-    )
-    .bind(m_app_1.description())
-    .bind(m_app_1.checksum_sha256())
-    .execute(pool.writer_pool())
-    .await?;
+    let init_report = apply_migrations(&pool, std::slice::from_ref(&m_app_1)).await?;
+    assert_eq!(init_report.previously_applied, 0);
+    assert_eq!(init_report.newly_applied, vec![1]);
 
     // 2. Apply migrations across 3 orthogonal namespaces all using version=1 + app version=2!
     let m_app_2 = NamespacedMigration::new(

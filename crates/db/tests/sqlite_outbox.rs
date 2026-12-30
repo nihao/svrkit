@@ -132,7 +132,7 @@ async fn sqlite_outbox_worker_delivery_heartbeat_renewal_and_lease_lost()
         clock: clock.clone(),
     };
     let policy = OutboxRetryPolicy::default().with_lease_duration(lease_dur);
-    let mut worker_cfg = OutboxWorkerConfig::new("sqlite-worker-1")?;
+    let mut worker_cfg = OutboxWorkerConfig::try_new("sqlite-worker-1")?;
     worker_cfg.batch_size = 10;
     worker_cfg.max_concurrency = 4;
     worker_cfg.job_timeout = Duration::from_secs(2);
@@ -280,7 +280,7 @@ async fn sqlite_wal_file_outbox_wakeup_and_idle_read_probe_do_not_block_active_w
             },
             clock,
             {
-                let mut cfg = OutboxWorkerConfig::new("wal-worker")?;
+                let mut cfg = OutboxWorkerConfig::try_new("wal-worker")?;
                 cfg.poll_interval = Duration::from_secs(60);
                 cfg
             },

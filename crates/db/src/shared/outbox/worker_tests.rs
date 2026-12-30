@@ -183,7 +183,7 @@ async fn worker_executes_jobs_concurrently_with_heartbeat_and_idle_probe_skip() 
         },
         clock,
         {
-            let mut cfg = OutboxWorkerConfig::new("worker-test").expect("config");
+            let mut cfg = OutboxWorkerConfig::try_new("worker-test").expect("config");
             cfg.batch_size = 8;
             cfg.max_concurrency = 8;
             cfg.poll_interval = Duration::from_millis(5);
@@ -269,7 +269,7 @@ async fn worker_runs_batch_concurrently_without_head_of_line_blocking_and_wakes_
             },
             EpochClock::fixed(now),
             {
-                let mut cfg = OutboxWorkerConfig::new("parallel-worker").expect("cfg");
+                let mut cfg = OutboxWorkerConfig::try_new("parallel-worker").expect("cfg");
                 cfg.batch_size = 4;
                 cfg.max_concurrency = 4;
                 // Long poll interval proves wakeup (not polling) wakes the worker!
@@ -416,7 +416,7 @@ async fn worker_aborts_inflight_job_and_skips_ack_when_renew_lease_returns_false
     let completed_clone = Arc::clone(&handler_completed);
 
     let policy = OutboxRetryPolicy::default().with_lease_duration(Duration::from_millis(30));
-    let mut cfg = OutboxWorkerConfig::new("worker-a").expect("config");
+    let mut cfg = OutboxWorkerConfig::try_new("worker-a").expect("config");
     cfg.job_timeout = Duration::from_secs(5);
     cfg.retry_policy = policy;
 

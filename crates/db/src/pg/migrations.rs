@@ -30,7 +30,7 @@ fn migration_lock_key(schema: &PgSchema) -> i64 {
 }
 
 /// Ensures `"{schema}"._schema_migrations` exists in `schema` with `(namespace, version)` primary
-/// key, transparently upgrading legacy single-column `(version)` tables in place.
+/// key.
 pub async fn ensure_migrations_table(
     conn: &mut PgConnection,
     schema: &PgSchema,
@@ -47,48 +47,6 @@ pub async fn ensure_migrations_table(
         )"
     );
     conn.execute(ddl.as_str()).await?;
-
-    let has_namespace: bool = sqlx::query_scalar(
-        "SELECT EXISTS(\
-             SELECT 1 \
-             FROM pg_catalog.pg_attribute a \
-             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = $1 AND c.relname = $2 AND a.attname = 'namespace' \
-               AND NOT a.attisdropped\
-         )",
-    )
-    .bind(schema.as_str())
-    .bind(SCHEMA_MIGRATIONS_TABLE)
-    .fetch_one(&mut *conn)
-    .await?;
-
-    if !has_namespace {
-        let add_col =
-            format!("ALTER TABLE {qualified} ADD COLUMN namespace TEXT NOT NULL DEFAULT 'app'");
-        conn.execute(add_col.as_str()).await?;
-
-        let old_pk: Option<String> = sqlx::query_scalar(
-            "SELECT con.conname \
-             FROM pg_catalog.pg_constraint con \
-             JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = $1 AND c.relname = $2 AND con.contype = 'p'",
-        )
-        .bind(schema.as_str())
-        .bind(SCHEMA_MIGRATIONS_TABLE)
-        .fetch_optional(&mut *conn)
-        .await?;
-
-        if let Some(pk_name) = old_pk {
-            let escaped_pk = pk_name.replace('"', "\"\"");
-            let drop_pk = format!("ALTER TABLE {qualified} DROP CONSTRAINT \"{escaped_pk}\"");
-            conn.execute(drop_pk.as_str()).await?;
-        }
-        let add_pk = format!("ALTER TABLE {qualified} ADD PRIMARY KEY (namespace, version)");
-        conn.execute(add_pk.as_str()).await?;
-    }
-
     Ok(())
 }
 

@@ -201,7 +201,7 @@ async fn audit_hash_chain_and_tamper_detection_on_real_postgres()
             )
             .await?;
 
-        let d1 = AuditEntryDraft::new(
+        let d1 = AuditEntryDraft::try_new(
             "ledger:main",
             "entry.posted",
             "journal_entry",
@@ -214,7 +214,7 @@ async fn audit_hash_chain_and_tamper_detection_on_real_postgres()
         assert_eq!(e1.correlation_id.as_deref(), Some("corr-1"));
 
         let _ = clock.advance(Duration::from_secs(5));
-        let d2 = AuditEntryDraft::new(
+        let d2 = AuditEntryDraft::try_new(
             "ledger:main",
             "entry.reversed",
             "journal_entry",

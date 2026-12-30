@@ -24,30 +24,9 @@ CREATE TABLE IF NOT EXISTS _schema_migrations (\
     PRIMARY KEY (namespace, version)\
 )";
 
-/// Ensures `_schema_migrations` exists with composite `(namespace, version)` primary key,
-/// transparently upgrading legacy single-column `(version)` tables atomically in place.
+/// Ensures `_schema_migrations` exists with composite `(namespace, version)` primary key.
 pub async fn ensure_migrations_table(conn: &mut SqliteConnection) -> Result<(), SqliteError> {
     conn.execute(CREATE_SCHEMA_MIGRATIONS_SQL).await?;
-
-    let cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
-        sqlx::query_as("PRAGMA table_info(_schema_migrations)")
-            .fetch_all(&mut *conn)
-            .await?;
-    let has_namespace = cols.iter().any(|(_, name, _, _, _, _)| name == "namespace");
-
-    if !has_namespace {
-        conn.execute("ALTER TABLE _schema_migrations RENAME TO _schema_migrations_legacy")
-            .await?;
-        conn.execute(CREATE_SCHEMA_MIGRATIONS_SQL).await?;
-        conn.execute(
-            "INSERT INTO _schema_migrations (namespace, version, description, checksum_sha256, applied_at_ms) \
-             SELECT 'app', version, description, checksum_sha256, applied_at_ms \
-             FROM _schema_migrations_legacy",
-        )
-        .await?;
-        conn.execute("DROP TABLE _schema_migrations_legacy").await?;
-    }
-
     Ok(())
 }
 

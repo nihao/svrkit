@@ -3,6 +3,8 @@
 use std::path::Path;
 use std::time::Duration;
 
+use serde::{Deserialize, Deserializer};
+use svrkit_core::config::{ConfigIssues, ValidateConfig};
 use svrkit_core::runtime::EpochClock;
 
 use crate::sqlite::error::SqliteError;
@@ -18,7 +20,8 @@ pub const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_WAL_AUTOCHECKPOINT: u32 = 1000;
 
 /// Durable `PRAGMA synchronous` posture for file-backed SQLite WAL pools.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SqliteSynchronous {
     /// `PRAGMA synchronous = NORMAL;` (standard WAL balance: crash-safe with high throughput).
     #[default]
@@ -131,6 +134,104 @@ impl SqlitePoolConfig {
     }
 }
 
+#[derive(Deserialize)]
+struct RawSqlitePoolConfig {
+    #[serde(default = "default_sqlite_url")]
+    database_url: String,
+    #[serde(default = "default_max_read_connections")]
+    max_read_connections: u32,
+    #[serde(default = "default_acquire_timeout_ms")]
+    acquire_timeout_ms: u64,
+    #[serde(default = "default_busy_timeout_ms")]
+    busy_timeout_ms: u64,
+    #[serde(default = "default_true")]
+    foreign_keys: bool,
+    #[serde(default)]
+    synchronous: SqliteSynchronous,
+    #[serde(default = "default_wal_autocheckpoint")]
+    wal_autocheckpoint: Option<u32>,
+    #[serde(default = "default_true")]
+    disable_statement_logging: bool,
+}
+
+fn default_sqlite_url() -> String {
+    ":memory:".to_owned()
+}
+
+const fn default_max_read_connections() -> u32 {
+    DEFAULT_MAX_READ_CONNECTIONS
+}
+
+const fn default_acquire_timeout_ms() -> u64 {
+    5_000
+}
+
+const fn default_busy_timeout_ms() -> u64 {
+    5_000
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_wal_autocheckpoint() -> Option<u32> {
+    Some(DEFAULT_WAL_AUTOCHECKPOINT)
+}
+
+impl<'de> Deserialize<'de> for SqlitePoolConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawSqlitePoolConfig::deserialize(deserializer)?;
+        let mut cfg = Self::new(raw.database_url);
+        cfg.max_read_connections = raw.max_read_connections;
+        cfg.acquire_timeout = Duration::from_millis(raw.acquire_timeout_ms);
+        cfg.busy_timeout = Duration::from_millis(raw.busy_timeout_ms);
+        cfg.foreign_keys = raw.foreign_keys;
+        cfg.synchronous = raw.synchronous;
+        cfg.wal_autocheckpoint = raw.wal_autocheckpoint;
+        cfg.disable_statement_logging = raw.disable_statement_logging;
+        Ok(cfg)
+    }
+}
+
+impl ValidateConfig for SqlitePoolConfig {
+    fn validate(&self, issues: &mut ConfigIssues) {
+        if self.max_read_connections == 0 {
+            issues.push(
+                "sqlite.max_read_connections",
+                "max_read_connections must be at least 1",
+            );
+        }
+        if self.acquire_timeout.is_zero() {
+            issues.push(
+                "sqlite.acquire_timeout",
+                "acquire_timeout must be greater than zero",
+            );
+        }
+        if self.busy_timeout.is_zero() {
+            issues.push(
+                "sqlite.busy_timeout",
+                "busy_timeout must be greater than zero",
+            );
+        } else if i32::try_from(self.busy_timeout.as_millis()).is_err() {
+            issues.push(
+                "sqlite.busy_timeout",
+                "busy_timeout exceeds i32::MAX milliseconds",
+            );
+        }
+        if let Some(pages) = self.wal_autocheckpoint
+            && pages == 0
+        {
+            issues.push(
+                "sqlite.wal_autocheckpoint",
+                "wal_autocheckpoint must be >= 1 page when set",
+            );
+        }
+        if let Err(err) = ParsedSqliteUri::parse(&self.database_url) {
+            issues.push("sqlite.database_url", err.to_string());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +267,31 @@ mod tests {
         let mut bad = SqlitePoolConfig::in_memory();
         bad.wal_autocheckpoint = Some(0);
         assert!(bad.validate().is_err());
+
+        let parsed: SqlitePoolConfig = serde_json::from_value(serde_json::json!({
+            "database_url": ":memory:",
+            "max_read_connections": 8,
+            "acquire_timeout_ms": 2500,
+            "busy_timeout_ms": 3000,
+            "synchronous": "full",
+            "wal_autocheckpoint": 500
+        }))?;
+        assert_eq!(parsed.max_read_connections, 8);
+        assert_eq!(parsed.acquire_timeout, Duration::from_millis(2500));
+        assert_eq!(parsed.busy_timeout, Duration::from_millis(3000));
+        assert_eq!(parsed.synchronous, SqliteSynchronous::Full);
+        assert_eq!(parsed.wal_autocheckpoint, Some(500));
+
+        let mut issues = ConfigIssues::new();
+        ValidateConfig::validate(&parsed, &mut issues);
+        assert!(issues.is_empty());
+
+        let mut bad_cfg = SqlitePoolConfig::in_memory();
+        bad_cfg.max_read_connections = 0;
+        bad_cfg.busy_timeout = Duration::ZERO;
+        let mut bad_issues = ConfigIssues::new();
+        ValidateConfig::validate(&bad_cfg, &mut bad_issues);
+        assert_eq!(bad_issues.len(), 2);
         Ok(())
     }
 }

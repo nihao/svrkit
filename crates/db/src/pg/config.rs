@@ -269,7 +269,7 @@ impl PgPoolConfig {
 struct RawPgPoolConfig {
     #[serde(default)]
     url: Option<SecretString>,
-    #[serde(default = "default_schema_name", alias = "default_schema")]
+    #[serde(default = "default_schema_name")]
     schema: String,
     #[serde(default = "default_true")]
     catalog_only_search_path: bool,

@@ -1,4 +1,4 @@
-//! Contract tests locking the §0.2 external-mechanism extension seams on `svrkit-db`:
+//! Contract tests locking the public external-mechanism extension seams on `svrkit-db`:
 //! - Blanket external `TxExt` trait composing over `SqliteTxEnv` (and `PgTxEnv` compile-time check)
 //! - Orthogonal `NamespacedMigration` tracks owned by an external mechanism
 //! - Single-TX ACID composition with `idempotent_write_tx`, `SqliteOutboxTxExt`, and
@@ -29,7 +29,7 @@ use svrkit_db::{
     OutboxWorkerConfig,
 };
 
-// --- Simulated external mechanism crate composing solely through §0.2 public seams ---
+// --- Simulated external mechanism crate composing solely through public extension seams ---
 
 fn external_ledger_migration(version: i64) -> NamespacedMigration {
     NamespacedMigration::namespaced(
@@ -151,7 +151,7 @@ async fn external_mechanism_composes_atomically_via_tx_env_and_application_error
         store.clone(),
         |_job: OutboxJob| async move { OutboxDispatchOutcome::Ack },
         clock,
-        OutboxWorkerConfig::new("seam-worker")?,
+        OutboxWorkerConfig::try_new("seam-worker")?,
     );
     let summary = worker.run_once().await?;
     assert_eq!(summary.acked, 1);
@@ -244,7 +244,7 @@ async fn idempotent_write_tx_and_outbox_worker_are_cancel_safe_across_poll_drop_
             OutboxDispatchOutcome::Ack
         },
         clock,
-        OutboxWorkerConfig::new("cancel-worker")?,
+        OutboxWorkerConfig::try_new("cancel-worker")?,
     );
     {
         let fut = worker.run_once();

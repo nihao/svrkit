@@ -6,6 +6,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use svrkit_core::config::{ConfigIssues, ValidateConfig};
 use svrkit_core::runtime::{EpochClock, ShutdownSignal, clamp_timer_duration};
 use svrkit_core::{Clock as _, DiagnosticRedactor, EpochMs, RetryClass, SafeDiagnostic};
 use tokio::sync::{Notify, Semaphore};
@@ -77,7 +78,7 @@ impl Default for OutboxWorkerConfig {
 impl OutboxWorkerConfig {
     /// Creates a validated worker configuration with sensible defaults (`batch_size = 16`,
     /// `max_concurrency = 16`, `poll_interval = 1s`, `job_timeout = 60s`).
-    pub fn new(worker_id: impl Into<String>) -> Result<Self, OutboxValidationError> {
+    pub fn try_new(worker_id: impl Into<String>) -> Result<Self, OutboxValidationError> {
         let worker_id = worker_id.into();
         validate_outbox_owner(&worker_id)?;
         Ok(Self {
@@ -97,6 +98,35 @@ impl OutboxWorkerConfig {
         self.poll_interval = clamp_timer_duration(self.poll_interval.max(Duration::from_millis(1)));
         self.job_timeout = clamp_timer_duration(self.job_timeout.max(Duration::from_millis(1)));
         self
+    }
+}
+
+impl ValidateConfig for OutboxWorkerConfig {
+    fn validate(&self, issues: &mut ConfigIssues) {
+        if let Err(err) = validate_outbox_owner(&self.worker_id) {
+            issues.push("outbox.worker_id", err.to_string());
+        }
+        if self.batch_size == 0 {
+            issues.push("outbox.batch_size", "batch_size must be at least 1");
+        }
+        if self.max_concurrency == 0 {
+            issues.push(
+                "outbox.max_concurrency",
+                "max_concurrency must be at least 1",
+            );
+        }
+        if self.poll_interval.is_zero() {
+            issues.push(
+                "outbox.poll_interval",
+                "poll_interval must be greater than zero",
+            );
+        }
+        if self.job_timeout.is_zero() {
+            issues.push(
+                "outbox.job_timeout",
+                "job_timeout must be greater than zero",
+            );
+        }
     }
 }
 
