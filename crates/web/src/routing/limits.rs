@@ -22,7 +22,7 @@ use pin_project_lite::pin_project;
 use svrkit_core::ApplicationError;
 use tower::{Layer, Service};
 
-use crate::protocol::problem::PROBLEM_JSON_CONTENT_TYPE;
+use crate::protocol::PROBLEM_JSON_CONTENT_TYPE;
 use crate::response::ApiError;
 
 fn is_problem_json(response: &Response) -> bool {

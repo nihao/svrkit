@@ -1,6 +1,6 @@
 //! Conditional request precondition extractor: [`PreconditionHeaders`].
 
-use crate::protocol::etag::{
+use crate::protocol::{
     ConditionalMethod, IfMatchOutcome, IfNoneMatchOutcome, PreconditionError, evaluate_if_match,
     evaluate_if_none_match, require_if_match,
 };

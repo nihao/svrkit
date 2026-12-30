@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_core::Stream;
 use svrkit_core::config::ConfigIssues;
-use svrkit_core::runtime::clock::EpochClock;
+use svrkit_core::runtime::EpochClock;
 use svrkit_core::{CommitPhase, SafeDiagnosticError as _, SecretString};
 use svrkit_http_client::{OutboundUrlPolicy, StreamResponse, TransportError};
 use tokio::sync::OwnedSemaphorePermit;

@@ -8,7 +8,7 @@ use bytes::Bytes;
 use http::Method;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use svrkit_core::runtime::cancel::CancellationToken;
+use svrkit_core::runtime::CancellationToken;
 
 use crate::url::HttpBaseUrl;
 

@@ -1,23 +1,23 @@
-//! Runtime primitives for `svrkit`: synchronous zero-Tokio [`clock`], [`cancel`], and
-//! pure [`readiness`] state, plus optional `rt`-gated process lifecycle, concurrent
+//! Runtime primitives for `svrkit`: synchronous zero-Tokio clock, cancellation, and
+//! pure readiness state, plus optional `rt`-gated process lifecycle, concurrent
 //! readiness registry, OS-RNG ID generation, telemetry initialization, tiered task supervision,
 //! and bounded blocking-work executors.
 
-pub mod cancel;
-pub mod clock;
-pub mod readiness;
-pub mod timer;
+mod cancel;
+mod clock;
+mod readiness;
+mod timer;
 
 #[cfg(feature = "rt")]
-pub mod blocking;
+mod blocking;
 #[cfg(feature = "rt")]
-pub mod id_gen;
+mod id_gen;
 #[cfg(feature = "rt")]
-pub mod lifecycle;
+mod lifecycle;
 #[cfg(feature = "rt")]
-pub mod supervisor;
+mod supervisor;
 #[cfg(feature = "telemetry")]
-pub mod telemetry;
+mod telemetry;
 
 pub use cancel::{CancelOnDrop, CancellationToken, CancelledError};
 pub use clock::{EpochClock, ManualMonotonicClock, MonotonicClock, SystemMonotonicClock};

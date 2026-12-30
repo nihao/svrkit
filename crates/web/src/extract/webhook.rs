@@ -16,7 +16,7 @@ use axum::body::Bytes;
 use axum::extract::{FromRequest, Request};
 use axum::http::header;
 use serde::de::DeserializeOwned;
-use svrkit_core::runtime::clock::EpochClock;
+use svrkit_core::runtime::EpochClock;
 use svrkit_core::{ApplicationError, Clock as _};
 
 use crate::extract::body::is_length_limit_error;

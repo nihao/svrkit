@@ -19,9 +19,8 @@ use svrkit_core::config::{ConfigIssues, ConfigValidationError, ValidateConfig};
 use svrkit_core::runtime::EpochClock;
 use svrkit_core::{ApplicationError, BoxFuture, Clock as _, EpochMs, EpochSecs, PrincipalKind};
 use svrkit_web::extract::{AuthClaims, Authenticator};
-use svrkit_web::protocol::ProblemPolicy;
-use svrkit_web::protocol::headers::{
-    extract_cookie_value, extract_optional_bearer_token, has_cookie_named,
+use svrkit_web::protocol::{
+    ProblemPolicy, extract_cookie_value, extract_optional_bearer_token, has_cookie_named,
 };
 use svrkit_web::response::ApiError;
 

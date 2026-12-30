@@ -8,7 +8,7 @@ use bytes::Bytes;
 use http::{HeaderMap, Request, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use svrkit_core::BoxFuture;
-use svrkit_core::runtime::cancel::CancellationToken;
+use svrkit_core::runtime::CancellationToken;
 
 use super::client::classify_reqwest_error;
 use super::config::TransportError;

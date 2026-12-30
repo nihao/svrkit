@@ -2,15 +2,15 @@
 //! inversion, namespaced migrations, TTL `idempotent_write_tx`, and transactional outbox
 //! (`SqliteOutboxTxExt`).
 
-pub mod code;
-pub mod config;
-pub mod error;
-pub mod idempotency;
-pub mod migrations;
-pub mod outbox;
-pub mod pool;
-pub mod tx;
-pub mod uri;
+mod code;
+mod config;
+mod error;
+mod idempotency;
+mod migrations;
+mod outbox;
+mod pool;
+mod tx;
+mod uri;
 
 pub use code::{
     SQLITE_BUSY, SQLITE_CONSTRAINT, SQLITE_IOERR, SQLITE_LOCKED, SQLITE_PROTOCOL,

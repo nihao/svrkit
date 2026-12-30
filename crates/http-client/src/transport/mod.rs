@@ -3,7 +3,7 @@
 //! incremental streaming, first-byte / chunk-idle / total-wall timeouts, `CancellationToken`
 //! preemption, secret/URL/body redaction, and transport-agnostic [`OutboundExchange`] hooks.
 
-pub mod client;
+pub(crate) mod client;
 mod config;
 mod dispatch;
 mod stream;

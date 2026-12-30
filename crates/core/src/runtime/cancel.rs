@@ -31,7 +31,7 @@ struct CancelState {
 /// # Examples
 ///
 /// ```
-/// use svrkit_core::runtime::cancel::{CancellationToken, CancelledError};
+/// use svrkit_core::runtime::{CancellationToken, CancelledError};
 ///
 /// let token = CancellationToken::new();
 /// let worker_token = token.clone();

@@ -2,7 +2,7 @@
 //! RFC 9700 generation-counter refresh rotation state machines.
 
 mod binding;
-pub mod session;
+mod session;
 
 pub use binding::{
     IdentityBinding, IdentityFact, IdentityRejectReason, OwnedIdentityBinding, VerifiedIdentity,

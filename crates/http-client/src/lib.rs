@@ -37,11 +37,11 @@
 
 #[cfg(feature = "oidc")]
 pub mod oidc;
-pub mod outbound;
-pub mod retry;
-pub mod token_cache;
-pub mod transport;
-pub mod url;
+mod outbound;
+mod retry;
+mod token_cache;
+mod transport;
+mod url;
 
 pub use http::Method;
 pub use outbound::{OutboundUrlError, OutboundUrlPolicy};

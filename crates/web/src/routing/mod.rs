@@ -1,8 +1,8 @@
 //! Axum router policy defaults, health/readiness routes, and Problem-JSON limit/fallback layers.
 
-pub mod health;
-pub mod limits;
-pub mod router;
+mod health;
+mod limits;
+mod router;
 
 pub use health::{
     HEALTH_CODE_LIVE, HEALTH_CODE_NOT_READY, HEALTH_CODE_READY, HealthInfo, HealthLiveResponse,

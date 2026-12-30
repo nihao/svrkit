@@ -20,9 +20,9 @@ pub struct Package {
     pub id: String,
     pub name: String,
     pub manifest_path: PathBuf,
-    pub dependencies: Vec<Dependency>,
     #[serde(default)]
-    pub features: BTreeMap<String, Vec<String>>,
+    pub publish: Option<Vec<String>>,
+    pub dependencies: Vec<Dependency>,
     #[serde(default)]
     pub metadata: Option<PackageMetadata>,
 }
@@ -104,6 +104,16 @@ pub fn verify_roles_and_dag(metadata: &CargoMetadata) -> Result<(), String> {
             continue;
         };
         roles.insert(pkg.name.as_str(), role);
+        if matches!(role, Role::Testing | Role::Example | Role::Tooling) {
+            let is_unpublishable = pkg.publish.as_ref().is_some_and(Vec::is_empty);
+            if !is_unpublishable {
+                errors.push(format!(
+                    "Publish-Policy: `{}` (role `{}`) must declare `publish = false`",
+                    pkg.name,
+                    meta.role.as_deref().unwrap_or("")
+                ));
+            }
+        }
         if !matches!(role, Role::Tooling | Role::Example) {
             if meta.pure.is_none() && meta.pure_default != Some(true) {
                 errors.push(format!(
@@ -128,30 +138,49 @@ pub fn verify_roles_and_dag(metadata: &CargoMetadata) -> Result<(), String> {
             continue;
         };
         let edges = graph.entry(pkg.name.as_str()).or_default();
-        for dep in pkg.dependencies.iter().filter(|d| d.kind.is_none()) {
+        for dep in &pkg.dependencies {
             let Some(&dst) = roles.get(dep.name.as_str()) else {
                 continue;
             };
-            edges.push(dep.name.as_str());
-            let violation = match src {
-                Role::Core if dst != Role::Core => {
-                    Some("Role-DAG: core crate must only depend on core")
+            match dep.kind.as_deref() {
+                None | Some("build") => {
+                    edges.push(dep.name.as_str());
+                    let violation = match src {
+                        Role::Core if dst != Role::Core => {
+                            Some("Role-DAG: core crate must only depend on core")
+                        }
+                        Role::Capability
+                            if matches!(dst, Role::Testing | Role::Example | Role::Tooling) =>
+                        {
+                            Some(
+                                "Role-DAG: capability crate must not depend on testing/example/tooling",
+                            )
+                        }
+                        Role::Testing if matches!(dst, Role::Example | Role::Tooling) => {
+                            Some("Role-DAG: testing crate must not depend on example/tooling")
+                        }
+                        Role::Example if matches!(dst, Role::Tooling | Role::Example) => {
+                            Some("Role-DAG: example must not depend on tooling/example")
+                        }
+                        _ => None,
+                    };
+                    if let Some(msg) = violation {
+                        let kind_label = dep.kind.as_deref().unwrap_or("normal");
+                        errors.push(format!(
+                            "{msg} (`{}` -> `{}` via {kind_label} dependency)",
+                            pkg.name, dep.name
+                        ));
+                    }
                 }
-                Role::Capability
-                    if matches!(dst, Role::Testing | Role::Example | Role::Tooling) =>
+                Some("dev")
+                    if src == Role::Core && matches!(dst, Role::Capability | Role::Testing) =>
                 {
-                    Some("Role-DAG: capability crate must not depend on testing/example/tooling")
+                    errors.push(format!(
+                        "Role-DAG: core crate must not dev-depend on capability/testing (`{}` -> `{}`)",
+                        pkg.name, dep.name
+                    ));
                 }
-                Role::Testing if matches!(dst, Role::Example | Role::Tooling) => {
-                    Some("Role-DAG: testing crate must not depend on example/tooling")
-                }
-                Role::Example if matches!(dst, Role::Tooling | Role::Example) => {
-                    Some("Role-DAG: example must not depend on tooling/example")
-                }
-                _ => None,
-            };
-            if let Some(msg) = violation {
-                errors.push(format!("{msg} (`{}` -> `{}`)", pkg.name, dep.name));
+                _ => {}
             }
         }
     }
@@ -271,6 +300,24 @@ pub fn verify_readme_version(root: &Path) -> Result<(), String> {
 
 pub fn verify_markdown_links(root: &Path) -> Result<(), String> {
     let mut files = vec![root.join("README.md")];
+    let agents_md = root.join("AGENTS.md");
+    if agents_md.exists() {
+        files.push(agents_md);
+    }
+    let crates_dir = root.join("crates");
+    if crates_dir.exists() {
+        let mut crate_dirs: Vec<PathBuf> = fs::read_dir(&crates_dir)
+            .map_err(|e| format!("read_dir {}: {e}", crates_dir.display()))?
+            .map(|e| e.map(|de| de.path()).map_err(|e| format!("dir entry: {e}")))
+            .collect::<Result<_, _>>()?;
+        crate_dirs.sort();
+        for crate_dir in crate_dirs {
+            let crate_readme = crate_dir.join("README.md");
+            if crate_readme.is_file() {
+                files.push(crate_readme);
+            }
+        }
+    }
     collect_files_with_ext(&root.join("docs"), "md", &mut files)?;
     let mut errors = Vec::new();
     for file in files {
@@ -336,14 +383,20 @@ pub fn verify_cargo_tree_isolation(root: &Path, metadata: &CargoMetadata) -> Res
         "getrandom",
         "dotenvy",
     ];
+    const CORE_CONFIG_NO_NET: &[&str] =
+        &["tokio", "hyper", "reqwest", "rustls", "sqlx", "getrandom"];
+    const PURE_EDGE_FORBIDDEN: &[&str] = &["tokio", "reqwest", "hyper", "axum"];
     let pkgs = workspace_packages(metadata);
     let pkg_names: BTreeSet<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
 
     if let Some(core_pkg) = pkgs.iter().find(|p| p.name == "svrkit-core") {
         check_tree_forbids(root, "svrkit-core", &["--no-default-features"], STRICT)?;
-        if !core_pkg.features.contains_key("rt") {
-            check_tree_forbids(root, "svrkit-core", &["--all-features"], STRICT)?;
-        }
+        check_tree_forbids(
+            root,
+            "svrkit-core",
+            &["--no-default-features", "--features", "toml,dotenv"],
+            CORE_CONFIG_NO_NET,
+        )?;
         if core_pkg
             .dependencies
             .iter()
@@ -355,6 +408,24 @@ pub fn verify_cargo_tree_isolation(root: &Path, metadata: &CargoMetadata) -> Res
 
     if pkg_names.contains("svrkit-authn") {
         check_tree_forbids(root, "svrkit-authn", &["--no-default-features"], &["tokio"])?;
+    }
+
+    if pkg_names.contains("svrkit-object-store") {
+        check_tree_forbids(
+            root,
+            "svrkit-object-store",
+            &["--no-default-features"],
+            PURE_EDGE_FORBIDDEN,
+        )?;
+    }
+
+    if pkg_names.contains("svrkit-openapi") {
+        check_tree_forbids(
+            root,
+            "svrkit-openapi",
+            &["--no-default-features"],
+            PURE_EDGE_FORBIDDEN,
+        )?;
     }
 
     if pkg_names.contains("svrkit-db") {
@@ -419,5 +490,76 @@ pub fn finish(errors: Vec<String>) -> Result<(), String> {
         Ok(())
     } else {
         Err(errors.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_pkg(
+        name: &str,
+        role: &str,
+        publish: Option<Vec<String>>,
+        deps: Vec<(&str, Option<&str>)>,
+    ) -> Package {
+        Package {
+            id: format!("{name}-id"),
+            name: name.to_owned(),
+            manifest_path: PathBuf::from(format!("{name}/Cargo.toml")),
+            publish,
+            dependencies: deps
+                .into_iter()
+                .map(|(dep_name, kind)| Dependency {
+                    name: dep_name.to_owned(),
+                    kind: kind.map(str::to_owned),
+                })
+                .collect(),
+            metadata: Some(PackageMetadata {
+                svrkit: Some(SvrkitMetadata {
+                    role: Some(role.to_owned()),
+                    pure: Some(role == "core"),
+                    pure_default: None,
+                    io_modules: Vec::new(),
+                    pure_modules: Vec::new(),
+                }),
+            }),
+        }
+    }
+
+    #[test]
+    fn roles_dag_enforces_publish_false_build_deps_and_core_dev_deps() {
+        let meta = CargoMetadata {
+            workspace_members: vec![
+                "core-pkg-id".to_owned(),
+                "cap-pkg-id".to_owned(),
+                "test-pkg-id".to_owned(),
+                "ex-pkg-id".to_owned(),
+            ],
+            packages: vec![
+                mk_pkg("core-pkg", "core", None, vec![("cap-pkg", Some("dev"))]),
+                mk_pkg(
+                    "cap-pkg",
+                    "capability",
+                    None,
+                    vec![("test-pkg", Some("build"))],
+                ),
+                mk_pkg("test-pkg", "testing", None, vec![]),
+                mk_pkg("ex-pkg", "example", Some(Vec::new()), vec![]),
+            ],
+        };
+        let err = verify_roles_and_dag(&meta).expect_err("must reject violations");
+        assert!(
+            err.contains("Publish-Policy: `test-pkg`"),
+            "missing publish=false error: {err}"
+        );
+        assert!(
+            err.contains("via build dependency"),
+            "missing build-dependency DAG error: {err}"
+        );
+        assert!(
+            err.contains("core crate must not dev-depend on capability/testing"),
+            "missing core dev-dep error: {err}"
+        );
     }
 }

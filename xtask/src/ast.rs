@@ -24,6 +24,11 @@ use crate::arch::{
 
 const MAX_PROD_SLOC: usize = 1_100;
 const MAX_PHYSICAL_LINES: usize = 1_200;
+const ROOT_SINGLE_PATH_CRATES: &[(&str, &[&str])] = &[
+    ("svrkit-openapi", &[]),
+    ("svrkit-object-store", &[]),
+    ("svrkit-http-client", &["oidc"]),
+];
 const PURE_CRATES: &[&str] = &["tokio", "hyper", "reqwest", "sqlx", "getrandom", "rand"];
 const PURE_IDENTS: &[&str] = &["SystemTime", "Instant"];
 const CORE_FORBIDDEN: &[&str] = &[
@@ -132,12 +137,15 @@ pub fn audit_workspace_sources(root: &Path, metadata: &CargoMetadata) -> Result<
 
             if rel_src.file_name().and_then(|n| n.to_str()) == Some("mod.rs") {
                 check_g2_thin_mod(rel_root, parsed, &mut errors);
+                check_mod_no_dual_leaf_export(rel_root, parsed, &mut errors);
             }
             if rel_src == Path::new("lib.rs") {
-                check_single_import_path(rel_root, parsed, &mut errors);
+                check_single_import_path(pkg.name.as_str(), rel_root, parsed, &mut errors);
             }
+            check_test_module_declarations(rel_root, parsed, &mut errors);
 
             let top_mod = top_module_name(rel_src);
+            let mod_depth = module_depth(rel_src);
             let is_pg_hygiene = pkg.name == "svrkit-db" && top_mod == "pg";
             let const_bucket = if pkg.name == "svrkit-db" && matches!(top_mod, "pg" | "sqlite") {
                 top_mod.to_owned()
@@ -156,6 +164,7 @@ pub fn audit_workspace_sources(root: &Path, metadata: &CargoMetadata) -> Result<
             let mut visitor = FileAuditor {
                 pkg_name: pkg.name.as_str(),
                 top_mod,
+                mod_depth,
                 rel_path: rel_root,
                 is_pure: is_module_pure(meta, rel_src),
                 is_core,
@@ -246,6 +255,16 @@ fn top_module_name(rel_src: &Path) -> &str {
         .unwrap_or("")
 }
 
+fn module_depth(rel_src: &Path) -> usize {
+    let s = rel_src.to_string_lossy().replace('\\', "/");
+    let stem = s.strip_suffix(".rs").unwrap_or(&s);
+    if matches!(stem, "lib" | "main") {
+        return 0;
+    }
+    let stem = stem.strip_suffix("/mod").unwrap_or(stem);
+    stem.split('/').filter(|part| !part.is_empty()).count()
+}
+
 fn check_g7_dual_layout(root: &Path, dir: &Path, errors: &mut Vec<String>) -> Result<(), String> {
     if !dir.exists() {
         return Ok(());
@@ -332,11 +351,34 @@ fn check_duplicate_pub_consts(
     }
 }
 
-fn check_single_import_path(rel_root: &Path, parsed: &syn::File, errors: &mut Vec<String>) {
+fn check_single_import_path(
+    pkg_name: &str,
+    rel_root: &Path,
+    parsed: &syn::File,
+    errors: &mut Vec<String>,
+) {
     let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let allowed_pub_mods = ROOT_SINGLE_PATH_CRATES
+        .iter()
+        .find(|&&(name, _)| name == pkg_name)
+        .map(|&(_, allowed)| allowed);
+
     for item in &parsed.items {
         if has_cfg_test_attr(item) {
             continue;
+        }
+        if let Some(allowed) = allowed_pub_mods
+            && let Item::Mod(m) = item
+            && matches!(m.vis, syn::Visibility::Public(_))
+        {
+            let mod_name = m.ident.to_string();
+            if !allowed.contains(&mod_name.as_str()) {
+                errors.push(format!(
+                    "Single-Import-Path: {}:{} `{pkg_name}` must keep `{mod_name}` private (root single-path export contract)",
+                    rel_root.display(),
+                    m.ident.span().start().line
+                ));
+            }
         }
         let Item::Use(u) = item else { continue };
         if !matches!(u.vis, syn::Visibility::Public(_)) {
@@ -356,6 +398,83 @@ fn check_single_import_path(rel_root: &Path, parsed: &syn::File, errors: &mut Ve
                     rel_root.display(),
                     line
                 ));
+            }
+        }
+    }
+}
+
+fn check_mod_no_dual_leaf_export(rel_root: &Path, parsed: &syn::File, errors: &mut Vec<String>) {
+    let mut pub_mods: BTreeMap<String, usize> = BTreeMap::new();
+    for item in &parsed.items {
+        if has_cfg_test_attr(item) {
+            continue;
+        }
+        if let Item::Mod(m) = item
+            && matches!(m.vis, syn::Visibility::Public(_))
+        {
+            pub_mods.insert(m.ident.to_string(), m.ident.span().start().line);
+        }
+    }
+    if pub_mods.is_empty() {
+        return;
+    }
+    let mut reported: BTreeSet<String> = BTreeSet::new();
+    for item in &parsed.items {
+        if has_cfg_test_attr(item) {
+            continue;
+        }
+        let Item::Use(u) = item else { continue };
+        if !matches!(u.vis, syn::Visibility::Public(_)) {
+            continue;
+        }
+        let mut paths = Vec::new();
+        flatten_use_tree(&u.tree, Vec::new(), &mut paths);
+        let line = u.use_token.span.start().line;
+        for segs in paths {
+            let candidate = match segs.as_slice() {
+                [first, ..] if first == "self" => segs.get(1).map(String::as_str),
+                [first, ..] => Some(first.as_str()),
+                [] => None,
+            };
+            if let Some(leaf) = candidate
+                && let Some(&mod_line) = pub_mods.get(leaf)
+                && reported.insert(leaf.to_owned())
+            {
+                errors.push(format!(
+                    "Single-Import-Path: {}:{} re-exports from `pub mod {leaf}` (declared at line {mod_line}); make `{leaf}` private (`mod {leaf};`) to eliminate redundant multi-path exports",
+                    rel_root.display(),
+                    line
+                ));
+            }
+        }
+    }
+}
+
+fn check_test_module_declarations(rel_root: &Path, parsed: &syn::File, errors: &mut Vec<String>) {
+    check_test_mods_in_items(rel_root, &parsed.items, false, errors);
+}
+
+fn check_test_mods_in_items(
+    rel_root: &Path,
+    items: &[Item],
+    inside_cfg_test: bool,
+    errors: &mut Vec<String>,
+) {
+    for item in items {
+        let item_is_cfg_test = inside_cfg_test || has_cfg_test_attr(item);
+        if let Item::Mod(m) = item {
+            let name = m.ident.to_string();
+            let is_test_file_mod =
+                m.content.is_none() && (name == "tests" || name.ends_with("_tests"));
+            if is_test_file_mod && !item_is_cfg_test {
+                errors.push(format!(
+                    "Test-Module-Gate: {}:{} `mod {name};` mounts a test file without `#[cfg(test)]`",
+                    rel_root.display(),
+                    m.ident.span().start().line
+                ));
+            }
+            if let Some((_, sub_items)) = &m.content {
+                check_test_mods_in_items(rel_root, sub_items, item_is_cfg_test, errors);
             }
         }
     }
@@ -551,6 +670,7 @@ fn collect_stream_lines(stream: TokenStream, lines: &mut BTreeSet<usize>) {
 struct FileAuditor<'a> {
     pkg_name: &'a str,
     top_mod: &'a str,
+    mod_depth: usize,
     rel_path: &'a Path,
     is_pure: bool,
     is_core: bool,
@@ -997,11 +1117,30 @@ impl FileAuditor<'_> {
         line: usize,
     ) {
         if self.pkg_name == "svrkit-web" {
+            let is_from_fn = segs
+                .last()
+                .is_some_and(|s| matches!(s.as_str(), "from_fn" | "from_fn_with_state"))
+                && (segs.len() == 1
+                    || segs
+                        .iter()
+                        .any(|s| matches!(s.as_str(), "middleware" | "axum")));
+            if is_from_fn {
+                self.push_err(
+                    "No-Middleware-FromFn",
+                    line,
+                    format!(
+                        "svrkit-web production code must not use `{}` (use zero-Box::pin Tower Layer/Service)",
+                        segs.join("::")
+                    ),
+                );
+            }
+
+            let target_top = resolve_internal_top_mod(segs, "svrkit_web", self.mod_depth);
             match self.top_mod {
                 "protocol" => {
-                    if first == "crate"
+                    if let Some(target) = target_top
                         && matches!(
-                            second,
+                            target,
                             "layer" | "extract" | "response" | "server" | "routing"
                         )
                     {
@@ -1020,8 +1159,8 @@ impl FileAuditor<'_> {
                     }
                 }
                 "layer" => {
-                    if first == "crate"
-                        && matches!(second, "extract" | "response" | "server" | "routing")
+                    if let Some(target) = target_top
+                        && matches!(target, "extract" | "response" | "server" | "routing")
                     {
                         self.push_err(
                             "Module-Direction",
@@ -1033,11 +1172,33 @@ impl FileAuditor<'_> {
                         self.push_err("Module-Direction", line, "web::layer must not use `axum`");
                     }
                 }
-                "extract" | "response" | "routing" if first == "crate" && second == "server" => {
+                "response" => {
+                    if let Some(target) = target_top
+                        && matches!(target, "extract" | "routing" | "server")
+                    {
+                        self.push_err(
+                            "Module-Direction",
+                            line,
+                            format!("web::response must not reference `{}`", segs.join("::")),
+                        );
+                    }
+                }
+                "extract" => {
+                    if let Some(target) = target_top
+                        && matches!(target, "routing" | "server")
+                    {
+                        self.push_err(
+                            "Module-Direction",
+                            line,
+                            format!("web::extract must not reference `{}`", segs.join("::")),
+                        );
+                    }
+                }
+                "routing" if target_top == Some("server") => {
                     self.push_err(
                         "Module-Direction",
                         line,
-                        format!("web::{} must not reference `crate::server`", self.top_mod),
+                        format!("web::routing must not reference `{}`", segs.join("::")),
                     );
                 }
                 _ => {}
@@ -1045,9 +1206,12 @@ impl FileAuditor<'_> {
         }
 
         if self.pkg_name == "svrkit-db" {
+            let target_top = resolve_internal_top_mod(segs, "svrkit_db", self.mod_depth);
             match self.top_mod {
                 "shared" => {
-                    if first == "crate" && matches!(second, "pg" | "sqlite") {
+                    if let Some(target) = target_top
+                        && matches!(target, "pg" | "sqlite")
+                    {
                         self.push_err(
                             "Module-Direction",
                             line,
@@ -1077,24 +1241,42 @@ impl FileAuditor<'_> {
                         );
                     }
                 }
-                "pg" if first == "crate" && second == "sqlite" => {
+                "pg" if target_top == Some("sqlite") => {
                     self.push_err(
                         "Module-Direction",
                         line,
-                        "db::pg must not reference `crate::sqlite`",
+                        format!("db::pg must not reference `{}`", segs.join("::")),
                     );
                 }
-                "sqlite" if first == "crate" && second == "pg" => {
+                "sqlite" if target_top == Some("pg") => {
                     self.push_err(
                         "Module-Direction",
                         line,
-                        "db::sqlite must not reference `crate::pg`",
+                        format!("db::sqlite must not reference `{}`", segs.join("::")),
                     );
                 }
                 _ => {}
             }
         }
     }
+}
+
+fn resolve_internal_top_mod<'a>(
+    segs: &'a [String],
+    crate_ident: &str,
+    mod_depth: usize,
+) -> Option<&'a str> {
+    let first = segs.first().map(String::as_str)?;
+    if first == "crate" || first == crate_ident {
+        return segs.get(1).map(String::as_str);
+    }
+    if first == "super" && mod_depth > 0 {
+        let super_count = segs.iter().take_while(|s| s.as_str() == "super").count();
+        if super_count >= mod_depth {
+            return segs.get(super_count).map(String::as_str);
+        }
+    }
+    None
 }
 
 fn is_bare_string_error_type(ty: &Type) -> bool {
@@ -1188,9 +1370,15 @@ fn check_sql_hygiene(
     let toks: Vec<&str> = sql.split_whitespace().collect();
     let eq = |idx: usize, w: &str| toks.get(idx).is_some_and(|t| t.eq_ignore_ascii_case(w));
     let loc = rel.display();
+    let cte_names = extract_cte_names(&toks);
+
     for i in 0..toks.len() {
         if eq(i, "CREATE") && eq(i + 1, "TABLE") {
-            let idx = if eq(i + 2, "IF") { i + 5 } else { i + 2 };
+            let idx = if eq(i + 2, "IF") && eq(i + 3, "NOT") && eq(i + 4, "EXISTS") {
+                i + 5
+            } else {
+                i + 2
+            };
             let Some(raw) = toks.get(idx) else { continue };
             let cleaned = raw.trim_matches(|c: char| matches!(c, '(' | ';' | '"' | '`' | ','));
             let bare = cleaned
@@ -1215,30 +1403,497 @@ fn check_sql_hygiene(
         if !is_pg {
             continue;
         }
-        let target = if (eq(i, "INSERT") && eq(i + 1, "INTO"))
-            || (eq(i, "DELETE") && eq(i + 1, "FROM"))
-        {
-            toks.get(i + 2).copied()
-        } else if eq(i, "UPDATE") && (i == 0 || !["FOR", "ON", "DO"].iter().any(|w| eq(i - 1, w))) {
-            toks.get(i + 1).copied()
-        } else {
-            None
-        };
-        if let Some(raw) = target {
-            let cleaned = raw.trim_matches(|c: char| matches!(c, '(' | ';' | ','));
-            let is_ident = cleaned
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'"'));
-            if !cleaned.is_empty()
-                && !cleaned.contains('.')
-                && !cleaned.starts_with('{')
-                && is_ident
-            {
-                let kw = toks.get(i).copied().unwrap_or("").to_ascii_uppercase();
-                errors.push(format!(
-                    "PG-Hygiene: {loc}:{line} bare `{kw}` target `{cleaned}`"
-                ));
+
+        // ALTER TABLE [IF EXISTS] [ONLY] <table> / DROP TABLE [IF EXISTS] <table>
+        if (eq(i, "ALTER") || eq(i, "DROP")) && eq(i + 1, "TABLE") {
+            let mut idx = i + 2;
+            if eq(idx, "IF") && eq(idx + 1, "EXISTS") {
+                idx += 2;
+            }
+            if eq(i, "ALTER") && eq(idx, "ONLY") {
+                idx += 1;
+            }
+            if let Some(&raw) = toks.get(idx) {
+                let kw = if eq(i, "ALTER") {
+                    "ALTER TABLE"
+                } else {
+                    "DROP TABLE"
+                };
+                check_pg_table_target(raw, kw, &cte_names, rel, line, errors);
+            }
+            continue;
+        }
+
+        // CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] [<idx>] ON [ONLY] <table>
+        if eq(i, "CREATE") {
+            let idx_pos = if eq(i + 1, "INDEX") {
+                Some(i + 1)
+            } else if eq(i + 1, "UNIQUE") && eq(i + 2, "INDEX") {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(pos) = idx_pos {
+                let mut scan = pos + 1;
+                while scan < toks.len() && scan <= pos + 8 {
+                    if eq(scan, "ON") {
+                        let target_idx = if eq(scan + 1, "ONLY") {
+                            scan + 2
+                        } else {
+                            scan + 1
+                        };
+                        if let Some(&raw) = toks.get(target_idx) {
+                            check_pg_table_target(
+                                raw,
+                                "CREATE INDEX ON",
+                                &cte_names,
+                                rel,
+                                line,
+                                errors,
+                            );
+                        }
+                        break;
+                    }
+                    if toks.get(scan).is_some_and(|t| t.contains(';')) {
+                        break;
+                    }
+                    scan += 1;
+                }
+                continue;
             }
         }
+
+        // INSERT INTO <table>, DELETE FROM [ONLY] <table>, UPDATE [ONLY] <table>
+        if eq(i, "INSERT") && eq(i + 1, "INTO") {
+            if let Some(&raw) = toks.get(i + 2) {
+                check_pg_table_target(raw, "INSERT", &cte_names, rel, line, errors);
+            }
+            continue;
+        }
+        if eq(i, "DELETE") && eq(i + 1, "FROM") {
+            let target_idx = if eq(i + 2, "ONLY") { i + 3 } else { i + 2 };
+            if let Some(&raw) = toks.get(target_idx) {
+                check_pg_table_target(raw, "DELETE", &cte_names, rel, line, errors);
+            }
+            continue;
+        }
+        if eq(i, "UPDATE") && (i == 0 || !["FOR", "ON", "DO"].iter().any(|w| eq(i - 1, w))) {
+            let target_idx = if eq(i + 1, "ONLY") { i + 2 } else { i + 1 };
+            if let Some(&raw) = toks.get(target_idx) {
+                check_pg_table_target(raw, "UPDATE", &cte_names, rel, line, errors);
+            }
+            continue;
+        }
+
+        // FROM <table> / JOIN <table> (excluding DELETE FROM, DISTINCT FROM, EXTRACT(... FROM ...),
+        // ROWS FROM (...), LATERAL, subqueries `(`, functions `fn(...)`, CTEs, and prose)
+        if eq(i, "FROM") {
+            if i > 0 && eq(i - 1, "DELETE") {
+                continue;
+            }
+            if !looks_like_sql_statement(&toks) {
+                continue;
+            }
+            if is_non_table_from_context(&toks, i) {
+                continue;
+            }
+            let target_idx = if eq(i + 1, "ONLY") { i + 2 } else { i + 1 };
+            if let Some(&raw) = toks.get(target_idx) {
+                check_pg_table_target(raw, "FROM", &cte_names, rel, line, errors);
+            }
+            continue;
+        }
+
+        if eq(i, "JOIN") {
+            if !looks_like_sql_statement(&toks) {
+                continue;
+            }
+            let target_idx = if eq(i + 1, "LATERAL") || eq(i + 1, "ONLY") {
+                i + 2
+            } else {
+                i + 1
+            };
+            if let Some(&raw) = toks.get(target_idx) {
+                check_pg_table_target(raw, "JOIN", &cte_names, rel, line, errors);
+            }
+        }
+    }
+}
+
+fn extract_cte_names(toks: &[&str]) -> BTreeSet<String> {
+    let mut ctes = BTreeSet::new();
+    let eq = |idx: usize, w: &str| toks.get(idx).is_some_and(|t| t.eq_ignore_ascii_case(w));
+    for i in 0..toks.len() {
+        if eq(i, "WITH") {
+            let mut cursor = i + 1;
+            if eq(cursor, "RECURSIVE") {
+                cursor += 1;
+            }
+            if let Some(name) = toks.get(cursor)
+                && toks
+                    .get(cursor + 1)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("AS") || t.starts_with('('))
+            {
+                let cleaned = clean_sql_ident(name);
+                if !cleaned.is_empty() {
+                    ctes.insert(cleaned.to_ascii_lowercase());
+                }
+            }
+        }
+        // Additional CTEs in a WITH list: `), cte_name AS (`
+        if i > 0
+            && toks
+                .get(i - 1)
+                .is_some_and(|prev| prev.ends_with("),") || prev.eq_ignore_ascii_case(","))
+            && eq(i + 1, "AS")
+            && toks.get(i + 2).is_some_and(|t| t.starts_with('('))
+            && let Some(tok) = toks.get(i)
+        {
+            let cleaned = clean_sql_ident(tok);
+            if !cleaned.is_empty() {
+                ctes.insert(cleaned.to_ascii_lowercase());
+            }
+        }
+    }
+    ctes
+}
+
+fn looks_like_sql_statement(toks: &[&str]) -> bool {
+    toks.iter().any(|t| {
+        let stripped = t.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';'));
+        stripped.eq_ignore_ascii_case("SELECT")
+            || stripped.eq_ignore_ascii_case("UPDATE")
+            || stripped.eq_ignore_ascii_case("WITH")
+            || stripped.eq_ignore_ascii_case("INSERT")
+            || stripped.eq_ignore_ascii_case("DELETE")
+    })
+}
+
+fn is_non_table_from_context(toks: &[&str], from_idx: usize) -> bool {
+    if let Some(prev_raw) = from_idx.checked_sub(1).and_then(|idx| toks.get(idx)) {
+        let prev = prev_raw.trim_matches(|c: char| matches!(c, '(' | ')' | ','));
+        // `IS [NOT] DISTINCT FROM`, `ROWS FROM (...)`
+        if prev.eq_ignore_ascii_case("DISTINCT") || prev.eq_ignore_ascii_case("ROWS") {
+            return true;
+        }
+        // `EXTRACT(EPOCH FROM ...)` / `EXTRACT(DAY FROM ...)`
+        if let Some(prev2) = from_idx.checked_sub(2).and_then(|idx| toks.get(idx))
+            && prev2.to_ascii_uppercase().starts_with("EXTRACT(")
+        {
+            return true;
+        }
+        if prev.to_ascii_uppercase().starts_with("EXTRACT(") {
+            return true;
+        }
+    }
+    false
+}
+
+fn clean_sql_ident(raw: &str) -> &str {
+    raw.trim_matches(|c: char| matches!(c, '(' | ')' | ';' | ',' | '"'))
+}
+
+fn check_pg_table_target(
+    raw: &str,
+    kw: &str,
+    cte_names: &BTreeSet<String>,
+    rel: &Path,
+    line: usize,
+    errors: &mut Vec<String>,
+) {
+    // Subqueries `(SELECT ...)` or function calls `unnest(...)` / `generate_series(...)` or placeholders `$1` / `{table}`
+    if raw.starts_with('(') || raw.starts_with('$') || raw.starts_with('{') || raw.contains('(') {
+        return;
+    }
+    let cleaned = raw.trim_matches(|c: char| matches!(c, '(' | ')' | ';' | ','));
+    if cleaned.is_empty() || cleaned.contains('.') || cleaned.starts_with('{') {
+        return;
+    }
+    let unquoted = cleaned.trim_matches('"');
+    if unquoted.is_empty() {
+        return;
+    }
+    let lower = unquoted.to_ascii_lowercase();
+    // Skip SQL keywords that may follow FROM/JOIN in expressions (`FROM LATERAL`, `FROM ROWS`, `FROM VALUES`, etc.)
+    if matches!(
+        lower.as_str(),
+        "lateral"
+            | "rows"
+            | "values"
+            | "unnest"
+            | "only"
+            | "current_timestamp"
+            | "current_date"
+            | "current_user"
+            | "default"
+            | "null"
+            | "true"
+            | "false"
+            | "now"
+    ) {
+        return;
+    }
+    if cte_names.contains(&lower) {
+        return;
+    }
+    let is_ident = cleaned
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'"'));
+    if is_ident {
+        errors.push(format!(
+            "PG-Hygiene: {}:{} bare `{kw}` target `{cleaned}`",
+            rel.display(),
+            line
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    fn run_sql_hygiene(sql: &str) -> Vec<String> {
+        let mut errors = Vec::new();
+        check_sql_hygiene(
+            sql,
+            Path::new("crates/db/src/pg/test.rs"),
+            1,
+            true,
+            true,
+            &mut errors,
+        );
+        errors
+    }
+
+    fn audit_snippet(pkg_name: &str, rel_src: &str, src: &str) -> Vec<String> {
+        let parsed = syn::parse_file(src).expect("valid rust snippet");
+        let rel_src_path = Path::new(rel_src);
+        let rel_root = Path::new(rel_src);
+        let mut errors = Vec::new();
+        if rel_src_path.file_name().and_then(|n| n.to_str()) == Some("mod.rs") {
+            check_g2_thin_mod(rel_root, &parsed, &mut errors);
+            check_mod_no_dual_leaf_export(rel_root, &parsed, &mut errors);
+        }
+        if rel_src_path == Path::new("lib.rs") {
+            check_single_import_path(pkg_name, rel_root, &parsed, &mut errors);
+        }
+        check_test_module_declarations(rel_root, &parsed, &mut errors);
+
+        let mut pub_field_configs = Vec::new();
+        let mut pub_enum_configs = Vec::new();
+        let mut visitor = FileAuditor {
+            pkg_name,
+            top_mod: top_module_name(rel_src_path),
+            mod_depth: module_depth(rel_src_path),
+            rel_path: rel_root,
+            is_pure: false,
+            is_core: pkg_name == "svrkit-core",
+            is_infra_db: pkg_name == "svrkit-db",
+            is_pg_hygiene: pkg_name == "svrkit-db" && top_module_name(rel_src_path) == "pg",
+            pub_field_configs: &mut pub_field_configs,
+            pub_enum_configs: &mut pub_enum_configs,
+            errors: &mut errors,
+        };
+        for item in &parsed.items {
+            if has_cfg_test_attr(item) {
+                continue;
+            }
+            visitor.visit_item(item);
+        }
+        errors
+    }
+
+    #[test]
+    fn sql_hygiene_rejects_bare_pg_targets() {
+        for bad in [
+            "SELECT * FROM orders",
+            "SELECT a.id FROM app.orders a JOIN outbox_jobs j ON j.id = a.id",
+            "ALTER TABLE outbox_jobs ADD COLUMN x INT",
+            "ALTER TABLE IF EXISTS ONLY outbox_jobs DROP COLUMN x",
+            "DROP TABLE outbox_jobs",
+            "DROP TABLE IF EXISTS orders",
+            "CREATE INDEX idx_orders ON outbox_jobs (created_at)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_dedup ON outbox_jobs (topic, dedup_key)",
+            "INSERT INTO outbox_jobs (id) VALUES ($1)",
+            "DELETE FROM outbox_jobs WHERE id = $1",
+            "UPDATE outbox_jobs SET status = 'pending'",
+        ] {
+            let errs = run_sql_hygiene(bad);
+            assert!(
+                errs.iter().any(|e| e.contains("PG-Hygiene:")),
+                "expected PG-Hygiene error for `{bad}`, got {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sql_hygiene_allows_qualified_tables_ctes_catalog_and_sql_expressions() {
+        for good in [
+            "WITH due AS (SELECT job_id FROM {table} FOR UPDATE SKIP LOCKED) UPDATE {table} AS t SET status = 'leased' FROM due WHERE t.job_id = due.job_id",
+            "WITH first_cte AS (SELECT 1), second_cte AS (SELECT 2) SELECT * FROM first_cte JOIN second_cte ON true",
+            "SELECT 1 FROM pg_catalog.pg_class r JOIN pg_catalog.pg_namespace s ON s.oid = r.relnamespace",
+            "SELECT count(*) FROM pg_catalog.unnest($1::text[]) AS s(name)",
+            "SELECT count(*) FROM ROWS FROM (pg_catalog.unnest($1::text[])) AS r(name)",
+            "SELECT EXTRACT(EPOCH FROM created_at) FROM {table} WHERE a IS DISTINCT FROM b",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_jobs_topic_dedup ON {table} (topic, dedup_key)",
+            "ALTER TABLE IF EXISTS {table} ADD COLUMN x INT",
+            "DROP TABLE IF EXISTS \"app\".\"outbox_jobs\"",
+            "SELECT * FROM (SELECT 1) AS sub",
+            "failed to read response from upstream server",
+        ] {
+            let errs = run_sql_hygiene(good);
+            assert!(
+                errs.is_empty(),
+                "expected no PG-Hygiene error for `{good}`, got {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn module_direction_catches_super_and_crate_name_bypasses() {
+        let errs = audit_snippet(
+            "svrkit-web",
+            "protocol/problem.rs",
+            "use super::super::layer::RequestContext;",
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("Module-Direction:")),
+            "expected super:: bypass error, got {errs:?}"
+        );
+
+        let errs = audit_snippet(
+            "svrkit-web",
+            "response/api_error.rs",
+            "use svrkit_web::extract::Json; use super::super::routing::HttpPolicyConfig;",
+        );
+        assert!(
+            errs.iter()
+                .filter(|e| e.contains("Module-Direction:"))
+                .count()
+                >= 2,
+            "expected response -> extract/routing errors, got {errs:?}"
+        );
+
+        let errs = audit_snippet(
+            "svrkit-web",
+            "extract/auth.rs",
+            "use crate::routing::HttpPolicyConfig;",
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("Module-Direction:")),
+            "expected extract -> routing error, got {errs:?}"
+        );
+
+        // #[cfg(test)] in extract referencing routing remains allowed.
+        let errs = audit_snippet(
+            "svrkit-web",
+            "extract/auth.rs",
+            "#[cfg(test)] mod tests { use crate::routing::HttpPolicyConfig; }",
+        );
+        assert!(
+            errs.is_empty(),
+            "expected cfg(test) to be exempt, got {errs:?}"
+        );
+
+        let errs = audit_snippet(
+            "svrkit-db",
+            "pg/outbox.rs",
+            "use super::super::sqlite::SqliteError; use svrkit_db::sqlite::SqlitePoolHandle;",
+        );
+        assert!(
+            errs.iter()
+                .filter(|e| e.contains("Module-Direction:"))
+                .count()
+                >= 2,
+            "expected pg -> sqlite errors, got {errs:?}"
+        );
+
+        // Within same top_mod (`super::foo` at depth 2 stays inside `pg`) is allowed.
+        let errs = audit_snippet("svrkit-db", "pg/outbox.rs", "use super::error::PgError;");
+        assert!(
+            errs.is_empty(),
+            "expected intra-module super:: to pass, got {errs:?}"
+        );
+    }
+
+    #[test]
+    fn svrkit_web_forbids_middleware_from_fn() {
+        let errs = audit_snippet(
+            "svrkit-web",
+            "routing/router.rs",
+            "use axum::middleware::from_fn; fn f() { let _ = axum::middleware::from_fn_with_state; }",
+        );
+        assert!(
+            errs.iter()
+                .filter(|e| e.contains("No-Middleware-FromFn:"))
+                .count()
+                >= 2,
+            "expected No-Middleware-FromFn errors, got {errs:?}"
+        );
+    }
+
+    #[test]
+    fn single_import_path_blocks_dual_leaf_mod_and_root_pub_mod() {
+        let errs = audit_snippet(
+            "svrkit-web",
+            "response/mod.rs",
+            "pub mod api_error; pub use api_error::ApiError;",
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("Single-Import-Path:")),
+            "expected dual leaf mod error, got {errs:?}"
+        );
+
+        let errs = audit_snippet(
+            "svrkit-web",
+            "response/mod.rs",
+            "mod api_error; pub use api_error::ApiError;",
+        );
+        assert!(
+            errs.is_empty(),
+            "expected private leaf mod + pub use to pass, got {errs:?}"
+        );
+
+        let errs = audit_snippet(
+            "svrkit-http-client",
+            "lib.rs",
+            "pub mod oidc; pub mod transport;",
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("must keep `transport` private")),
+            "expected root single-path error for transport, got {errs:?}"
+        );
+        assert!(
+            !errs.iter().any(|e| e.contains("`oidc`")),
+            "oidc should remain allowed as pub mod, got {errs:?}"
+        );
+    }
+
+    #[test]
+    fn non_cfg_test_module_declaration_is_rejected() {
+        let errs = audit_snippet("svrkit-web", "server/mod.rs", "mod tests;");
+        assert!(
+            errs.iter().any(|e| e.contains("Test-Module-Gate:")),
+            "expected Test-Module-Gate error for bare `mod tests;`, got {errs:?}"
+        );
+
+        let errs = audit_snippet(
+            "svrkit-web",
+            "layer/rate_limit.rs",
+            "pub mod rate_limit_tests;",
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("Test-Module-Gate:")),
+            "expected Test-Module-Gate error for bare `pub mod rate_limit_tests;`, got {errs:?}"
+        );
+
+        let errs = audit_snippet("svrkit-web", "server/mod.rs", "#[cfg(test)] mod tests;");
+        assert!(
+            errs.is_empty(),
+            "expected #[cfg(test)] mod tests; to pass, got {errs:?}"
+        );
     }
 }

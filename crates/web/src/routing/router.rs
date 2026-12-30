@@ -13,9 +13,9 @@
 
 use std::time::Duration;
 
-use crate::extract::auth::{AuthLayer, Authenticator};
 use crate::extract::{
-    IdempotencyMismatchPolicyLayer, IdempotencyPolicyLayer, TrustedProxyPolicyLayer,
+    AuthLayer, Authenticator, IdempotencyMismatchPolicyLayer, IdempotencyPolicyLayer,
+    TrustedProxyPolicyLayer,
 };
 use crate::layer::{
     ConcurrencyBudget, CorsLayer, CsrfOriginGuardLayer, CsrfOriginGuardPolicy, OriginGuardLayer,

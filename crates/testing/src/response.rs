@@ -8,13 +8,10 @@ use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt as _;
 use serde::de::DeserializeOwned;
 use svrkit_web::extract::content_type;
-use svrkit_web::protocol::sse::SseDecodeError;
 use svrkit_web::protocol::{
     HEADER_CORRELATION_ID, HEADER_IDEMPOTENCY_REPLAYED, HEADER_REQUEST_ID,
-    PROBLEM_JSON_CONTENT_TYPE, ProblemDetails,
+    PROBLEM_JSON_CONTENT_TYPE, ProblemDetails, SseDecodeError, SseFrame, SseItem,
 };
-
-use svrkit_web::protocol::sse::{SseFrame, SseItem};
 
 use crate::sse::{
     SseIncrementalParser, SseParseError, SseReadLimits, parse_sse_frames, parse_sse_items,

@@ -9,7 +9,10 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use crate::protocol::{ProblemPolicy, render_problem_with_options};
+use crate::protocol::{
+    HEADER_CORRELATION_ID, HEADER_REQUEST_ID, PROBLEM_JSON_CONTENT_TYPE, ProblemPolicy,
+    render_problem_with_options,
+};
 use bytes::Bytes;
 use http::request::Parts as RequestParts;
 use http::response::Parts as ResponseParts;
@@ -24,9 +27,6 @@ use tower::{Layer, Service};
 use crate::layer::context::{
     CorrelationIdStrategy, DiagnosticErrorExtension, RequestContext, ServerErrorLogged,
     UNMATCHED_ROUTE_LABEL, build_problem_observation, redactor_addr, serialize_problem_bytes,
-};
-use crate::protocol::problem::{
-    HEADER_CORRELATION_ID, HEADER_REQUEST_ID, PROBLEM_JSON_CONTENT_TYPE,
 };
 
 /// Terminal outcome of an observed HTTP request.

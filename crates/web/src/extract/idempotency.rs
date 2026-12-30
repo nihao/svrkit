@@ -2,9 +2,9 @@
 //! via request extensions (zero `tokio::task_local!`).
 
 use crate::layer::{ExtensionLayer, ExtensionService};
-use crate::protocol::IdempotencyMismatchPolicy;
-use crate::protocol::headers::{SingleHeaderError, single_header_value};
-use crate::protocol::idempotency::HEADER_IDEMPOTENCY_KEY;
+use crate::protocol::{
+    HEADER_IDEMPOTENCY_KEY, IdempotencyMismatchPolicy, SingleHeaderError, single_header_value,
+};
 use axum::extract::FromRequestParts;
 use axum::http::HeaderMap;
 use axum::http::request::Parts;

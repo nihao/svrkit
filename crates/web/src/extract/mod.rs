@@ -1,18 +1,18 @@
-//! Axum request extractors: unified zero-`Box::pin` authentication ([`auth`]), canonical
-//! idempotency ([`idempotency`]), headers, cookies, pagination, preconditions, bounded body
+//! Axum request extractors: unified zero-`Box::pin` authentication, canonical
+//! idempotency, headers, cookies, pagination, preconditions, bounded body
 //! reading, and inbound webhook verification.
 
-pub mod auth;
-pub mod body;
-pub mod client_ip;
-pub mod cookie;
-pub mod headers;
-pub mod idempotency;
-pub mod pagination;
-pub mod preconditions;
-pub mod request_context;
-pub mod serde;
-pub mod webhook;
+mod auth;
+mod body;
+mod client_ip;
+mod cookie;
+mod headers;
+mod idempotency;
+mod pagination;
+mod preconditions;
+mod request_context;
+mod serde;
+mod webhook;
 
 pub use auth::{
     AuthClaims, AuthFuture, AuthLayer, AuthService, Authenticator, BearerAuth, OptionalAuthClaims,

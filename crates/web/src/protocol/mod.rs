@@ -2,17 +2,17 @@
 //! ETags & headers, WebOrigin/`__Host-` cookies, Host allowlisting, CSRF, idempotency mismatch
 //! policy, Content-Disposition, WHATWG SSE, and HMAC webhook verification).
 
-pub mod auth_header;
-pub mod csrf;
-pub mod disposition;
-pub mod etag;
-pub mod headers;
-pub mod host;
-pub mod idempotency;
-pub mod origin;
-pub mod problem;
-pub mod sse;
-pub mod webhook;
+mod auth_header;
+mod csrf;
+mod disposition;
+mod etag;
+mod headers;
+mod host;
+mod idempotency;
+mod origin;
+mod problem;
+mod sse;
+mod webhook;
 
 pub use auth_header::{
     BasicAuthError, BearerTokenError, MAX_BASIC_AUTH_HEADER_LEN, MAX_BEARER_TOKEN_LEN,

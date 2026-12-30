@@ -9,13 +9,11 @@ use sqlx::types::Json as SqlxJson;
 use svrkit_core::{DataIntegrityError, EpochMs, NamespacedMigration, RetryClass};
 use uuid::Uuid;
 
-use crate::shared::outbox::model::{
+use crate::shared::outbox::{
     OutboxEnqueueOutcome, OutboxFailureAction, OutboxJob, OutboxJobSpec, OutboxRetryPolicy,
-    OutboxStatus, OutboxTopic, decide_outbox_failure, sanitize_outbox_error,
-    validate_outbox_dedup_key, validate_outbox_owner,
+    OutboxStatus, OutboxStore, OutboxTopic, TypedOutboxError, TypedOutboxJob,
+    decide_outbox_failure, sanitize_outbox_error, validate_outbox_dedup_key, validate_outbox_owner,
 };
-use crate::shared::outbox::typed::{TypedOutboxError, TypedOutboxJob};
-use crate::shared::outbox::worker::OutboxStore;
 
 /// Canonical infrastructure table name for transactional outbox jobs (always schema-qualified).
 pub const OUTBOX_JOBS_TABLE: &str = "outbox_jobs";
@@ -383,7 +381,7 @@ fn decode_outbox_row(row: OutboxRow) -> Result<OutboxJob, PgError> {
 }
 
 /// Pool-backed PostgreSQL outbox store implementing [`OutboxStore`] for
-/// [`crate::shared::outbox::worker::OutboxWorker`].
+/// [`crate::OutboxWorker`].
 #[derive(Debug, Clone)]
 pub struct PgOutboxStore {
     pool: PgPoolHandle,

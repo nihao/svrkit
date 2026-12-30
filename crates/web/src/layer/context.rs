@@ -5,12 +5,10 @@ use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::protocol::headers::single_header_value;
-use crate::protocol::problem::{
-    HEADER_CORRELATION_ID, HEADER_REQUEST_ID, PROBLEM_JSON_CONTENT_TYPE,
-};
 use crate::protocol::{
-    ProblemDetails, ProblemPolicy, ProblemRenderOptions, TraceIds, render_problem_with_options,
+    HEADER_CORRELATION_ID, HEADER_REQUEST_ID, PROBLEM_JSON_CONTENT_TYPE, ProblemDetails,
+    ProblemPolicy, ProblemRenderOptions, TraceIds, render_problem_with_options,
+    single_header_value,
 };
 use bytes::Bytes;
 use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, header};

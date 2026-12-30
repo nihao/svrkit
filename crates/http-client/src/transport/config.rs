@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::outbound::{OutboundUrlError, OutboundUrlPolicy};
 use crate::retry::classify_http_status_code;
 use svrkit_core::config::{ConfigIssues, ValidateConfig};
-use svrkit_core::runtime::cancel::CancellationToken;
+use svrkit_core::runtime::CancellationToken;
 use svrkit_core::{
     ApplicationError, CommitPhase, ErrorKind, RetryClass, SafeDiagnosticError, SecretString,
 };

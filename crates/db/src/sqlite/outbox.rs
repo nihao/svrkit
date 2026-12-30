@@ -8,13 +8,12 @@ use crate::sqlite::{SqliteError, SqlitePoolHandle, SqliteTxEnv, decode_checked_i
 use svrkit_core::{DataIntegrityError, EpochMs, NamespacedMigration, RetryClass};
 use uuid::Uuid;
 
-use crate::shared::outbox::model::{
+use crate::shared::outbox::{
     OutboxEnqueueOutcome, OutboxFailureAction, OutboxJob, OutboxJobSpec, OutboxRetryPolicy,
-    OutboxStatus, OutboxTopic, decide_outbox_failure, sanitize_outbox_error,
-    validate_outbox_dedup_key, validate_outbox_job_id, validate_outbox_owner,
+    OutboxStatus, OutboxStore, OutboxTopic, TypedOutboxError, TypedOutboxJob,
+    decide_outbox_failure, sanitize_outbox_error, validate_outbox_dedup_key,
+    validate_outbox_job_id, validate_outbox_owner,
 };
-use crate::shared::outbox::typed::{TypedOutboxError, TypedOutboxJob};
-use crate::shared::outbox::worker::OutboxStore;
 
 /// Canonical infrastructure table name for SQLite transactional outbox jobs.
 pub const OUTBOX_JOBS_TABLE: &str = "outbox_jobs";
@@ -345,7 +344,7 @@ fn decode_outbox_row(row: OutboxRow) -> Result<OutboxJob, SqliteError> {
 }
 
 /// Pool-backed SQLite outbox store implementing [`OutboxStore`] for
-/// [`crate::shared::outbox::worker::OutboxWorker`].
+/// [`crate::OutboxWorker`].
 #[derive(Debug, Clone)]
 pub struct SqliteOutboxStore {
     pool: SqlitePoolHandle,

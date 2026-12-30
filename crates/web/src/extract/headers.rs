@@ -1,9 +1,8 @@
 //! Strict HTTP header extractors for authorization, cookies, content-type, and ASCII tokens.
 
-use crate::protocol::auth_header::BearerTokenError;
-use crate::protocol::headers::{
-    CookieHeaderError, SingleHeaderError, extract_cookie_value, extract_optional_bearer_token,
-    single_header_value,
+use crate::protocol::{
+    BearerTokenError, CookieHeaderError, SingleHeaderError, extract_cookie_value,
+    extract_optional_bearer_token, single_header_value,
 };
 use axum::extract::MatchedPath;
 use axum::http::header::AsHeaderName;
@@ -96,10 +95,10 @@ mod tests {
     use axum::http::{HeaderName, HeaderValue};
     use svrkit_core::crypto::base64_std_encode;
 
-    use crate::protocol::auth_header::{
-        BasicAuthError, decode_basic_component, parse_basic_auth_str, valid_ascii_header_token,
+    use crate::protocol::{
+        BasicAuthError, HEADER_REQUEST_ID, decode_basic_component, parse_basic_auth_str,
+        valid_ascii_header_token,
     };
-    use crate::protocol::problem::HEADER_REQUEST_ID;
 
     use super::*;
 

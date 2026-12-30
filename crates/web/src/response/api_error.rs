@@ -15,9 +15,9 @@ use crate::layer::{
     DiagnosticErrorExtension, RequestContext, RequestContextConfig, RequestContextLayer,
     RequestContextService, build_problem_observation, redactor_addr, serialize_problem_bytes,
 };
-use crate::protocol::problem::{HEADER_CORRELATION_ID, PROBLEM_JSON_CONTENT_TYPE};
 use crate::protocol::{
-    ProblemPolicy, ProblemRenderOptions, TraceIds, render_problem_with_options, resolve_status_code,
+    HEADER_CORRELATION_ID, PROBLEM_JSON_CONTENT_TYPE, ProblemPolicy, ProblemRenderOptions,
+    TraceIds, render_problem_with_options, resolve_status_code,
 };
 use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
@@ -41,7 +41,7 @@ struct ApiErrorInner {
 ///
 /// Renders fail-closed RFC 9457 `application/problem+json` immediately via
 /// [`crate::protocol::render_problem_with_options`], and attaches `Arc<dyn SafeDiagnosticError>`
-/// and [`ProblemObservation`] into response extensions so outer
+/// and [`crate::layer::ProblemObservation`] into response extensions so outer
 /// [`RequestContextLayer`] can log `5xx` once and re-render with application [`ProblemPolicy`]
 /// and request `correlationId`.
 ///
@@ -213,7 +213,7 @@ impl ApiError {
         self
     }
 
-    /// Sets a [`DiagnosticRedactor`] for populating [`ProblemObservation::safe_diagnostic`].
+    /// Sets a [`DiagnosticRedactor`] for populating [`crate::layer::ProblemObservation::safe_diagnostic`].
     #[must_use]
     pub fn with_redactor(mut self, redactor: DiagnosticRedactor) -> Self {
         self.0.redactor = Some(redactor);

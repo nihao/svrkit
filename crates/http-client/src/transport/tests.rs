@@ -12,7 +12,7 @@ use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde_json::{Value, json};
-use svrkit_core::runtime::cancel::CancellationToken;
+use svrkit_core::runtime::CancellationToken;
 use svrkit_core::{ApplicationError, BoxFuture, ErrorKind, SecretString};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;

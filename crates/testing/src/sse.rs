@@ -1,12 +1,12 @@
 //! WHATWG Server-Sent Events (SSE) incremental parser helpers backed directly by
-//! [`svrkit_web::protocol::sse`].
+//! [`svrkit_web::protocol`].
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use svrkit_web::protocol::sse::{SseDecodeError, SseDecoder, SseFrame, SseItem};
+use svrkit_web::protocol::{SseDecodeError, SseDecoder, SseFrame, SseItem};
 
-/// Type alias to [`svrkit_web::protocol::sse::SseDecodeError`] retained for test-suite ergonomics.
+/// Type alias to [`svrkit_web::protocol::SseDecodeError`] retained for test-suite ergonomics.
 pub type SseParseError = SseDecodeError;
 
 /// Bounds enforced when incrementally reading SSE frames or items from
@@ -45,7 +45,7 @@ impl SseReadLimits {
 }
 
 /// Incremental WHATWG Server-Sent Events parser operating on raw byte chunks, delegating to
-/// [`svrkit_web::protocol::sse::SseDecoder`].
+/// [`svrkit_web::protocol::SseDecoder`].
 #[derive(Debug)]
 pub(crate) struct SseIncrementalParser {
     decoder: SseDecoder,
@@ -97,7 +97,7 @@ impl SseIncrementalParser {
 }
 
 /// Parses all [`SseItem`]s (dispatched event frames and comment lines) from raw SSE response bytes
-/// using [`svrkit_web::protocol::sse::SseDecoder`].
+/// using [`svrkit_web::protocol::SseDecoder`].
 pub fn parse_sse_items(bytes: &[u8]) -> Result<Vec<SseItem>, SseParseError> {
     let mut decoder = SseDecoder::with_max_event_bytes(
         bytes.len().max(crate::response::DEFAULT_MAX_RESPONSE_BYTES),
@@ -108,7 +108,7 @@ pub fn parse_sse_items(bytes: &[u8]) -> Result<Vec<SseItem>, SseParseError> {
 }
 
 /// Parses all dispatched [`SseFrame`]s (skipping comment-only heartbeat lines) from raw SSE
-/// response bytes using [`svrkit_web::protocol::sse::SseDecoder`].
+/// response bytes using [`svrkit_web::protocol::SseDecoder`].
 pub fn parse_sse_frames(bytes: &[u8]) -> Result<Vec<SseFrame>, SseParseError> {
     let items = parse_sse_items(bytes)?;
     Ok(items

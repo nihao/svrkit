@@ -13,7 +13,7 @@ use svrkit_core::runtime::ReadinessRegistry;
 
 use crate::response::ApiError;
 
-use crate::layer::context::{HEALTH_LIVE_PATH, HEALTH_READY_PATH};
+use crate::layer::{HEALTH_LIVE_PATH, HEALTH_READY_PATH};
 
 /// Stable response code emitted by a passing liveness endpoint.
 pub const HEALTH_CODE_LIVE: &str = "SERVICE_LIVE";
@@ -267,7 +267,7 @@ mod tests {
     use svrkit_core::runtime::{EpochClock, Lifecycle, ReadinessRegistry};
     use tower::ServiceExt as _;
 
-    use crate::protocol::problem::{HEADER_CORRELATION_ID, PROBLEM_JSON_CONTENT_TYPE};
+    use crate::protocol::{HEADER_CORRELATION_ID, PROBLEM_JSON_CONTENT_TYPE};
     use crate::routing::{HttpPolicyConfig, RouterPolicyExt as _};
 
     use super::*;

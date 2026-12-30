@@ -3,19 +3,19 @@
 //! `idempotent_write_tx`, sealed hash-chain audit ledger (`PgAuditTxExt`), and transactional
 //! outbox (`PgOutboxTxExt`).
 
-pub mod audit;
-pub mod audit_chain;
-pub mod config;
-pub mod error;
-pub mod idempotency;
-pub mod migrations;
-pub mod outbox;
-pub mod pool;
-pub mod roles;
-pub mod schema;
-pub mod sqlstate;
-pub mod timestamp;
-pub mod tx;
+mod audit;
+mod audit_chain;
+mod config;
+mod error;
+mod idempotency;
+mod migrations;
+mod outbox;
+mod pool;
+mod roles;
+mod schema;
+mod sqlstate;
+mod timestamp;
+mod tx;
 
 pub use audit::{
     AUDIT_LOG_ENTRIES_TABLE, AuditEntryDraft, MAX_AUDIT_SEGMENT_LIMIT, PgAuditRepo, PgAuditTxExt,

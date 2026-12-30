@@ -1,9 +1,9 @@
 //! Axum HTTP response builders: fail-closed RFC 9457 [`ApiError`], conditional [`Reply`],
 //! safe attachment responses, and bounded zero-copy SSE streaming.
 
-pub mod api_error;
-pub mod conditional;
-pub mod sse;
+mod api_error;
+mod conditional;
+mod sse;
 
 pub use api_error::{ApiError, IntoApiResult, ProblemPolicyLayer};
 pub use conditional::{

@@ -1,9 +1,9 @@
 //! `__Host-` cookie extraction/formatting and conflicting-credential rejection.
 
-use crate::protocol::headers::{check_conflicting_credentials, extract_cookie_value};
-use crate::protocol::origin::{
+use crate::protocol::{
     HostCookieAttributes, HostCookieError, build_clear_host_cookie_header,
-    build_host_cookie_header, validate_host_cookie_name,
+    build_host_cookie_header, check_conflicting_credentials, extract_cookie_value,
+    validate_host_cookie_name,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use svrkit_core::ApplicationError;

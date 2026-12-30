@@ -419,8 +419,7 @@ async fn http_policy_origin_and_csrf_guards_run_inside_request_context_with_corr
     use svrkit_web::layer::{
         CsrfOriginGuardPolicy, HttpMetricsCollector, OriginGuardPolicy, RequestContextHook,
     };
-    use svrkit_web::protocol::csrf::CsrfPolicy;
-    use svrkit_web::protocol::origin::OriginTlsPolicy;
+    use svrkit_web::protocol::{CsrfPolicy, OriginTlsPolicy};
 
     let metrics = Arc::new(HttpMetricsCollector::new());
     let mut origin_hp = HttpPolicyConfig::default();

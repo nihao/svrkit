@@ -24,8 +24,7 @@ use axum::http::{Request, Response};
 use pin_project_lite::pin_project;
 use tower::{Layer, Service};
 
-use crate::protocol::auth_header::parse_bearer_authorization;
-use crate::protocol::headers::{SingleHeaderError, single_header_value};
+use crate::protocol::{SingleHeaderError, parse_bearer_authorization, single_header_value};
 use crate::response::ApiError;
 
 /// Single canonical request authenticator mounted via [`AuthLayer`] or

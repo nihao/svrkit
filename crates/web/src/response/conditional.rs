@@ -3,9 +3,10 @@
 
 use std::future::Future;
 
-use crate::protocol::disposition::format_content_disposition_attachment;
-use crate::protocol::etag::{ConditionalMethod, IfNoneMatchOutcome, evaluate_if_none_match};
-use crate::protocol::idempotency::{HEADER_IDEMPOTENCY_REPLAYED, IdempotencyMismatchPolicy};
+use crate::protocol::{
+    ConditionalMethod, HEADER_IDEMPOTENCY_REPLAYED, IdempotencyMismatchPolicy, IfNoneMatchOutcome,
+    evaluate_if_none_match, format_content_disposition_attachment,
+};
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -219,7 +220,7 @@ impl<T: Serialize> IntoResponse for Reply<T> {
 /// When `cache_control` is `None`:
 /// - Requests carrying `Cookie` or `Authorization` default to `private, no-cache` with matching
 ///   `Vary` (`Cookie` / `Authorization`) to avoid caching personalized resources publicly.
-/// - Requests without `Cookie` or `Authorization` default to [`DEFAULT_IMMUTABLE_CACHE_CONTROL`].
+/// - Requests without `Cookie` or `Authorization` default to `public, max-age=31536000, immutable`.
 /// - Pass `Some(DEFAULT_IMMUTABLE_CACHE_CONTROL)` (or another explicit directive) to opt public
 ///   resources into public caching regardless of ambient request headers.
 pub async fn conditional_immutable_response<F, Fut, E>(

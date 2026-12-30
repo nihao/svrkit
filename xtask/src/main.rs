@@ -99,7 +99,7 @@ fn prepare_cargo_args(args: &[String]) -> Vec<String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Vec::new();
     };
-    if sub == "fmt" {
+    if matches!(sub, "fmt" | "deny") {
         return args.to_vec();
     }
     let sep = args.iter().position(|a| a == "--").unwrap_or(args.len());

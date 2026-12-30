@@ -1,10 +1,10 @@
 //! Hardened HTTP/1.1 + HTTP/2 Axum server host, `ServerConfig`, `RuntimeScope`, and
 //! four-stage LIFO graceful shutdown.
 
-pub mod config;
-pub mod host;
-pub mod shutdown;
-pub mod startup;
+mod config;
+mod host;
+mod shutdown;
+mod startup;
 
 #[cfg(test)]
 mod tests;

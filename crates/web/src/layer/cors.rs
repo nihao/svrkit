@@ -3,7 +3,7 @@
 use http::{HeaderName, HeaderValue, Method, header};
 pub use tower_http::cors::CorsLayer;
 
-use crate::protocol::origin::{OriginValidationError, WebOrigin};
+use crate::protocol::{OriginValidationError, WebOrigin};
 
 /// Error returned when a configured CORS origin fails [`WebOrigin`] validation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

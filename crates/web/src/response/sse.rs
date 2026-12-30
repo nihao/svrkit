@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use crate::protocol::sse::SseFrame;
+use crate::protocol::SseFrame;
 use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::Response;
@@ -21,7 +21,7 @@ use bytes::Bytes;
 use http_body::{Body as HttpBody, Frame};
 use pin_project_lite::pin_project;
 use serde::Serialize;
-use svrkit_core::runtime::cancel::{CancelOnDrop, CancellationToken};
+use svrkit_core::runtime::{CancelOnDrop, CancellationToken};
 use svrkit_core::runtime::{ManualMonotonicClock, MonotonicClock as _};
 use thiserror::Error;
 use tokio::sync::futures::OwnedNotified;
@@ -210,7 +210,7 @@ impl svrkit_core::config::ValidateConfig for SseConfig {
 }
 
 fn encode_comment_frame(comment: &str) -> Bytes {
-    Bytes::from(crate::protocol::sse::format_sse_comment(comment))
+    Bytes::from(crate::protocol::format_sse_comment(comment))
 }
 
 /// Sequenced SSE frame whose wire `id:` field is always formatted from its monotonic `seq`.

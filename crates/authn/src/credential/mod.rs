@@ -3,7 +3,7 @@
 mod opaque;
 #[cfg(feature = "password")]
 pub mod password;
-pub mod signed_token;
+mod signed_token;
 
 pub use opaque::hash_opaque_token;
 pub use signed_token::{

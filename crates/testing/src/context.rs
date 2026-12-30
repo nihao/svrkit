@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use svrkit_core::runtime::clock::EpochClock;
+use svrkit_core::runtime::EpochClock;
 use svrkit_core::runtime::{
     DEFAULT_READINESS_MAX_AGE, DEFAULT_READINESS_REFRESH_INTERVAL, Lifecycle, ManualMonotonicClock,
     ReadinessRegistry, ShutdownSignal,

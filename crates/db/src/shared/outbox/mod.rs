@@ -1,8 +1,8 @@
 //! Transactional outbox pure model, typed jobs, and concurrent heartbeat worker.
 
-pub mod model;
-pub mod typed;
-pub mod worker;
+mod model;
+mod typed;
+mod worker;
 
 pub use model::{
     MAX_OUTBOX_DEDUP_KEY_LEN, MAX_OUTBOX_ERROR_LEN, MAX_OUTBOX_OWNER_LEN, MAX_OUTBOX_TOPIC_LEN,

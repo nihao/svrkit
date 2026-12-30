@@ -117,7 +117,7 @@ impl Server {
         }
     }
 
-    /// Validates `config` via [`ValidateConfig::validate_all`] and creates a [`Server`]
+    /// Validates `config` via [`svrkit_core::config::ValidateConfig::validate_all`] and creates a [`Server`]
     /// configured from it.
     pub fn from_config(config: &ServerConfig) -> Result<Self, ConfigValidationError> {
         config.validate_all()?;

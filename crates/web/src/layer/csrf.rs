@@ -8,14 +8,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use crate::protocol::csrf::{CsrfPolicy, verify_csrf_token};
-use crate::protocol::headers::{
-    check_conflicting_credentials as protocol_check_conflicting_credentials, extract_cookie_value,
-    single_header_value,
-};
-use crate::protocol::origin::{
-    HostCookieError, OriginCheckError, OriginTlsPolicy, OriginValidationError, WebOrigin,
-    evaluate_origin_allowlist, is_safe_method, parse_allowed_origins, validate_host_cookie_name,
+use crate::protocol::{
+    CsrfPolicy, HostCookieError, OriginCheckError, OriginTlsPolicy, OriginValidationError,
+    WebOrigin, check_conflicting_credentials as protocol_check_conflicting_credentials,
+    evaluate_origin_allowlist, extract_cookie_value, is_safe_method, parse_allowed_origins,
+    single_header_value, validate_host_cookie_name, verify_csrf_token,
 };
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, Method, Request, Response, header};
@@ -642,7 +639,7 @@ mod tests {
     use std::convert::Infallible;
     use std::sync::Mutex;
 
-    use crate::protocol::csrf::derive_csrf_token;
+    use crate::protocol::derive_csrf_token;
     use http::StatusCode;
     use http_body_util::Full;
     use tower::{ServiceBuilder, ServiceExt as _};
