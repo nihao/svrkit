@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use crate::pg::{PgError, PgPoolHandle, PgSchema, PgTimestamptz, PgTxEnv};
+use crate::pg::{PgError, PgPoolHandle, PgSchema, PgTimestamptz, PgTxEnv, decode_checked_int};
 use sqlx::types::Json as SqlxJson;
 use svrkit_core::{DataIntegrityError, EpochMs, NamespacedMigration, RetryClass};
 use uuid::Uuid;
@@ -14,30 +14,44 @@ use crate::shared::outbox::model::{
     OutboxStatus, OutboxTopic, decide_outbox_failure, sanitize_outbox_error,
     validate_outbox_dedup_key, validate_outbox_owner,
 };
+use crate::shared::outbox::typed::{TypedOutboxError, TypedOutboxJob};
 use crate::shared::outbox::worker::OutboxStore;
 
 /// Canonical infrastructure table name for transactional outbox jobs (always schema-qualified).
 pub const OUTBOX_JOBS_TABLE: &str = "outbox_jobs";
 
-const PG_STATUS_PENDING: &str = "pending";
-const PG_STATUS_LEASED: &str = "leased";
-const PG_STATUS_SUCCEEDED: &str = "succeeded";
-const PG_STATUS_DEAD_LETTER: &str = "dead_letter";
-
-fn parse_pg_outbox_status(raw: &str) -> Option<OutboxStatus> {
-    match raw {
-        PG_STATUS_PENDING => Some(OutboxStatus::Pending),
-        PG_STATUS_LEASED => Some(OutboxStatus::Leased),
-        PG_STATUS_SUCCEEDED => Some(OutboxStatus::Completed),
-        PG_STATUS_DEAD_LETTER => Some(OutboxStatus::DeadLettered),
-        _ => None,
-    }
-}
-
 fn parse_job_uuid(job_id: &str) -> Result<Uuid, PgError> {
     Uuid::parse_str(job_id).map_err(|source| PgError::InvalidOutboxJobId {
         raw: job_id.to_owned(),
         source,
+    })
+}
+
+fn map_typed_outbox_err(err: TypedOutboxError) -> PgError {
+    match err {
+        TypedOutboxError::Validation(v) => PgError::OutboxValidation(v),
+        TypedOutboxError::Json(j) => PgError::Serialization(j),
+        TypedOutboxError::TopicMismatch { .. } => PgError::InvalidInput(err.to_string()),
+    }
+}
+
+fn decode_positive_max_attempts(raw: i32) -> Result<u32, PgError> {
+    let val: u32 = decode_checked_int(OUTBOX_JOBS_TABLE, "max_attempts", raw)?;
+    if val == 0 {
+        return Err(PgError::DataIntegrity(DataIntegrityError::new(
+            OUTBOX_JOBS_TABLE,
+            "max_attempts",
+            "non-positive persisted max_attempts",
+        )));
+    }
+    Ok(val)
+}
+
+fn encode_lease_generation(lease_generation: u32) -> Result<i32, PgError> {
+    i32::try_from(lease_generation).map_err(|_| {
+        PgError::InvalidInput(format!(
+            "outbox lease_generation `{lease_generation}` exceeds PostgreSQL INTEGER range"
+        ))
     })
 }
 
@@ -118,6 +132,29 @@ type OutboxRow = (
 );
 
 impl<E: PgTxEnv + ?Sized> PgOutboxRepo<'_, E> {
+    /// Enqueues a strongly-typed [`TypedOutboxJob`] due immediately at the transaction clock's
+    /// current time, returning `(effective_job_id, outcome)`.
+    pub async fn enqueue_typed<J: TypedOutboxJob>(
+        &mut self,
+        job: &J,
+    ) -> Result<(Uuid, OutboxEnqueueOutcome), PgError> {
+        let now = self.env.clock().now_ms();
+        self.enqueue_typed_at(job, now).await
+    }
+
+    /// Enqueues a strongly-typed [`TypedOutboxJob`] scheduled at `available_at`, returning
+    /// `(effective_job_id, outcome)`.
+    pub async fn enqueue_typed_at<J: TypedOutboxJob>(
+        &mut self,
+        job: &J,
+        available_at: EpochMs,
+    ) -> Result<(Uuid, OutboxEnqueueOutcome), PgError> {
+        let spec = job
+            .to_job_spec(available_at)
+            .map_err(map_typed_outbox_err)?;
+        self.enqueue(&spec).await
+    }
+
     /// Enqueues a new outbox job inside the active transaction using the injected UUIDv7
     /// generator and wall clock, returning `(effective_job_id, outcome)`.
     pub async fn enqueue(
@@ -313,30 +350,15 @@ fn decode_outbox_row(row: OutboxRow) -> Result<OutboxJob, PgError> {
             "invalid persisted outbox topic",
         ))
     })?;
-    let status = parse_pg_outbox_status(&status_raw).ok_or_else(|| {
+    let status = OutboxStatus::parse(&status_raw).ok_or_else(|| {
         PgError::DataIntegrity(DataIntegrityError::new(
             OUTBOX_JOBS_TABLE,
             "status",
             format!("unrecognized persisted outbox status `{status_raw}`"),
         ))
     })?;
-    let attempts = u32::try_from(attempts_raw).map_err(|_| {
-        PgError::DataIntegrity(DataIntegrityError::new(
-            OUTBOX_JOBS_TABLE,
-            "attempts",
-            "negative persisted attempts",
-        ))
-    })?;
-    let max_attempts = u32::try_from(max_attempts_raw)
-        .ok()
-        .filter(|&v| v >= 1)
-        .ok_or_else(|| {
-            PgError::DataIntegrity(DataIntegrityError::new(
-                OUTBOX_JOBS_TABLE,
-                "max_attempts",
-                "non-positive persisted max_attempts",
-            ))
-        })?;
+    let attempts: u32 = decode_checked_int(OUTBOX_JOBS_TABLE, "attempts", attempts_raw)?;
+    let max_attempts = decode_positive_max_attempts(max_attempts_raw)?;
 
     Ok(OutboxJob {
         id: job_id.to_string(),
@@ -383,7 +405,7 @@ impl PgOutboxStore {
         &self.schema
     }
 
-    /// Loads a single outbox job by UUID using a read-only snapshot transaction.
+    /// Loads a single outbox job by UUID directly on the pool (zero extra `BEGIN`/`ROLLBACK` RTT).
     pub async fn load_job(&self, job_id: Uuid) -> Result<Option<OutboxJob>, PgError> {
         let table = self
             .schema
@@ -395,10 +417,9 @@ impl PgOutboxStore {
                     created_at, updated_at \
              FROM {table} WHERE job_id = $1"
         );
-        let mut tx = self.pool.begin_read().await?;
         let row: Option<OutboxRow> = sqlx::query_as(&select_sql)
             .bind(job_id)
-            .fetch_optional(tx.conn())
+            .fetch_optional(self.pool.pool())
             .await
             .map_err(PgError::Database)?;
         row.map(decode_outbox_row).transpose()
@@ -407,6 +428,28 @@ impl PgOutboxStore {
 
 impl OutboxStore for PgOutboxStore {
     type Error = PgError;
+
+    /// Lightweight read-only probe checking whether at least one due or lease-expired job exists
+    /// directly on the pool (zero `BEGIN`/`COMMIT` transaction overhead).
+    async fn has_due_jobs(&self, now: EpochMs) -> Result<bool, Self::Error> {
+        let table = self
+            .schema
+            .qualify_table(OUTBOX_JOBS_TABLE)
+            .map_err(PgError::from)?;
+        let probe_sql = format!(
+            "SELECT EXISTS(\
+                 SELECT 1 FROM {table} \
+                 WHERE (status = 'pending' AND available_at <= $1) \
+                    OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= $1)\
+             )"
+        );
+        let exists: bool = sqlx::query_scalar(&probe_sql)
+            .bind(PgTimestamptz::from_epoch_ms(now))
+            .fetch_one(self.pool.pool())
+            .await
+            .map_err(PgError::Database)?;
+        Ok(exists)
+    }
 
     async fn claim_batch(
         &self,
@@ -451,16 +494,14 @@ impl OutboxStore for PgOutboxStore {
                        t.lease_owner, t.last_error, t.created_at, t.updated_at"
         );
 
-        let mut tx = self.pool.begin().await?;
         let rows: Vec<OutboxRow> = sqlx::query_as(&claim_sql)
             .bind(now_ts)
             .bind(limit_i64)
             .bind(owner)
             .bind(lease_expires_ts)
-            .fetch_all(tx.conn())
+            .fetch_all(self.pool.pool())
             .await
             .map_err(PgError::Database)?;
-        tx.commit().await?;
 
         let mut jobs: Vec<OutboxJob> = rows
             .into_iter()
@@ -475,9 +516,16 @@ impl OutboxStore for PgOutboxStore {
         Ok(jobs)
     }
 
-    async fn ack(&self, job_id: &str, owner: &str, now: EpochMs) -> Result<bool, Self::Error> {
+    async fn ack(
+        &self,
+        job_id: &str,
+        owner: &str,
+        lease_generation: u32,
+        now: EpochMs,
+    ) -> Result<bool, Self::Error> {
         let uuid = parse_job_uuid(job_id)?;
         validate_outbox_owner(owner)?;
+        let expected_attempts = encode_lease_generation(lease_generation)?;
         let table = self
             .schema
             .qualify_table(OUTBOX_JOBS_TABLE)
@@ -488,17 +536,16 @@ impl OutboxStore for PgOutboxStore {
                  lease_owner = NULL, \
                  lease_expires_at = NULL, \
                  updated_at = $1 \
-             WHERE job_id = $2 AND status = 'leased' AND lease_owner = $3"
+             WHERE job_id = $2 AND status = 'leased' AND lease_owner = $3 AND attempts = $4"
         );
-        let mut tx = self.pool.begin().await?;
         let res = sqlx::query(&update_sql)
             .bind(PgTimestamptz::from_epoch_ms(now))
             .bind(uuid)
             .bind(owner)
-            .execute(tx.conn())
+            .bind(expected_attempts)
+            .execute(self.pool.pool())
             .await
             .map_err(PgError::Database)?;
-        tx.commit().await?;
         Ok(res.rows_affected() == 1)
     }
 
@@ -506,6 +553,7 @@ impl OutboxStore for PgOutboxStore {
         &self,
         job_id: &str,
         owner: &str,
+        lease_generation: u32,
         reason: &str,
         retry_class: RetryClass,
         policy: OutboxRetryPolicy,
@@ -513,6 +561,7 @@ impl OutboxStore for PgOutboxStore {
     ) -> Result<OutboxFailureAction, Self::Error> {
         let uuid = parse_job_uuid(job_id)?;
         validate_outbox_owner(owner)?;
+        let expected_attempts = encode_lease_generation(lease_generation)?;
         let table = self
             .schema
             .qualify_table(OUTBOX_JOBS_TABLE)
@@ -521,13 +570,14 @@ impl OutboxStore for PgOutboxStore {
         let select_sql = format!(
             "SELECT attempts, max_attempts \
              FROM {table} \
-             WHERE job_id = $1 AND status = 'leased' AND lease_owner = $2 \
+             WHERE job_id = $1 AND status = 'leased' AND lease_owner = $2 AND attempts = $3 \
              FOR UPDATE"
         );
         let mut tx = self.pool.begin().await?;
         let row: Option<(i32, i32)> = sqlx::query_as(&select_sql)
             .bind(uuid)
             .bind(owner)
+            .bind(expected_attempts)
             .fetch_optional(tx.conn())
             .await
             .map_err(PgError::Database)?;
@@ -536,23 +586,8 @@ impl OutboxStore for PgOutboxStore {
             let _ = tx.rollback().await;
             return Ok(OutboxFailureAction::LeaseLost);
         };
-        let attempts = u32::try_from(attempts_raw).map_err(|_| {
-            PgError::DataIntegrity(DataIntegrityError::new(
-                OUTBOX_JOBS_TABLE,
-                "attempts",
-                "negative persisted attempts",
-            ))
-        })?;
-        let max_attempts = u32::try_from(max_attempts_raw)
-            .ok()
-            .filter(|&v| v >= 1)
-            .ok_or_else(|| {
-                PgError::DataIntegrity(DataIntegrityError::new(
-                    OUTBOX_JOBS_TABLE,
-                    "max_attempts",
-                    "non-positive persisted max_attempts",
-                ))
-            })?;
+        let attempts: u32 = decode_checked_int(OUTBOX_JOBS_TABLE, "attempts", attempts_raw)?;
+        let max_attempts = decode_positive_max_attempts(max_attempts_raw)?;
 
         let action =
             decide_outbox_failure(job_id, attempts, max_attempts, now, retry_class, policy);
@@ -569,7 +604,7 @@ impl OutboxStore for PgOutboxStore {
                          lease_expires_at = NULL, \
                          last_error = $2, \
                          updated_at = $3 \
-                     WHERE job_id = $4 AND status = 'leased' AND lease_owner = $5"
+                     WHERE job_id = $4 AND status = 'leased' AND lease_owner = $5 AND attempts = $6"
                 );
                 sqlx::query(&update_sql)
                     .bind(PgTimestamptz::from_epoch_ms(next_at))
@@ -577,6 +612,7 @@ impl OutboxStore for PgOutboxStore {
                     .bind(now_ts)
                     .bind(uuid)
                     .bind(owner)
+                    .bind(expected_attempts)
                     .execute(tx.conn())
                     .await
                     .map_err(PgError::Database)?
@@ -590,13 +626,14 @@ impl OutboxStore for PgOutboxStore {
                          lease_expires_at = NULL, \
                          last_error = $1, \
                          updated_at = $2 \
-                     WHERE job_id = $3 AND status = 'leased' AND lease_owner = $4"
+                     WHERE job_id = $3 AND status = 'leased' AND lease_owner = $4 AND attempts = $5"
                 );
                 sqlx::query(&update_sql)
                     .bind(safe_reason)
                     .bind(now_ts)
                     .bind(uuid)
                     .bind(owner)
+                    .bind(expected_attempts)
                     .execute(tx.conn())
                     .await
                     .map_err(PgError::Database)?
@@ -617,11 +654,13 @@ impl OutboxStore for PgOutboxStore {
         &self,
         job_id: &str,
         owner: &str,
+        lease_generation: u32,
         lease_duration: Duration,
         now: EpochMs,
     ) -> Result<bool, Self::Error> {
         let uuid = parse_job_uuid(job_id)?;
         validate_outbox_owner(owner)?;
+        let expected_attempts = encode_lease_generation(lease_generation)?;
         let table = self
             .schema
             .qualify_table(OUTBOX_JOBS_TABLE)
@@ -632,18 +671,17 @@ impl OutboxStore for PgOutboxStore {
             "UPDATE {table} \
              SET lease_expires_at = $1, \
                  updated_at = $2 \
-             WHERE job_id = $3 AND status = 'leased' AND lease_owner = $4"
+             WHERE job_id = $3 AND status = 'leased' AND lease_owner = $4 AND attempts = $5"
         );
-        let mut tx = self.pool.begin().await?;
         let res = sqlx::query(&update_sql)
             .bind(lease_expires_ts)
             .bind(PgTimestamptz::from_epoch_ms(now))
             .bind(uuid)
             .bind(owner)
-            .execute(tx.conn())
+            .bind(expected_attempts)
+            .execute(self.pool.pool())
             .await
             .map_err(PgError::Database)?;
-        tx.commit().await?;
         Ok(res.rows_affected() == 1)
     }
 }
@@ -672,20 +710,17 @@ mod tests {
         );
         assert!(ddl.contains("idx_outbox_jobs_leased"));
         assert!(ddl.contains("(lease_expires_at ASC) WHERE status = 'leased'"));
+        assert_eq!(OutboxStatus::parse("pending"), Some(OutboxStatus::Pending));
+        assert_eq!(OutboxStatus::parse("leased"), Some(OutboxStatus::Leased));
         assert_eq!(
-            parse_pg_outbox_status("pending"),
-            Some(OutboxStatus::Pending)
-        );
-        assert_eq!(parse_pg_outbox_status("leased"), Some(OutboxStatus::Leased));
-        assert_eq!(
-            parse_pg_outbox_status("succeeded"),
+            OutboxStatus::parse("succeeded"),
             Some(OutboxStatus::Completed)
         );
         assert_eq!(
-            parse_pg_outbox_status("dead_letter"),
+            OutboxStatus::parse("dead_letter"),
             Some(OutboxStatus::DeadLettered)
         );
-        assert_eq!(parse_pg_outbox_status("unknown"), None);
+        assert_eq!(OutboxStatus::parse("unknown"), None);
         Ok(())
     }
 }

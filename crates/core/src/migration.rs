@@ -95,6 +95,8 @@ pub struct AppliedNamespacedMigration {
 pub struct MigrationReport {
     pub previously_applied: usize,
     pub newly_applied: Vec<i64>,
+    /// Newly applied `(namespace, version)` entries in execution order.
+    pub newly_applied_entries: Vec<(String, i64)>,
 }
 
 /// Verifies applied migration history across orthogonal `(namespace, version)` tracks and returns
@@ -123,6 +125,7 @@ pub fn verify_namespaced_migrations(
             && let Some(first) = rows.first()
         {
             return Err(MigrationVerificationError::UnknownAppliedMigration {
+                namespace: (*ns).to_owned(),
                 version: first.version,
                 name: first.description.clone(),
             });
@@ -132,7 +135,7 @@ pub fn verify_namespaced_migrations(
     let mut pending_keys: BTreeSet<(&str, i64)> = BTreeSet::new();
     for (ns, migs) in expected_by_ns {
         let applied_rows = applied_by_ns.get(ns).map_or(&[][..], Vec::as_slice);
-        for version in verify_namespace_track(&migs, applied_rows)? {
+        for version in verify_namespace_track(ns, &migs, applied_rows)? {
             pending_keys.insert((ns, version));
         }
     }
@@ -160,31 +163,46 @@ pub fn migration_checksum_sha256(sql: &str) -> String {
 /// Errors returned when verifying applied schema migration history against expected definitions.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MigrationVerificationError {
-    #[error("expected migration list contains non-strictly-increasing version {version}")]
-    UnsortedOrDuplicateExpectedVersion { version: i64 },
-    #[error("applied migration history contains duplicate version {version}")]
-    DuplicateAppliedVersion { version: i64 },
-    #[error("applied migration version {version} (`{name}`) is missing from expected migrations")]
-    UnknownAppliedMigration { version: i64, name: String },
-    #[error("applied migration version {version} has name `{applied}`, expected `{expected}`")]
+    #[error(
+        "expected migration list for namespace `{namespace}` contains non-strictly-increasing version {version}"
+    )]
+    UnsortedOrDuplicateExpectedVersion { namespace: String, version: i64 },
+    #[error(
+        "applied migration history for namespace `{namespace}` contains duplicate version {version}"
+    )]
+    DuplicateAppliedVersion { namespace: String, version: i64 },
+    #[error(
+        "applied migration `{namespace}` version {version} (`{name}`) is missing from expected migrations"
+    )]
+    UnknownAppliedMigration {
+        namespace: String,
+        version: i64,
+        name: String,
+    },
+    #[error(
+        "applied migration `{namespace}` version {version} has name `{applied}`, expected `{expected}`"
+    )]
     NameMismatch {
+        namespace: String,
         version: i64,
         expected: String,
         applied: String,
     },
     #[error(
-        "applied migration version {version} (`{name}`) checksum mismatch (expected {expected}, applied {applied})"
+        "applied migration `{namespace}` version {version} (`{name}`) checksum mismatch (expected {expected}, applied {applied})"
     )]
     ChecksumMismatch {
+        namespace: String,
         version: i64,
         name: String,
         expected: String,
         applied: String,
     },
     #[error(
-        "pending migration version {version} (`{name}`) precedes already-applied version {applied_version}"
+        "pending migration `{namespace}` version {version} (`{name}`) precedes already-applied version {applied_version}"
     )]
     OutOfOrderPendingMigration {
+        namespace: String,
         version: i64,
         name: String,
         applied_version: i64,
@@ -192,6 +210,7 @@ pub enum MigrationVerificationError {
 }
 
 fn verify_namespace_track(
+    namespace: &str,
     expected: &[&NamespacedMigration],
     applied: &[&AppliedNamespacedMigration],
 ) -> Result<Vec<i64>, MigrationVerificationError> {
@@ -201,6 +220,7 @@ fn verify_namespace_track(
         if prev_version.is_some_and(|prev| mig.version() <= prev) {
             return Err(
                 MigrationVerificationError::UnsortedOrDuplicateExpectedVersion {
+                    namespace: namespace.to_owned(),
                     version: mig.version(),
                 },
             );
@@ -213,17 +233,20 @@ fn verify_namespace_track(
     for &row in applied {
         if applied_by_version.insert(row.version, row).is_some() {
             return Err(MigrationVerificationError::DuplicateAppliedVersion {
+                namespace: namespace.to_owned(),
                 version: row.version,
             });
         }
         let Some(&exp) = expected_by_version.get(&row.version) else {
             return Err(MigrationVerificationError::UnknownAppliedMigration {
+                namespace: namespace.to_owned(),
                 version: row.version,
                 name: row.description.clone(),
             });
         };
         if exp.description() != row.description {
             return Err(MigrationVerificationError::NameMismatch {
+                namespace: namespace.to_owned(),
                 version: row.version,
                 expected: exp.description().to_owned(),
                 applied: row.description.clone(),
@@ -234,6 +257,7 @@ fn verify_namespace_track(
             row.checksum_sha256.as_bytes(),
         ) {
             return Err(MigrationVerificationError::ChecksumMismatch {
+                namespace: namespace.to_owned(),
                 version: row.version,
                 name: exp.description().to_owned(),
                 expected: exp.checksum_sha256().to_owned(),
@@ -250,6 +274,7 @@ fn verify_namespace_track(
                 && mig.version() < applied_version
             {
                 return Err(MigrationVerificationError::OutOfOrderPendingMigration {
+                    namespace: namespace.to_owned(),
                     version: mig.version(),
                     name: mig.description().to_owned(),
                     applied_version,
@@ -344,7 +369,7 @@ mod tests {
         let pending =
             verify_namespaced_migrations(&[app1.clone(), app2.clone(), outbox1.clone()], &applied)
                 .unwrap();
-        assert_eq!(pending, vec![app2, outbox1]);
+        assert_eq!(pending, vec![app2, outbox1.clone()]);
 
         let rogue = vec![AppliedNamespacedMigration {
             namespace: "rogue_ns".to_owned(),
@@ -355,7 +380,43 @@ mod tests {
         }];
         assert!(matches!(
             verify_namespaced_migrations(std::slice::from_ref(&app1), &rogue),
-            Err(MigrationVerificationError::UnknownAppliedMigration { version: 1, .. })
+            Err(MigrationVerificationError::UnknownAppliedMigration {
+                ref namespace,
+                version: 1,
+                ..
+            }) if namespace == "rogue_ns"
+        ));
+
+        let drifted_outbox = vec![applied_row("svrkit_outbox", 1, "wrong_name", "abcd")];
+        assert!(matches!(
+            verify_namespaced_migrations(&[app1.clone(), outbox1.clone()], &drifted_outbox),
+            Err(MigrationVerificationError::NameMismatch {
+                ref namespace,
+                version: 1,
+                ..
+            }) if namespace == "svrkit_outbox"
+        ));
+
+        let tampered_outbox = vec![applied_row("svrkit_outbox", 1, "outbox_jobs", "bad_hash")];
+        let err = verify_namespaced_migrations(&[app1, outbox1.clone()], &tampered_outbox)
+            .expect_err("tampered outbox checksum");
+        assert!(matches!(
+            err,
+            MigrationVerificationError::ChecksumMismatch {
+                ref namespace,
+                version: 1,
+                ..
+            } if namespace == "svrkit_outbox"
+        ));
+        assert!(err.to_string().contains("svrkit_outbox"));
+
+        let dup_expected = vec![outbox1.clone(), outbox1];
+        assert!(matches!(
+            verify_namespaced_migrations(&dup_expected, &[]),
+            Err(MigrationVerificationError::UnsortedOrDuplicateExpectedVersion {
+                ref namespace,
+                version: 1,
+            }) if namespace == "svrkit_outbox"
         ));
     }
 }

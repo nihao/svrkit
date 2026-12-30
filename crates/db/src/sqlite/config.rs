@@ -107,17 +107,18 @@ impl SqlitePoolConfig {
                 "max_read_connections must be at least 1".to_owned(),
             ));
         }
-        if self.acquire_timeout.is_zero() {
+        if self.acquire_timeout.as_millis() == 0 {
             return Err(SqliteError::InvalidConfig(
-                "acquire_timeout must be greater than zero".to_owned(),
+                "acquire_timeout must be at least 1ms".to_owned(),
             ));
         }
-        if self.busy_timeout.is_zero() {
+        let busy_raw = self.busy_timeout.as_millis();
+        if busy_raw == 0 {
             return Err(SqliteError::InvalidConfig(
-                "busy_timeout must be greater than zero".to_owned(),
+                "busy_timeout must be at least 1ms".to_owned(),
             ));
         }
-        let busy_ms_i32 = i32::try_from(self.busy_timeout.as_millis()).map_err(|_| {
+        let busy_ms_i32 = i32::try_from(busy_raw).map_err(|_| {
             SqliteError::InvalidConfig("busy_timeout exceeds i32::MAX milliseconds".to_owned())
         })?;
         let busy_ms = u32::try_from(busy_ms_i32)
@@ -201,18 +202,16 @@ impl ValidateConfig for SqlitePoolConfig {
                 "max_read_connections must be at least 1",
             );
         }
-        if self.acquire_timeout.is_zero() {
+        if self.acquire_timeout.as_millis() == 0 {
             issues.push(
                 "sqlite.acquire_timeout",
-                "acquire_timeout must be greater than zero",
+                "acquire_timeout must be at least 1ms",
             );
         }
-        if self.busy_timeout.is_zero() {
-            issues.push(
-                "sqlite.busy_timeout",
-                "busy_timeout must be greater than zero",
-            );
-        } else if i32::try_from(self.busy_timeout.as_millis()).is_err() {
+        let busy_raw = self.busy_timeout.as_millis();
+        if busy_raw == 0 {
+            issues.push("sqlite.busy_timeout", "busy_timeout must be at least 1ms");
+        } else if i32::try_from(busy_raw).is_err() {
             issues.push(
                 "sqlite.busy_timeout",
                 "busy_timeout exceeds i32::MAX milliseconds",

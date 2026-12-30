@@ -63,8 +63,9 @@ async fn outbox_claim_ordering_heartbeat_and_lease_lost_on_real_postgres()
 
         let store = PgOutboxStore::new(pool.clone());
         let lease_dur = Duration::from_secs(30);
-
         let claim_at = EpochMs::from_millis(t0.as_millis() + 10_000);
+        assert!(store.has_due_jobs(claim_at).await?);
+
         let claimed = store
             .claim_batch("worker-a", 10, lease_dur, claim_at)
             .await?;
@@ -74,16 +75,29 @@ async fn outbox_claim_ordering_heartbeat_and_lease_lost_on_real_postgres()
         assert_eq!(first_job.id, id_earlier.to_string());
         assert_eq!(second_job.id, id_later.to_string());
         assert_eq!(first_job.status, OutboxStatus::Leased);
+        assert_eq!(first_job.attempts, 1);
 
         let renew_at = EpochMs::from_millis(claim_at.as_millis() + 5_000);
         assert!(
             store
-                .renew_lease(&first_job.id, "worker-a", lease_dur, renew_at)
+                .renew_lease(
+                    &first_job.id,
+                    "worker-a",
+                    first_job.attempts,
+                    lease_dur,
+                    renew_at,
+                )
                 .await?
         );
         assert!(
             !store
-                .renew_lease(&first_job.id, "worker-b", lease_dur, renew_at)
+                .renew_lease(
+                    &first_job.id,
+                    "worker-b",
+                    first_job.attempts,
+                    lease_dur,
+                    renew_at,
+                )
                 .await?
         );
 
@@ -92,17 +106,34 @@ async fn outbox_claim_ordering_heartbeat_and_lease_lost_on_real_postgres()
             .claim_batch("worker-b", 10, lease_dur, expired_at)
             .await?;
         assert_eq!(reclaimed.len(), 2);
+        let reclaimed_second = reclaimed
+            .iter()
+            .find(|j| j.id == second_job.id)
+            .ok_or("missing reclaimed second job")?;
+        assert_eq!(reclaimed_second.attempts, 2);
 
+        // Stale generation from worker-a AND stale generation on same worker_id are both fenced.
         assert!(
             !store
-                .renew_lease(&second_job.id, "worker-a", lease_dur, expired_at)
+                .renew_lease(
+                    &second_job.id,
+                    "worker-a",
+                    second_job.attempts,
+                    lease_dur,
+                    expired_at,
+                )
                 .await?
         );
-        assert!(!store.ack(&second_job.id, "worker-a", expired_at).await?);
+        assert!(
+            !store
+                .ack(&second_job.id, "worker-a", second_job.attempts, expired_at)
+                .await?
+        );
         let fail_action = store
             .fail(
                 &second_job.id,
                 "worker-a",
+                second_job.attempts,
                 "zombie worker failure",
                 RetryClass::Transient,
                 OutboxRetryPolicy::default(),
@@ -111,7 +142,24 @@ async fn outbox_claim_ordering_heartbeat_and_lease_lost_on_real_postgres()
             .await?;
         assert_eq!(fail_action, OutboxFailureAction::LeaseLost);
 
-        assert!(store.ack(&second_job.id, "worker-b", expired_at).await?);
+        // Same worker_id with stale generation (attempts=1 while current is 2) is also rejected.
+        assert!(
+            !store
+                .renew_lease(&second_job.id, "worker-b", 1, lease_dur, expired_at)
+                .await?
+        );
+        assert!(!store.ack(&second_job.id, "worker-b", 1, expired_at).await?);
+
+        assert!(
+            store
+                .ack(
+                    &second_job.id,
+                    "worker-b",
+                    reclaimed_second.attempts,
+                    expired_at,
+                )
+                .await?
+        );
         let loaded = store.load_job(id_later).await?.ok_or("missing acked job")?;
         assert_eq!(loaded.status, OutboxStatus::Completed);
         Ok(())

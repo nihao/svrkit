@@ -7,7 +7,8 @@ use svrkit_core::{
     classify_error_chain_in_phase, classify_io_error_in_phase, contains_corrupt_fact,
 };
 
-use crate::pg::audit::{AUDIT_LOG_ENTRIES_TABLE, AuditChainTamperError};
+use crate::pg::audit::AUDIT_LOG_ENTRIES_TABLE;
+use crate::pg::audit_chain::AuditChainTamperError;
 use crate::pg::schema::PgIdentifierError;
 use crate::pg::sqlstate::{PgSqlState, classify_sqlstate_in_phase};
 use crate::shared::outbox::OutboxValidationError;

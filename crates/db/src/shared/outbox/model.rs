@@ -173,11 +173,14 @@ pub fn sanitize_outbox_error(reason: &str) -> String {
 
 /// Persisted lifecycle state of an outbox job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum OutboxStatus {
+    #[serde(rename = "pending")]
     Pending,
+    #[serde(rename = "leased")]
     Leased,
+    #[serde(rename = "succeeded")]
     Completed,
+    #[serde(rename = "dead_letter")]
     DeadLettered,
 }
 
@@ -187,8 +190,8 @@ impl OutboxStatus {
         match self {
             Self::Pending => "pending",
             Self::Leased => "leased",
-            Self::Completed => "completed",
-            Self::DeadLettered => "dead_lettered",
+            Self::Completed => "succeeded",
+            Self::DeadLettered => "dead_letter",
         }
     }
 
@@ -197,8 +200,8 @@ impl OutboxStatus {
         match raw {
             "pending" => Some(Self::Pending),
             "leased" => Some(Self::Leased),
-            "completed" => Some(Self::Completed),
-            "dead_lettered" => Some(Self::DeadLettered),
+            "succeeded" => Some(Self::Completed),
+            "dead_letter" => Some(Self::DeadLettered),
             _ => None,
         }
     }
@@ -208,14 +211,6 @@ impl fmt::Display for OutboxStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
-}
-
-/// Failure metadata passed to transactional outbox adapters when recording a failed delivery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OutboxFailure<'a> {
-    pub reason: &'a str,
-    pub retry_class: RetryClass,
-    pub policy: OutboxRetryPolicy,
 }
 
 /// Retry, backoff, and lease parameters for outbox job delivery.
@@ -518,5 +513,19 @@ mod tests {
             sanitize_outbox_error("line1\nline2\tbad"),
             "line1 line2 bad"
         );
+        for (status, wire) in [
+            (OutboxStatus::Pending, "pending"),
+            (OutboxStatus::Leased, "leased"),
+            (OutboxStatus::Completed, "succeeded"),
+            (OutboxStatus::DeadLettered, "dead_letter"),
+        ] {
+            assert_eq!(status.as_str(), wire);
+            assert_eq!(OutboxStatus::parse(wire), Some(status));
+            let json = serde_json::to_string(&status).expect("serialize status");
+            assert_eq!(json, format!("\"{wire}\""));
+            let back: OutboxStatus = serde_json::from_str(&json).expect("deserialize status");
+            assert_eq!(back, status);
+        }
+        assert_eq!(OutboxStatus::parse("unknown"), None);
     }
 }

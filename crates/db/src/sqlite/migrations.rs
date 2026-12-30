@@ -82,6 +82,7 @@ pub async fn apply_migrations_in_conn(
 
     let applied_at_ms = now.as_millis();
     let mut newly_applied = Vec::with_capacity(pending_to_run.len());
+    let mut newly_applied_entries = Vec::with_capacity(pending_to_run.len());
     for mig in pending_to_run {
         sqlx::raw_sql(mig.sql()).execute(&mut *conn).await?;
         sqlx::query(
@@ -96,10 +97,12 @@ pub async fn apply_migrations_in_conn(
         .execute(&mut *conn)
         .await?;
         newly_applied.push(mig.version());
+        newly_applied_entries.push((mig.namespace().to_owned(), mig.version()));
     }
 
     Ok(MigrationReport {
         previously_applied: applied_rows.len(),
         newly_applied,
+        newly_applied_entries,
     })
 }

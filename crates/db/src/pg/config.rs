@@ -234,7 +234,7 @@ impl PgPoolConfig {
         sql
     }
 
-    /// Validates pool bounds and `application_name`.
+    /// Validates pool bounds, millisecond-resolution timeouts, and `application_name`.
     pub fn validate(&self) -> Result<(), PgError> {
         if self.max_connections == 0 {
             return Err(PgError::InvalidConfig(
@@ -247,9 +247,9 @@ impl PgPoolConfig {
                 self.min_connections, self.max_connections
             )));
         }
-        if self.acquire_timeout.is_zero() {
+        if self.acquire_timeout.as_millis() == 0 {
             return Err(PgError::InvalidConfig(
-                "acquire_timeout must be greater than zero".to_owned(),
+                "acquire_timeout must be at least 1ms".to_owned(),
             ));
         }
         if let Some(name) = &self.application_name
@@ -404,6 +404,15 @@ mod tests {
         assert_eq!(parsed.max_connections, 8);
         assert_eq!(parsed.statement_timeout, Some(Duration::from_secs(15)));
         assert_eq!(parsed.search_path, PgSearchPath::CatalogOnly);
+
+        let sub_ms = PgPoolConfig {
+            acquire_timeout: Duration::from_nanos(500),
+            ..PgPoolConfig::default()
+        };
+        assert!(sub_ms.validate().is_err());
+        let mut sub_issues = ConfigIssues::new();
+        ValidateConfig::validate(&sub_ms, &mut sub_issues);
+        assert_eq!(sub_issues.len(), 1);
         Ok(())
     }
 }

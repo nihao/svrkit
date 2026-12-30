@@ -6,8 +6,9 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use svrkit_core::config::{ConfigIssues, ValidateConfig};
-use svrkit_core::runtime::{EpochClock, ShutdownSignal, clamp_timer_duration};
+use serde::{Deserialize, Deserializer};
+use svrkit_core::config::{ConfigIssues, ConfigValidationError, ValidateConfig};
+use svrkit_core::runtime::{CancellationToken, EpochClock, ShutdownSignal, clamp_timer_duration};
 use svrkit_core::{Clock as _, DiagnosticRedactor, EpochMs, RetryClass, SafeDiagnostic};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
@@ -93,11 +94,93 @@ impl OutboxWorkerConfig {
     }
 
     fn normalized(mut self) -> Self {
+        if validate_outbox_owner(&self.worker_id).is_err() {
+            self.worker_id = Self::default().worker_id;
+        }
         self.batch_size = self.batch_size.max(1);
         self.max_concurrency = self.max_concurrency.max(1);
         self.poll_interval = clamp_timer_duration(self.poll_interval.max(Duration::from_millis(1)));
         self.job_timeout = clamp_timer_duration(self.job_timeout.max(Duration::from_millis(1)));
+        if self.retry_policy.lease_duration().as_millis() == 0 {
+            self.retry_policy = self
+                .retry_policy
+                .with_lease_duration(OutboxRetryPolicy::default().lease_duration());
+        }
         self
+    }
+}
+
+#[derive(Deserialize)]
+struct RawOutboxWorkerConfig {
+    #[serde(default = "default_worker_id")]
+    worker_id: String,
+    #[serde(default = "default_batch_size")]
+    batch_size: usize,
+    #[serde(default = "default_max_concurrency")]
+    max_concurrency: usize,
+    #[serde(default = "default_poll_interval_ms")]
+    poll_interval_ms: u64,
+    #[serde(default = "default_job_timeout_ms")]
+    job_timeout_ms: u64,
+    #[serde(default)]
+    max_attempts: Option<u32>,
+    #[serde(default)]
+    initial_backoff_ms: Option<u64>,
+    #[serde(default)]
+    max_backoff_ms: Option<u64>,
+    #[serde(default)]
+    lease_duration_ms: Option<u64>,
+    #[serde(default)]
+    jitter_ratio_pct: Option<u8>,
+}
+
+fn default_worker_id() -> String {
+    "outbox-worker".to_owned()
+}
+
+const fn default_batch_size() -> usize {
+    16
+}
+
+const fn default_max_concurrency() -> usize {
+    16
+}
+
+const fn default_poll_interval_ms() -> u64 {
+    1_000
+}
+
+const fn default_job_timeout_ms() -> u64 {
+    60_000
+}
+
+impl<'de> Deserialize<'de> for OutboxWorkerConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawOutboxWorkerConfig::deserialize(deserializer)?;
+        let mut policy = OutboxRetryPolicy::default();
+        if let Some(max_attempts) = raw.max_attempts {
+            policy = policy.with_max_attempts(max_attempts);
+        }
+        if let Some(initial_backoff_ms) = raw.initial_backoff_ms {
+            policy = policy.with_initial_backoff(Duration::from_millis(initial_backoff_ms));
+        }
+        if let Some(max_backoff_ms) = raw.max_backoff_ms {
+            policy = policy.with_max_backoff(Duration::from_millis(max_backoff_ms));
+        }
+        if let Some(lease_duration_ms) = raw.lease_duration_ms {
+            policy = policy.with_lease_duration(Duration::from_millis(lease_duration_ms));
+        }
+        if let Some(jitter_ratio_pct) = raw.jitter_ratio_pct {
+            policy = policy.with_jitter_ratio_pct(jitter_ratio_pct);
+        }
+        Ok(Self {
+            worker_id: raw.worker_id,
+            batch_size: raw.batch_size,
+            max_concurrency: raw.max_concurrency,
+            poll_interval: Duration::from_millis(raw.poll_interval_ms),
+            job_timeout: Duration::from_millis(raw.job_timeout_ms),
+            retry_policy: policy,
+        })
     }
 }
 
@@ -115,16 +198,16 @@ impl ValidateConfig for OutboxWorkerConfig {
                 "max_concurrency must be at least 1",
             );
         }
-        if self.poll_interval.is_zero() {
-            issues.push(
-                "outbox.poll_interval",
-                "poll_interval must be greater than zero",
-            );
+        if self.poll_interval.as_millis() == 0 {
+            issues.push("outbox.poll_interval", "poll_interval must be at least 1ms");
         }
-        if self.job_timeout.is_zero() {
+        if self.job_timeout.as_millis() == 0 {
+            issues.push("outbox.job_timeout", "job_timeout must be at least 1ms");
+        }
+        if self.retry_policy.lease_duration().as_millis() == 0 {
             issues.push(
-                "outbox.job_timeout",
-                "job_timeout must be greater than zero",
+                "outbox.retry_policy.lease_duration",
+                "lease_duration must be at least 1ms",
             );
         }
     }
@@ -156,30 +239,38 @@ pub trait OutboxStore: Send + Sync {
         &self,
         job_id: &str,
         owner: &str,
+        lease_generation: u32,
         now: EpochMs,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fenced lease failure transition requires job_id, owner, generation, reason, retry class, policy, and wall clock"
+    )]
     fn fail(
         &self,
         job_id: &str,
         owner: &str,
+        lease_generation: u32,
         reason: &str,
         retry_class: RetryClass,
         policy: OutboxRetryPolicy,
         now: EpochMs,
     ) -> impl Future<Output = Result<OutboxFailureAction, Self::Error>> + Send;
 
-    /// Extends the lease on an in-flight job owned by `owner` by `lease_duration` from `now`.
+    /// Extends the lease on an in-flight job owned by `owner` at `lease_generation` by
+    /// `lease_duration` from `now`.
     ///
     /// Returns `Ok(true)` when the lease was renewed or `Ok(false)` when ownership was lost.
     fn renew_lease(
         &self,
         job_id: &str,
         owner: &str,
+        lease_generation: u32,
         lease_duration: Duration,
         now: EpochMs,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
-        let _ = (job_id, owner, lease_duration, now);
+        let _ = (job_id, owner, lease_generation, lease_duration, now);
         async { Ok(true) }
     }
 }
@@ -205,31 +296,42 @@ impl<T: OutboxStore + ?Sized> OutboxStore for Arc<T> {
         &self,
         job_id: &str,
         owner: &str,
+        lease_generation: u32,
         now: EpochMs,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
-        (**self).ack(job_id, owner, now)
+        (**self).ack(job_id, owner, lease_generation, now)
     }
 
     fn fail(
         &self,
         job_id: &str,
         owner: &str,
+        lease_generation: u32,
         reason: &str,
         retry_class: RetryClass,
         policy: OutboxRetryPolicy,
         now: EpochMs,
     ) -> impl Future<Output = Result<OutboxFailureAction, Self::Error>> + Send {
-        (**self).fail(job_id, owner, reason, retry_class, policy, now)
+        (**self).fail(
+            job_id,
+            owner,
+            lease_generation,
+            reason,
+            retry_class,
+            policy,
+            now,
+        )
     }
 
     fn renew_lease(
         &self,
         job_id: &str,
         owner: &str,
+        lease_generation: u32,
         lease_duration: Duration,
         now: EpochMs,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
-        (**self).renew_lease(job_id, owner, lease_duration, now)
+        (**self).renew_lease(job_id, owner, lease_generation, lease_duration, now)
     }
 }
 
@@ -259,6 +361,27 @@ pub struct OutboxWorker<S, H> {
 }
 
 impl<S, H> OutboxWorker<S, H> {
+    /// Creates an [`OutboxWorker`] after validating `config` via [`ValidateConfig::validate_all`].
+    pub fn try_new(
+        store: S,
+        handler: H,
+        clock: EpochClock,
+        config: OutboxWorkerConfig,
+    ) -> Result<Self, ConfigValidationError> {
+        config.validate_all()?;
+        Ok(Self {
+            store: Arc::new(store),
+            handler: Arc::new(handler),
+            clock,
+            config: config.normalized(),
+            diagnostic_redactor: None,
+            wakeup: None,
+        })
+    }
+
+    /// Creates an [`OutboxWorker`], normalizing out-of-range fields (including falling back to the
+    /// default `"outbox-worker"` owner if `worker_id` is invalid). Prefer [`OutboxWorker::try_new`]
+    /// to reject invalid configurations fail-closed at startup.
     #[must_use]
     pub fn new(store: S, handler: H, clock: EpochClock, config: OutboxWorkerConfig) -> Self {
         Self {
@@ -337,6 +460,9 @@ where
             return Ok(summary);
         }
 
+        let cancel_token = shutdown
+            .map(ShutdownSignal::cancel_token)
+            .unwrap_or_default();
         let mut in_flight: JoinSet<Result<JobRecordResult, S::Error>> = JoinSet::new();
         for job in jobs {
             let store = Arc::clone(&self.store);
@@ -344,8 +470,9 @@ where
             let clock = self.clock.clone();
             let config = self.config.clone();
             let redactor = self.diagnostic_redactor;
+            let hb_cancel = cancel_token.clone();
             in_flight.spawn(async move {
-                process_single_job(store, handler, clock, config, redactor, job).await
+                process_single_job(store, handler, clock, config, redactor, hb_cancel, job).await
             });
         }
 
@@ -379,6 +506,7 @@ where
     /// returning.
     pub async fn run_until_shutdown(&self, shutdown: ShutdownSignal) {
         let semaphore = Arc::new(Semaphore::new(self.config.max_concurrency));
+        let heartbeat_cancel = shutdown.cancel_token();
         let mut in_flight: JoinSet<Result<JobRecordResult, S::Error>> = JoinSet::new();
 
         while !shutdown.is_shutting_down() {
@@ -433,10 +561,13 @@ where
                             let clock = self.clock.clone();
                             let config = self.config.clone();
                             let redactor = self.diagnostic_redactor;
+                            let hb_cancel = heartbeat_cancel.clone();
                             in_flight.spawn(async move {
                                 let _permit = permit;
-                                process_single_job(store, handler, clock, config, redactor, job)
-                                    .await
+                                process_single_job(
+                                    store, handler, clock, config, redactor, hb_cancel, job,
+                                )
+                                .await
                             });
                         }
                     }
@@ -468,7 +599,8 @@ where
             }
         }
 
-        // Drain already in-flight jobs cleanly before returning.
+        // Stop lease-renewal heartbeats immediately while draining already in-flight jobs.
+        heartbeat_cancel.cancel();
         while let Some(joined) = in_flight.join_next().await {
             self.log_task_result(joined);
         }
@@ -530,6 +662,7 @@ async fn process_single_job<S, H, Fut>(
     clock: EpochClock,
     config: OutboxWorkerConfig,
     redactor: Option<DiagnosticRedactor>,
+    heartbeat_cancel: CancellationToken,
     job: OutboxJob,
 ) -> Result<JobRecordResult, S::Error>
 where
@@ -538,13 +671,25 @@ where
     Fut: Future<Output = OutboxDispatchOutcome> + Send,
 {
     let job_id = job.id.clone();
-    let outcome =
-        execute_job_with_heartbeat(&*store, &*handler, &clock, &config, redactor, job).await;
+    let lease_generation = job.attempts;
+    let outcome = execute_job_with_heartbeat(
+        &*store,
+        &*handler,
+        &clock,
+        &config,
+        redactor,
+        heartbeat_cancel,
+        job,
+    )
+    .await;
     let done_at = clock.now_ms();
     match outcome {
         JobExecutionOutcome::LeaseLost => Ok(JobRecordResult::LeaseLost),
         JobExecutionOutcome::Completed(OutboxDispatchOutcome::Ack) => {
-            if store.ack(&job_id, &config.worker_id, done_at).await? {
+            if store
+                .ack(&job_id, &config.worker_id, lease_generation, done_at)
+                .await?
+            {
                 Ok(JobRecordResult::Acked)
             } else {
                 Ok(JobRecordResult::LeaseLost)
@@ -558,6 +703,7 @@ where
                 .fail(
                     &job_id,
                     &config.worker_id,
+                    lease_generation,
                     &reason,
                     retry_class,
                     config.retry_policy,
@@ -575,6 +721,7 @@ where
                 .fail(
                     &job_id,
                     &config.worker_id,
+                    lease_generation,
                     &reason,
                     RetryClass::Permanent,
                     config.retry_policy,
@@ -597,6 +744,7 @@ async fn execute_job_with_heartbeat<S, H, Fut>(
     clock: &EpochClock,
     config: &OutboxWorkerConfig,
     redactor: Option<DiagnosticRedactor>,
+    heartbeat_cancel: CancellationToken,
     job: OutboxJob,
 ) -> JobExecutionOutcome
 where
@@ -605,6 +753,7 @@ where
     Fut: Future<Output = OutboxDispatchOutcome> + Send,
 {
     let job_id = job.id.clone();
+    let lease_generation = job.attempts;
     let lease_duration = config.retry_policy.lease_duration();
     let renew_every = lease_duration
         .checked_div(3)
@@ -617,6 +766,8 @@ where
     let mut heartbeat = tokio::time::interval(renew_every);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await;
+
+    let mut heartbeat_active = !heartbeat_cancel.is_cancelled();
 
     loop {
         tokio::select! {
@@ -634,10 +785,19 @@ where
                 };
                 return JobExecutionOutcome::Completed(outcome);
             }
-            _ = heartbeat.tick() => {
+            () = heartbeat_cancel.cancelled(), if heartbeat_active => {
+                heartbeat_active = false;
+            }
+            _ = heartbeat.tick(), if heartbeat_active => {
                 let now = clock.now_ms();
                 match store
-                    .renew_lease(&job_id, &config.worker_id, lease_duration, now)
+                    .renew_lease(
+                        &job_id,
+                        &config.worker_id,
+                        lease_generation,
+                        lease_duration,
+                        now,
+                    )
                     .await
                 {
                     Ok(true) => {}
@@ -645,6 +805,7 @@ where
                         tracing::warn!(
                             worker_id = %config.worker_id,
                             job_id = %job_id,
+                            lease_generation,
                             "outbox lease ownership lost during heartbeat; aborting in-flight job"
                         );
                         return JobExecutionOutcome::LeaseLost;
@@ -654,6 +815,7 @@ where
                         tracing::warn!(
                             worker_id = %config.worker_id,
                             job_id = %job_id,
+                            lease_generation,
                             error = %diag,
                             "outbox lease renewal heartbeat failed"
                         );

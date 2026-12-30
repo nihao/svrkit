@@ -229,8 +229,22 @@ async fn audit_hash_chain_and_tamper_detection_on_real_postgres()
         assert_eq!(verified_count, 2);
         tx.commit().await?;
 
-        // Simulate tampering on a loaded snapshot and confirm detection.
+        // Simulate tampering on a loaded snapshot and confirm detection, and exercise bounded
+        // segmented loading (`load_chain_segment`).
         let mut read_tx = pool.begin_read().await?;
+        let seg1 = read_tx
+            .audit()
+            .load_chain_segment("ledger:main", 0, 1)
+            .await?;
+        assert_eq!(seg1.len(), 1);
+        let seg2 = read_tx
+            .audit()
+            .load_chain_segment("ledger:main", 1, 10)
+            .await?;
+        assert_eq!(seg2.len(), 1);
+        let seg1_first = seg1.first().ok_or("missing seg1 entry")?;
+        svrkit_db::pg::verify_audit_chain_segment(&seg2, 2, &seg1_first.entry_hash)?;
+
         let mut loaded = read_tx.audit().load_chain("ledger:main").await?;
         verify_audit_chain(&loaded)?;
         if let Some(first) = loaded.first_mut() {

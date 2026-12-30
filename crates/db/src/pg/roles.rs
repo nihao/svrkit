@@ -136,10 +136,6 @@ pub struct RuntimeRolePolicy {
     mutable_tables: Vec<QualifiedTable>,
     forbidden_tables: Vec<QualifiedTable>,
     table_rules: Vec<TablePrivilegeRule>,
-    forbid_role_inheritance: bool,
-    forbid_database_temp: bool,
-    forbid_session_replication_role_set: bool,
-    forbid_truncate_and_trigger: bool,
 }
 
 impl Default for RuntimeRolePolicy {
@@ -154,10 +150,6 @@ impl Default for RuntimeRolePolicy {
             mutable_tables: Vec::new(),
             forbidden_tables: Vec::new(),
             table_rules: Vec::new(),
-            forbid_role_inheritance: true,
-            forbid_database_temp: true,
-            forbid_session_replication_role_set: true,
-            forbid_truncate_and_trigger: true,
         }
     }
 }
@@ -332,20 +324,20 @@ type RoleStatusRow = (
 );
 
 const RUNTIME_ROLE_VERIFY_SQL: &str = "SELECT \
-    COALESCE(pg_catalog.current_setting('search_path') = $17::text, false), \
+    COALESCE(pg_catalog.current_setting('search_path') = $13::text, false), \
     role.rolcanlogin AND NOT role.rolsuper AND NOT role.rolcreatedb \
         AND NOT role.rolcreaterole AND NOT role.rolreplication AND NOT role.rolbypassrls, \
     pg_catalog.pg_get_userbyid(db.datdba) <> current_user, \
-    (NOT $8::bool OR NOT pg_catalog.has_database_privilege(current_user, pg_catalog.current_database(), 'TEMPORARY')), \
-    (NOT $9::bool OR NOT EXISTS ( \
+    NOT pg_catalog.has_database_privilege(current_user, pg_catalog.current_database(), 'TEMPORARY'), \
+    NOT EXISTS ( \
         SELECT 1 FROM pg_catalog.pg_auth_members m \
         JOIN pg_catalog.pg_roles u ON u.oid = m.member \
         WHERE u.rolname = current_user \
-    )), \
-    (NOT $10::bool OR ( \
+    ), \
+    ( \
         pg_catalog.current_setting('session_replication_role') = 'origin' \
         AND NOT pg_catalog.has_parameter_privilege(current_user, 'session_replication_role', 'SET') \
-    )), \
+    ), \
     ( \
         (SELECT count(*) = pg_catalog.cardinality($1::text[]) \
          FROM pg_catalog.pg_namespace n \
@@ -382,8 +374,8 @@ const RUNTIME_ROLE_VERIFY_SQL: &str = "SELECT \
      WHERE pg_catalog.to_regclass(t.name) IS NOT NULL \
        AND pg_catalog.has_table_privilege(current_user, pg_catalog.to_regclass(t.name), 'SELECT') \
        AND pg_catalog.has_table_privilege(current_user, pg_catalog.to_regclass(t.name), 'INSERT') \
-       AND NOT pg_catalog.has_table_privilege(current_user, pg_catalog.to_regclass(t.name), 'UPDATE,DELETE,TRUNCATE,TRIGGER') \
-       AND NOT pg_catalog.has_any_column_privilege(current_user, pg_catalog.to_regclass(t.name), 'UPDATE')), \
+       AND NOT pg_catalog.has_table_privilege(current_user, pg_catalog.to_regclass(t.name), 'UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES') \
+       AND NOT pg_catalog.has_any_column_privilege(current_user, pg_catalog.to_regclass(t.name), 'UPDATE,REFERENCES')), \
     (SELECT count(*) = pg_catalog.cardinality($6::text[]) \
      FROM pg_catalog.unnest($6::text[]) AS t(name) \
      WHERE pg_catalog.to_regclass(t.name) IS NOT NULL \
@@ -391,18 +383,20 @@ const RUNTIME_ROLE_VERIFY_SQL: &str = "SELECT \
        AND pg_catalog.has_table_privilege(current_user, pg_catalog.to_regclass(t.name), 'INSERT') \
        AND pg_catalog.has_table_privilege(current_user, pg_catalog.to_regclass(t.name), 'UPDATE') \
        AND pg_catalog.has_table_privilege(current_user, pg_catalog.to_regclass(t.name), 'DELETE') \
-       AND NOT pg_catalog.has_table_privilege(current_user, pg_catalog.to_regclass(t.name), 'TRUNCATE,TRIGGER,REFERENCES')), \
+       AND NOT pg_catalog.has_table_privilege(current_user, pg_catalog.to_regclass(t.name), 'TRUNCATE,TRIGGER,REFERENCES') \
+       AND NOT pg_catalog.has_any_column_privilege(current_user, pg_catalog.to_regclass(t.name), 'REFERENCES')), \
     (SELECT count(*) = pg_catalog.cardinality($7::text[]) \
      FROM pg_catalog.unnest($7::text[]) AS t(name) \
      WHERE pg_catalog.to_regclass(t.name) IS NOT NULL \
-       AND NOT pg_catalog.has_table_privilege(current_user, pg_catalog.to_regclass(t.name), 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES')), \
-    (SELECT count(*) = pg_catalog.cardinality($12::text[]) \
+       AND NOT pg_catalog.has_table_privilege(current_user, pg_catalog.to_regclass(t.name), 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES') \
+       AND NOT pg_catalog.has_any_column_privilege(current_user, pg_catalog.to_regclass(t.name), 'SELECT,INSERT,UPDATE,REFERENCES')), \
+    (SELECT count(*) = pg_catalog.cardinality($8::text[]) \
      FROM ROWS FROM ( \
-         pg_catalog.unnest($12::text[]), \
-         pg_catalog.unnest($13::bool[]), \
-         pg_catalog.unnest($14::bool[]), \
-         pg_catalog.unnest($15::bool[]), \
-         pg_catalog.unnest($16::bool[]) \
+         pg_catalog.unnest($8::text[]), \
+         pg_catalog.unnest($9::bool[]), \
+         pg_catalog.unnest($10::bool[]), \
+         pg_catalog.unnest($11::bool[]), \
+         pg_catalog.unnest($12::bool[]) \
      ) AS r(name, allow_select, allow_insert, allow_update, allow_delete) \
      WHERE pg_catalog.to_regclass(r.name) IS NOT NULL \
        AND pg_catalog.has_table_privilege(current_user, pg_catalog.to_regclass(r.name), 'SELECT') = r.allow_select \
@@ -414,13 +408,13 @@ const RUNTIME_ROLE_VERIFY_SQL: &str = "SELECT \
        AND (r.allow_insert OR NOT pg_catalog.has_any_column_privilege(current_user, pg_catalog.to_regclass(r.name), 'INSERT')) \
        AND (r.allow_update OR NOT pg_catalog.has_any_column_privilege(current_user, pg_catalog.to_regclass(r.name), 'UPDATE')) \
        AND NOT pg_catalog.has_any_column_privilege(current_user, pg_catalog.to_regclass(r.name), 'REFERENCES')), \
-    (NOT $11::bool OR NOT EXISTS ( \
+    NOT EXISTS ( \
         SELECT 1 FROM pg_catalog.pg_class r \
         JOIN pg_catalog.pg_namespace s ON s.oid = r.relnamespace \
         WHERE s.nspname = ANY($1::text[]) \
           AND r.relkind IN ('r', 'p') \
           AND pg_catalog.has_table_privilege(current_user, r.oid, 'TRUNCATE,TRIGGER') \
-    )) \
+    ) \
     FROM pg_catalog.pg_roles role \
     JOIN pg_catalog.pg_database db ON db.datname = pg_catalog.current_database() \
     WHERE role.rolname = current_user";
@@ -501,10 +495,6 @@ pub async fn verify_runtime_role(
         .bind(&ao_tables)
         .bind(&mut_tables)
         .bind(&forb_tables)
-        .bind(policy.forbid_database_temp)
-        .bind(policy.forbid_role_inheritance)
-        .bind(policy.forbid_session_replication_role_set)
-        .bind(policy.forbid_truncate_and_trigger)
         .bind(&rule_names)
         .bind(&rule_select)
         .bind(&rule_insert)

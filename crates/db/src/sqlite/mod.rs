@@ -34,6 +34,6 @@ pub use outbox::{
     SqliteOutboxRepo, SqliteOutboxStore, SqliteOutboxTxExt,
     outbox_migration as sqlite_outbox_migration,
 };
-pub use pool::{ResolvedSqliteOptions, SqlitePoolHandle, resolve_connect_options};
+pub use pool::SqlitePoolHandle;
 pub use tx::{SqliteTx, SqliteTxEnv};
 pub use uri::{ParsedSqliteUri, SqliteUriCache, SqliteUriError, SqliteUriMode};

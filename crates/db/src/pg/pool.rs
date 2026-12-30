@@ -39,7 +39,6 @@ impl std::fmt::Debug for PgPoolHandle {
 impl PgPoolHandle {
     /// Connects a hardened PostgreSQL pool using `database_url` and `config`.
     pub async fn connect(database_url: &str, config: PgPoolConfig) -> Result<Self, PgError> {
-        config.validate()?;
         let connect_options = PgConnectOptions::from_str(database_url)
             .map_err(|err| PgError::InvalidConfig(format!("invalid PostgreSQL URL: {err}")))?;
         Self::connect_with_options(connect_options, config).await
@@ -47,12 +46,7 @@ impl PgPoolHandle {
 
     /// Connects a hardened PostgreSQL pool using `config.url`.
     pub async fn connect_config(config: PgPoolConfig) -> Result<Self, PgError> {
-        let url = config
-            .url
-            .as_ref()
-            .map(|s| s.expose_secret().to_owned())
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| PgError::InvalidConfig("PgPoolConfig.url is required".to_owned()))?;
+        let url = extract_config_url(&config)?;
         Self::connect(&url, config).await
     }
 
@@ -61,14 +55,14 @@ impl PgPoolHandle {
         mut connect_options: PgConnectOptions,
         config: PgPoolConfig,
     ) -> Result<Self, PgError> {
-        config.validate()?;
+        let pool_options = build_pool_options(&config)?;
         if let Some(app_name) = config.application_name.as_deref() {
             connect_options = connect_options.application_name(app_name);
         }
         if config.disable_statement_logging {
             connect_options = connect_options.disable_statement_logging();
         }
-        let pool = build_pool_options(&config)?
+        let pool = pool_options
             .connect_with(connect_options)
             .await
             .map_err(PgError::Database)?;
@@ -100,6 +94,17 @@ impl PgPoolHandle {
             return Err(err);
         }
         Ok(handle)
+    }
+
+    /// Connects a hardened PostgreSQL pool using `config.url` and executes startup-only 3-role
+    /// `pg_catalog` verification against `role_policy`, closing the pool immediately if
+    /// verification fails.
+    pub async fn connect_config_with_role_check(
+        config: PgPoolConfig,
+        role_policy: &RuntimeRolePolicy,
+    ) -> Result<Self, PgError> {
+        let url = extract_config_url(&config)?;
+        Self::connect_with_role_check(&url, config, role_policy).await
     }
 
     /// Wraps an already-constructed [`sqlx::PgPool`] into a [`PgPoolHandle`].
@@ -214,9 +219,18 @@ impl PgPoolHandle {
     }
 }
 
+fn extract_config_url(config: &PgPoolConfig) -> Result<String, PgError> {
+    config
+        .url
+        .as_ref()
+        .map(|s| s.expose_secret().to_owned())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| PgError::InvalidConfig("PgPoolConfig.url is required".to_owned()))
+}
+
 /// Builds hardened [`PgPoolOptions`] with `after_connect` session pinning (`pg_catalog` first +
 /// clamped timeouts) and **zero extra `after_release` network RTT** (local buffer trim only).
-pub fn build_pool_options(config: &PgPoolConfig) -> Result<PgPoolOptions, PgError> {
+pub(crate) fn build_pool_options(config: &PgPoolConfig) -> Result<PgPoolOptions, PgError> {
     config.validate()?;
     let init_sql = config.build_session_init_sql();
 

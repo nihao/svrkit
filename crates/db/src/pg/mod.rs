@@ -4,6 +4,7 @@
 //! outbox (`PgOutboxTxExt`).
 
 pub mod audit;
+pub mod audit_chain;
 pub mod config;
 pub mod error;
 pub mod idempotency;
@@ -17,10 +18,12 @@ pub mod timestamp;
 pub mod tx;
 
 pub use audit::{
-    AUDIT_GENESIS_PREV_HASH, AUDIT_LOG_ENTRIES_TABLE, AuditChainTamperError, AuditEntryDraft,
-    AuditLogEntry, MAX_AUDIT_ID_LEN, MAX_AUDIT_TOKEN_LEN, PgAuditRepo, PgAuditTxExt,
-    audit_log_entries_ddl, audit_migration, compute_audit_entry_hash, verify_audit_chain,
-    verify_audit_chain_segment,
+    AUDIT_LOG_ENTRIES_TABLE, AuditEntryDraft, MAX_AUDIT_SEGMENT_LIMIT, PgAuditRepo, PgAuditTxExt,
+    audit_log_entries_ddl, audit_migration,
+};
+pub use audit_chain::{
+    AUDIT_GENESIS_PREV_HASH, AuditChainTamperError, AuditLogEntry, MAX_AUDIT_ID_LEN,
+    MAX_AUDIT_TOKEN_LEN, compute_audit_entry_hash, verify_audit_chain, verify_audit_chain_segment,
 };
 pub use config::{
     DEFAULT_IDLE_IN_TX_TIMEOUT, DEFAULT_LOCK_TIMEOUT, DEFAULT_POOL_ACQUIRE_TIMEOUT,
@@ -40,7 +43,7 @@ pub use outbox::{
     OUTBOX_JOBS_TABLE as PG_OUTBOX_JOBS_TABLE, PgOutboxRepo, PgOutboxStore, PgOutboxTxExt,
     outbox_jobs_ddl as pg_outbox_jobs_ddl, outbox_migration as pg_outbox_migration,
 };
-pub use pool::{PgPoolHandle, build_pool_options};
+pub use pool::PgPoolHandle;
 pub use roles::{
     RoleVerificationReport, RuntimeRolePolicy, TablePrivilegeRule, TablePrivileges,
     assert_runtime_role, verify_runtime_role,

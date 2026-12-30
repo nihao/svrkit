@@ -16,35 +16,35 @@ use svrkit_core::{IdGenerator, PrincipalId};
 use crate::sqlite::config::SqlitePoolConfig;
 use crate::sqlite::error::SqliteError;
 use crate::sqlite::tx::SqliteTx;
-use crate::sqlite::uri::ParsedSqliteUri;
 
 /// Resolved writer and reader [`SqliteConnectOptions`] preserving validated URI query parameters.
 #[derive(Debug, Clone)]
-pub struct ResolvedSqliteOptions {
+pub(crate) struct ResolvedSqliteOptions {
     effective_uri: String,
     in_memory: bool,
     writer: SqliteConnectOptions,
     reader: SqliteConnectOptions,
 }
 
+#[cfg(test)]
 impl ResolvedSqliteOptions {
     #[must_use]
-    pub fn effective_uri(&self) -> &str {
+    pub(crate) fn effective_uri(&self) -> &str {
         &self.effective_uri
     }
 
     #[must_use]
-    pub const fn is_in_memory(&self) -> bool {
+    pub(crate) const fn is_in_memory(&self) -> bool {
         self.in_memory
     }
 
     #[must_use]
-    pub const fn writer(&self) -> &SqliteConnectOptions {
+    pub(crate) const fn writer(&self) -> &SqliteConnectOptions {
         &self.writer
     }
 
     #[must_use]
-    pub const fn reader(&self) -> &SqliteConnectOptions {
+    pub(crate) const fn reader(&self) -> &SqliteConnectOptions {
         &self.reader
     }
 }
@@ -52,7 +52,7 @@ impl ResolvedSqliteOptions {
 /// Parses and builds writer + reader [`SqliteConnectOptions`] from `config`, preserving valid
 /// SQLite URI query parameters (`mode`, `cache`, `vfs`) and assigning isolated shared-cache
 /// names to anonymous `:memory:` URIs.
-pub fn resolve_connect_options(
+pub(crate) fn resolve_connect_options(
     config: &SqlitePoolConfig,
 ) -> Result<(ResolvedSqliteOptions, u32), SqliteError> {
     let (parsed, busy_ms) = config.validate()?;
@@ -62,7 +62,7 @@ pub fn resolve_connect_options(
         None
     };
     let effective_uri = parsed.render_for_sqlx(isolated_mem_name.as_deref());
-    let base_opts = parse_base_options(&effective_uri, &parsed, config)?;
+    let base_opts = parse_base_options(&effective_uri, config)?;
 
     let writer = if parsed.is_in_memory() {
         base_opts.clone()
@@ -90,7 +90,6 @@ pub fn resolve_connect_options(
 
 fn parse_base_options(
     effective_uri: &str,
-    _parsed: &ParsedSqliteUri,
     config: &SqlitePoolConfig,
 ) -> Result<SqliteConnectOptions, SqliteError> {
     let mut opts = SqliteConnectOptions::from_str(effective_uri)
@@ -326,21 +325,29 @@ impl SqlitePoolHandle {
         ))
     }
 
-    /// Lightweight readiness ping (`SELECT 1`) executed on the reader pool.
+    /// Lightweight dual-pool readiness ping (`SELECT 1`) verifying both the concurrent reader pool
+    /// and the dedicated single writer pool are alive and responsive.
     ///
     /// Wire into server lifecycle via `RuntimeScope::manage`:
     /// `rt.manage("sqlite", timeout, pool, |p| async move { p.ping().await }, |p| async move { p.close().await })`.
     pub async fn ping(&self) -> Result<(), SqliteError> {
-        let val: i64 = sqlx::query_scalar("SELECT 1")
+        let reader_val: i64 = sqlx::query_scalar("SELECT 1")
             .fetch_one(&self.readers)
             .await?;
-        if val == 1 {
-            Ok(())
-        } else {
-            Err(SqliteError::InvalidConfig(format!(
-                "unexpected SQLite readiness probe result: {val}"
-            )))
+        if reader_val != 1 {
+            return Err(SqliteError::InvalidConfig(format!(
+                "unexpected SQLite reader readiness probe result: {reader_val}"
+            )));
         }
+        let writer_val: i64 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(&self.writer)
+            .await?;
+        if writer_val != 1 {
+            return Err(SqliteError::InvalidConfig(format!(
+                "unexpected SQLite writer readiness probe result: {writer_val}"
+            )));
+        }
+        Ok(())
     }
 
     /// Gracefully closes the reader pool followed by the keep-alive writer pool.

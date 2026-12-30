@@ -562,6 +562,14 @@ async fn namespaced_migrations_allow_orthogonal_versions_and_fail_closed_errors(
     let report = apply_migrations(&pool, &[m_app_1.clone(), m_app_2, m_ext_a, m_ext_b]).await?;
     assert_eq!(report.previously_applied, 1);
     assert_eq!(report.newly_applied, vec![2, 1, 1]);
+    assert_eq!(
+        report.newly_applied_entries,
+        vec![
+            ("app".to_owned(), 2),
+            ("ext_alpha".to_owned(), 1),
+            ("ext_beta".to_owned(), 1),
+        ]
+    );
 
     // 3. Unique violation helper + checked integer decoding fail-closed to 500 corrupt_fact.
     let mut tx = pool.begin().await?;
@@ -897,5 +905,42 @@ async fn sqlite_idempotent_write_tx_retries_begin_lock_conflict_and_enforces_rec
 
     blocker_pool.close().await;
     pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_ping_fails_when_closed_or_writer_closed_and_sub_ms_timeout_rejected()
+-> Result<(), Box<dyn std::error::Error>> {
+    use svrkit_core::config::{ConfigIssues, ValidateConfig};
+
+    // Sub-millisecond busy_timeout and acquire_timeout must be rejected consistently by both
+    // SqlitePoolConfig::validate() and ValidateConfig::validate().
+    let mut sub_ms_busy = SqlitePoolConfig::in_memory();
+    sub_ms_busy.busy_timeout = Duration::from_nanos(500);
+    assert!(sub_ms_busy.validate().is_err());
+    let mut issues = ConfigIssues::new();
+    ValidateConfig::validate(&sub_ms_busy, &mut issues);
+    assert_eq!(issues.len(), 1);
+
+    let mut sub_ms_acquire = SqlitePoolConfig::in_memory();
+    sub_ms_acquire.acquire_timeout = Duration::from_nanos(500);
+    assert!(sub_ms_acquire.validate().is_err());
+    let mut acq_issues = ConfigIssues::new();
+    ValidateConfig::validate(&sub_ms_acquire, &mut acq_issues);
+    assert_eq!(acq_issues.len(), 1);
+
+    // Dual-pool ping: closing only the writer pool must fail ping()!
+    let pool = SqlitePoolHandle::connect(SqlitePoolConfig::in_memory()).await?;
+    pool.ping().await?;
+    pool.writer_pool().close().await;
+    assert!(
+        pool.ping().await.is_err(),
+        "ping must fail when writer pool is closed"
+    );
+    pool.close().await;
+    assert!(
+        pool.ping().await.is_err(),
+        "ping must fail when full handle is closed"
+    );
     Ok(())
 }

@@ -24,9 +24,9 @@ pub mod sqlite;
 pub use shared::outbox::{
     DEFAULT_OUTBOX_JOB_TIMEOUT, MAX_OUTBOX_DEDUP_KEY_LEN, MAX_OUTBOX_ERROR_LEN,
     MAX_OUTBOX_OWNER_LEN, MAX_OUTBOX_TOPIC_LEN, OutboxBatchSummary, OutboxDispatchOutcome,
-    OutboxEnqueueOutcome, OutboxFailure, OutboxFailureAction, OutboxJob, OutboxJobSpec,
-    OutboxRetryPolicy, OutboxStatus, OutboxStore, OutboxTopic, OutboxValidationError, OutboxWakeup,
-    OutboxWorker, OutboxWorkerConfig, TypedOutboxError, TypedOutboxJob, decide_outbox_failure,
+    OutboxEnqueueOutcome, OutboxFailureAction, OutboxJob, OutboxJobSpec, OutboxRetryPolicy,
+    OutboxStatus, OutboxStore, OutboxTopic, OutboxValidationError, OutboxWakeup, OutboxWorker,
+    OutboxWorkerConfig, TypedOutboxError, TypedOutboxJob, decide_outbox_failure,
     sanitize_outbox_error, validate_outbox_dedup_key, validate_outbox_job_id,
     validate_outbox_owner,
 };

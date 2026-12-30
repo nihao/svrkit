@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use crate::sqlite::{SqliteError, SqlitePoolHandle, SqliteTxEnv};
+use crate::sqlite::{SqliteError, SqlitePoolHandle, SqliteTxEnv, decode_checked_int};
 use svrkit_core::{DataIntegrityError, EpochMs, NamespacedMigration, RetryClass};
 use uuid::Uuid;
 
@@ -13,15 +13,31 @@ use crate::shared::outbox::model::{
     OutboxStatus, OutboxTopic, decide_outbox_failure, sanitize_outbox_error,
     validate_outbox_dedup_key, validate_outbox_job_id, validate_outbox_owner,
 };
+use crate::shared::outbox::typed::{TypedOutboxError, TypedOutboxJob};
 use crate::shared::outbox::worker::OutboxStore;
 
 /// Canonical infrastructure table name for SQLite transactional outbox jobs.
 pub const OUTBOX_JOBS_TABLE: &str = "outbox_jobs";
 
-const SQLITE_STATUS_PENDING: &str = "pending";
-const SQLITE_STATUS_LEASED: &str = "leased";
-const SQLITE_STATUS_SUCCEEDED: &str = "succeeded";
-const SQLITE_STATUS_DEAD_LETTER: &str = "dead_letter";
+fn map_typed_outbox_err(err: TypedOutboxError) -> SqliteError {
+    match err {
+        TypedOutboxError::Validation(v) => SqliteError::OutboxValidation(v),
+        TypedOutboxError::Json(j) => SqliteError::Serialization(j),
+        TypedOutboxError::TopicMismatch { .. } => SqliteError::InvalidConfig(err.to_string()),
+    }
+}
+
+fn decode_positive_max_attempts(raw: i64) -> Result<u32, SqliteError> {
+    let val: u32 = decode_checked_int(OUTBOX_JOBS_TABLE, "max_attempts", raw)?;
+    if val == 0 {
+        return Err(SqliteError::DataIntegrity(DataIntegrityError::new(
+            OUTBOX_JOBS_TABLE,
+            "max_attempts",
+            "non-positive persisted max_attempts",
+        )));
+    }
+    Ok(val)
+}
 
 /// DDL creating SQLite `outbox_jobs` with `CHECK` constraints, optional deduplication unique
 /// index, and dual partial indexes for pending and leased jobs.
@@ -62,16 +78,6 @@ pub fn outbox_migration(version: i64) -> NamespacedMigration {
     )
 }
 
-fn parse_sqlite_outbox_status(raw: &str) -> Option<OutboxStatus> {
-    match raw {
-        SQLITE_STATUS_PENDING => Some(OutboxStatus::Pending),
-        SQLITE_STATUS_LEASED => Some(OutboxStatus::Leased),
-        SQLITE_STATUS_SUCCEEDED => Some(OutboxStatus::Completed),
-        SQLITE_STATUS_DEAD_LETTER => Some(OutboxStatus::DeadLettered),
-        _ => None,
-    }
-}
-
 /// Blanket SQLite extension trait adding `tx.outbox()` to every [`SqliteTxEnv`] implementation
 /// so domain writes and outbox job enqueues commit atomically in the same ACID transaction.
 pub trait SqliteOutboxTxExt: SqliteTxEnv {
@@ -105,6 +111,29 @@ type OutboxRow = (
 );
 
 impl<E: SqliteTxEnv + ?Sized> SqliteOutboxRepo<'_, E> {
+    /// Enqueues a strongly-typed [`TypedOutboxJob`] due immediately at the transaction clock's
+    /// current time, returning `(effective_job_id, outcome)`.
+    pub async fn enqueue_typed<J: TypedOutboxJob>(
+        &mut self,
+        job: &J,
+    ) -> Result<(String, OutboxEnqueueOutcome), SqliteError> {
+        let now = self.env.clock().now_ms();
+        self.enqueue_typed_at(job, now).await
+    }
+
+    /// Enqueues a strongly-typed [`TypedOutboxJob`] scheduled at `available_at`, returning
+    /// `(effective_job_id, outcome)`.
+    pub async fn enqueue_typed_at<J: TypedOutboxJob>(
+        &mut self,
+        job: &J,
+        available_at: EpochMs,
+    ) -> Result<(String, OutboxEnqueueOutcome), SqliteError> {
+        let spec = job
+            .to_job_spec(available_at)
+            .map_err(map_typed_outbox_err)?;
+        self.enqueue(&spec).await
+    }
+
     /// Enqueues a new outbox job inside the active transaction using the injected UUIDv7
     /// generator and wall clock, returning `(effective_job_id, outcome)`.
     pub async fn enqueue(
@@ -283,30 +312,15 @@ fn decode_outbox_row(row: OutboxRow) -> Result<OutboxJob, SqliteError> {
             "corrupt persisted outbox payload JSON",
         ))
     })?;
-    let status = parse_sqlite_outbox_status(&status_raw).ok_or_else(|| {
+    let status = OutboxStatus::parse(&status_raw).ok_or_else(|| {
         SqliteError::DataIntegrity(DataIntegrityError::new(
             OUTBOX_JOBS_TABLE,
             "status",
             format!("unrecognized persisted outbox status `{status_raw}`"),
         ))
     })?;
-    let attempts = u32::try_from(attempts_raw).map_err(|_| {
-        SqliteError::DataIntegrity(DataIntegrityError::new(
-            OUTBOX_JOBS_TABLE,
-            "attempts",
-            "negative or overflowing persisted attempts",
-        ))
-    })?;
-    let max_attempts = u32::try_from(max_attempts_raw)
-        .ok()
-        .filter(|&v| v >= 1)
-        .ok_or_else(|| {
-            SqliteError::DataIntegrity(DataIntegrityError::new(
-                OUTBOX_JOBS_TABLE,
-                "max_attempts",
-                "non-positive or overflowing persisted max_attempts",
-            ))
-        })?;
+    let attempts: u32 = decode_checked_int(OUTBOX_JOBS_TABLE, "attempts", attempts_raw)?;
+    let max_attempts = decode_positive_max_attempts(max_attempts_raw)?;
 
     Ok(OutboxJob {
         id,
@@ -338,10 +352,10 @@ impl SqliteOutboxStore {
         Self { pool }
     }
 
-    /// Loads a single outbox job by ID via the concurrent read-only reader pool.
+    /// Loads a single outbox job by ID directly on the concurrent read-only reader pool
+    /// (zero explicit `BEGIN`/`ROLLBACK` transaction overhead).
     pub async fn load_job(&self, job_id: &str) -> Result<Option<OutboxJob>, SqliteError> {
         validate_outbox_job_id(job_id)?;
-        let mut tx = self.pool.begin_read().await?;
         let row: Option<OutboxRow> = sqlx::query_as(
             "SELECT job_id, topic, dedup_key, payload_json, status, attempts, max_attempts, \
                     available_at_ms, lease_expires_at_ms, lease_owner, last_error, \
@@ -349,7 +363,7 @@ impl SqliteOutboxStore {
              FROM outbox_jobs WHERE job_id = ?1",
         )
         .bind(job_id)
-        .fetch_optional(tx.conn())
+        .fetch_optional(self.pool.reader_pool())
         .await
         .map_err(SqliteError::Database)?;
         row.map(decode_outbox_row).transpose()
@@ -359,11 +373,11 @@ impl SqliteOutboxStore {
 impl OutboxStore for SqliteOutboxStore {
     type Error = SqliteError;
 
-    /// Probes for due or lease-expired jobs via the concurrent read-only reader pool so idle poll
-    /// ticks never contend on SQLite's `BEGIN IMMEDIATE` writer lock.
+    /// Probes for due or lease-expired jobs directly on the concurrent read-only reader pool so
+    /// idle poll ticks never contend on SQLite's `BEGIN IMMEDIATE` writer lock and incur zero
+    /// explicit `BEGIN`/`ROLLBACK` overhead.
     async fn has_due_jobs(&self, now: EpochMs) -> Result<bool, Self::Error> {
         let now_ms = now.as_millis();
-        let mut tx = self.pool.begin_read().await?;
         let exists: i64 = sqlx::query_scalar(
             "SELECT EXISTS(\
                  SELECT 1 FROM outbox_jobs \
@@ -372,7 +386,7 @@ impl OutboxStore for SqliteOutboxStore {
              )",
         )
         .bind(now_ms)
-        .fetch_one(tx.conn())
+        .fetch_one(self.pool.reader_pool())
         .await
         .map_err(SqliteError::Database)?;
         Ok(exists != 0)
@@ -434,9 +448,16 @@ impl OutboxStore for SqliteOutboxStore {
         Ok(jobs)
     }
 
-    async fn ack(&self, job_id: &str, owner: &str, now: EpochMs) -> Result<bool, Self::Error> {
+    async fn ack(
+        &self,
+        job_id: &str,
+        owner: &str,
+        lease_generation: u32,
+        now: EpochMs,
+    ) -> Result<bool, Self::Error> {
         validate_outbox_job_id(job_id)?;
         validate_outbox_owner(owner)?;
+        let expected_attempts = i64::from(lease_generation);
         let mut tx = self.pool.begin().await?;
         let res = sqlx::query(
             "UPDATE outbox_jobs \
@@ -444,11 +465,12 @@ impl OutboxStore for SqliteOutboxStore {
                  lease_owner = NULL, \
                  lease_expires_at_ms = NULL, \
                  updated_at_ms = ?1 \
-             WHERE job_id = ?2 AND status = 'leased' AND lease_owner = ?3",
+             WHERE job_id = ?2 AND status = 'leased' AND lease_owner = ?3 AND attempts = ?4",
         )
         .bind(now.as_millis())
         .bind(job_id)
         .bind(owner)
+        .bind(expected_attempts)
         .execute(tx.conn())
         .await
         .map_err(SqliteError::Database)?;
@@ -460,6 +482,7 @@ impl OutboxStore for SqliteOutboxStore {
         &self,
         job_id: &str,
         owner: &str,
+        lease_generation: u32,
         reason: &str,
         retry_class: RetryClass,
         policy: OutboxRetryPolicy,
@@ -467,14 +490,16 @@ impl OutboxStore for SqliteOutboxStore {
     ) -> Result<OutboxFailureAction, Self::Error> {
         validate_outbox_job_id(job_id)?;
         validate_outbox_owner(owner)?;
+        let expected_attempts = i64::from(lease_generation);
 
         let mut tx = self.pool.begin().await?;
         let row: Option<(i64, i64)> = sqlx::query_as(
             "SELECT attempts, max_attempts FROM outbox_jobs \
-             WHERE job_id = ?1 AND status = 'leased' AND lease_owner = ?2",
+             WHERE job_id = ?1 AND status = 'leased' AND lease_owner = ?2 AND attempts = ?3",
         )
         .bind(job_id)
         .bind(owner)
+        .bind(expected_attempts)
         .fetch_optional(tx.conn())
         .await
         .map_err(SqliteError::Database)?;
@@ -483,23 +508,8 @@ impl OutboxStore for SqliteOutboxStore {
             let _ = tx.rollback().await;
             return Ok(OutboxFailureAction::LeaseLost);
         };
-        let attempts = u32::try_from(attempts_raw).map_err(|_| {
-            SqliteError::DataIntegrity(DataIntegrityError::new(
-                OUTBOX_JOBS_TABLE,
-                "attempts",
-                "negative or overflowing persisted attempts",
-            ))
-        })?;
-        let max_attempts = u32::try_from(max_attempts_raw)
-            .ok()
-            .filter(|&v| v >= 1)
-            .ok_or_else(|| {
-                SqliteError::DataIntegrity(DataIntegrityError::new(
-                    OUTBOX_JOBS_TABLE,
-                    "max_attempts",
-                    "non-positive or overflowing persisted max_attempts",
-                ))
-            })?;
+        let attempts: u32 = decode_checked_int(OUTBOX_JOBS_TABLE, "attempts", attempts_raw)?;
+        let max_attempts = decode_positive_max_attempts(max_attempts_raw)?;
 
         let action =
             decide_outbox_failure(job_id, attempts, max_attempts, now, retry_class, policy);
@@ -515,13 +525,14 @@ impl OutboxStore for SqliteOutboxStore {
                      lease_expires_at_ms = NULL, \
                      last_error = ?2, \
                      updated_at_ms = ?3 \
-                 WHERE job_id = ?4 AND status = 'leased' AND lease_owner = ?5",
+                 WHERE job_id = ?4 AND status = 'leased' AND lease_owner = ?5 AND attempts = ?6",
             )
             .bind(next_at.as_millis())
             .bind(safe_reason)
             .bind(now_ms)
             .bind(job_id)
             .bind(owner)
+            .bind(expected_attempts)
             .execute(tx.conn())
             .await
             .map_err(SqliteError::Database)?
@@ -533,12 +544,13 @@ impl OutboxStore for SqliteOutboxStore {
                      lease_expires_at_ms = NULL, \
                      last_error = ?1, \
                      updated_at_ms = ?2 \
-                 WHERE job_id = ?3 AND status = 'leased' AND lease_owner = ?4",
+                 WHERE job_id = ?3 AND status = 'leased' AND lease_owner = ?4 AND attempts = ?5",
             )
             .bind(safe_reason)
             .bind(now_ms)
             .bind(job_id)
             .bind(owner)
+            .bind(expected_attempts)
             .execute(tx.conn())
             .await
             .map_err(SqliteError::Database)?
@@ -558,23 +570,26 @@ impl OutboxStore for SqliteOutboxStore {
         &self,
         job_id: &str,
         owner: &str,
+        lease_generation: u32,
         lease_duration: Duration,
         now: EpochMs,
     ) -> Result<bool, Self::Error> {
         validate_outbox_job_id(job_id)?;
         validate_outbox_owner(owner)?;
+        let expected_attempts = i64::from(lease_generation);
         let lease_expires_ms = now.saturating_add_duration(lease_duration).as_millis();
         let mut tx = self.pool.begin().await?;
         let res = sqlx::query(
             "UPDATE outbox_jobs \
              SET lease_expires_at_ms = ?1, \
                  updated_at_ms = ?2 \
-             WHERE job_id = ?3 AND status = 'leased' AND lease_owner = ?4",
+             WHERE job_id = ?3 AND status = 'leased' AND lease_owner = ?4 AND attempts = ?5",
         )
         .bind(lease_expires_ms)
         .bind(now.as_millis())
         .bind(job_id)
         .bind(owner)
+        .bind(expected_attempts)
         .execute(tx.conn())
         .await
         .map_err(SqliteError::Database)?;

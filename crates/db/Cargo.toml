@@ -9,8 +9,10 @@ description = "Hardened PostgreSQL and SQLite database engines with transactiona
 role = "capability"
 pure = false
 pure_modules = [
+    "shared/idempotency",
     "shared/outbox/model",
     "shared/outbox/typed",
+    "pg/audit_chain",
     "pg/schema",
     "pg/sqlstate",
     "sqlite/code",

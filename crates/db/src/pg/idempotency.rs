@@ -6,20 +6,20 @@ use serde::{Serialize, de::DeserializeOwned};
 use sqlx::PgConnection;
 use sqlx::types::Json as SqlxJson;
 use svrkit_core::{
-    Clock as _, CommitPhase, DataIntegrityError, EpochMs, IdempotencyKey, IdempotencyPrincipal,
-    IdempotencyReceipt, IdempotentAttemptDecision, IdempotentAttemptTransition,
-    IdempotentExecution, IdempotentTxConfig, MAX_RECEIPT_CODE, MIN_RECEIPT_CODE,
-    NamespacedMigration, RequestDigest, RetryClass, SafeDiagnosticError,
-    compute_receipt_expires_at, is_valid_receipt_code, is_valid_visible_token,
+    Clock as _, CommitPhase, EpochMs, IdempotencyKey, IdempotencyPrincipal, IdempotencyReceipt,
+    IdempotentAttemptDecision, IdempotentAttemptTransition, IdempotentExecution,
+    IdempotentTxConfig, NamespacedMigration, RequestDigest, RetryClass, SafeDiagnosticError,
+    compute_receipt_expires_at,
 };
 
-use crate::pg::error::PgError;
+use crate::pg::error::{PgError, decode_checked_int};
 use crate::pg::pool::PgPoolHandle;
 use crate::pg::schema::PgSchema;
 use crate::pg::timestamp::PgTimestamptz;
 use crate::pg::tx::{PgTx, PgTxEnv as _, PgTxIsolation};
 use crate::shared::idempotency::{
-    RawStoredReceipt, project_replay, validate_persisted_receipt_code,
+    IdempotencyPrepError, RawStoredReceipt, prepare_idempotent_tx, project_replay,
+    validate_persisted_receipt_code, validate_write_receipt_code as validate_shared_write_code,
 };
 
 /// Canonical infrastructure table name for idempotency receipts (always schema-qualified).
@@ -224,31 +224,18 @@ where
     E: From<PgError> + SafeDiagnosticError,
     F: for<'tx, 'c> AsyncFnMut(&'tx mut PgTx<'c>) -> Result<IdempotencyReceipt<T>, E>,
 {
-    let principal_scope = request
-        .principal
-        .format_scope()
-        .map_err(PgError::from)
-        .map_err(E::from)?;
-    if !is_valid_visible_token(request.operation) || request.operation.len() > 128 {
-        return Err(E::from(PgError::InvalidConfig(
-            "operation must be a valid non-empty ASCII token <= 128 bytes".to_owned(),
-        )));
-    }
-    if request.config.ttl.is_zero() {
-        return Err(E::from(PgError::InvalidConfig(
-            "idempotency TTL must be greater than zero".to_owned(),
-        )));
-    }
-
-    let owned_digest = match (request.idempotency_key, request.precomputed_digest) {
-        (None, _) => None,
-        (Some(_), Some(d)) => Some(d.clone()),
-        (Some(_), None) => Some(
-            RequestDigest::from_canonical_json(request.command)
-                .map_err(PgError::Serialization)
-                .map_err(E::from)?,
-        ),
-    };
+    let prepared = prepare_idempotent_tx(
+        request.principal,
+        request.operation,
+        request.config.ttl,
+        request.idempotency_key,
+        request.precomputed_digest,
+        request.command,
+    )
+    .map_err(map_prep_error)
+    .map_err(E::from)?;
+    let principal_scope = prepared.principal_scope;
+    let owned_digest = prepared.request_digest;
 
     let table = request
         .schema
@@ -503,17 +490,18 @@ where
     Ok(KeyedAttemptOutcome::SnapshotConflict)
 }
 
-fn validate_write_receipt_code(code: u16) -> Result<i16, PgError> {
-    if !is_valid_receipt_code(code) {
-        return Err(PgError::InvalidConfig(format!(
-            "invalid receipt status_code {code}: expected {MIN_RECEIPT_CODE}..={MAX_RECEIPT_CODE}"
-        )));
+fn map_prep_error(err: IdempotencyPrepError) -> PgError {
+    match err {
+        IdempotencyPrepError::Principal(e) => PgError::from(e),
+        IdempotencyPrepError::InvalidConfig(msg) => PgError::InvalidConfig(msg),
+        IdempotencyPrepError::Serialization(e) => PgError::Serialization(e),
     }
-    i16::try_from(code).map_err(|_| {
-        PgError::InvalidConfig(format!(
-            "invalid receipt status_code {code}: expected {MIN_RECEIPT_CODE}..={MAX_RECEIPT_CODE}"
-        ))
-    })
+}
+
+fn validate_write_receipt_code(code: u16) -> Result<i16, PgError> {
+    let valid = validate_shared_write_code(code).map_err(PgError::InvalidConfig)?;
+    i16::try_from(valid)
+        .map_err(|_| PgError::InvalidConfig(format!("invalid receipt status_code {valid}")))
 }
 
 fn replay_existing<T, E>(
@@ -551,13 +539,7 @@ async fn load_active_receipt(
     let Some((request_sha256, status_code, SqlxJson(body_val))) = row else {
         return Ok(None);
     };
-    let raw_code = u16::try_from(status_code).map_err(|_| {
-        PgError::DataIntegrity(DataIntegrityError::new(
-            IDEMPOTENCY_RECEIPTS_TABLE,
-            "status_code",
-            format!("negative persisted status_code {status_code}"),
-        ))
-    })?;
+    let raw_code: u16 = decode_checked_int(IDEMPOTENCY_RECEIPTS_TABLE, "status_code", status_code)?;
     let code = validate_persisted_receipt_code(IDEMPOTENCY_RECEIPTS_TABLE, raw_code)
         .map_err(PgError::DataIntegrity)?;
     let payload_json = serde_json::to_string(&body_val).map_err(PgError::Serialization)?;

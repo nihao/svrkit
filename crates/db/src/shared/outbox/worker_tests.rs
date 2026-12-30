@@ -80,12 +80,20 @@ impl OutboxStore for MemoryOutboxStore {
         Ok(claimed)
     }
 
-    async fn ack(&self, job_id: &str, owner: &str, now: EpochMs) -> Result<bool, Self::Error> {
+    async fn ack(
+        &self,
+        job_id: &str,
+        owner: &str,
+        lease_generation: u32,
+        now: EpochMs,
+    ) -> Result<bool, Self::Error> {
         let mut guard = self.jobs.lock().expect("lock");
-        if let Some(job) = guard
-            .iter_mut()
-            .find(|j| j.id == job_id && j.lease_owner.as_deref() == Some(owner))
-        {
+        if let Some(job) = guard.iter_mut().find(|j| {
+            j.id == job_id
+                && j.status == OutboxStatus::Leased
+                && j.lease_owner.as_deref() == Some(owner)
+                && j.attempts == lease_generation
+        }) {
             job.status = OutboxStatus::Completed;
             job.lease_owner = None;
             job.lease_until = None;
@@ -99,16 +107,19 @@ impl OutboxStore for MemoryOutboxStore {
         &self,
         job_id: &str,
         owner: &str,
+        lease_generation: u32,
         reason: &str,
         retry_class: RetryClass,
         policy: OutboxRetryPolicy,
         now: EpochMs,
     ) -> Result<OutboxFailureAction, Self::Error> {
         let mut guard = self.jobs.lock().expect("lock");
-        let Some(job) = guard
-            .iter_mut()
-            .find(|j| j.id == job_id && j.lease_owner.as_deref() == Some(owner))
-        else {
+        let Some(job) = guard.iter_mut().find(|j| {
+            j.id == job_id
+                && j.status == OutboxStatus::Leased
+                && j.lease_owner.as_deref() == Some(owner)
+                && j.attempts == lease_generation
+        }) else {
             return Ok(OutboxFailureAction::LeaseLost);
         };
         let action = decide_outbox_failure(
@@ -140,15 +151,18 @@ impl OutboxStore for MemoryOutboxStore {
         &self,
         job_id: &str,
         owner: &str,
+        lease_generation: u32,
         lease_duration: Duration,
         now: EpochMs,
     ) -> Result<bool, Self::Error> {
         self.renewals.fetch_add(1, Ordering::AcqRel);
         let mut guard = self.jobs.lock().expect("lock");
-        if let Some(job) = guard
-            .iter_mut()
-            .find(|j| j.id == job_id && j.lease_owner.as_deref() == Some(owner))
-        {
+        if let Some(job) = guard.iter_mut().find(|j| {
+            j.id == job_id
+                && j.status == OutboxStatus::Leased
+                && j.lease_owner.as_deref() == Some(owner)
+                && j.attempts == lease_generation
+        }) {
             job.lease_until = Some(now.saturating_add_duration(lease_duration));
             job.updated_at = now;
             return Ok(true);
@@ -350,6 +364,7 @@ async fn worker_aborts_inflight_job_and_skips_ack_when_renew_lease_returns_false
             &self,
             _job_id: &str,
             _owner: &str,
+            _lease_generation: u32,
             _now: EpochMs,
         ) -> Result<bool, Self::Error> {
             self.acks.fetch_add(1, Ordering::AcqRel);
@@ -360,6 +375,7 @@ async fn worker_aborts_inflight_job_and_skips_ack_when_renew_lease_returns_false
             &self,
             _job_id: &str,
             _owner: &str,
+            _lease_generation: u32,
             _reason: &str,
             _retry_class: RetryClass,
             _policy: OutboxRetryPolicy,
@@ -373,6 +389,7 @@ async fn worker_aborts_inflight_job_and_skips_ack_when_renew_lease_returns_false
             &self,
             _job_id: &str,
             _owner: &str,
+            _lease_generation: u32,
             _lease_duration: Duration,
             _now: EpochMs,
         ) -> Result<bool, Self::Error> {
@@ -449,4 +466,132 @@ async fn worker_aborts_inflight_job_and_skips_ack_when_renew_lease_returns_false
     assert_eq!(store.renews.load(Ordering::Acquire), 1);
     assert_eq!(store.acks.load(Ordering::Acquire), 0);
     assert_eq!(store.fails.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn worker_config_validation_and_try_new_reject_invalid_worker_id_and_zero_lease() {
+    let now = EpochMs::from_millis(1_700_000_000_000);
+    let store = Arc::new(MemoryOutboxStore::default());
+
+    let empty_id = OutboxWorkerConfig {
+        worker_id: String::new(),
+        ..OutboxWorkerConfig::default()
+    };
+    assert!(empty_id.validate_all().is_err());
+    assert!(
+        OutboxWorker::try_new(
+            Arc::clone(&store),
+            |_job: OutboxJob| async move { OutboxDispatchOutcome::Ack },
+            EpochClock::fixed(now),
+            empty_id.clone(),
+        )
+        .is_err()
+    );
+
+    // OutboxWorker::new never silently retains an empty/control worker_id.
+    let fallback_worker = OutboxWorker::new(
+        Arc::clone(&store),
+        |_job: OutboxJob| async move { OutboxDispatchOutcome::Ack },
+        EpochClock::fixed(now),
+        empty_id,
+    );
+    assert_eq!(fallback_worker.config().worker_id, "outbox-worker");
+
+    let zero_lease = OutboxWorkerConfig {
+        retry_policy: OutboxRetryPolicy::default().with_lease_duration(Duration::ZERO),
+        ..OutboxWorkerConfig::default()
+    };
+    assert!(zero_lease.validate_all().is_err());
+    assert!(
+        OutboxWorker::try_new(
+            Arc::clone(&store),
+            |_job: OutboxJob| async move { OutboxDispatchOutcome::Ack },
+            EpochClock::fixed(now),
+            zero_lease,
+        )
+        .is_err()
+    );
+
+    let sub_ms = OutboxWorkerConfig {
+        poll_interval: Duration::from_nanos(500),
+        job_timeout: Duration::from_nanos(500),
+        retry_policy: OutboxRetryPolicy::default().with_lease_duration(Duration::from_nanos(500)),
+        ..OutboxWorkerConfig::default()
+    };
+    let mut issues = ConfigIssues::new();
+    ValidateConfig::validate(&sub_ms, &mut issues);
+    assert_eq!(issues.len(), 3);
+
+    // Deserialize round-trip with defaults & overrides.
+    let parsed: OutboxWorkerConfig = serde_json::from_str(
+        r#"{"worker_id":"cfg-worker","batch_size":32,"max_concurrency":8,"poll_interval_ms":250,"job_timeout_ms":5000,"lease_duration_ms":15000,"max_attempts":5}"#,
+    )
+    .expect("deserialize OutboxWorkerConfig");
+    assert_eq!(parsed.worker_id, "cfg-worker");
+    assert_eq!(parsed.batch_size, 32);
+    assert_eq!(parsed.max_concurrency, 8);
+    assert_eq!(parsed.poll_interval, Duration::from_millis(250));
+    assert_eq!(parsed.job_timeout, Duration::from_secs(5));
+    assert_eq!(
+        parsed.retry_policy.lease_duration(),
+        Duration::from_secs(15)
+    );
+    assert_eq!(parsed.retry_policy.max_attempts(), 5);
+    assert!(parsed.validate_all().is_ok());
+}
+
+#[tokio::test]
+async fn worker_shutdown_cancels_in_flight_heartbeats_immediately_during_drain() {
+    let store = Arc::new(MemoryOutboxStore::default());
+    let now = EpochMs::from_millis(1_700_000_000_000);
+    let topic = OutboxTopic::parse("shutdown.hb").expect("topic");
+    store.push(
+        "hb-job",
+        OutboxJobSpec::new(topic, serde_json::json!({}), now),
+        now,
+    );
+
+    let started = Arc::new(Notify::new());
+    let started_cl = Arc::clone(&started);
+    let mut cfg = OutboxWorkerConfig::try_new("shutdown-worker").expect("cfg");
+    cfg.poll_interval = Duration::from_millis(5);
+    cfg.job_timeout = Duration::from_secs(2);
+    cfg.retry_policy = OutboxRetryPolicy::default().with_lease_duration(Duration::from_millis(30));
+
+    let worker = Arc::new(
+        OutboxWorker::try_new(
+            Arc::clone(&store),
+            move |_job: OutboxJob| {
+                let started = Arc::clone(&started_cl);
+                async move {
+                    started.notify_one();
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    OutboxDispatchOutcome::Ack
+                }
+            },
+            EpochClock::fixed(now),
+            cfg,
+        )
+        .expect("valid worker"),
+    );
+
+    let lifecycle = Lifecycle::new();
+    let shutdown = lifecycle.signal();
+    let w = Arc::clone(&worker);
+    let task = tokio::spawn(async move {
+        w.run_until_shutdown(shutdown).await;
+    });
+
+    started.notified().await;
+    // Trigger shutdown immediately once job starts, before any heartbeat tick fires.
+    lifecycle.begin_shutdown();
+    let renewals_at_shutdown = store.renewals.load(Ordering::Acquire);
+
+    tokio::time::timeout(Duration::from_millis(500), task)
+        .await
+        .expect("worker drains cleanly")
+        .expect("join");
+
+    // Heartbeat loop must not have issued further lease renewals after shutdown began.
+    assert_eq!(store.renewals.load(Ordering::Acquire), renewals_at_shutdown);
 }
