@@ -8,7 +8,7 @@
 
 ## 1. 扁平拓扑与三层角色 DAG
 
-工作区包含 **11 个成员**：**8 个库包**（7 个可发布包 + `publish = false` 的 `svrkit-testing`）、**2 个基准示例**（`examples/pg-service`、`examples/sqlite-service`）与 **1 个机械守门人** `xtask`。每个成员在 `Cargo.toml` 的 `[package.metadata.svrkit]` 显式声明 `role`（`core` | `capability` | `testing` | `example` | `tooling`）与纯洁性边界。
+工作区包含 **12 个成员**：**8 个核心/能力/测试库包**（7 个可发布包 + `publish = false` 的 `svrkit-testing`）、**2 个基准示例**（`examples/pg-service`、`examples/sqlite-service`）与 **2 个工具包**（可跨项目复用的共享门禁引擎 `svrkit-arch-gate` 与 `svrkit` 专属守门人 `xtask`）。每个成员在 `Cargo.toml` 的 `[package.metadata.svrkit]` 显式声明 `role`（`core` | `capability` | `testing` | `example` | `tooling`）与纯洁性边界。
 
 | 角色层级 | 依赖方向硬规则（由 [xtask/src/arch.rs](../xtask/src/arch.rs) 门禁锁定） | 包含成员 |
 | :--- | :--- | :--- |
@@ -16,7 +16,7 @@
 | **`capability`** | 可依赖 `core` 及其他 `capability`（无环）；严禁依赖 `testing`/`example`/`tooling`；`svrkit-db` 严禁依赖任何 HTTP/Axum/Web 包 | 核心：`svrkit-web`、`svrkit-db`、`svrkit-authn`、`svrkit-http-client`；边缘：`svrkit-openapi`、`svrkit-object-store` |
 | **`testing`** | `publish = false`；严禁依赖 `example`/`tooling` | `svrkit-testing`（`crates/testing`） |
 | **`example`** | `publish = false`；标准服务只引入 `<= 5` 个 `svrkit-*` 依赖（当前两个基准示例均为 5 个，含 `svrkit-openapi`） | `pg-service`、`sqlite-service` |
-| **`tooling`** | `publish = false`；无工作区库依赖 | `xtask` |
+| **`tooling`** | `publish = false`；不反向暴露给运行期库包 | `svrkit-arch-gate`（`crates/arch-gate`）、`xtask` |
 
 ### 1.1 `0.9.0` 直接依赖 DAG
 

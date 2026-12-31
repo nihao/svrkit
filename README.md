@@ -6,9 +6,9 @@
 
 ---
 
-## 工作区拓扑（8 库包 + 2 示例 + `xtask`）
+## 工作区拓扑（8 库包 + 2 示例 + 2 工具包 `svrkit-arch-gate` / `xtask`）
 
-工作区采用三层角色 DAG（`core` → `capability` → `testing`），由 [xtask/src/arch.rs](xtask/src/arch.rs) 与 [xtask/src/ast.rs](xtask/src/ast.rs) 强制门禁：
+工作区采用三层角色 DAG（`core` → `capability` → `testing`），通用治理引擎沉淀为可跨仓复用的工具包 `svrkit-arch-gate`（`crates/arch-gate`，`role = "tooling"`，`publish = false`），由 [xtask/src/arch.rs](xtask/src/arch.rs) 与 [xtask/src/ast.rs](xtask/src/ast.rs) 注入 `svrkit` 专属策略并强制门禁：
 
 | 包名（目录） | 角色 | 核心职责与可选 Feature |
 | :--- | :--- | :--- |

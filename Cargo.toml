@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/arch-gate",
     "crates/core",
     "crates/db",
     "crates/web",
@@ -88,6 +89,7 @@ utoipa = "6"
 uuid = { version = "1", default-features = false, features = ["serde"] }
 webpki-roots = "1"
 
+svrkit-arch-gate = { path = "crates/arch-gate", version = "0.9.0" }
 svrkit-authn = { path = "crates/authn", version = "0.9.0", default-features = false }
 svrkit-core = { path = "crates/core", version = "0.9.0", default-features = false }
 svrkit-db = { path = "crates/db", version = "0.9.0", default-features = false }

@@ -8,7 +8,9 @@ mod verify;
 use std::env;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
+
+use svrkit_arch_gate::{CargoMetadata, load_workspace_metadata};
 
 pub const PG_URL_ENV: &str = "SVRKIT_TEST_PG_URL";
 
@@ -41,16 +43,10 @@ fn main() -> ExitCode {
     }
 }
 
-pub fn run_check_arch(skip_tree: bool) -> Result<(PathBuf, arch::CargoMetadata), String> {
+pub fn run_check_arch(skip_tree: bool) -> Result<(PathBuf, CargoMetadata), String> {
     let root = workspace_root()?;
     log_out("==> [R1-R7] Auditing role DAG, workspace dependencies, and README version");
-    let raw = run_cargo_output(
-        &root,
-        &owned(&["metadata", "--no-deps", "--format-version", "1"]),
-        None,
-    )?;
-    let metadata: arch::CargoMetadata =
-        serde_json::from_str(&raw).map_err(|err| format!("parse cargo metadata: {err}"))?;
+    let metadata = load_workspace_metadata(&root).map_err(|err| err.to_string())?;
     arch::verify_roles_and_dag(&metadata)?;
     arch::verify_workspace_deps_centralized(&root, &metadata)?;
     arch::verify_readme_version(&root)?;
@@ -90,48 +86,7 @@ pub fn log_err(msg: &str) {
 }
 
 pub fn is_offline_env() -> bool {
-    env::var("CARGO_NET_OFFLINE")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
-}
-
-fn prepare_cargo_args(args: &[String]) -> Vec<String> {
-    let Some(sub) = args.first().map(String::as_str) else {
-        return Vec::new();
-    };
-    if matches!(sub, "fmt" | "deny") {
-        return args.to_vec();
-    }
-    let sep = args.iter().position(|a| a == "--").unwrap_or(args.len());
-    let prefix = args.get(..sep).unwrap_or_default();
-    let mut out = Vec::with_capacity(args.len() + 2);
-    out.push(sub.to_owned());
-    if !prefix.iter().any(|a| a == "--locked") {
-        out.push("--locked".to_owned());
-    }
-    if is_offline_env() && !prefix.iter().any(|a| a == "--offline") {
-        out.push("--offline".to_owned());
-    }
-    out.extend(args.get(1..).into_iter().flatten().cloned());
-    out
-}
-
-pub fn redact_secret(text: &str, secret: Option<&str>) -> String {
-    let Some(secret) = secret.filter(|s| !s.is_empty()) else {
-        return text.to_owned();
-    };
-    let mut redacted = text.replace(secret, "[REDACTED_PG_URL]");
-    if let Some(scheme) = secret.find("://")
-        && let Some(after) = secret.get(scheme + 3..)
-        && let Some(at) = after.find('@')
-        && let Some(userinfo) = after.get(..at).filter(|u| !u.is_empty())
-    {
-        redacted = redacted.replace(userinfo, "[REDACTED_PG_CREDS]");
-        if let Some((_, pass)) = userinfo.split_once(':').filter(|(_, p)| !p.is_empty()) {
-            redacted = redacted.replace(pass, "[REDACTED_PG_PASS]");
-        }
-    }
-    redacted
+    svrkit_arch_gate::is_offline_env()
 }
 
 pub fn run_cargo_output(
@@ -139,28 +94,5 @@ pub fn run_cargo_output(
     args: &[String],
     secret: Option<&str>,
 ) -> Result<String, String> {
-    let final_args = prepare_cargo_args(args);
-    let bin = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let output = Command::new(bin)
-        .current_dir(root)
-        .args(&final_args)
-        .output()
-        .map_err(|err| format!("failed to spawn `cargo {}`: {err}", final_args.join(" ")))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if output.status.success() {
-        return Ok(stdout.into_owned());
-    }
-    let diag_out = redact_secret(stdout.trim(), secret);
-    let diag_err = redact_secret(String::from_utf8_lossy(&output.stderr).trim(), secret);
-    let mut msg = format!(
-        "`cargo {}` failed ({})",
-        final_args.join(" "),
-        output.status
-    );
-    for (label, text) in [("stdout", diag_out), ("stderr", diag_err)] {
-        if !text.is_empty() {
-            msg.push_str(&format!("\n--- {label} ---\n{text}"));
-        }
-    }
-    Err(msg)
+    svrkit_arch_gate::run_cargo_output(root, args, secret).map_err(|err| err.to_string())
 }

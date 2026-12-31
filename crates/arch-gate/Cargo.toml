@@ -1,0 +1,20 @@
+[package]
+name = "svrkit-arch-gate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Reusable Cargo metadata, role-DAG, documentation, and syn AST architecture audit library"
+
+[package.metadata.svrkit]
+role = "tooling"
+
+[dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+syn.workspace = true
+
+[lints]
+workspace = true

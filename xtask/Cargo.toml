@@ -10,11 +10,10 @@ description = "Workspace architecture invariant and verification runner for svrk
 role = "tooling"
 
 [dependencies]
-proc-macro2.workspace = true
-quote.workspace = true
-serde.workspace = true
+svrkit-arch-gate.workspace = true
+
+[dev-dependencies]
 serde_json.workspace = true
-syn.workspace = true
 
 [lints]
 workspace = true
